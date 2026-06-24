@@ -33,8 +33,11 @@ public:
     FORCEINLINE bool IsAllocated () const { return allocation_ != nullptr; }
     FORCEINLINE RHITexture * GetRHI () const { return allocation_ ? allocation_->texture : nullptr; }
 
-    FORCEINLINE RHIPipelineStageFlags GetReadStages () const { return read_stages_; }
-    FORCEINLINE RHIPipelineStageFlags GetWriteStages () const {return write_stages_;}
+    // Working-copy bind: copies the allocation's committed tail state into the per-resource
+    // working fields on first access. Called by RenderGraph::Execute() before reading
+    // GetReadStages()/etc. Imported resources seed the working fields directly at Import()
+    // and mark state_bound_=true, so this is a no-op for them.
+    void BindIfNeeded () override;
 
     // Update RDG resource tracking after manual RHI usage. If you're using it as RDG
     // shader parameters or added it to pass resource access, you don't need to call this explicitly.
@@ -157,6 +160,9 @@ public:
     void ReleaseRHI() override;
     FORCEINLINE bool IsAllocated () const { return allocation_ != nullptr; }
     FORCEINLINE RHIBufferSpan GetRHI () const { return allocation_ ? RHIBufferSpan{allocation_->buffer, 0, requested_size_} : RHIBufferSpan{}; }
+
+    // Working-copy bind: see RDGTexture::BindIfNeeded() for the model.
+    void BindIfNeeded () override;
 
     FORCEINLINE bool IsImportedFrom (RHIBufferSpan buffer) {
         mi_assert(IsImported(), "This should be an imported buffer to call RDGBuffer::IsImportedFrom().");

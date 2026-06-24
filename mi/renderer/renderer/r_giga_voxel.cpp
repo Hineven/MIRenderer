@@ -104,20 +104,6 @@ void Renderer::Render_PrepareGigaVoxel(RendererView * view, [[maybe_unused]] Ren
     };
     SpawnDraws();
 
-    if (data.draw_invocation_sorting_headers.empty()) {
-        // Nothing to draw. Still register empty buffers to keep downstream
-        // binding stable (avoid read-before-write on the indirect buffer).
-        data.d_draw_commands = RDGBuffer::Create(
-            RHIBufferUsageFlagBits::kIndirect, sizeof(RHIDrawIndexedIndirectCommand));
-        data.d_draw_commands->SetName("GigaVoxelVCDrawCommandsBuffer");
-        data.d_renderable_chunk_indices = RDGBuffer::Create(
-            RHIBufferUsageFlagBits::kStorage, sizeof(uint32_t) * 2);
-        data.d_renderable_chunk_indices->SetName("GigaVoxelVCRenderableChunkIndexBuffer");
-        view->upload_context_.AddExtraBarrier(data.d_draw_commands.Raw());
-        view->upload_context_.AddExtraBarrier(data.d_renderable_chunk_indices.Raw());
-        return;
-    }
-
     data.d_draw_commands = RDGBuffer::Create(
         RHIBufferUsageFlagBits::kIndirect,
         sizeof(RHIDrawIndexedIndirectCommand) * data.draw_invocation_sorting_headers.size());
@@ -141,6 +127,8 @@ void Renderer::Render_PrepareGigaVoxel(RendererView * view, [[maybe_unused]] Ren
         view->upload_context_.Add(data.d_draw_commands.Raw(), data.draw_indirect_commands.data(), size);
         view->upload_context_.Add(data.d_renderable_chunk_indices.Raw(),
             renderable_chunk, data.draw_indirect_commands.size() * sizeof(uint32_t) * 2);
+        // Even if there are zero bytes to upload, register a prior write to satisfy ordering
+        // and prevent debug read-before-write warnings when the buffers are later bound for indirect draws.
         view->upload_context_.AddExtraBarrier(data.d_draw_commands.Raw());
         view->upload_context_.AddExtraBarrier(data.d_renderable_chunk_indices.Raw());
     }

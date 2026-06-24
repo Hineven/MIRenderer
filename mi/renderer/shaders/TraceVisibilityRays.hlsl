@@ -212,33 +212,33 @@ void TraceVisibilityRaysClosestHit_VolumeGrid(inout RayPayload Payload: SV_RayPa
                                        BuiltInTriangleIntersectionAttributes Attributes: SV_IntersectionAttributes) {
 }
 
+
+
 // GigaVoxel: VC chunk geometry with atlas-sampled albedo/opacity. anyHit does
 // opacity free-path sampling (same as StaticMesh); closestHit caches the material.
 [shader("anyhit")]
 void TraceVisibilityRaysAnyHit_GigaVoxel(inout RayPayload Payload: SV_RayPayload,
                                BuiltInTriangleIntersectionAttributes Attributes: SV_IntersectionAttributes) {
-       // FIXME no-op
-//     IntersectionMaterial Intersection = EvaluateGigaVoxelRenderableIntersectionMaterial(
-//         InstanceID(), PrimitiveIndex(), Attributes.barycentrics,
-//         ObjectToWorld3x4(), transpose(To3x3(WorldToObject3x4())));
-//     if(Intersection.Opacity < Payload.U) {
-//         Payload.U = (Payload.U - Intersection.Opacity) / (1.f - Intersection.Opacity);
-//         IgnoreHit();
-//     } else {
-//         Payload.U = Payload.U / max(Intersection.Opacity, 1e-5f);
-//     }
+    IntersectionMaterial Intersection = EvaluateGigaVoxelRenderableIntersectionMaterial(
+        InstanceID(), PrimitiveIndex(), Attributes.barycentrics,
+        ObjectToWorld3x4(), transpose(To3x3(WorldToObject3x4())));
+    if(Intersection.Opacity < Payload.U) {
+        Payload.U = (Payload.U - Intersection.Opacity) / (1.f - Intersection.Opacity);
+        IgnoreHit();
+    } else {
+        Payload.U = Payload.U / max(Intersection.Opacity, 1e-5f);
+    }
 }
 [shader("closesthit")]
 void TraceVisibilityRaysClosestHit_GigaVoxel(inout RayPayload Payload: SV_RayPayload,
                                    BuiltInTriangleIntersectionAttributes Attributes: SV_IntersectionAttributes) {
-          // FIXME no-op
-//     uint Triangle = PrimitiveIndex();
-//     Payload.HitDistance = RayTCurrent();
-//     IntersectionMaterial Intersection = EvaluateGigaVoxelRenderableIntersectionMaterial(
-//         InstanceID(), Triangle, Attributes.barycentrics,
-//         ObjectToWorld3x4(), transpose(To3x3(WorldToObject3x4())));
-//     float3 GeometryNormal = Intersection.GeometryNormal;
-//     if(dot(GeometryNormal, WorldRayDirection()) > 0) GeometryNormal = -GeometryNormal;
-//     CachedHitMaterial CachedHitMat = MakeCachedHitMaterial(Intersection.Albedo, CACHED_HIT_MATERIAL_HIT_TYPE_SURFACE, GeometryNormal);
-//     Payload.PackedMaterial = PackCachedHitMaterial(CachedHitMat);
+    uint Triangle = PrimitiveIndex();
+    Payload.HitDistance = RayTCurrent();
+    IntersectionMaterial Intersection = EvaluateGigaVoxelRenderableIntersectionMaterial(
+        InstanceID(), Triangle, Attributes.barycentrics,
+        ObjectToWorld3x4(), transpose(To3x3(WorldToObject3x4())));
+    float3 GeometryNormal = Intersection.GeometryNormal;
+    if(dot(GeometryNormal, WorldRayDirection()) > 0) GeometryNormal = -GeometryNormal;
+    CachedHitMaterial CachedHitMat = MakeCachedHitMaterial(Intersection.Albedo, CACHED_HIT_MATERIAL_HIT_TYPE_SURFACE, GeometryNormal);
+    Payload.PackedMaterial = PackCachedHitMaterial(CachedHitMat);
 }

@@ -1247,6 +1247,7 @@ bool RDGShader::Recompile(RDGShaderInitializationInfo ini) {
         uint32_t shader_idx_allocator = 2;
         auto num_classes = RayTracedRenderableClassRegistry::NumClasses();
         for (uint32_t i = 0; i < num_classes; ++i) {
+            auto info = RayTracedRenderableClassRegistry::GetClassInfo(i);
             uint32_t ch_idx = UINT32_MAX;
             uint32_t ah_idx = UINT32_MAX;
             if (shaders_.closest_hit[i] && shaders_.closest_hit[i].IsValid()) {

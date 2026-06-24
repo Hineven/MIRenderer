@@ -105,15 +105,11 @@ void RDGResourcePool::AttachAllocation(RDGBuffer *buffer, RDGPoolBufferAllocatio
     alloc->Acquire();
     buffer->allocation_ = alloc;
     buffer->pool_ = this;
-    mi_assert(
-        !buffer->read_access_ && !buffer->write_access_ && !buffer->read_stages_ && !buffer->write_stages_,
-        "Buffer should not have access flags set before allocation."
-    );
-    // Recover last access within the buffer.
-    buffer->read_access_ = alloc->last_access & RHIGPUAccessFlagBits::kRead;
-    buffer->write_access_ = alloc->last_access & RHIGPUAccessFlagBits::kWrite;
-    buffer->read_stages_ = alloc->last_read_stages;
-    buffer->write_stages_ = alloc->last_write_stages;
+    buffer->state_bound_ = false;
+    // Access state is NOT copied here — it's lazily bound on first use via
+    // BindIfNeeded(). For aliased resources, this lets the successor read the
+    // predecessor's actual final state (committed by RecycleResource in an
+    // earlier pass) rather than a stale copy made at attach time.
     num_active_buffers_++;
 }
 
@@ -121,14 +117,10 @@ void RDGResourcePool::AttachAllocation(RDGTexture *texture, RDGPoolTextureAlloca
     alloc->Acquire();
     texture->allocation_ = alloc;
     texture->pool_ = this;
-    // Recover last access within the texture (mirrors the buffer path). This is the
-    // authoritative source for prev-stages/prev-access read by the barrier placement
-    // loop (rdg.cpp) and by any manual BufferBarrier/TextureBarrier callers — the
-    // per-resource fields must reflect the allocation's tail state right after attach.
-    texture->read_access_ = alloc->last_access & RHIGPUAccessFlagBits::kRead;
-    texture->write_access_ = alloc->last_access & RHIGPUAccessFlagBits::kWrite;
-    texture->read_stages_ = alloc->last_read_stages;
-    texture->write_stages_ = alloc->last_write_stages;
+    texture->state_bound_ = false;
+    // Access state is NOT copied here — see BindIfNeeded(). Layout is a per-texture
+    // property; reset it on attach so the successor's first use transitions
+    // UNDEFINED -> its required layout (discarding predecessor contents).
     texture->current_layout_ = RHITextureLayoutType::kUndefined;
     num_active_textures_++;
 }
@@ -145,6 +137,10 @@ void RDGResourcePool::AllocateResource(RDGBuffer *buffer) {
 void RDGResourcePool::RecycleResource(RDGBuffer *buffer) {
     auto * alloc = buffer->allocation_;
     assert(alloc && "RecycleResource called on unallocated buffer");
+    // Commit the working copy back into the allocation. This is the other half of
+    // the aliasing fix: when B later binds this allocation, it reads A's actual
+    // final state. Also runs for cross-frame reuse (alloc sits in the free list
+    // carrying this state until next frame reuses it).
     alloc->last_read_stages = buffer->read_stages_;
     alloc->last_write_stages = buffer->write_stages_;
     alloc->last_access = buffer->read_access_ | buffer->write_access_;
@@ -156,6 +152,7 @@ void RDGResourcePool::RecycleResource(RDGBuffer *buffer) {
     buffer->write_access_ = {};
     buffer->read_stages_ = {};
     buffer->write_stages_ = {};
+    buffer->state_bound_ = false;
     buffer->desc_.size = 0;
     num_active_buffers_--;
 }
@@ -178,6 +175,7 @@ void RDGResourcePool::AllocateResource(RDGTexture *texture) {
 void RDGResourcePool::RecycleResource(RDGTexture *texture) {
     auto * alloc = texture->allocation_;
     assert(alloc && "RecycleResource called on unallocated texture");
+    // Commit the working copy back into the allocation. See RecycleResource(buffer).
     alloc->last_read_stages = texture->read_stages_;
     alloc->last_write_stages = texture->write_stages_;
     alloc->last_access = texture->read_access_ | texture->write_access_;
@@ -189,6 +187,7 @@ void RDGResourcePool::RecycleResource(RDGTexture *texture) {
     texture->write_access_ = {};
     texture->read_stages_ = {};
     texture->write_stages_ = {};
+    texture->state_bound_ = false;
     texture->current_layout_ = RHITextureLayoutType::kUndefined;
     num_active_textures_--;
 }

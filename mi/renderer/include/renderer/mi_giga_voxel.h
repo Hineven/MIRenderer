@@ -310,7 +310,7 @@ public:
 
     // Per-chunk BLAS instances. The instance itself is a single RenderableIndex
     // slot but contributes N BLAS instances to the TLAS/PTLAS (one per chunk).
-    // Lazily rebuilt when the asset's instances_revision advances.
+    // Pure accessor over cached_instances_, which is rebuilt in Update().
     std::span<const RenderableBLASInstance> GetPartitionedBLASInstances () const override;
 
     RHIAccelerationStructure * GetBLAS() const override;
@@ -342,10 +342,12 @@ protected:
     // hit shaders can reach this instance's RenderableIndex + GigaVoxelIndex.
     uint32_t rt_header_slot_ {0xFFFFFFFFu};
 
-    // Cached per-chunk BLAS instances for TLAS gathering. Lazily rebuilt in
-    // GetPartitionedBLASInstances when the asset's revision advances.
-    mutable std::vector<RenderableBLASInstance> cached_instances_;
-    mutable uint64_t instances_revision_seen_ {static_cast<uint64_t>(-1)};
+    // Cached per-chunk BLAS instances for TLAS gathering. Rebuilt in Update()
+    // (NOT lazily in GetPartitionedBLASInstances) when the asset's revision
+    // advances or the instance transform changes. GetPartitionedBLASInstances
+    // is a pure accessor over this vector.
+    std::vector<RenderableBLASInstance> cached_instances_;
+    uint64_t instances_revision_seen_ {static_cast<uint64_t>(-1)};
 };
 
 MI_NAMESPACE_END

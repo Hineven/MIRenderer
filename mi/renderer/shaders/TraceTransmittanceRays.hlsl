@@ -235,20 +235,19 @@ void TraceTransmittanceRaysClosestHit_VolumeGrid(inout RayPayload Payload: SV_Ra
 [shader("anyhit")]
 void TraceTransmittanceRaysAnyHit_GigaVoxel(inout RayPayload Payload: SV_RayPayload,
                                BuiltInTriangleIntersectionAttributes Attributes: SV_IntersectionAttributes) {
-   // FIXME no-op
-//     IntersectionMaterial Intersection = EvaluateGigaVoxelRenderableIntersectionMaterial(
-//         InstanceID(), PrimitiveIndex(), Attributes.barycentrics,
-//         ObjectToWorld3x4(), transpose(To3x3(WorldToObject3x4())));
-//     // Intersection.Opacity is the atlas alpha; transmittance loss = (1 - opacity).
-//     Payload.Transmittance *= saturate(1.f - Intersection.Opacity);
-//     if(Intersection.Opacity < 0.99f) {
-//         IgnoreHit();
-//     }
+
+    IntersectionMaterial Intersection = EvaluateGigaVoxelRenderableIntersectionMaterial(
+        InstanceID(), PrimitiveIndex(), Attributes.barycentrics,
+        ObjectToWorld3x4(), transpose(To3x3(WorldToObject3x4())));
+    // Intersection.Opacity is the atlas alpha; transmittance loss = (1 - opacity).
+    Payload.Transmittance *= saturate(1.f - Intersection.Opacity);
+    if(Intersection.Opacity < 0.99f) {
+        IgnoreHit();
+    }
 }
 [shader("closesthit")]
 void TraceTransmittanceRaysClosestHit_GigaVoxel(inout RayPayload Payload: SV_RayPayload,
                                    BuiltInTriangleIntersectionAttributes Attributes: SV_IntersectionAttributes) {
-                                   // FIXME no-op
-//     Payload.HitDistance = RayTCurrent();
+    Payload.HitDistance = RayTCurrent();
     Payload.Transmittance = 0;
 }

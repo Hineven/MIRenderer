@@ -51,17 +51,32 @@ public:
     }
     FORCEINLINE RDGResourceFlags GetFlags () const {return flags_;}
 
+    // Access tracking uses a "working copy / committed copy" model:
+    //   - The per-resource fields below are the WORKING COPY: read by barrier placement
+    //     (rdg.cpp) and mutated by Use() as the resource is consumed by passes.
+    //   - The allocation's last_* fields are the COMMITTED COPY: the tail state that
+    //     persists across frames and through aliasing handoff.
+    // Binding (working <- committed) happens lazily on first access via BindIfNeeded(),
+    // which is called by the barrier loop in RenderGraph::Execute() before reading
+    // GetReadStages()/GetWriteStages()/GetReadAccess()/GetWriteAccess(). Writeback
+    // (committed <- working) happens in RecycleResource() when the resource is released.
+    // This split fixes intra-frame aliasing: when A and B share an allocation, A's
+    // RecycleResource commits A's final state to the allocation before B's BindIfNeeded
+    // (guaranteed by pass topological order — A.last_pass < B.first_pass), so B binds
+    // the correct A-final state instead of the stale previous-frame state.
+    virtual void BindIfNeeded () = 0;
+
     FORCEINLINE RHIPipelineStageFlags GetReadStages () const { return read_stages_; }
-    FORCEINLINE RHIPipelineStageFlags GetWriteStages () const {return write_stages_;}
+    FORCEINLINE RHIPipelineStageFlags GetWriteStages () const { return write_stages_; }
     FORCEINLINE RHIGPUAccessFlags GetReadAccess () const { return read_access_; }
-    FORCEINLINE RHIGPUAccessFlags GetWriteAccess () const {return write_access_;}
+    FORCEINLINE RHIGPUAccessFlags GetWriteAccess () const { return write_access_; }
     // Update RDG resource tracking after manual RHI usage. If you're using it as RDG
     // shader parameters or added to RDG pass resource accesses, you don't need to call this explicitly.
     FORCEINLINE void Use (RHIPipelineStageFlags stages, RHIGPUAccessFlags usage) {
         if (usage & RHIGPUAccessFlagBits::kWrite) {
             // Reset the "un-barriered" read access, because a xx-w barrier is assumed to be placed before Use(write).
             // Because a write access will always be barrier by following acceses, successive barriers will form
-            // a "barrier chain" to ensure correct memory order.
+            // a "barrier-chain" to ensure correct memory order.
             read_stages_ = RHIPipelineStageFlagBits::kNone;
             read_access_ = RHIGPUAccessFlagBits::kNone;
             write_stages_ = stages;
@@ -82,11 +97,14 @@ protected:
     // The pool that allocated RHI resources for this render graph resource
     TRef<RDGResourcePool> pool_;
 
-    // Track the "un-barriered" access of the buffer, used for barrier placement.
+    // WORKING COPY of access state — bound from the allocation's last_* on first use
+    // (BindIfNeeded), written back on release (RecycleResource). See the comment on
+    // BindIfNeeded() above for the full model.
     RHIPipelineStageFlags read_stages_ {};
     RHIPipelineStageFlags write_stages_ {};
     RHIGPUAccessFlags  read_access_ {};
     RHIGPUAccessFlags  write_access_ {};
+    bool state_bound_ {false};
 };
 
 FORCEINLINE RDGPassType GetRDGPassType (RHIPipelineType type) {

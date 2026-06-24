@@ -104,10 +104,15 @@ RDGBuffer * RenderGraphBuilder::Import(RHIBuffer *resource, RHIGPUAccessFlags pr
     buffer->allocation_->buffer = resource;
     buffer->allocation_->allocation_size = resource->GetDesc().size;
     buffer->allocation_->Acquire();
+    // Imported resources seed the working-copy access fields directly and mark
+    // state_bound_=true so BindIfNeeded() is a no-op for them. They own a heap
+    // allocation (mirroring the pool-managed path) purely for uniformity — the
+    // allocation is never registered with the pool's free list.
     buffer->read_access_ = prev_access & RHIGPUAccessFlagBits::kRead;
     buffer->write_access_ = prev_access & RHIGPUAccessFlagBits::kWrite;
     buffer->read_stages_ = (prev_access & RHIGPUAccessFlagBits::kRead) ? prev_stages : RHIPipelineStageFlagBits::kNone;
     buffer->write_stages_ = (prev_access & RHIGPUAccessFlagBits::kWrite) ? prev_stages : RHIPipelineStageFlagBits::kNone;
+    buffer->state_bound_ = true;
     buffer->flags_ = RDGResourceFlagBits::kImported;
     {
         auto original_name = resource->GetName();
@@ -130,11 +135,14 @@ RDGTexture * RenderGraphBuilder::Import(RHITexture * resource, RHITextureLayoutT
     texture->allocation_ = new RDGPoolTextureAllocation();
     texture->allocation_->texture = resource;
     texture->allocation_->Acquire();
+    // Imported resources seed the working-copy access fields directly and mark
+    // state_bound_=true so BindIfNeeded() is a no-op. See Import(buffer) for rationale.
     texture->read_access_ = prev_access & RHIGPUAccessFlagBits::kRead;
     texture->write_access_ = prev_access & RHIGPUAccessFlagBits::kWrite;
     texture->read_stages_ = (prev_access & RHIGPUAccessFlagBits::kRead) ? prev_stages : RHIPipelineStageFlagBits::kNone;
     texture->write_stages_ = (prev_access & RHIGPUAccessFlagBits::kWrite) ? prev_stages : RHIPipelineStageFlagBits::kNone;
     texture->current_layout_ = prev_layout;
+    texture->state_bound_ = true;
     texture->flags_ = RDGResourceFlagBits::kImported;
     {
         auto original_name = resource->GetName();

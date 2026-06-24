@@ -182,9 +182,13 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
     mi_assert(view->persistent_data_->view_index_ == 0, "Only one view is supported for now");
     auto all_renderables = view->scene_->GetRenderables();
 
-    // Update dirty renderables with custom logic
+    // Update dirty renderables with custom logic. Triggered on explicit dirty OR
+    // transform-dirty: a transform change may need per-renderable recomputation
+    // (e.g. GigaVoxelInstance rebuilds its cached per-chunk instances with the new
+    // transform here). This runs before the TLAS gather below, so IsTransformDirty()
+    // is still true here (ClearTransformDirty happens in the gather loop).
     for (auto & e : all_renderables) {
-        if (e && e->IsDirty()) {
+        if (e && (e->IsDirty() || e->IsTransformDirty())) {
             e->Update(view, builder);
         }
     }
@@ -288,13 +292,15 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
         if (auto renderable = all_renderables[e]) {
             if (!renderable->IsRayTraced() || !renderable->IsVisible() || renderable->IsEmpty())
                 continue;
-            if (renderable->ClearTransformDirty()) {
+            if (renderable->IsTransformDirty()) {
                 visible_rt_renderable_transform_dirty = true;
+                renderable->ClearTransformDirty();
             }
             auto global_instances = renderable->GetGlobalBLASInstances();
             auto partitioned_instances = renderable->GetPartitionedBLASInstances();
             for (const auto & inst : global_instances) {
                 if (inst.blas) global_gathered.push_back({renderable, inst.blas, &inst});
+                // global_gathered.push_back({renderable, inst.blas, nullptr});
             }
             for (const auto & inst : partitioned_instances) {
                 if (inst.blas) partitioned_gathered.push_back({renderable, inst.blas, &inst});
@@ -317,9 +323,6 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
     gathered_instances.reserve(global_gathered.size() + partitioned_gathered.size());
     gathered_instances.insert(gathered_instances.end(), global_gathered.begin(), global_gathered.end());
     gathered_instances.insert(gathered_instances.end(), partitioned_gathered.begin(), partitioned_gathered.end());
-    for (const auto& e : all_renderables) {
-        if (e) e->ClearTransformDirty();
-    }
 
     // TODO: batched update all BLAS (they are performed in renderable->Update currently)
 
@@ -336,7 +339,6 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
     uint32_t vrt_hash = XXH32(rt_handles.data(), rt_handles.size() * sizeof(void*), 0);
     bool should_rebuild_tlas = vrt_hash != view->scene_->GetDeviceScene()->TLAS_vrt_hash_;
     bool should_update_tlas = visible_rt_renderable_transform_dirty || should_rebuild_tlas || vrt_blas_updated;
-
     // Filter visible rendeables
     ctx.visible_renderables.reserve(all_renderables.size());
     for (auto & e : all_renderables) {
@@ -351,10 +353,6 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
         auto scene_ds = view->scene_->GetDeviceScene();
         uint32_t instance_count = (uint32_t)gathered_instances.size();
         if (instance_count > 0 && should_update_tlas) {
-            auto props = RHI::Get().GetDeviceProperties();
-            auto handle_size_aligned = RoundUp(
-                props.shader_group_handle_size, props.shader_group_base_alignment);
-
             // Derive PTLAS capacity directly from the two gathered vectors.
             // global_gathered feeds max_instance_in_global_partition_count;
             // partitioned_gathered feeds partition_count via the max partition index.
@@ -398,7 +396,19 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
             }
 
             // Prepare WRITE_INSTANCE data for ALL instances.
-            std::vector<RHIPartitionedTLASWriteInstance> write_instances(instance_count);
+            //
+            // IMPORTANT: RHIPartitionedTLASWriteInstance is a POD struct with no
+            // default initializers. CreatePartitionedTLASWriteInstances memcpys
+            // EVERY field (including explicit_aabb) into the Vulkan struct
+            // unconditionally, even when kEnableExplicitAABB is not set in
+            // instance_flags. Uninitialized explicit_aabb bytes survive into the
+            // driver's vkCmdBuildPartitionedAccelerationStructuresNV input: in
+            // optimized builds these are real garbage (often NaN / denormalized
+            // floats) and corrupt the PTLAS internally, surfacing as a device
+            // lost inside a later RT shader. Debug builds dodge this because the
+            // CRT fills uninitialized heap with 0xCD (finite, if bogus, floats).
+            // -> Value-initialize the whole record so every byte is defined.
+            std::vector<RHIPartitionedTLASWriteInstance> write_instances(instance_count, {});
             for (uint32_t i = 0; i < instance_count; i++) {
                 const auto & gi = gathered_instances[i];
                 auto renderable = gi.renderable;
@@ -410,8 +420,14 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
                     const auto & d = *gi.desc;
                     wi.instance_id = d.instance_custom_index;
                     wi.instance_mask = d.instance_mask;
+                    // PTLAS instanceContributionToHitGroupIndex is a *hit-group INDEX*
+                    // (0, 1, 2, ...), NOT a byte offset like the regular TLAS field.
+                    // RenderableBLASInstance stores the raw class index, so pass it
+                    // through directly. (Multiplying by handle_size_aligned here was
+                    // the root cause of the GigaVoxel-only device-lost: it pushed the
+                    // SBT lookup out of the valid hit-group range.)
                     wi.instance_contribution_to_hit_group_index =
-                        d.instance_contribution_to_hit_group_index * handle_size_aligned;
+                        d.instance_contribution_to_hit_group_index;
                     wi.partition_index = d.partition_index;
                     wi.acceleration_structure = gi.blas->GetDeviceAddress();
                     // Transform (row-major 3x4).
@@ -424,6 +440,8 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
                     // here is the prime suspect for PTLAS-build corruption. Gated by
                     // MI_PTLAS_DISABLE_EXPLICIT_AABB for quick A/B testing.
 #ifdef MI_PTLAS_DISABLE_EXPLICIT_AABB
+                    // explicit_aabb stays zero (value-init above); the driver
+                    // ignores it because kEnableExplicitAABB is not set.
                     wi.instance_flags = RHIPTLASInstanceFlagBits::kDisableTriangleCulling;
 #else
                     if (d.partition_index != kPTLASPartitionIndexGlobal && d.explicit_aabb.IsValid()) {
@@ -436,6 +454,7 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
                         wi.instance_flags = RHIPTLASInstanceFlagBits::kEnableExplicitAABB
                                           | RHIPTLASInstanceFlagBits::kDisableTriangleCulling;
                     } else {
+                        // explicit_aabb stays zero (value-init above).
                         wi.instance_flags = RHIPTLASInstanceFlagBits::kDisableTriangleCulling;
                     }
 #endif
@@ -443,8 +462,9 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
                     // Legacy single-BLAS path (global partition, no explicit AABB).
                     wi.instance_id = renderable->GetInstanceCustomIndex();
                     wi.instance_mask = 0xFF;
+                    // PTLAS hit-group INDEX, not byte offset (see note above).
                     uint32_t class_index = renderable->GetRayTracedClassIndex();
-                    wi.instance_contribution_to_hit_group_index = class_index * handle_size_aligned;
+                    wi.instance_contribution_to_hit_group_index = class_index;
                     wi.partition_index = kPTLASPartitionIndexGlobal;
                     wi.acceleration_structure = renderable->GetBLAS()->GetDeviceAddress();
                     auto to_world = renderable->GetTransform().GetToWorldTransformMatrix();
@@ -496,7 +516,6 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
     // non-partitioned instances (StaticMesh etc.) use the GLOBAL partition.
     // Built via direct RHI queue access (bypassing RDG). Single-buffered:
     // updates are applied in-place (src == dst is permitted by the NV spec).
-    // TODO move the build operation into a RDG pass (clean & better resource allocation & reuse), utilize batched upload
     {
         auto scene_ds = view->scene_->GetDeviceScene();
         uint32_t instance_count = (uint32_t)gathered_instances.size();

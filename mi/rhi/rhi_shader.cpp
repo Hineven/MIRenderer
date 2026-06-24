@@ -91,7 +91,18 @@ bool RHIShader::ReflectShaderResourcesSPIRV() {
                 break;
             }
         }
-        mi_assert(entry_set, "Entry point {} not found in SPIRV code.", entry_name_);
+        if (!entry_set) {
+            // DXC's lib_6_6 profile compiles a named function into SPIR-V even
+            // when it lacks a [shader("...")] attribute — the resulting module
+            // has no OpEntryPoint for it. Such a module is not a usable ray
+            // tracing shader and will make vkCreateRayTracingPipelinesKHR fail.
+            // Return false so CreateShader discards it and the caller treats the
+            // class's hit group as empty (opaque hit, no shader invoked).
+            MI_LOG(MIInfraLogType::kWarning,
+                "Shader {}: ray tracing entry point '{}' not found in SPIR-V entry points. "
+                "Treating as no-op (empty hit group).", GetEntryName(), entry_name_);
+            return false;
+        }
     }
     auto shader_resources = compiler_hlsl.get_shader_resources();
 

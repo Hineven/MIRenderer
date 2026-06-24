@@ -24,7 +24,7 @@
 #ifndef NDEBUG
 // Instantly start a command buffer submit after the execution of each pass.
 // This is useful for debugging, but hurts performance alot.
-#define INSTANT_SUBMIT_FOR_EACH_PASS
+// #define INSTANT_SUBMIT_FOR_EACH_PASS
 
 // Enable extra validation checks during RDG execution.
 #define RDG_DEBUG_VALIDATION
@@ -211,6 +211,8 @@ void RenderGraph::Execute (RDGResourcePool * pool, RHISyncPoint * sync_point) {
                 WriteUniforms((std::byte*)staging_ptr + desc.offset, desc.param_info, ptr);
             }
             staging_buffer->Unmap();
+            // Bind the uniform buffer's access state from its allocation before reading the getters.
+            uniform_buffer_->BindIfNeeded();
             // Barrier the uniform buffer
             cmd.BufferBarrier(
                 uniform_buffer_->GetRHI(), uniform_buffer_->GetReadStages() | uniform_buffer_->GetWriteStages(),
@@ -430,12 +432,14 @@ void RenderGraph::Execute (RDGResourcePool * pool, RHISyncPoint * sync_point) {
             for (const auto & texture_use : pass->compiled_.textures) {
                 if (!texture_use.texture->GetRHI()) continue;
 
+                // Lazily bind the committed access state from the allocation on first use.
+                // For aliased resources, the predecessor's RecycleResource (in an earlier
+                // topologically-ordered pass) has already committed its final state.
+                texture_use.texture->BindIfNeeded();
+
                 auto prev_stages = texture_use.texture->GetReadStages() | texture_use.texture->GetWriteStages();
                 auto prev_usage = texture_use.texture->GetReadAccess() | texture_use.texture->GetWriteAccess();
                 auto prev_layout = texture_use.texture->GetCurrentLayout();
-
-                // Note: the per-resource prev-stages/prev-access are recovered from the
-                // allocation's tail state in AttachAllocation, so no fallback is needed here.
 
                 RHITextureLayoutType target_layout = texture_use.layout;
                 RHIGPUAccessFlags target_usage = texture_use.access;
@@ -476,11 +480,11 @@ void RenderGraph::Execute (RDGResourcePool * pool, RHISyncPoint * sync_point) {
             for (const auto & buffer_use: pass->compiled_.buffers) {
                 if (buffer_use.buffer->GetRHI()) {
                     if (buffer_use.access == RHIGPUAccessFlagBits::kNone) continue;
+                    // Lazily bind the committed access state on first use. See the texture loop above.
+                    buffer_use.buffer->BindIfNeeded();
                     auto prev_stages = buffer_use.buffer->GetReadStages() | buffer_use.buffer->GetWriteStages();
                     auto curr_stages = buffer_use.stages;
                     auto prev_usage = buffer_use.buffer->GetReadAccess() | buffer_use.buffer->GetWriteAccess();
-                    // Note: the per-resource prev-stages/prev-access are recovered from the
-                    // allocation's tail state in AttachAllocation, so no fallback is needed here.
                     auto curr_usage = buffer_use.access;
                     if (prev_stages && (
                         (curr_usage & RHIGPUAccessFlagBits::kWrite)

@@ -33,7 +33,7 @@ namespace {
 // A small NxN chunk grid around the origin. Kept tiny so worldgen + meshing
 // finish instantly in-process. Currently a SINGLE chunk (R=0) for the first
 // end-to-end GigaVoxel RT bring-up — isolate one chunk before scaling up.
-constexpr int kBringUpChunkRadius = 0; // (2R+1)^2 chunks => 1x1 with R=0
+constexpr int kBringUpChunkRadius = 5; // (2R+1)^2 chunks => 1x1 with R=0
 
 // Convert one macromc VoxelVertex into the renderer-layer GigaVoxelVertex.
 // Field-for-field; the two structs mirror each other by design (see comments in
@@ -163,15 +163,7 @@ mi::TRef<GigaVoxelInstance> CreateGigaVoxelBringUp(
         for (int cx = -kBringUpChunkRadius; cx <= kBringUpChunkRadius; ++cx) {
             ChunkCoord coord {cx, cz};
             auto chunk = mi::Create<ChunkData>(coord);
-            // FIXME
-            if (false) {
-                worldgen.GenerateChunk(shell.Raw(), coord, chunk.Raw());
-            } else {
-                // 1 block only
-                auto& reg = MACROMC_REGISTRY_NAMESPACE::GetGlobalBlockRegistry();
-                auto bedrock_id = reg.GetBlockId("bedrock");
-                chunk->SetBlock(0, 0, 0, bedrock_id);
-            }
+            worldgen.GenerateChunk(shell.Raw(), coord, chunk.Raw());
             shell->SetChunk(coord, chunk);
         }
     }

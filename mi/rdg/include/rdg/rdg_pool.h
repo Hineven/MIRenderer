@@ -21,10 +21,16 @@ class RDGResourcePool;
 // Physical buffer slot. Two states:
 //   Active: ref_count > 0, referenced by one or more RDGResources.
 //   Free:   ref_count == 0, stored in the pool's free list awaiting reuse.
-// last_* tracks the physical resource's access state — used for:
-//   - Barrier fallback when RDGResource's own tracking is empty (first use).
-//   - Cross-frame propagation (initialized from previous frame's final state).
-//   - Intra-frame aliasing (updated by predecessor's release, read by successor's first use).
+// last_* is the COMMITTED COPY of the access state. The per-resource fields on RDGResource
+// are the WORKING COPY — bound from here lazily via RDGResource::BindIfNeeded() on first use
+// (read by the barrier loop), and committed back here in RecycleResource() on release.
+// This split fixes intra-frame aliasing: two RDGBuffers sharing one allocation each get their
+// own working copy, but the commit/bind points are sequenced by pass topological order — the
+// predecessor's RecycleResource runs before the successor's BindIfNeeded — so the successor
+// binds the predecessor's actual final state instead of a stale copy made at attach time.
+// Imported resources also own a heap-allocated RDGPoolBufferAllocation (never registered with
+// the pool's free list) and seed the per-resource working copy directly at Import() time,
+// marking state_bound_=true so BindIfNeeded() becomes a no-op for them.
 struct RDGPoolBufferAllocation : public NonCopyable, public NonMovable {
     RHIBuffer * buffer {};
     size_t allocation_size {};
@@ -38,7 +44,9 @@ struct RDGPoolBufferAllocation : public NonCopyable, public NonMovable {
     bool Release () { return --ref_count == 0; }
 };
 
-// Physical texture slot. Same two-state model as RDGPoolBufferAllocation.
+// Physical texture slot. Same two-state model and same committed-copy contract as
+// RDGPoolBufferAllocation. (Layout tracking is NOT here — it lives on RDGTexture itself,
+// since aliased textures discard the predecessor's contents via UNDEFINED->target transitions.)
 struct RDGPoolTextureAllocation : public NonCopyable, public NonMovable {
     RHITexture * texture {};
     uint32_t resource_class_hash {};
@@ -134,7 +142,11 @@ protected:
     // Allocate a new physical RHI texture and wrap it in an allocation (ref_count=0, hash unset).
     RDGPoolTextureAllocation * AllocateNewTextureBlock (RHITextureDesc desc, uint32_t hash);
 
-    // Attach an allocation to a RDGResource (Acquire + wire). Resource access tracking starts empty.
+    // Attach an allocation to a RDGResource (Acquire + wire + clear state_bound_).
+    // Access state is NOT copied here — it's lazily bound on first use via
+    // RDGResource::BindIfNeeded(). For aliased resources, this lets the successor bind
+    // the predecessor's actual final state (committed by RecycleResource in an earlier
+    // topologically-ordered pass) instead of a stale copy made at attach time.
     void AttachAllocation (RDGBuffer * buffer, RDGPoolBufferAllocation * alloc);
     void AttachAllocation (RDGTexture * texture, RDGPoolTextureAllocation * alloc);
 

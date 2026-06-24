@@ -136,6 +136,7 @@ void TraceShadowRaysClosestHit_VolumeGrid(inout RayPayload Payload: SV_RayPayloa
     Payload.HitDistance = RayTCurrent();
 }
 
+
 // GigaVoxel: VC chunk geometry with atlas-sampled opacity. anyHit applies the
 // same alpha test as StaticMesh; closestHit records the shadow hit distance.
 [shader("anyhit")]

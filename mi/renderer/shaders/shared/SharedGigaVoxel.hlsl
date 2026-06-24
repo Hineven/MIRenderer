@@ -24,10 +24,6 @@ MI_SHARED_HLSL_BEGIN
 // only field still actively read here.
 // =============================================================================
 struct GigaVoxelHeader {
-    uint VertexOffset;        // [deprecated, see GigaVoxelChunkHeader] legacy merged-range offset
-    uint IndexOffset;         // [deprecated, see GigaVoxelChunkHeader] legacy merged-range offset
-    uint VertexCount;         // [deprecated, see GigaVoxelChunkHeader] legacy merged-range count
-    uint IndexCount;          // [deprecated, see GigaVoxelChunkHeader] legacy merged-range count
     uint AtlasBindlessIndex;  // Bindless descriptor index of the 4096^2 block atlas (SRV, global)
     uint3 _Padding;
 };

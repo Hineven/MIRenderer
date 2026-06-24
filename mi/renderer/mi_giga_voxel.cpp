@@ -198,6 +198,7 @@ GigaVoxelChunkHandle GigaVoxel::UploadChunk(GigaVoxelChunkId id,
         chunk_local_aabb.max = vertices[0].position;
         for (const auto & v : vertices) {
             chunk_local_aabb.min = glm::min(chunk_local_aabb.min, v.position);
+            // auto xx = glm::max(chunk_local_aabb.max, v.position);
             chunk_local_aabb.max = glm::max(chunk_local_aabb.max, v.position);
         }
     }
@@ -347,6 +348,7 @@ void GigaVoxel::CompactChunks() {
 }
 
 void GigaVoxel::BuildDirtyChunkBLAS_Async(DeviceBindlessResourceAllocator * alloc, RHICommandQueueGraphics & queue) {
+
     // Nothing to do if no chunk changed AND the device header is already up to
     // date. The header write below is gated on `dirty_` (set by any topology
     // change); the per-chunk BLAS builds are gated on blas_dirty_.
@@ -358,18 +360,8 @@ void GigaVoxel::BuildDirtyChunkBLAS_Async(DeviceBindlessResourceAllocator * allo
         mi_check(device_giga_voxel_->IsValid(), "Failed to allocate GigaVoxel slot.");
     }
 
-    // ---- Refresh the GigaVoxelHeader (covers the whole live heap range) ----
-    // VertexOffset/IndexOffset are 0 + the heap watermark; per-chunk addressing
-    // is handled at the visibility-buffer / TLAS level in later phases. The
-    // shader still reads a single merged range for now.
     if (dirty_) {
-        size_t v_count = GetGlobalGeometryHeap()->GetVertexHighWatermark();
-        size_t i_count = GetGlobalGeometryHeap()->GetIndexHighWatermark();
         GigaVoxelHeader header {};
-        header.VertexOffset = 0;
-        header.IndexOffset  = 0;
-        header.VertexCount  = static_cast<uint32_t>(v_count);
-        header.IndexCount   = static_cast<uint32_t>(i_count);
         header.AtlasBindlessIndex = GetGlobalAtlasBindlessIndex();
         Helpers::Upload_Async(queue, alloc->GetGigaVoxelHeaderBuffer(),
                               sizeof(GigaVoxelHeader) * device_giga_voxel_->GetIndex(), header);
@@ -385,10 +377,14 @@ void GigaVoxel::BuildDirtyChunkBLAS_Async(DeviceBindlessResourceAllocator * allo
         auto gpu_ibuf = GetGlobalGeometryHeap()->GetGPUIndexBuffer();
         for (GigaVoxelChunkId id : blas_dirty_) {
             auto it = chunk_handles_.find(id);
-            if (it == chunk_handles_.end()) continue;          // was removed
+            bool bRemoved = it == chunk_handles_.end();
+            if (it == chunk_handles_.end()) {
+                chunk_BLAS_.erase(id);
+                continue;          // was removed
+            }
             const GigaVoxelChunkHandle & h = it->second;
             if (!h.valid || h.IsEmpty()) {
-                chunk_BLAS_.erase(id);
+                chunk_BLAS_.erase(id);          // was removed
                 continue;
             }
             // Lazy-create the per-chunk BLAS RHI object.
@@ -396,10 +392,13 @@ void GigaVoxel::BuildDirtyChunkBLAS_Async(DeviceBindlessResourceAllocator * allo
             if (!blas_slot) {
                 blas_slot = RHI::Get().CreateAccelerationStructure(RHIAccelerationStructureType::kBottomLevel);
             }
+            // TODO split subchunk geometries for better optimization
             auto as_geom = queue.Allocate<RHIASGeometry>();
             *as_geom = RHIASGeometry{
                 RHIASGeometryType::kTriangles,
-                RHIASGeometryFlagBits::kOpaque, // VC geometry is opaque (no transparent pass yet)
+                // VC geometry is opaque (no transparent pass yet)
+                // TODO support textures with alpha values
+                RHIASGeometryFlagBits::kOpaque,
                 {
                     RHIBufferSpan{gpu_vbuf, h.vertex_offset * sizeof(GigaVoxelVertex),
                                   h.vertex_count * sizeof(GigaVoxelVertex)},
@@ -424,6 +423,7 @@ void GigaVoxel::BuildDirtyChunkBLAS_Async(DeviceBindlessResourceAllocator * allo
             blas_slot->Create(sizes.acceleration_structure_size);
             auto scratch = RHI::Get().CreateBuffer(sizes.build_scratch_size,
                                                    RHIBufferUsageFlagBits::kAccelerationStructureScratch);
+            // Src data is already barrierred correctly.
             queue.BuildAccelerationStructure(build_info, scratch->GetSpan());
             queue.AccelerationStructureBarrier(
                 blas_slot.Raw(),
@@ -500,6 +500,10 @@ void GigaVoxelInstance::RebuildCachedInstances() {
     // the low 16 bits -> GigaVoxelChunkHeaderBuffer row (chunk geometry span).
     // See SharedGigaVoxel.hlsl (GigaVoxelInstanceRTHeader).
     const uint32_t rt_header_slot = rt_header_slot_;
+    // Compose the instance's own transform (set via SetTransform) on top of each
+    // chunk's local-to-world placement so moving/rotating the GigaVoxelInstance
+    // relocates every chunk consistently.
+    const Transform & instance_transform = GetTransform();
     for (const auto & [id, h] : giga_voxel_->chunk_handles_) {
         auto bit = giga_voxel_->chunk_BLAS_.find(id);
         if (bit == giga_voxel_->chunk_BLAS_.end() || !bit->second) continue;  // BLAS not built yet
@@ -509,23 +513,31 @@ void GigaVoxelInstance::RebuildCachedInstances() {
         glm::vec3 origin = (cit != giga_voxel_->chunk_coords_.end())
                                ? GigaVoxelChunkWorldOrigin(cit->second) : glm::vec3(0.0f);
         AABB local_aabb = (lit != giga_voxel_->chunk_aabbs_.end()) ? lit->second : GigaVoxelChunkLocalAABB();
-        AABB world_aabb(local_aabb.min + origin, local_aabb.max + origin);
+        // Compose: chunk-local -> chunk-world (via origin) -> instance-world (via instance_transform).
+        AABB world_aabb(
+            instance_transform.TransformPoint(local_aabb.min + origin),
+            instance_transform.TransformPoint(local_aabb.max + origin));
         instance_world_aabb.Encapsulate(world_aabb);
 
         RenderableBLASInstance inst {};
         inst.blas = bit->second.Raw();
         // Vertices are chunk-local: the per-chunk TLAS instance transform carries
-        // the chunk's world placement. RT hit shaders read it via ObjectToWorld3x4().
-        inst.transform = Transform{}.Translated(origin);
+        // the chunk's world placement (further transformed by the instance
+        // transform). RT hit shaders read it via ObjectToWorld3x4().
+        inst.transform = instance_transform.Translated(origin);
         // customIndex encodes: [rt_header_slot:8bits][chunk_header_index:16bits].
         // See the layout note at the top of this function.
         mi_assert(rt_header_slot < 256, "GigaVoxelInstanceRTHeader slot exceeds 8-bit encoding.");
         mi_assert(h.chunk_header_index < 65536, "chunk_header_index exceeds 16-bit encoding.");
-        inst.instance_custom_index = (rt_header_slot << 16) | (h.chunk_header_index & 0xFFFFu);
+        inst.instance_custom_index = GetInstanceCustomIndex();
         inst.instance_mask = 0xFF;
         inst.instance_contribution_to_hit_group_index =
             GigaVoxelInstance::kClassRegistrator.GetClassIndex();
-        inst.partition_index = (pit != giga_voxel_->chunk_partitions_.end()) ? pit->second : 0;
+        // Per-chunk partition: each chunk lives in its own partition (assigned by
+        // the GigaVoxel partition allocator). Falls back to partition 0 if a chunk
+        // has not yet been assigned one.
+        inst.partition_index =
+            (pit != giga_voxel_->chunk_partitions_.end()) ? pit->second : 0;
         // PTLAS requires a world-space explicit_aabb.
         inst.explicit_aabb = world_aabb;
         cached_instances_.push_back(inst);
@@ -535,18 +547,31 @@ void GigaVoxelInstance::RebuildCachedInstances() {
 }
 
 void GigaVoxelInstance::Update(RendererView * view, RenderGraphBuilder & builder) {
-    // World AABB: the asset maintains it incrementally (union of per-chunk world
-    // AABBs). RebuildCachedInstances also recomputes it; either source is fine.
     aabb_ = giga_voxel_ ? giga_voxel_->GetAABB() : AABB::Empty();
 
     // Build per-chunk BLAS for any dirty chunks. renderer touches RHI directly
     // (the queue buffers commands in submission order from the render thread),
     // so BLAS build commands land before the TLAS gather later this frame.
+    // This runs every frame: the asset is streamed (chunks are uploaded at any
+    // time via UploadChunk) and the instance has no way to know in advance which
+    // frame the asset changed. HasDirtyBLAS() short-circuits the common case so
+    // the per-frame cost is negligible.
     auto * alloc = Renderer::Get().GetDeviceAllocator();
     if (giga_voxel_ && giga_voxel_->HasDirtyBLAS()) {
         auto & queue = RHI::Get().GetGraphicsCommandQueue();
         giga_voxel_->BuildDirtyChunkBLAS_Async(alloc, queue);
         SetBLASUpdated(true);
+    }
+
+    // Rebuild the cached per-chunk BLAS instance list when the asset's chunk
+    // topology / BLAS set changed (instances_revision bumped by UploadChunk /
+    // RemoveChunk / Compact / BuildDirtyChunkBLAS_Async) OR the instance
+    // transform changed. Done here in Update (stable timing, before the TLAS
+    // gather) instead of lazily in GetPartitionedBLASInstances. This must run
+    // AFTER BuildDirtyChunkBLAS_Async so the revision bump from the build is seen.
+    if (giga_voxel_ && (instances_revision_seen_ != giga_voxel_->instances_revision_
+                        || IsTransformDirty())) {
+        RebuildCachedInstances();
     }
 
     // Refresh this instance's row in the GigaVoxelInstanceRTHeaderBuffer side
@@ -566,17 +591,16 @@ void GigaVoxelInstance::Update(RendererView * view, RenderGraphBuilder & builder
                           sizeof(GigaVoxelInstanceRTHeader)},
             &row, sizeof(row));
     }
-    SetDirty(false);
+    // Intentionally do NOT clear dirty_: the instance stays dirty every frame so
+    // Update runs unconditionally (see HasDirtyBLAS note above). The renderer's
+    // IsDirty() gate at the Update loop is what selects this; clearing it would
+    // break per-chunk BLAS builds after the first frame.
 }
 
 std::span<const RenderableBLASInstance> GigaVoxelInstance::GetPartitionedBLASInstances() const {
-    if (!giga_voxel_) return {};
-    // Lazily rebuild when the asset's instances_revision has advanced since the
-    // last rebuild (chunk topology / BLAS change). Empty revision (UINT64_MAX)
-    // forces the first rebuild.
-    if (instances_revision_seen_ != giga_voxel_->instances_revision_) {
-        const_cast<GigaVoxelInstance *>(this)->RebuildCachedInstances();
-    }
+    // Pure accessor. The cached list is rebuilt in Update() (see the revision /
+    // transform-dirty check there) so it is already up to date by the time the
+    // TLAS gather calls this.
     return std::span<const RenderableBLASInstance>(cached_instances_);
 }
 

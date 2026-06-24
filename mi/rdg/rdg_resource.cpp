@@ -14,6 +14,31 @@ RDGResource::RDGResource() {}
 
 RDGResource::~RDGResource() {}
 
+// Lazy bind the committed access state from the allocation into the working copy.
+// Called by the barrier loop before reading the getters. For aliased resources,
+// this reads the actual tail state of the physical allocation — which includes the
+// predecessor's final write if the predecessor was recycled in an earlier
+// (topologically-ordered) pass this frame.
+void RDGTexture::BindIfNeeded () {
+    if (state_bound_) return;
+    state_bound_ = true;
+    mi_assert(allocation_, "BindIfNeeded() called on unallocated texture.");
+    read_access_ = allocation_->last_access & RHIGPUAccessFlagBits::kRead;
+    write_access_ = allocation_->last_access & RHIGPUAccessFlagBits::kWrite;
+    read_stages_ = allocation_->last_read_stages;
+    write_stages_ = allocation_->last_write_stages;
+}
+
+void RDGBuffer::BindIfNeeded () {
+    if (state_bound_) return;
+    state_bound_ = true;
+    mi_assert(allocation_, "BindIfNeeded() called on unallocated buffer.");
+    read_access_ = allocation_->last_access & RHIGPUAccessFlagBits::kRead;
+    write_access_ = allocation_->last_access & RHIGPUAccessFlagBits::kWrite;
+    read_stages_ = allocation_->last_read_stages;
+    write_stages_ = allocation_->last_write_stages;
+}
+
 RDGTexture::~RDGTexture() {
     // Ref count approaching zero, recycle the resource and release corresponding RHI resource.
     RDGTexture::ReleaseRHI();

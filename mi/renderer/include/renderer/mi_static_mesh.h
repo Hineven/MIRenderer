@@ -261,8 +261,7 @@ protected:
     TRef<StaticMesh> static_mesh_ {}; // The static mesh this instance is linked to
 
     // Cached global-partition BLAS instance for GetGlobalBLASInstances().
-    mutable std::vector<RenderableBLASInstance> cached_global_instances_;
-    mutable bool global_instances_dirty_ {true};
+    mutable RenderableBLASInstance cached_global_instance_;
 };
 
 
