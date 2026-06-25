@@ -190,8 +190,8 @@ void DestroyInfra () ;
 #define MI_LOG(level, fmt, ...) MI_LOG_LOCATION(level, std::format("{0}:{1}", __FILE__, __LINE__), fmt, ##__VA_ARGS__)
 
 // Logging shortcuts
-#define MI_INFO(fmt, ...) MI_LOG(MIInfraLogType::kInfo, fmt, ##__VA_ARGS__)
-#define MI_WARN(fmt, ...) MI_LOG(MIInfraLogType::kWarning, fmt, ##__VA_ARGS__)
+#define MI_INFO(fmt, ...) MI_LOG(::MI_NAMESPACE::MIInfraLogType::kInfo, fmt, ##__VA_ARGS__)
+#define MI_WARN(fmt, ...) MI_LOG(::MI_NAMESPACE::MIInfraLogType::kWarning, fmt, ##__VA_ARGS__)
 
 #define MI_WARN_ONCE(fmt, ...) do { \
 static bool __warned_once = false; \
