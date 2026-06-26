@@ -73,6 +73,13 @@ protected:
     friend class GigaVoxel;
 };
 
+struct GigaVoxelSubchunkMetadata {
+    // y-index of the subchunk, ranging from 0(low) to 255(high).
+    uint32_t subchunk_y: 31;
+    // 1 if the subchunk is opaque (no alpha testing)
+    uint32_t opaque : 1;
+};
+
 // -----------------------------------------------------------------------------
 // GigaVoxel (Asset)
 // -----------------------------------------------------------------------------
@@ -150,26 +157,24 @@ public:
     FORCEINLINE uint64_t GetInstancesRevision() const { return instances_revision_; }
 
     // ---- Chunk geometry (heap-backed; O(1) alloc/free + incremental upload) ----
-    // Add a new chunk. Allocates ranges, uploads to GPU immediately (the queue
-    // from UpdateOnDevice is NOT required — a fresh upload uses the global
-    // graphics queue), marks the chunk's BLAS dirty. Returns the handle;
-    // valid==false on allocation failure (caller may CompactChunks() and retry).
+    // Add a new chunk. Allocates ranges, marks the chunk's BLAS dirty. Returns the handle;
+    // valid==false on any failure (caller may CompactChunks() and retry).
     // If `id` is already live, it is replaced (old range + old BLAS freed first).
-    // `coord` is the chunk's 2D grid coordinate; the renderer uses it (plus the
-    // compile-time chunk size) to derive the chunk's world placement. Vertices
-    // must be CHUNK-LOCAL (origin at the chunk's world corner); indices must be
-    // chunk-local (0-based).
-    GigaVoxelChunkHandle UploadChunk(GigaVoxelChunkId id,
-                                     GigaVoxelChunkCoord coord,
-                                     std::vector<GigaVoxelVertex> vertices,
-                                     std::vector<uint32_t> indices);
-    // Replace an existing chunk's geometry (free old range, allocate new,
-    // upload). If `id` is unknown this is equivalent to UploadChunk. `coord`
-    // updates the chunk's world placement.
-    void UpdateChunk(GigaVoxelChunkId id,
-                     GigaVoxelChunkCoord coord,
-                     std::vector<GigaVoxelVertex> vertices,
-                     std::vector<uint32_t> indices);
+    // `coord` is the chunk's 2D grid coordinate within the GigaVoxel map
+    // The data passed in should be per-subchunk packed.
+    // `subchunk_vertex_offsets`, `subchunk_index_offsets` specifies the indexing offset into the verices & indices array.
+    // `subchunk_meta` specifies the ith subchunk's metadata, including the subchunk's y-index and opaque flags.
+    // when `ctx` is specified, the device data upload is delayed to ctx->Fire() with better performance.
+    GigaVoxelChunkHandle UploadChunk_Async(
+        GigaVoxelChunkId id,
+        GigaVoxelChunkCoord coord,
+         std::vector<uint32_t> subchunk_vertex_offsets,
+         std::vector<uint32_t> subchunk_index_offsets,
+         std::vector<GigaVoxelSubchunkMetadata> subchunk_meta,
+        std::vector<GigaVoxelVertex> vertices,
+        std::vector<uint32_t> indices,
+        BatchedUploadContext * ctx = nullptr);
+
     // Remove a chunk and free its ranges + BLAS. No-op if unknown.
     void RemoveChunk(GigaVoxelChunkId id);
     // Remove all chunks.
@@ -199,7 +204,7 @@ public:
 
     // True if any chunk's BLAS needs (re)building. Polled by
     // GigaVoxelInstance::Update to decide whether to emit the BLAS-build pass.
-    FORCEINLINE bool HasDirtyBLAS() const { return !blas_dirty_.empty(); }
+    FORCEINLINE bool HasDirtyBLAS() const { return !chunk_blas_dirty_.empty(); }
 
     // Build the per-chunk BLAS for every dirty chunk. Recording commands go to
     // the given graphics queue; caller is responsible for submission +
@@ -245,7 +250,19 @@ protected:
     // chunk id -> per-chunk BLAS. Built lazily in BuildDirtyChunkBLAS_Async.
     std::unordered_map<GigaVoxelChunkId, TRef<RHIAccelerationStructure>> chunk_BLAS_;
     // chunk ids whose BLAS needs (re)building this frame.
-    std::unordered_set<GigaVoxelChunkId> blas_dirty_;
+    std::unordered_set<GigaVoxelChunkId> chunk_blas_dirty_;
+    struct ChunkSubchunkMetadataList {
+        struct ChunkSubchunkMetadata {
+            uint32_t subchunk_vertex_offset;
+            uint32_t subchunk_vertex_count;
+            uint32_t subchunk_index_offset;
+            uint32_t subchunk_index_count;
+            uint32_t subchunk_y : 31;
+            uint32_t opaque : 1;
+        };
+        std::vector<ChunkSubchunkMetadata> subchunks;
+    };
+    std::unordered_map<GigaVoxelChunkId, ChunkSubchunkMetadataList> chunk_subchunks_;
     // chunk id -> partition id (one partition per chunk). Allocated from the
     // renderer's PartitionAllocator; freed on chunk removal.
     std::unordered_map<GigaVoxelChunkId, uint32_t> chunk_partitions_;

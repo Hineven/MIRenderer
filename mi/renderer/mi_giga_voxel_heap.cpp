@@ -14,9 +14,10 @@
 #include <rhi/rhi.h>
 #include <rhi/rhi_buffer.h>
 
-MI_NAMESPACE_BEGIN
+#include "renderer/mi_renderer_view.h"
 
-// Size classes tuned for greedy-meshed subchunk geometry.
+MI_NAMESPACE_BEGIN
+    // Size classes tuned for greedy-meshed subchunk geometry.
 // Vertex: a 16^3 subchunk greedy-meshes to tens..low-hundreds of verts; 4096
 // covers an extreme fully-distinct subchunk.
 static constexpr std::initializer_list<uint32_t> kVertexClasses = {
@@ -108,10 +109,11 @@ GigaVoxelChunkHandle GigaVoxelGeometryHeap::AllocateChunk(uint32_t vertex_count,
     return h;
 }
 
-void GigaVoxelGeometryHeap::UpdateChunk(const GigaVoxelChunkHandle & handle,
+void GigaVoxelGeometryHeap::UpdateChunk_Async(const GigaVoxelChunkHandle & handle,
                                         std::span<const VertexT> vertices,
                                         std::span<const IndexT> indices,
-                                        RHICommandQueueGraphics * queue) {
+                                        RHICommandQueueGraphics * queue,
+                                        BatchedUploadContext * ctx) {
     mi_assert(handle.valid, "UpdateChunk on invalid handle.");
     if (handle.IsEmpty()) {
         mi_assert(vertices.empty() && indices.empty(), "Empty handle but non-empty data.");
@@ -135,9 +137,18 @@ void GigaVoxelGeometryHeap::UpdateChunk(const GigaVoxelChunkHandle & handle,
                 indices.size_bytes());
 
     // GPU incremental upload.
-    if (queue) {
-        EnsureGPUVertexCapacity(handle.vertex_offset + handle.vertex_count, queue);
-        EnsureGPUIndexCapacity(handle.index_offset + handle.index_count, queue);
+    EnsureGPUVertexCapacity(handle.vertex_offset + handle.vertex_count, queue);
+    EnsureGPUIndexCapacity(handle.index_offset + handle.index_count, queue);
+
+    if (ctx) {
+        // Barrier all stages (shaders, as build)
+        ctx->AddWithBarrier(RHIBufferSpan{gpu_vertex_buffer_.Raw(), handle.vertex_offset * sizeof(VertexT),
+                          vertices.size_bytes()},
+            vertices.data(), vertices.size_bytes());
+        ctx->AddWithBarrier(RHIBufferSpan{gpu_index_buffer_.Raw(), handle.index_offset * sizeof(IndexT),
+                          indices.size_bytes()},
+            indices.data(), indices.size_bytes());
+    } else if (queue) {
         Helpers::Upload_Async(*queue,
             RHIBufferSpan{gpu_vertex_buffer_.Raw(), handle.vertex_offset * sizeof(VertexT),
                           vertices.size_bytes()},
@@ -164,8 +175,10 @@ void GigaVoxelGeometryHeap::FreeChunk(const GigaVoxelChunkHandle & handle) {
     if (handle.chunk_header_index != 0xFFFFFFFFu) FreeChunkHeaderSlot(handle.chunk_header_index);
 }
 
-void GigaVoxelGeometryHeap::UpdateChunkHeader(const GigaVoxelChunkHandle & handle,
-                                              RHICommandQueueGraphics * queue) {
+void GigaVoxelGeometryHeap::UpdateChunkHeader(
+    const GigaVoxelChunkHandle & handle,
+    RHICommandQueueGraphics * queue,
+    BatchedUploadContext * ctx) {
     if (!handle.valid || handle.chunk_header_index == 0xFFFFFFFFu) return;
     if (handle.chunk_header_index >= cpu_chunk_headers_.size()) return;
     GigaVoxelChunkHeader row{};
@@ -178,8 +191,13 @@ void GigaVoxelGeometryHeap::UpdateChunkHeader(const GigaVoxelChunkHandle & handl
     // gets the same placement via the per-chunk TLAS instance transform.)
     row.ChunkOrigin = GigaVoxelChunkWorldOrigin(handle.coord);
     cpu_chunk_headers_[handle.chunk_header_index] = row;
-    if (queue) {
-        EnsureGPUChunkHeaderCapacity(handle.chunk_header_index + 1, queue);
+    EnsureGPUChunkHeaderCapacity(handle.chunk_header_index + 1, queue);
+    if (ctx) {
+        ctx->AddWithBarrier(RHIBufferSpan{gpu_chunk_header_buffer_.Raw(),
+                          handle.chunk_header_index * sizeof(GigaVoxelChunkHeader),
+                          sizeof(GigaVoxelChunkHeader)},
+            &row, sizeof(row), RHIPipelineStageFlagBits::kAllShader);
+    } else if (queue) {
         Helpers::Upload_Async(*queue,
             RHIBufferSpan{gpu_chunk_header_buffer_.Raw(),
                           handle.chunk_header_index * sizeof(GigaVoxelChunkHeader),

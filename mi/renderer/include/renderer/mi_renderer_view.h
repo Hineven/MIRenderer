@@ -45,6 +45,7 @@ protected:
     std::vector<PendingUpload> pending_uploads_;
     std::vector<PendingRDGUpload> pending_rdg_uploads_;
     std::vector<RDGBuffer * > extra_barriers_;
+    std::vector<std::pair<RHIBufferSpan, RHIPipelineStageFlags>> extra_rhi_barriers_;
 
 public:
     friend struct RendererView;
@@ -57,6 +58,8 @@ public:
     // Add an upload to the context. The upload will be batched and fired at the late beginning of the frame
     // You should manually place barriers.
     void AddUnsafe (RHIBufferSpan buffer, const void * data, size_t size);
+    // Add an upload to the context with a TransferWrite -> memory RW barrier
+    void AddWithBarrier (RHIBufferSpan buffer, const void * data, size_t size, RHIPipelineStageFlags dst_stages = RHIPipelineStageFlagBits::kAll);
     // Add an upload to the context. The upload will be batched and fired at the late beginning of the frame
     void Add(RDGBuffer *buffer, const void * data, size_t size, size_t dst_offset = 0);
     // Add an extra kTransferWrite usage to the context. The usage will be added to the upload pass.

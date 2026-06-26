@@ -1044,9 +1044,9 @@ void ViewerApp::ProcessDelayedOps(FrameInternalDelayedOps& ops, const TRef<Rende
             readback_buffer_depth->Unmap();
             float uv_x = std::bit_cast<float>(pixel.z);
             float uv_y = std::bit_cast<float>(pixel.w);
-            auto descriptor_rank = pixel.x >> 24;
-            auto renderable_index = pixel.x & 0xFFFFFF;
-            if (renderable_index == 0xFFFFFF) {
+            auto descriptor_rank = pixel.x >> 20;
+            auto renderable_index = pixel.x & 0xFFFFF;
+            if (renderable_index == 0xFFFFF) {
                 renderable_index = UINT32_MAX;
             }
             auto primitive_index = pixel.y;

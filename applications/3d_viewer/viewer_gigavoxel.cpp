@@ -33,7 +33,7 @@ namespace {
 // A small NxN chunk grid around the origin. Kept tiny so worldgen + meshing
 // finish instantly in-process. Currently a SINGLE chunk (R=0) for the first
 // end-to-end GigaVoxel RT bring-up — isolate one chunk before scaling up.
-constexpr int kBringUpChunkRadius = 5; // (2R+1)^2 chunks => 1x1 with R=0
+constexpr int kBringUpChunkRadius = 7; // (2R+1)^2 chunks => 1x1 with R=0
 
 // Convert one macromc VoxelVertex into the renderer-layer GigaVoxelVertex.
 // Field-for-field; the two structs mirror each other by design (see comments in
@@ -54,13 +54,19 @@ GigaVoxelVertex ToGigaVoxelVertex(const MACROMC_MESHING_NAMESPACE::VoxelVertex &
 struct FlattenedChunk {
     std::vector<GigaVoxelVertex> vertices;
     std::vector<uint32_t> indices;
+    std::vector<uint32_t> subchunk_vertex_offsets;
+    std::vector<uint32_t> subchunk_index_offsets;
+    std::vector<mi::GigaVoxelSubchunkMetadata> subchunk_metadata;
 };
 
 FlattenedChunk FlattenChunkMesh(const std::shared_ptr<MACROMC_MESHING_NAMESPACE::VoxelMeshJobResult> & result) {
     FlattenedChunk out;
     if (!result) return out;
-    for (const auto & sub : result->subchunk_meshes) {
+    for (const auto & [i, sub] : std::views::enumerate(result->subchunk_meshes)) {
         if (sub.IsEmpty()) continue;
+        out.subchunk_vertex_offsets.push_back(static_cast<uint32_t>(out.vertices.size()));
+        out.subchunk_index_offsets.push_back(static_cast<uint32_t>(out.indices.size()));
+        out.subchunk_metadata.emplace_back((uint32_t)i, sub.opaque);
         uint32_t base = static_cast<uint32_t>(out.vertices.size());
         for (const auto & v : sub.vertices) {
             out.vertices.push_back(ToGigaVoxelVertex(v));
@@ -196,9 +202,16 @@ mi::TRef<GigaVoxelInstance> CreateGigaVoxelBringUp(
         auto flat = FlattenChunkMesh(result);
         if (flat.vertices.empty() || flat.indices.empty()) continue;
         auto chunk_id = static_cast<mi::GigaVoxelChunkId>(
-            (uint64_t(uint32_t(coord.x)) << 21) | uint64_t(uint32_t(coord.z)));
+            (uint64_t(uint32_t(coord.x) & 0xFFFFFF) << 24) | uint64_t(uint32_t(coord.z) & 0xFFFFFF));
         mi::GigaVoxelChunkCoord gv_coord{coord.x, coord.z};
-        gv->UploadChunk(chunk_id, gv_coord, std::move(flat.vertices), std::move(flat.indices));
+        gv->UploadChunk_Async(
+            chunk_id, gv_coord,
+            std::move(flat.subchunk_vertex_offsets),
+            std::move(flat.subchunk_index_offsets),
+            std::move(flat.subchunk_metadata),
+            std::move(flat.vertices),
+            std::move(flat.indices)
+        );
     }
 
 

@@ -33,6 +33,9 @@ public:
     const BlockDefinition* GetDefinition(BlockId id) const;
     const BlockDefinition* GetDefinition(const std::string& name) const;
     BlockId GetBlockId(const std::string& name) const;
+
+    // Check if a block is opaque. Set `face` to a face to check specifically for a face.
+    bool IsBlockOpaque(BlockId id, BlockFace face = BlockFace::kCount) const;
     
     // Check if a block ID is valid
     bool IsValidBlockId(BlockId id) const;

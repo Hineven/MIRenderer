@@ -11,6 +11,7 @@
 #include <unordered_map>
 
 #include "core/task.h"
+#include "core/infra.h"
 #include "profiler/profiler.h"
 #include "world/chunk_coord.h"
 
@@ -137,7 +138,10 @@ mi::TaskRef ChunkMeshingContext::RequestMesh(ChunkCoord coord, ChunkCoord camera
             }();
         // The center chunk must be in the snapshot (we registered it).
         auto cit = snapshot.find(coord);
-        if (cit == snapshot.end() || !cit->second) return;
+        if (cit == snapshot.end() || !cit->second) {
+            MI_WARN("Can not find the chunk ({}, {}) to be generated within the voxel view context!", coord.x, coord.z);
+            return;
+        }
         ChunkData* chunk = cit->second.Raw();
 
         // Construct the neighbour-aware source once (it owns the snapshot),
@@ -153,13 +157,7 @@ mi::TaskRef ChunkMeshingContext::RequestMesh(ChunkCoord coord, ChunkCoord camera
             // min corner (X/Z = 0), with Y absolute (0..kChunkSizeY, subchunk
             // offset sy*kSubChunkSize). The chunk's world placement is carried
             // separately by its GigaVoxelChunkCoord -> ChunkOrigin on the device.
-            glm::ivec3 block_origin(
-                0,
-                static_cast<int32_t>(sy) * static_cast<int32_t>(kSubChunkSize),
-                0
-            );
-            mesher_raw->MeshSubChunk(*chunk, coord, static_cast<uint8_t>(sy), source,
-                                     block_origin, result_ptr->subchunk_meshes[sy]);
+            mesher_raw->MeshSubChunk(*chunk, coord, static_cast<uint8_t>(sy), source, result_ptr->subchunk_meshes[sy]);
         }
 
         // Signal completion so GetResult can return the result next poll.

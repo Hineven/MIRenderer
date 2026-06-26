@@ -60,6 +60,8 @@ enum class RHIPipelineStageFlagBits : uint32_t {
     kAllGraphics = kOrdinaryGraphics | kTess | kTaskMesh,
     // Compute
     kCompute = 1u<<6,
+    // All possible shader accesses
+    kAllShader = kAllGraphics | kCompute,
     // Acceleration structure build
     kAccelerationStructureBuild = 1u<<7,
     // Ray tracing shaders

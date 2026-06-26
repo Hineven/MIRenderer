@@ -72,6 +72,15 @@ void BatchedUploadContext::AddUnsafe(RHIBufferSpan buffer, const void *data, siz
     pending_uploads_.emplace_back(upload);
 }
 
+void BatchedUploadContext::AddWithBarrier(RHIBufferSpan buffer, const void *data, size_t size, RHIPipelineStageFlags dst_stages) {
+    mi_assert(!fired_, "Adding uploads after BatchedUploadContext::Fire().");
+    mi_assert(buffer.size >= size, "Overflowing the destination buffer in upload.");
+    PendingUpload upload = {};
+    upload.dst_buffer = buffer;
+    upload.data = std::span((const uint8_t*)data, size);
+    pending_uploads_.emplace_back(upload);
+    extra_rhi_barriers_.push_back({buffer, dst_stages});
+}
 
 void BatchedUploadContext::Add(RDGBuffer *buffer, const void *data, size_t size, size_t dst_offset) {
     mi_assert(!fired_, "Adding uploads after upload.");
@@ -209,9 +218,11 @@ void BatchedUploadContext::Fire(RenderGraphBuilder &builder) {
 #endif
 
     auto pass = builder.AddPass("BatchedUploadBuffers", RDGPassType::kGeneric, {}, {}, nullptr, nullptr,
-        [staging = staging_buffer.Raw(), pending_rhi = std::move(pending_uploads_), pending_rdg = std::move(pending_rdg_uploads_)](
+        [staging = staging_buffer.Raw(), pending_rhi = std::move(pending_uploads_), pending_rdg = std::move(pending_rdg_uploads_),
+            rhi_barriers = std::move(extra_rhi_barriers_)](
             [[maybe_unused]] RDGPass *pass, RHICommandQueueGraphics & queue
         ) {
+            // TODO call CopyBuffers in a batched manner
             size_t offset = 0;
             for (const auto & e : pending_rhi) {
                 auto size = e.data.size();
@@ -228,6 +239,21 @@ void BatchedUploadContext::Fire(RenderGraphBuilder &builder) {
                 dst_span.size   = size;
                 queue.CopyBuffer(RHIBufferSpan{staging, offset, size}, dst_span);
                 offset += rounded_size;
+            }
+            {
+                auto src_stages = queue.Allocate<RHIPipelineStageFlags[]>(rhi_barriers.size());
+                auto dst_stages = queue.Allocate<RHIPipelineStageFlags[]>(rhi_barriers.size());
+                auto src_access = queue.Allocate<RHIGPUAccessFlags[]>(rhi_barriers.size());
+                auto dst_access = queue.Allocate<RHIGPUAccessFlags[]>(rhi_barriers.size());
+                auto rhi_buffers = queue.Allocate<RHIBufferSpan[]>(rhi_barriers.size());
+                for (uint32_t i = 0; i < (uint32_t)rhi_barriers.size(); i++) {
+                    rhi_buffers[i] = rhi_barriers[i].first;
+                    src_stages[i] = RHIPipelineStageFlagBits::kTransfer;
+                    dst_stages[i] = rhi_barriers[i].second;
+                    src_access[i] = RHIGPUAccessFlagBits::kTransferWrite;
+                    dst_access[i] = RHIGPUAccessFlagBits::kRW;
+                }
+                queue.BufferBarriers((uint32_t)rhi_barriers.size(), rhi_buffers, src_stages, dst_stages, src_access, dst_access);
             }
         }
     );

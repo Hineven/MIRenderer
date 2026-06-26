@@ -86,6 +86,7 @@ struct VoxelVertex {
 struct VoxelMesh {
     std::vector<VoxelVertex>  vertices;
     std::vector<uint32_t>     indices;
+    bool opaque {true}; // true if all quads are opaque (no alpha testing)
 
     void Clear() {
         vertices.clear();

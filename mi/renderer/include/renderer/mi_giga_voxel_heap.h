@@ -149,13 +149,16 @@ public:
     GigaVoxelChunkHandle AllocateChunk(uint32_t vertex_count, uint32_t index_count);
 
     // Write a chunk's data into its allocated range (CPU mirror + GPU upload of
-    // just that range). If `queue` is null, only the CPU mirror is updated
+    // just that range). If `queue` and `ctx` is null, only the CPU mirror is updated
     // (useful for tests / offline). The handle must come from AllocateChunk and
     // the spans must match its counts.
-    void UpdateChunk(const GigaVoxelChunkHandle & handle,
+    // if `ctx` is specified, the upload is batched and delayed to ctx->Fire() with
+    // better performance.
+    void UpdateChunk_Async(const GigaVoxelChunkHandle & handle,
                      std::span<const VertexT> vertices,
                      std::span<const IndexT>  indices,
-                     RHICommandQueueGraphics * queue = nullptr);
+                     RHICommandQueueGraphics * queue = nullptr,
+                     BatchedUploadContext * ctx = nullptr);
 
     // Free a chunk's ranges. CPU recycles immediately; the GPU buffer region
     // becomes reusable for the next allocation (no per-region delayed free —
@@ -183,7 +186,14 @@ public:
     // Write one chunk's header row (CPU mirror + GPU upload of just that row).
     // No-op if chunk_header_index is invalid. Called by GigaVoxel after a
     // chunk's geometry is uploaded/updated.
-    void UpdateChunkHeader(const GigaVoxelChunkHandle & handle, RHICommandQueueGraphics * queue = nullptr);
+    // If neither `queue` or `ctx` is specified, the update will not take effect.
+    // If `ctx` is specified, the upload is batched and delayed to ctx->Fire()
+    // with better performance.
+    void UpdateChunkHeader(
+        const GigaVoxelChunkHandle & handle,
+        RHICommandQueueGraphics * queue = nullptr,
+        BatchedUploadContext * ctx = nullptr
+    );
 
     // ---- CPU mirror (read-only, for tests / debugging) ----
     std::span<const VertexT> GetCPUVertices() const { return cpu_vertices_; }

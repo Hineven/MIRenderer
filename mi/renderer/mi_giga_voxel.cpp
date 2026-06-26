@@ -71,7 +71,7 @@ void GigaVoxel::AcquireChunkSlotAndPartition(GigaVoxelChunkId id) {
     // Per-asset dense slot (for customIndex high 16 bits).
     auto slot = chunk_slots_allocator_.AllocateSlot();
     mi_assert(slot != UINT32_MAX, "GigaVoxel chunk slot pool exhausted");
-    chunk_slots_[id] = slot;
+    chunk_slots_[id] = (uint16_t)slot;
     // For VC chunks, each chunk is a partition.
     // TODO more types of chunks have different behavior on partitioning
     if (true) {
@@ -104,8 +104,8 @@ constexpr float kGigaVoxelGeometryEps = 1e-6f;
 // Debug-only contract check: no degenerate (zero/near-zero-area) triangles and
 // no out-of-range indices in the chunk geometry handed to the renderer. The
 // producer must guarantee this; this just catches violations early in debug.
-static void DebugAssertChunkGeometryValid(const std::vector<GigaVoxelVertex> & vertices,
-                                          const std::vector<uint32_t> & indices) {
+static void DebugAssertChunkGeometryValid([[maybe_unused]] const std::vector<GigaVoxelVertex> & vertices,
+                                          [[maybe_unused]] const std::vector<uint32_t> & indices) {
 #ifndef NDEBUG
     if (indices.empty() || vertices.empty()) return;
     for (size_t i = 0; i + 2 < indices.size(); i += 3) {
@@ -138,10 +138,14 @@ static void RecomputeAABB(const std::unordered_map<GigaVoxelChunkId, AABB> & loc
     }
 }
 
-GigaVoxelChunkHandle GigaVoxel::UploadChunk(GigaVoxelChunkId id,
+GigaVoxelChunkHandle GigaVoxel::UploadChunk_Async(GigaVoxelChunkId id,
                                              GigaVoxelChunkCoord coord,
+                                             std::vector<uint32_t> subchunk_vertex_offsets,
+                                             std::vector<uint32_t> subchunk_index_offsets,
+                                             std::vector<GigaVoxelSubchunkMetadata> subchunk_metadata,
                                              std::vector<GigaVoxelVertex> vertices,
-                                             std::vector<uint32_t> indices) {
+                                             std::vector<uint32_t> indices,
+                                             BatchedUploadContext * ctx) {
     // Debug-only contract check: the producer (greedy mesher) must not hand the
     // renderer degenerate triangles — a BLAS over them can hard-hang the driver.
     // Release builds trust the contract (no per-upload filtering cost).
@@ -176,10 +180,26 @@ GigaVoxelChunkHandle GigaVoxel::UploadChunk(GigaVoxelChunkId id,
     // Upload to GPU immediately (geometry + per-chunk header row) so the data
     // is valid before any BLAS build / raster / RT access this frame.
     auto & upload_queue = RHI::Get().GetGraphicsCommandQueue();
-    GetGlobalGeometryHeap()->UpdateChunk(h, vertices, indices, &upload_queue);
-    GetGlobalGeometryHeap()->UpdateChunkHeader(h, &upload_queue);
+    GetGlobalGeometryHeap()->UpdateChunk_Async(h, vertices, indices, &upload_queue, ctx);
+    GetGlobalGeometryHeap()->UpdateChunkHeader(h, &upload_queue, ctx);
     chunk_handles_[id] = h;
     chunk_coords_[id] = coord;
+    mi_assert(subchunk_metadata.size() == subchunk_vertex_offsets.size(), "Must equal");
+    mi_assert(subchunk_metadata.size() == subchunk_index_offsets.size(), "Must equal");
+    auto subchunk_meta_structs = std::vector<ChunkSubchunkMetadataList::ChunkSubchunkMetadata>(subchunk_metadata.size());
+    for (size_t i = 0; i < subchunk_metadata.size(); ++i) {
+        ChunkSubchunkMetadataList::ChunkSubchunkMetadata & meta = subchunk_meta_structs[i];
+        meta.subchunk_vertex_offset = subchunk_vertex_offsets[i];
+        meta.subchunk_index_offset = subchunk_index_offsets[i];
+        uint32_t next_voffset = (i < (subchunk_metadata.size() - 1)) ? subchunk_vertex_offsets[i + 1] : (uint32_t)vertices.size();
+        meta.subchunk_vertex_count = next_voffset - subchunk_vertex_offsets[i];
+        uint32_t next_ioffset = (i < (subchunk_metadata.size() - 1)) ? subchunk_index_offsets[i + 1] : (uint32_t)indices.size();
+        meta.subchunk_index_count = next_ioffset - subchunk_index_offsets[i];
+        meta.subchunk_y = subchunk_metadata[i].subchunk_y;
+        meta.opaque = subchunk_metadata[i].opaque;
+        subchunk_meta_structs.push_back(meta);
+    }
+    chunk_subchunks_[id] = ChunkSubchunkMetadataList{.subchunks = subchunk_meta_structs};
     // Assign a per-asset slot (for customIndex) + a global partition id (for
     // PTLAS). Both are stable until this chunk is removed.
     AcquireChunkSlotAndPartition(id);
@@ -206,7 +226,7 @@ GigaVoxelChunkHandle GigaVoxel::UploadChunk(GigaVoxelChunkId id,
     glm::vec3 origin = GigaVoxelChunkWorldOrigin(coord);
     AABB chunk_world_aabb(chunk_local_aabb.min + origin, chunk_local_aabb.max + origin);
     // This chunk's geometry changed -> its BLAS must be (re)built.
-    blas_dirty_.insert(id);
+    chunk_blas_dirty_.insert(id);
     auto min_aabb_border = glm::equal(old_chunk_world_aabb.min, aabb_.min);
     auto max_aabb_border = glm::equal(old_chunk_world_aabb.max, aabb_.max);
     if (had_old && (glm::any(min_aabb_border) || glm::any(max_aabb_border))) {
@@ -230,14 +250,6 @@ GigaVoxelChunkHandle GigaVoxel::UploadChunk(GigaVoxelChunkId id,
     return h;
 }
 
-void GigaVoxel::UpdateChunk(GigaVoxelChunkId id,
-                            GigaVoxelChunkCoord coord,
-                            std::vector<GigaVoxelVertex> vertices,
-                            std::vector<uint32_t> indices) {
-    // UploadChunk already replaces an existing id, so delegate.
-    UploadChunk(id, coord, std::move(vertices), std::move(indices));
-}
-
 void GigaVoxel::RemoveChunk(GigaVoxelChunkId id) {
     auto it = chunk_handles_.find(id);
     if (it == chunk_handles_.end()) return;
@@ -254,7 +266,8 @@ void GigaVoxel::RemoveChunk(GigaVoxelChunkId id) {
     }
     chunk_aabbs_.erase(id);
     chunk_coords_.erase(id);
-    blas_dirty_.erase(id);
+    chunk_blas_dirty_.erase(id);
+    chunk_subchunks_.erase(id);
     ReleaseChunkSlotAndPartition(id);
     {
         // If the removed chunk touched the asset AABB border, we need to check
@@ -273,7 +286,8 @@ void GigaVoxel::ClearAllChunks() {
     for (auto & [id, h] : chunk_handles_) GetGlobalGeometryHeap()->FreeChunk(h);
     chunk_handles_.clear();
     chunk_BLAS_.clear();
-    blas_dirty_.clear();
+    chunk_blas_dirty_.clear();
+    chunk_subchunks_.clear();
     chunk_aabbs_.clear();
     chunk_coords_.clear();
     std::vector<uint32_t> gathered_partitions;
@@ -324,7 +338,7 @@ void GigaVoxel::CompactChunks() {
     for (auto & [id, h] : chunk_handles_) GetGlobalGeometryHeap()->FreeChunk(h);
     chunk_handles_.clear();
     chunk_BLAS_.clear();
-    blas_dirty_.clear();
+    chunk_blas_dirty_.clear();
     // Slots stay (chunk identity unchanged); partitions stay (still live).
     // Only the geometry moved, so just mark every re-allocated chunk BLAS dirty.
 
@@ -337,10 +351,10 @@ void GigaVoxel::CompactChunks() {
             static_cast<uint32_t>(s.v.size()), static_cast<uint32_t>(s.i.size()));
         mi_assert(h.valid, "CompactChunks re-alloc failed (should always fit).");
         h.coord = chunk_coords_[s.id];  // preserve chunk identity -> world origin
-        GetGlobalGeometryHeap()->UpdateChunk(h, s.v, s.i, &compact_queue);
+        GetGlobalGeometryHeap()->UpdateChunk_Async(h, s.v, s.i, &compact_queue);
         GetGlobalGeometryHeap()->UpdateChunkHeader(h, &compact_queue);
         chunk_handles_[s.id] = h;
-        blas_dirty_.insert(s.id);  // new offset -> BLAS needs rebuild
+        chunk_blas_dirty_.insert(s.id);  // new offset -> BLAS needs rebuild
     }
     // Compaction does not need to recompute AABB
     BumpInstancesRevision();
@@ -352,7 +366,7 @@ void GigaVoxel::BuildDirtyChunkBLAS_Async(DeviceBindlessResourceAllocator * allo
     // Nothing to do if no chunk changed AND the device header is already up to
     // date. The header write below is gated on `dirty_` (set by any topology
     // change); the per-chunk BLAS builds are gated on blas_dirty_.
-    if (!dirty_ && blas_dirty_.empty()) return;
+    if (!dirty_ && chunk_blas_dirty_.empty()) return;
 
     // Lazy device-object creation (bindless slot).
     if (!device_giga_voxel_) {
@@ -375,9 +389,8 @@ void GigaVoxel::BuildDirtyChunkBLAS_Async(DeviceBindlessResourceAllocator * allo
     if (ray_traced_) {
         auto gpu_vbuf = GetGlobalGeometryHeap()->GetGPUVertexBuffer();
         auto gpu_ibuf = GetGlobalGeometryHeap()->GetGPUIndexBuffer();
-        for (GigaVoxelChunkId id : blas_dirty_) {
+        for (GigaVoxelChunkId id : chunk_blas_dirty_) {
             auto it = chunk_handles_.find(id);
-            bool bRemoved = it == chunk_handles_.end();
             if (it == chunk_handles_.end()) {
                 chunk_BLAS_.erase(id);
                 continue;          // was removed
@@ -387,37 +400,39 @@ void GigaVoxel::BuildDirtyChunkBLAS_Async(DeviceBindlessResourceAllocator * allo
                 chunk_BLAS_.erase(id);          // was removed
                 continue;
             }
+            const auto & subchunk_meta = chunk_subchunks_.find(id)->second.subchunks;
             // Lazy-create the per-chunk BLAS RHI object.
             TRef<RHIAccelerationStructure> & blas_slot = chunk_BLAS_[id];
             if (!blas_slot) {
                 blas_slot = RHI::Get().CreateAccelerationStructure(RHIAccelerationStructureType::kBottomLevel);
             }
-            // TODO split subchunk geometries for better optimization
-            auto as_geom = queue.Allocate<RHIASGeometry>();
-            *as_geom = RHIASGeometry{
-                RHIASGeometryType::kTriangles,
-                // VC geometry is opaque (no transparent pass yet)
-                // TODO support textures with alpha values
-                RHIASGeometryFlagBits::kOpaque,
-                {
-                    RHIBufferSpan{gpu_vbuf, h.vertex_offset * sizeof(GigaVoxelVertex),
-                                  h.vertex_count * sizeof(GigaVoxelVertex)},
-                    sizeof(GigaVoxelVertex),
-                    h.vertex_count,
-                    RHIVertexAttributeFormatType::k3xFp32,
-                    RHIBufferSpan{gpu_ibuf, h.index_offset * sizeof(uint32_t),
-                                  h.index_count * sizeof(uint32_t)},
-                    h.index_count,
-                    RHIIndexType::kUint32
-                }
-            };
+            auto num_subchunks = static_cast<uint32_t>(subchunk_meta.size());
+            auto as_geom = queue.Allocate<RHIASGeometry[]>(num_subchunks);
+            for (uint32_t i = 0; i < num_subchunks; i++) {
+                auto cur_subchunk_meta = subchunk_meta[i];
+                as_geom[i] = RHIASGeometry{
+                    RHIASGeometryType::kTriangles,
+                    cur_subchunk_meta.opaque ? (uint32_t)RHIASGeometryFlagBits::kOpaque : 0,
+                    {
+                        RHIBufferSpan{gpu_vbuf, h.vertex_offset * sizeof(GigaVoxelVertex),
+                                      h.vertex_count * sizeof(GigaVoxelVertex)},
+                        sizeof(GigaVoxelVertex),
+                        h.vertex_count,
+                        RHIVertexAttributeFormatType::k3xFp32,
+                        RHIBufferSpan{gpu_ibuf, (h.index_offset + cur_subchunk_meta.subchunk_index_offset) * sizeof(uint32_t),
+                                      cur_subchunk_meta.subchunk_index_count * sizeof(uint32_t)},
+                        cur_subchunk_meta.subchunk_index_count,
+                        RHIIndexType::kUint32
+                    }
+                };
+            }
             auto build_info = RHIAccelerationStructureBuildGeometryInfo{
                 RHIAccelerationStructureType::kBottomLevel,
                 RHIAccelerationStructureBuildFlagBits::kPreferFastTrace,
                 RHIAccelerationStructureBuildMode::kBuild,
                 {},
                 blas_slot.Raw(),
-                {as_geom, 1}, {}, {}
+                {as_geom, num_subchunks}, {}, {}
             };
             auto sizes = blas_slot->GetBuildSizes(build_info);
             blas_slot->Create(sizes.acceleration_structure_size);
@@ -433,7 +448,7 @@ void GigaVoxel::BuildDirtyChunkBLAS_Async(DeviceBindlessResourceAllocator * allo
                 RHIGPUAccessFlagBits::kAccelerationStructureRW);
         }
     }
-    blas_dirty_.clear();
+    chunk_blas_dirty_.clear();
     // Chunks may have gained/lost their BLAS this build -> bump the revision so
     // attached GigaVoxelInstances lazily rebuild their cached instance list and
     // TLAS gathering sees the up-to-date set.
@@ -529,7 +544,7 @@ void GigaVoxelInstance::RebuildCachedInstances() {
         // See the layout note at the top of this function.
         mi_assert(rt_header_slot < 256, "GigaVoxelInstanceRTHeader slot exceeds 8-bit encoding.");
         mi_assert(h.chunk_header_index < 65536, "chunk_header_index exceeds 16-bit encoding.");
-        inst.instance_custom_index = GetInstanceCustomIndex();
+        inst.instance_custom_index = (rt_header_slot << 16) | h.chunk_header_index;
         inst.instance_mask = 0xFF;
         inst.instance_contribution_to_hit_group_index =
             GigaVoxelInstance::kClassRegistrator.GetClassIndex();
@@ -546,7 +561,7 @@ void GigaVoxelInstance::RebuildCachedInstances() {
     aabb_ = instance_world_aabb;
 }
 
-void GigaVoxelInstance::Update(RendererView * view, RenderGraphBuilder & builder) {
+void GigaVoxelInstance::Update([[maybe_unused]] RendererView * view, [[maybe_unused]] RenderGraphBuilder & builder) {
     aabb_ = giga_voxel_ ? giga_voxel_->GetAABB() : AABB::Empty();
 
     // Build per-chunk BLAS for any dirty chunks. renderer touches RHI directly

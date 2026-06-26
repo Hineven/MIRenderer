@@ -80,17 +80,13 @@ public:
     explicit GreedyMesher(const MACROMC_REGISTRY_NAMESPACE::BlockRegistry& registry);
 
     // Mesh one subchunk of `chunk` into `out_mesh`.
-    //   chunk_coord : world-space chunk coordinate of `chunk` (for neighbor lookup).
-    //   subchunk_y  : subchunk index within the chunk (0..255).
+    //   chunk_coord : (shell) world-space chunk coordinate of `chunk` (for neighbor lookup).
+    //   subchunk_index  : subchunk index within the chunk (0..255).
     //   source      : voxel accessor for neighbor queries (crosses chunk boundary).
-    //   block_origin: world-space block position (bx,by,bz) of the subchunk's
-    //                 local (0,0,0) corner. Vertex positions are emitted in
-    //                 this world space.
     void MeshSubChunk(const MACROMC_WORLD_NAMESPACE::ChunkData& chunk,
                       const MACROMC_WORLD_NAMESPACE::ChunkCoord& chunk_coord,
-                      uint8_t subchunk_y,
+                      uint8_t subchunk_index,
                       const VoxelSource& source,
-                      glm::ivec3 block_origin,
                       VoxelMesh& out_mesh) const;
 
 private:
@@ -111,7 +107,7 @@ private:
     // u, v         : the two transverse axes.
     void MeshFaceDirection(const MACROMC_WORLD_NAMESPACE::ChunkData& chunk,
                            const VoxelSource& source,
-                           glm::ivec3 block_origin,
+                           uint32_t subchunk_index,
                            int d, int u, int v,
                            int8_t normal_sign,   // +1 (positive face) or -1 (negative face)
                            VoxelMesh& out_mesh) const;
