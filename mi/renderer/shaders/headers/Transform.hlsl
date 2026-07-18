@@ -35,11 +35,14 @@ float3 TransformVector(float3x3 Transform, float3 Vector) {
 }
 
 void GetOrthoVectors (float3 Normal, out float3 Tangent, out float3 Bitangent) {
+    float3 t;
     if (abs(Normal.x) > abs(Normal.z)) {
-        Tangent = normalize(float3(-Normal.y, Normal.x, 0));
+        t = float3(-Normal.y, Normal.x, 0);
     } else {
-        Tangent = normalize(float3(0, -Normal.z, Normal.y));
+        t = float3(0, -Normal.z, Normal.y);
     }
+    float tLen2 = dot(t, t);
+    Tangent = (tLen2 > 1e-12f) ? t * rsqrt(tLen2) : float3(1, 0, 0);
     Bitangent = cross(Normal, Tangent);
 }
 

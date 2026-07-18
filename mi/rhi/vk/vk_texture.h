@@ -99,7 +99,13 @@ public:
     }
 
     FORCEINLINE vk::ImageView GetImageView () {
+        // Get the image view used by default for the texture. Always recommended for read-only uses.
         return vk_default_image_view_;
+    }
+
+    FORCEINLINE vk::ImageView GetReadWriteImageView () {
+        // Get an arrayed texture view for the texture for RW access.
+        return (GetType() == RHITextureType::kCube) ? vk_cube_array_image_view_ : vk_default_image_view_;
     }
 
     FORCEINLINE vk::ImageView GetImageViewForLayer (uint32_t layer, uint32_t mip_level = 0) {
@@ -129,7 +135,11 @@ protected:
     // This is essentially handled by the VulkanRHI (only)
     vk::ImageLayout vk_image_layout_ {};
 
+    // Default image view that will be used most of the time
     vk::ImageView vk_default_image_view_;
+    // An arrayed texture view specially created for cubemap textures
+    vk::ImageView vk_cube_array_image_view_;
+
     std::vector<vk::ImageView> vk_layer_image_views_ {};
     vk::ImageAspectFlags vk_aspect_ {};
     vma::Allocation allocation_ {};

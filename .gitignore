@@ -47,6 +47,9 @@ AGENTS.md
 */*PLAN.md
 /.claude/settings.local.json
 
+tmp/
+nul
+
 # Build logs and temporary scripts
 *.log
 move_solutions.sh

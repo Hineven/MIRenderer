@@ -376,6 +376,26 @@ void RendererView::InitFrame () {
     );
     shaded_volume_radiance_->SetName("Shaded Volume Radiance");
 
+
+    dynamic_sky_.raw_skycube_ = RDGTexture::Create(
+        RHITextureDesc {
+            RHITextureType::kCube, RHITextureDimensions {
+                kDynamicSkyResolution / 4, kDynamicSkyResolution / 4, 1
+            }, 1, 6, PixelFormatType::kR16G16B16A16_FLOAT,
+            RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kUnorderedAccess
+        }
+    );
+    dynamic_sky_.raw_skycube_->SetName("RawDynamicSky");
+    dynamic_sky_.out_skycube_ = RDGTexture::Create(
+        RHITextureDesc {
+            RHITextureType::kCube, RHITextureDimensions {
+                kDynamicSkyResolution / 4, kDynamicSkyResolution / 4, 1
+            }, 1, 6, PixelFormatType::kR16G16B16A16_FLOAT,
+            RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kUnorderedAccess
+        }
+    );
+    dynamic_sky_.out_skycube_->SetName("DynamicSky");
+
     debug_output_ = RDGTexture::Create2D(film_width_, film_height_, PixelFormatType::kR16G16B16A16_FLOAT,
         RHITextureUsageFlagBits::kUnorderedAccess | RHITextureUsageFlagBits::kRenderTarget
         | RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kTransfer);

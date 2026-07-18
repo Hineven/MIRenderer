@@ -603,9 +603,12 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
     // Build light structure for light sampling.
     Render_BuildLightStructure(view, builder);
 
-    // Draw the sky first.
-    Render_DrawSky(view, builder);
+    // Update dynamic sky (if enabled)
+    Render_UpdateDynamicSky(view, builder);
 
+    // Note: the sky is not drawn here. It is evaluated per-pixel in LightingComposition
+    // via EvaluateEnvironmentMap (using the dynamic-sky cubemap or the scene sky texture),
+    // so a full-screen sky draw pass is unnecessary.
     // Clear G buffers
     builder.AddPass("ClearBuffers", {},
         [view]([[maybe_unused]] RDGPass * pass, RHICommandQueueGraphics & queue) {

@@ -495,7 +495,7 @@ size_t VulkanCommandExecutor::BuildDescriptorWritesForTable(
         auto& image_info = *state.Allocate<vk::DescriptorImageInfo>();
         auto image = static_cast<VulkanTexture*>(uav.texture);
         if (uav.array_layer == UINT_MAX && uav.mip_level == 0)
-            image_info.imageView = image ? image->GetImageView() : nullptr;
+            image_info.imageView = image ? image->GetReadWriteImageView() : nullptr;
         else image_info.imageView = image ? image->GetImageViewForLayer(
             uav.array_layer == UINT_MAX ? 0 : uav.array_layer, uav.mip_level
         ) : nullptr;

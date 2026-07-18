@@ -18,6 +18,7 @@
 #include "r_debug.h"
 #include "r_light_structure.h"
 #include "../shaders/shared/SharedLight.hlsl"
+#include "r_sky.h"
 #include "renderer/mi_buffer_heap.h"
 MI_NAMESPACE_BEGIN
     static CVar<int> CVar_DebugViewMode(
@@ -206,11 +207,7 @@ void Renderer::Render_DebugView(RendererView *view, RenderGraphBuilder &builder)
         params->GigaVoxelChunkHeaderBuffer = builder.Import(GigaVoxel::GetGlobalGeometryHeap()->GetGPUChunkHeaderBuffer());
         params->GigaVoxelInstanceRTHeaderBuffer = builder.Import(device_allocator_->GetGigaVoxelInstanceRTHeaderBuffer());
         params->RWDebugOutput = view->debug_views_.visualize_ray_tracing_scene_output_.Raw();
-        if (view->scene_->GetSkyTexture()) {
-            params->EnvironmentMap = builder.Import(view->scene_->GetSkyTexture()->GetDeviceTexture());
-        } else {
-            params->EnvironmentMap = nullptr;
-        }
+        params->EnvironmentMap = GetSceneEnvironmentMap(view->scene_, view, builder);
         params->LinearWrapSampler = RHI::Get().GetGlobalSamplers().linear_wrap;
         Helpers::AddTraceRaysPass(builder, shader, params, view->film_width_, view->film_height_);
     }

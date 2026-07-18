@@ -42,7 +42,11 @@ IntersectionMaterial EvaluateStaticMeshRenderableIntersectionMaterial_InputTrans
 
     // Interpolate the vertex
     DefaultStaticMeshVertex InterpolatedVertex = InterpolateVertex(VertexA, VertexB, VertexC, Barycentrics);
-    float3 LocalNormal = normalize(cross(VertexB.Position - VertexA.Position, VertexC.Position - VertexA.Position));
+    float3 LocalFaceNormal = cross(VertexB.Position - VertexA.Position, VertexC.Position - VertexA.Position);
+    // Degenerate/sliver triangles can produce a zero-length face normal, fallback to the interpolated vertex normal in that case
+    float3 LocalNormal = (dot(LocalFaceNormal, LocalFaceNormal) > 1e-12f)
+        ? normalize(LocalFaceNormal)
+        : normalize(InterpolatedVertex.Normal);
     Intersection.GeometryNormal = normalize(mul(RenderableNormalTransform, LocalNormal));
     
     // Transform to world space

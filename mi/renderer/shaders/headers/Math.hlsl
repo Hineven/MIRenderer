@@ -111,4 +111,8 @@ float3 erf_approx(float3 v)
     return float3(erf_approx(v.x), erf_approx(v.y), erf_approx(v.z));
 }
 
+float DegreeToRadians (float Degrees) {
+    return Degrees * (PI / 180.0f);
+}
+
 #endif

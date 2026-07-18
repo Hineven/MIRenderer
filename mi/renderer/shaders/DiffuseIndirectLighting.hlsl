@@ -420,7 +420,7 @@ void ReprojectScreenProbes (uint2 GroupID : SV_GroupID, uint LocalID : SV_GroupT
             float3 ReprojectedWorldDirection = HistoryHitPoint - SelectedPixelWorldPosition;
             float  ReprojectedDepth = length(ReprojectedWorldDirection);
 
-            ReprojectedWorldDirection /= ReprojectedDepth; // normalize
+            ReprojectedWorldDirection /= max(ReprojectedDepth, 1e-5f);
 
             if (dot(SelectedPixelWorldNormal, ReprojectedWorldDirection) > 0.0f)
             {
@@ -1136,7 +1136,6 @@ void ResolveHitLightingFromScreenHistoryAndSpecialEmitter (uint DispatchID : SV_
 			// Sample the sky radiance and store it in the result buffer
 			// Note: sky radiance is regarded an indirect lighting source
 			// due to it's low frequency nature (sun excluded)
-            // uint2 Result = RWScreenProbeUpdateRayRadianceBuffer[RayIndex];
             float3 Radiance = EvaluateEnvironmentMap(-RayDirection);
             if(UB.NoEnvironmentLight != 0) Radiance = 0;
             RWScreenProbeUpdateRayRadianceBuffer[RayIndex] = PackUpdateRayRadianceFlag(Radiance, true);

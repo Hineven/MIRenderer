@@ -36,6 +36,8 @@ enum class PostProcessingFlagBits : unsigned {
 };
 MAKE_FLAGS(PostProcessing);
 
+struct AtmosphereUB;
+
 // Integrated with scene resource management... Maybe I'll separate it later
 class Renderer : public NonCopyable, public NonMovable {
 public:
@@ -108,7 +110,6 @@ protected:
         RHIDrawIndexedIndirectCommand indirect_command;
     };
 
-    void Render_DrawSky (RendererView * view, RenderGraphBuilder & builder) ;
     void Render_PrepareStaticMeshes (
         RendererView * view, RenderGraphBuilder & builder
     );
@@ -145,6 +146,10 @@ protected:
     void Render_BuildLightStructure (
         RendererView * view, RenderGraphBuilder & builder
     ) ;
+
+    void Render_UpdateDynamicSky (
+        RendererView * view, RenderGraphBuilder & builder
+    );
 
     // Update light structure history for temporal reuse, usually at the end of frames
     void Render_UpdateLightStructureHistory (
@@ -273,6 +278,7 @@ protected:
         uint32_t seed, VisibilityTraceType trace_type
     );
 
+    // TODO: isolate ctx as renderer-implementation internal context struct
     struct FrameContext {
         std::vector<TRef<Renderable>> visible_renderables;
         struct StaticMeshes {
@@ -299,6 +305,10 @@ protected:
             std::vector<RHIDrawIndirectCommand> finalize_cluster_draw_commands;
             std::vector<std::vector<RHIDrawIndirectCommand>> level_draw_commands;
         } light_structure;
+
+        struct DynamicSky {
+            AtmosphereUB * atmosphere;
+        } dynamic_sky;
 
         void Init ();
         void Deinit ();

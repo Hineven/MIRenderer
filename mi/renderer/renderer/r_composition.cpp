@@ -7,6 +7,7 @@
 #include "r_diffuse_direct_lighting.h"
 #include "r_diffuse_indirect_lighting.h"
 #include "r_light_structure.h"
+#include "r_sky.h"
 #include "../include/renderer/r_geometry_buffer.h"
 #include "r_volume_grid_direct_lighting.h"
 #include "rdg/rdg_shader.h"
@@ -70,6 +71,10 @@ static CVar<bool> CVar_EnableVolumeGridDirect(
     "Enable volume grid direct contribution in composition",
     true
 );
+
+// TAA debug visualization. 0=off, 1=jitter magnitude (verifies jitter reaches shader),
+// 2=current sample raw, 3=history sample raw, 4=NaN/Inf/negative heatmap (finds bad pixels).
+static CVar<int> CVar_TAADebugMode("r.taa.debug_mode", "TAA debug visualization mode", 0);
 
 class LightingCompositionShader : public RDGShader {
 public:
@@ -150,11 +155,7 @@ void Renderer::Render_LightingComposition(RendererView *view, RenderGraphBuilder
         params->DiffuseIndirectLightingTexture = view->diffuse_indirect_lighting_->radiance.Raw();
         params->VolumeIndirectLightingTexture = nullptr;
     }
-    if (view->scene_ && view->scene_->GetSkyTexture()) {
-        params->EnvironmentMap = builder.Import(view->scene_->GetSkyTexture()->GetDeviceTexture());
-    } else {
-        params->EnvironmentMap = nullptr;
-    }
+    params->EnvironmentMap = GetSceneEnvironmentMap(view->scene_, view, builder);
     params->G_Albedo = view->g_buffer_->G_albedo_.Raw();
     params->G_Emission = view->g_buffer_->G_emission_.Raw();
     params->G_Transmittance = view->g_buffer_->G_transmittance_.Raw();
@@ -192,7 +193,11 @@ IMPLEMENT_RDG_GRAPHICS_SHADER(DrawToOutputShader, "mi/renderer/shaders/DrawToOut
 // TAA compute shader declared at file scope (cannot be inside a function)
 class TAAShader : public RDGShader {
 public:
-    struct TAAShaderUB { glm::vec2 FilmDimensions; float Padding0; float Padding1; };
+    struct TAAShaderUB {
+        glm::vec2 FilmDimensions;
+        uint32_t  Reset;     // 1 when history is invalid (first frame, resize, TAA toggled on): skip history blend
+        uint32_t  DebugMode; // 0=off, 1=jitter magnitude, 2=current raw, 3=history raw, 4=NaN heatmap
+    };
     BEGIN_SHADER_PARAMETERS(P)
         SHADER_UNIFORM_BUFFER(TAAShaderUB, UB)
         SHADER_UNIFORM_BUFFER(ViewCommonShaderParameters, View)
@@ -222,16 +227,27 @@ void Renderer::Render_DrawToOutput(
     }
     // Optional TAA pre-pass before tonemapping/mapping
     if ((flags & PostProcessingFlagBits::eEnableTAA)) {
+        auto prev_taa = view->persistent_data_->prev_taa_radiance_;
+        // Reset history when it is unusable: first frame (empty prev_taa_radiance_),
+        // or a dimension change (film resized). On reset the shader bypasses the
+        // history texture entirely and just forwards the current sample, which avoids
+        // reading uninitialized/recycled GPU memory that otherwise produces NaN/black specks.
+        bool reset = !prev_taa
+            || prev_taa->GetDesc().dimensions.width != view->film_width_
+            || prev_taa->GetDesc().dimensions.height != view->film_height_;
         auto taa = RDGShaderLibrary::Get().GetShader<TAAShader>();
         auto params = builder.Allocate<TAAShader::ShaderParameters>();
         auto UB = builder.Allocate<TAAShader::TAAShaderUB>();
         UB->FilmDimensions = glm::vec2(view->film_width_, view->film_height_);
-        UB->Padding0 = 0;
-        UB->Padding1 = 0;
+        UB->Reset = reset ? 1 : 0;
+        UB->DebugMode = static_cast<uint32_t>(std::clamp(CVar_TAADebugMode.Get(), 0, 4));
         params->UB = UB;
         params->View = view->view_common_params_;
         params->CurrentRadianceTexture = texture;
-        params->PreviousRadianceTexture = view->persistent_data_->prev_taa_radiance_.Raw();
+        // On reset, bind a valid dummy (current texture) instead of the empty/null history so the
+        // SRV is never null. The shader won't read it in the reset branch, but a null SRV can trip
+        // validation layers / undefined behavior.
+        params->PreviousRadianceTexture = reset ? texture : prev_taa.Raw();
         params->G_MotionVector = view->g_buffer_->G_motion_vector_.Raw();
         params->G_Depth = view->g_buffer_->G_depth_.Raw();
         params->G_Normal = view->g_buffer_->G_normal_.Raw();

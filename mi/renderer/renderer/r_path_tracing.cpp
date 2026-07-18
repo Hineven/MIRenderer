@@ -19,6 +19,7 @@
 #include "r_light_structure.h"
 #include "r_directional_light.h"
 #include "r_light_cluster_hiearchy.h"
+#include "r_sky.h"
 #include "dlss/ngx_context.h"
 #include "dlss/dlss_rr_context.h"
 #include "renderer/mi_buffer_heap.h"
@@ -130,11 +131,7 @@ void Renderer::FillPathTracerCommonParams(
     params->LCH_MeshLightInstanceTriangleBuffer = builder.Import(device_allocator_->GetMeshLightInstanceTriangleUberBuffer()->GetRHI());
     params->LCH_MeshLightInstanceBuffer = builder.Import(device_allocator_->GetMeshLightInstanceUberBuffer()->GetRHI());
     params->LCH_MeshLightBuffer = builder.Import(device_allocator_->GetMeshLightUberBuffer()->GetRHI());
-    if (view->scene_->GetSkyTexture()) {
-        params->EnvironmentMap = builder.Import(view->scene_->GetSkyTexture()->GetDeviceTexture());
-    } else {
-        params->EnvironmentMap = nullptr;
-    }
+    params->EnvironmentMap = GetSceneEnvironmentMap(view->scene_, view, builder);
     params->LinearWrapSampler = RHI::Get().GetGlobalSamplers().linear_wrap;
     params->PointWrapSampler = RHI::Get().GetGlobalSamplers().point_wrap;
 }

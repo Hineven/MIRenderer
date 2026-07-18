@@ -20,6 +20,7 @@
 
 #include "r_light_structure.h"
 #include "r_persistent.h"
+#include "r_sky.h"
 #include "r_world_radiance_cache.h"
 #include "r_directional_light.h"
 
@@ -830,11 +831,7 @@ void Renderer::Render_UpdateDiffuseIndirectLighting(RendererView * view, RenderG
         params->G_Depth = view->g_buffer_->G_depth_.Raw();
         params->G_Normal = view->g_buffer_->G_normal_.Raw();
         params->G_GeometryNormal = view->g_buffer_->G_geometry_normal_.Raw();
-        if (view->scene_->GetSkyTexture()) {
-            params->EnvironmentMap = builder.Import(view->scene_->GetSkyTexture()->GetDeviceTexture());
-        } else {
-            params->EnvironmentMap = nullptr;
-        }
+        params->EnvironmentMap = GetSceneEnvironmentMap(view->scene_, view, builder);
         params->PreviousDepthTexture =
             view->persistent_data_->g_buffer_data_->prev_G_depth_.Raw();
         params->PreviousNormalTexture =

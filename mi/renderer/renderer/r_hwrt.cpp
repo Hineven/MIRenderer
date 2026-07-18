@@ -13,6 +13,7 @@
 
 #include "../include/renderer/r_geometry_buffer.h"
 #include "r_view_common.h"
+#include "r_sky.h"
 #include "rdg/rdg_helper.h"
 #include "renderer/mi_material.h"
 #include "renderer/mi_renderable.h"
@@ -362,11 +363,7 @@ void Renderer::Render_HardwareVisibilityRayTracing(
 
     params->G_Depth = view->g_buffer_->G_depth_.Raw();
     params->G_GeometryNormal = view->g_buffer_->G_geometry_normal_.Raw();
-    if (view->scene_->GetSkyTexture()) {
-        params->EnvironmentMap = builder.Import(view->scene_->GetSkyTexture()->GetDeviceTexture());
-    } else {
-        params->EnvironmentMap = nullptr;
-    }
+    params->EnvironmentMap = GetSceneEnvironmentMap(view->scene_, view, builder);
     params->PointEdgeSampler = RHI::Get().GetGlobalSamplers().point_edge;
     params->PointWrapSampler = RHI::Get().GetGlobalSamplers().point_wrap;
     params->LinearWrapSampler = RHI::Get().GetGlobalSamplers().linear_wrap;

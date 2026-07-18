@@ -5,8 +5,8 @@
 
 struct TAAUB {
     float2 FilmDimensions;
-    float  Padding0;
-    float  Padding1;
+    uint   Reset;    // 1 = history is invalid (first frame / resize / TAA toggled on): bypass history
+    uint   DebugMode;// 0=off, 1=jitter magnitude, 2=current raw, 3=history raw, 4=NaN/Inf/neg heatmap
 };
 ConstantBuffer<TAAUB> UB;
 
@@ -25,8 +25,13 @@ float3 Map(float3 color) {
 }
 
 float3 ReverseMap(float3 color) {
-    // Reverse Reinhard tone mapping
-    return color / (1.0f - dot(color, float3(0.2126f, 0.7152f, 0.0722f)));
+    // Reverse Reinhard tone mapping. Clamp the denominator away from 0: clamp/blend in
+    // Reinhard space can push luma to >= 1, which would make this divide by zero (or go
+    // negative) and produce NaN/Inf. Those spread through the history feedback loop and
+    // show up as permanent black specks at bright pixels (sun, emission, HDR sky).
+    float luma = dot(color, float3(0.2126f, 0.7152f, 0.0722f));
+    float denom = max(1.0f - luma, 1e-3f);
+    return color / denom;
 }
 
 float4 ClampHistory(float4 hist, float2 uv) {
@@ -146,17 +151,33 @@ void TAA_Main(uint2 tid: SV_DispatchThreadID)
     CameraParameters C = GetActiveCamera();
     if(any(tid >= C.FilmDimensions)) return;
     float2 UV = (tid + 0.5f) * C.InvFilmDimensions;
-    float4 CurrentSample = CurrentRadianceTexture.Load(uint3(tid,0));
+
+    // Un-jitter the current-frame sample: the projection jittered the whole image by C.Jitter (NDC),
+    // so sampling at UV - JcUV with a LINEAR filter reverses that shift and lands the sample on the
+    // un-jittered pixel grid. This keeps the history texture aligned to the un-jittered grid across
+    // frames (Playdead INSIDE convention).
+    // NB: a POINT sampler makes the -JcUV offset a no-op because |Jc| < 0.5 texel, so the nearest
+    // neighbor is always pixel tid itself. Linear is required for the reverse shift to take effect.
+    float2 JcUV = 0.5f * float2(C.Jitter.x, -C.Jitter.y); // NDC jitter -> UV delta (y flips with NDC->UV)
+    float4 CurrentSample = CurrentRadianceTexture.SampleLevel(LinearEdgeSampler, UV - JcUV, 0);
     float3 CurrRadiance  = CurrentSample.rgb;
-    
-    // Use velocity dilation to find the most prominent motion in the neighborhood
-    // Note: jittering is excluded from motion vector calculation. That is, motion vectors
-    // is 0 for static pixels even with camera jittering, which allows better use of history and less ghosting.
+
+    // Use velocity dilation to find the most prominent motion in the neighborhood.
+    // Motion vectors are jitter-free (see DrawStaticMeshes.hlsl: velocity subtracts both C.Jitter
+    // and C.PrevJitter), so for static pixels mv == 0 even while jitter is active.
     float2 mv = GetClosestDepthMotionVector(int2(tid)); // NDC space motion vector
-    
-    // (Not so standard) TAA reprojection (in non-jittered space)
-    float2 DeltaJitter = 0; 
-    float2 PrevUV = UV - 0.5f * float2(mv.x, -mv.y) - 0.5f * float2(DeltaJitter.x, -DeltaJitter.y);
+
+    // History reset: on the first frame, after a resize, or when TAA was just toggled on, the
+    // previous-frame texture holds uninitialized/recycled GPU memory. Reading it spreads NaN/Inf
+    // through the feedback loop. Bypass history entirely and seed it with the current sample.
+    if (UB.Reset != 0) {
+        RWRadianceTexture[tid] = CurrentSample;
+        return;
+    }
+
+    // Reproject to the previous frame. Because motion vectors exclude jitter, no jitter term is
+    // needed here: history is kept on the un-jittered grid by the current-sample un-jittering above.
+    float2 PrevUV = UV - 0.5f * float2(mv.x, -mv.y);
 
     // Reject if history is off-screen
     if(any(PrevUV < 0.0f) || any(PrevUV > 1.0f)) {
@@ -184,6 +205,35 @@ void TAA_Main(uint2 tid: SV_DispatchThreadID)
 
     float3 OutRGB = YCoCgToRGB(OutVec.rgb);
     float3 OutRadiance = ReverseMap(OutRGB);
+
+    // --- Debug visualization (r.taa.debug_mode) ---
+    if (UB.DebugMode == 1) {
+        // Jitter magnitude: R=G=jitter.x scaled, B=jitter.y scaled. Should be non-zero and
+        // change every frame if jitter reaches the shader. All-black = jitter is 0 (B2 is a no-op).
+        float jx = C.Jitter.x * float(C.FilmDimensions.x) + 0.5f;
+        float jy = C.Jitter.y * float(C.FilmDimensions.y) + 0.5f;
+        RWRadianceTexture[tid] = float4(jx, jx, jy, 1);
+        return;
+    } else if (UB.DebugMode == 2) {
+        // Current sample raw (tone-mapped for display).
+        RWRadianceTexture[tid] = float4(Map(CurrRadiance), 1);
+        return;
+    } else if (UB.DebugMode == 3) {
+        // History sample raw (tone-mapped for display). If this is blurry while mode 2 is sharp,
+        // the blur is in the history feedback, not the current frame.
+        RWRadianceTexture[tid] = float4(Map(PrevRadiance), 1);
+        return;
+    } else if (UB.DebugMode == 4) {
+        // NaN/Inf/negative heatmap. Red = current has bad value, Green = history has bad value,
+        // Yellow = final output has bad value. Pure black = all clean. This finds where bad
+        // values originate regardless of which TAA stage produces them.
+        bool badCur = any(isnan(CurrRadiance)) || any(isinf(CurrRadiance)) || any(CurrRadiance < 0);
+        bool badHist = any(isnan(PrevRadiance)) || any(isinf(PrevRadiance)) || any(PrevRadiance < 0);
+        bool badOut = any(isnan(OutRadiance)) || any(isinf(OutRadiance)) || any(OutRadiance < 0);
+        RWRadianceTexture[tid] = float4(badCur ? 1 : 0, badHist ? 1 : 0, badOut ? 1 : 0, 1);
+        return;
+    }
+
     RWRadianceTexture[tid] = float4(OutRadiance, OutVec.w);
 }
 

@@ -133,6 +133,13 @@ struct RendererView {
     // This is tone mapped the same as radiance_
     TRef<RDGTexture> debug_output_;
 
+    constexpr static uint32_t kDynamicSkyResolution = 2048;
+    constexpr static uint32_t kDynamicSkyMips       = 12;
+    struct {
+        TRef<RDGTexture> raw_skycube_;
+        TRef<RDGTexture> out_skycube_;
+    } dynamic_sky_;
+
     struct {
         // Outputs from debug paasses, can be used as we like
         TRef<RDGTexture> visualize_ray_tracing_scene_output_;

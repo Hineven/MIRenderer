@@ -109,6 +109,23 @@ void VulkanTexture::CreateDefaultImageViews () {
                     GetArrayLayers()
             }
     });
+    // Optionally, if this is a cube texture, create a 2D array view for it (for RW access)
+    if (GetType() == RHITextureType::kCube) {
+        vk_cube_array_image_view_ = device.createImageView(vk::ImageViewCreateInfo{
+                vk::ImageViewCreateFlags{},
+                vk_image_,
+                vk::ImageViewType::e2DArray,
+                GetVulkanPixelFormat(GetFormat()),
+                vk::ComponentMapping{}, // identity swizzle by default
+                vk::ImageSubresourceRange{
+                        GetVulkanImageAspectFlags(GetUsage()),
+                        0,
+                        GetMipLevels(),
+                        0,
+                        GetArrayLayers()
+                }
+        });
+    }
     // If the image is layered, create a view for each layer
     if (GetArrayLayers() > 1 || GetMipLevels() > 1) {
         assert(vk_layer_image_views_.empty());
@@ -138,6 +155,9 @@ void VulkanTexture::CreateDefaultImageViews () {
 VulkanTexture::~VulkanTexture () {
     auto device = GetVulkanRHI()->GetDevice();
     device.destroyImageView(vk_default_image_view_);
+    if (GetType() == RHITextureType::kCube) {
+        device.destroyImageView(vk_cube_array_image_view_);
+    }
     for (auto e : vk_layer_image_views_) {
         device.destroyImageView(e);
     }
