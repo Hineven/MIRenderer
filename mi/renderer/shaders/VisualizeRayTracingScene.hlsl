@@ -70,7 +70,8 @@ void VisualizeRayTracingSceneRaygen() {
         Ray.TMin = Payload.THit + 1e-4f;
         if(Payload.bSurfaceHit || Payload.THit == Ray.TMax) break;
     }
-    RWDebugOutput[RayIndex] = float4(1, 0, 0, 1);//Payload.Color * Payload.Transmittance;
+    // Albedo-weighted by shell transmittance in RGB; first-hit distance in alpha.
+    RWDebugOutput[RayIndex] = float4(Payload.Color.rgb * Payload.Transmittance, Payload.THit);
 }
 
 [shader("miss")]

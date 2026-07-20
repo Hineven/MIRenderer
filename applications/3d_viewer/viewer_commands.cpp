@@ -470,6 +470,154 @@ void RegisterViewerCommands(ViewerApp& app) {
             }
         }
     );
+
+    auto LogSunState = [&app](const char * prefix) {
+        const auto & light = app.scene_->directional_light_;
+        MI_LOG(MIInfraLogType::kInfo,
+            "{}: enabled={}, direction=({:.3f}, {:.3f}, {:.3f}), color=({:.3f}, {:.3f}, {:.3f}), intensity={:.3f}",
+            prefix, light.enabled,
+            light.direction.x, light.direction.y, light.direction.z,
+            light.color.x, light.color.y, light.color.z,
+            light.intensity);
+    };
+
+    CommandRegistry::Get().MakeAndRegister(
+        "sun",
+        {
+            CommandTokenSpec::KeywordSet({"sun"}),
+        },
+        [&app, LogSunState](const CommandMatchResult & /*match*/) {
+            if (!app.scene_) {
+                MI_WARN("ViewerApp: scene not ready yet");
+                return;
+            }
+            LogSunState("sun");
+        },
+        "Print the directional light state (enabled, travel direction, color, intensity)."
+    );
+
+    CommandRegistry::Get().MakeAndRegister(
+        "sun_dir",
+        {
+            CommandTokenSpec::KeywordSet({"sun_dir"}),
+            CommandTokenSpec::Free({}, "x"),
+            CommandTokenSpec::Free({}, "y"),
+            CommandTokenSpec::Free({}, "z"),
+        },
+        [&app, LogSunState](const CommandMatchResult &match) {
+            if (match.args.size() < 4) {
+                MI_WARN("ViewerApp: expected 'sun_dir <x> <y> <z>' (light travel direction)");
+                return;
+            }
+            if (!app.scene_) {
+                MI_WARN("ViewerApp: scene not ready yet");
+                return;
+            }
+            try {
+                glm::vec3 dir;
+                dir.x = std::stof(match.args[1]);
+                dir.y = std::stof(match.args[2]);
+                dir.z = std::stof(match.args[3]);
+                const float len = glm::length(dir);
+                if (len <= 1e-6f) {
+                    MI_WARN("ViewerApp: direction length is too small");
+                    return;
+                }
+                app.scene_->directional_light_.direction = dir / len;
+                LogSunState("sun_dir applied");
+            } catch (...) {
+                MI_WARN("ViewerApp: invalid float(s) for 'sun_dir'");
+            }
+        },
+        "Set the directional light's travel direction (normalized on input). Sun elevation experiments: keep y<0."
+    );
+
+    CommandRegistry::Get().MakeAndRegister(
+        "sun_intensity",
+        {
+            CommandTokenSpec::KeywordSet({"sun_intensity"}),
+            CommandTokenSpec::Free({}, "intensity"),
+        },
+        [&app, LogSunState](const CommandMatchResult &match) {
+            if (match.args.size() < 2) {
+                MI_WARN("ViewerApp: expected 'sun_intensity <intensity>'");
+                return;
+            }
+            if (!app.scene_) {
+                MI_WARN("ViewerApp: scene not ready yet");
+                return;
+            }
+            try {
+                float intensity = std::stof(match.args[1]);
+                app.scene_->directional_light_.intensity = std::max(0.0f, intensity);
+                LogSunState("sun_intensity applied");
+            } catch (...) {
+                MI_WARN("ViewerApp: invalid float for 'sun_intensity'");
+            }
+        },
+        "Set the directional light intensity (clamped >= 0)."
+    );
+
+    CommandRegistry::Get().MakeAndRegister(
+        "sun_color",
+        {
+            CommandTokenSpec::KeywordSet({"sun_color"}),
+            CommandTokenSpec::Free({}, "r"),
+            CommandTokenSpec::Free({}, "g"),
+            CommandTokenSpec::Free({}, "b"),
+        },
+        [&app, LogSunState](const CommandMatchResult &match) {
+            if (match.args.size() < 4) {
+                MI_WARN("ViewerApp: expected 'sun_color <r> <g> <b>'");
+                return;
+            }
+            if (!app.scene_) {
+                MI_WARN("ViewerApp: scene not ready yet");
+                return;
+            }
+            try {
+                glm::vec3 color;
+                color.x = std::stof(match.args[1]);
+                color.y = std::stof(match.args[2]);
+                color.z = std::stof(match.args[3]);
+                app.scene_->directional_light_.color = color;
+                LogSunState("sun_color applied");
+            } catch (...) {
+                MI_WARN("ViewerApp: invalid float(s) for 'sun_color'");
+            }
+        },
+        "Set the directional light color (linear RGB)."
+    );
+
+    CommandRegistry::Get().MakeAndRegister(
+        "sun_enabled",
+        {
+            CommandTokenSpec::KeywordSet({"sun_enabled"}),
+            CommandTokenSpec::KeywordSet({"true", "false"}),
+        },
+        [&app, LogSunState](const CommandMatchResult &match) {
+            if (match.args.size() < 2) {
+                MI_WARN("ViewerApp: expected 'sun_enabled <true_or_false>'");
+                return;
+            }
+            if (!app.scene_) {
+                MI_WARN("ViewerApp: scene not ready yet");
+                return;
+            }
+            std::string val = match.args[1];
+            std::transform(val.begin(), val.end(), val.begin(), [](unsigned char c){ return (char)std::tolower(c); });
+            if (val == "true") {
+                app.scene_->directional_light_.enabled = true;
+                LogSunState("sun_enabled applied");
+            } else if (val == "false") {
+                app.scene_->directional_light_.enabled = false;
+                LogSunState("sun_enabled applied");
+            } else {
+                MI_WARN("ViewerApp: expected 'sun_enabled <true_or_false>'");
+            }
+        },
+        "Enable or disable the directional light."
+    );
 }
 
 MI_NAMESPACE_END

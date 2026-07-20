@@ -87,7 +87,8 @@ VulkanTexture::VulkanTexture(RHITextureDesc desc, bool imported) :
     vk_image_ = result.second;
     allocation_ = result.first;
 
-    mi_assert(vk_image_ && allocation_, "Failed to allocate texture!");
+    mi_check(vk_image_ && allocation_, "Failed to allocate texture ({}x{}x{})!",
+             desc.dimensions.width, desc.dimensions.height, desc.dimensions.depth);
 
     CreateDefaultImageViews();
 }

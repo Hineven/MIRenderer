@@ -149,6 +149,103 @@ TEST_F(CommandLineTest, Match_DisambiguateByDeeperKeywordPrefix) {
     EXPECT_EQ(m->command->GetName(), "camera_pos_test");
 }
 
+TEST_F(CommandLineTest, ExecuteResult_LegacyVoidCallbackDefaultsToOk) {
+    bool ran = false;
+    Command cmd(
+        "legacy_void_cmd",
+        {
+            CommandTokenSpec::KeywordSet({"legacy_void_cmd"}),
+        },
+        [&](const CommandMatchResult &) { ran = true; }
+    );
+
+    auto m = cmd.Match({"legacy_void_cmd"});
+    ASSERT_EQ(m.kind, CommandMatchKind::kFull);
+
+    auto r = cmd.Execute(m);
+    EXPECT_TRUE(ran);
+    EXPECT_TRUE(r.ok);
+    EXPECT_TRUE(r.message.empty());
+    EXPECT_TRUE(r.payload_json.empty());
+}
+
+TEST_F(CommandLineTest, ExecuteResult_ResultCallbackPropagates) {
+    auto cmd = Command::MakeWithResult(
+        "result_cmd",
+        {
+            CommandTokenSpec::KeywordSet({"result_cmd"}),
+            CommandTokenSpec::Free({}, "arg"),
+        },
+        [&](const CommandMatchResult &match) -> CommandExecuteResult {
+            if (match.args.size() > 1 && match.args[1] == "fail") {
+                return {.ok = false, .message = "failed as requested"};
+            }
+            return {.ok = true, .message = "done", .payload_json = "{\"value\":1}"};
+        },
+        "test command reporting structured results"
+    );
+    EXPECT_EQ(cmd->GetDescription(), "test command reporting structured results");
+
+    {
+        auto m = cmd->Match({"result_cmd", "ok"});
+        ASSERT_EQ(m.kind, CommandMatchKind::kFull);
+        auto r = cmd->Execute(m);
+        EXPECT_TRUE(r.ok);
+        EXPECT_EQ(r.message, "done");
+        EXPECT_EQ(r.payload_json, "{\"value\":1}");
+    }
+
+    {
+        auto m = cmd->Match({"result_cmd", "fail"});
+        ASSERT_EQ(m.kind, CommandMatchKind::kFull);
+        auto r = cmd->Execute(m);
+        EXPECT_FALSE(r.ok);
+        EXPECT_EQ(r.message, "failed as requested");
+    }
+}
+
+TEST_F(CommandLineTest, ExecuteResult_NoExecutorReportsFailure) {
+    Command cmd(
+        "no_exec_cmd",
+        {
+            CommandTokenSpec::KeywordSet({"no_exec_cmd"}),
+        }
+    );
+
+    auto m = cmd.Match({"no_exec_cmd"});
+    ASSERT_EQ(m.kind, CommandMatchKind::kFull);
+
+    auto r = cmd.Execute(m);
+    EXPECT_FALSE(r.ok);
+    EXPECT_FALSE(r.message.empty());
+}
+
+TEST_F(CommandLineTest, MakeAndRegisterWithResult_ExecutesThroughRegistry) {
+    auto &reg = CommandRegistry::Get();
+
+    reg.MakeAndRegisterWithResult(
+        "registered_result_cmd",
+        {
+            CommandTokenSpec::KeywordSet({"rrc"}),
+        },
+        [](const CommandMatchResult &) -> CommandExecuteResult {
+            return {.ok = true, .message = "registered-ok"};
+        },
+        "registered result command"
+    );
+
+    auto m = reg.Match("rrc");
+    ASSERT_TRUE(m.has_value());
+    ASSERT_EQ(m->kind, CommandMatchKind::kFull);
+    ASSERT_TRUE(m->command != nullptr);
+    EXPECT_EQ(m->command->GetName(), "registered_result_cmd");
+    EXPECT_EQ(m->command->GetDescription(), "registered result command");
+
+    auto r = m->command->Execute(m.value());
+    EXPECT_TRUE(r.ok);
+    EXPECT_EQ(r.message, "registered-ok");
+}
+
 int main(int argc, char **argv) {
     testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

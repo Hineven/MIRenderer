@@ -115,13 +115,13 @@ float3 GetAtmosphereRadiance(float3 ViewDirection, float3 SunDirection) {
     if (AtomDiscriminant < 0.0f) return 0.0f;
     float T_Atmosphere = -OriginDotRayDir + sqrt(AtomDiscriminant);
 
-    // The ray starts exactly on the planet surface (t = 0). For view directions that look
-    // downward (toward the planet), the far planet intersection is at t_planet = -2 * dot(Origin, RayDir) > 0;
-    // clamp to it so we never march through the planet interior (which would produce NaN/garbage).
+    // The ray starts exactly on the planet surface (t = 0). View directions pointing
+    // downward hit the planet immediately: the ground occludes the entire sky, so the
+    // atmosphere contributes nothing. (Clamping to the far planet intersection instead
+    // marches through the planet interior, where exp(-h/H) overflows to +Inf and the
+    // 0 * Inf accumulation yields NaN in the sky cubemap.)
     float t_planet = -2.0f * dot(Origin, RayDir);
-    if (t_planet > 0.0f) {
-        T_Atmosphere = min(T_Atmosphere, t_planet);
-    }
+    if (t_planet > 0.0f) return 0.0f;
 
     float3 radiance = 0.0f;
     float3 ViewOpticalDepth = 0.0f;

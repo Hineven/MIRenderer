@@ -90,6 +90,24 @@ public:
     
     TRef<RenderGraph> Compile (const std::string & name = "Unnamed Render Graph") ;
 
+    // A named resource referenced by the passes added so far.
+    struct RDGNamedResourceInfo {
+        std::string name;
+        TRef<RDGResource> resource;
+        bool is_buffer {false};
+    };
+
+    // Enumerate all named resources referenced by the passes added so far, deduplicated
+    // by resource pointer (resources with empty names are skipped; distinct resources
+    // sharing one name all appear). Reads the passes' pre-compile usage lists, so this
+    // is only meaningful before Compile(). Used by the app layer to mark arbitrary
+    // resources for readback export (SetExport + EnsureUsage) and for name discovery.
+    std::vector<RDGNamedResourceInfo> EnumerateNamedResources () ;
+
+    // Find named resources by exact, case-sensitive name match. All duplicates are
+    // returned (in pass-registration order). Empty when no resource carries the name.
+    std::vector<RDGNamedResourceInfo> FindResourcesByName (const std::string & exact_name) ;
+
     // Allocate temporary memory that lives up to the end of the graph execution.
     // Useful for transferring data to pass lambdas
     FORCEINLINE void * Allocate (size_t size) {

@@ -19,8 +19,10 @@
 MI_NAMESPACE_BEGIN
 
 #ifdef MI_ENABLE_AFTERMATH
+#include <vulkan/vulkan.h> // VULKAN_H_ unlocks the SPIR-V parts of the Aftermath API
 #include <GFSDK_Aftermath.h>
 #include <GFSDK_Aftermath_GpuCrashDump.h>
+#include <GFSDK_Aftermath_GpuCrashDumpDecoding.h>
 
 namespace aftermath {
 
@@ -147,6 +149,51 @@ void Shutdown() {
 
 bool IsEnabled() { return g_initialized.load(); }
 
+void TrackShaderModule(const void * spirv_data, size_t spirv_size_bytes,
+                       const char * shader_entry, const char * pipeline_name) {
+#if defined(MI_ENABLE_SHADER_DEBUGGING)
+    if (!IsEnabled() || !spirv_data || !spirv_size_bytes) return;
+    GFSDK_Aftermath_SpirvCode spirv {};
+    spirv.pData = spirv_data;
+    spirv.size = static_cast<uint32_t>(spirv_size_bytes);
+    GFSDK_Aftermath_ShaderBinaryHash hash {};
+    if (GFSDK_Aftermath_GetShaderHashSpirv(GFSDK_Aftermath_Version_API, &spirv, &hash)
+        != GFSDK_Aftermath_Result_Success) {
+        return;
+    }
+    MI_INFO("Aftermath: shader module hash {} -> '{}' (pipeline '{}')",
+            hash.hash, shader_entry ? shader_entry : "?",
+            pipeline_name ? pipeline_name : "?");
+
+    // Dump the module binary for Nsight Graphics crash-dump source correlation.
+    // The file is named by the Aftermath hash (as shown in the dump viewer).
+    static std::once_flag dir_once;
+    std::call_once(dir_once, [] {
+        std::error_code ec;
+        std::filesystem::create_directories(
+            std::filesystem::current_path() / "shader_binaries", ec);
+    });
+    char filename[32] {};
+    std::snprintf(filename, sizeof(filename), "%016llX.spv",
+                  static_cast<unsigned long long>(hash.hash));
+    auto path = std::filesystem::current_path() / "shader_binaries" / filename;
+    FILE * f = nullptr;
+#if defined(MI_COMPILER_MSVC)
+    fopen_s(&f, path.string().c_str(), "wb");
+#else
+    f = std::fopen(path.string().c_str(), "wb");
+#endif
+    if (f) {
+        std::fwrite(spirv_data, 1, spirv_size_bytes, f);
+        std::fclose(f);
+    }
+#else
+    // Release builds strip shader debug info; hash tracking and .spv dumping
+    // are only useful in shader-debuggable (Debug / RelWithDebInfo) builds.
+    (void)spirv_data; (void)spirv_size_bytes; (void)shader_entry; (void)pipeline_name;
+#endif
+}
+
 }  // namespace aftermath
 
 #else  // !MI_ENABLE_AFTERMATH
@@ -155,6 +202,7 @@ namespace aftermath {
 void Initialize() {}
 void Shutdown() {}
 bool IsEnabled() { return false; }
+void TrackShaderModule(const void *, size_t, const char *, const char *) {}
 }  // namespace aftermath
 
 #endif  // MI_ENABLE_AFTERMATH

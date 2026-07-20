@@ -293,8 +293,10 @@ void Renderer::Render_ComputeDiffuseDirectLighting(RendererView *view, RenderGra
         // Specially prepared sampler for SSRT
         params->PointBorder1Sampler = RHI::Get().GetGlobalSamplers().point_border_1;
 
-        if (CVar_DebugOutputTransmittanceRaysForMesh.Get() && !view->debug_buffers_.traced_ray_count) {
-            view->debug_buffers_.CreateTracedRayBuffers(builder, 16);
+        if (CVar_DebugOutputTransmittanceRaysForMesh.Get()) {
+            if (!view->debug_buffers_.traced_ray_count) {
+                view->debug_buffers_.CreateTracedRayBuffers(builder, 16);
+            }
             params->RWDebugTracedRaysCount = view->debug_buffers_.traced_ray_count.Raw();
             params->RWDebugTracedRayOrigins = view->debug_buffers_.traced_ray_origins.Raw();
             params->RWDebugTracedRayDirections = view->debug_buffers_.traced_ray_directions.Raw();

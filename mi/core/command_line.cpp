@@ -115,8 +115,22 @@ CommandTokenSpec CommandTokenSpec::Free(std::string default_value, std::string n
     return s;
 }
 
-Command::Command(std::string name, std::vector<CommandTokenSpec> pattern, ExecuteCallback execute)
-    : name_(std::move(name)), pattern_(std::move(pattern)), execute_(std::move(execute)) {}
+Command::Command(std::string name, std::vector<CommandTokenSpec> pattern, ExecuteCallback execute, std::string description)
+    : name_(std::move(name)), description_(std::move(description)), pattern_(std::move(pattern)), execute_(std::move(execute)) {}
+
+Command::Command(std::string name, std::vector<CommandTokenSpec> pattern, ExecuteWithResultCallback execute_with_result, std::string description)
+    : name_(std::move(name)), description_(std::move(description)), pattern_(std::move(pattern)), execute_with_result_(std::move(execute_with_result)) {}
+
+std::unique_ptr<Command> Command::MakeWithResult(
+    std::string name,
+    std::vector<CommandTokenSpec> pattern,
+    ExecuteWithResultCallback execute,
+    std::string description
+) {
+    // Direct new: make_unique cannot access the private constructor.
+    return std::unique_ptr<Command>(new Command(
+        std::move(name), std::move(pattern), std::move(execute), std::move(description)));
+}
 
 static bool HasDefault(const CommandTokenSpec &s) {
     return !s.default_value.empty();
@@ -406,8 +420,15 @@ std::optional<CommandLineCompletionResult> Command::Complete(
     return std::nullopt;
 }
 
-void Command::Execute(const CommandMatchResult &match) const {
-    if (execute_) execute_(match);
+CommandExecuteResult Command::Execute(const CommandMatchResult &match) const {
+    if (execute_with_result_) {
+        return execute_with_result_(match);
+    }
+    if (execute_) {
+        execute_(match);
+        return {};
+    }
+    return {.ok = false, .message = "command has no executor"};
 }
 
 static bool ContainsFreeOrPath(const CommandTokenSpec &s) {

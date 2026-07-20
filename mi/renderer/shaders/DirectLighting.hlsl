@@ -323,14 +323,16 @@ void RenderDiffuseDirectLighting(uint DispatchThreadID : SV_DispatchThreadID)
         }
     }
 #ifdef DEBUG_OUTPUT_TRACED_RAY
-    if (all(PixelIndex == Debug.CursorScreenCoords)) {
+    // TEMP DEBUG: sun ray from crevice-floor pixel (1485,810) + sunlit ref (1473,845)
+    uint DbgSlot = all(PixelIndex == uint2(1485, 810)) ? 0u : (all(PixelIndex == uint2(1473, 845)) ? 1u : 0xFFFFFFFFu);
+    if (DbgSlot != 0xFFFFFFFFu) {
         float2 UV = ScreenCoordsToUV(C, PixelIndex);
         float ReversedZDepth = G_DepthTexture.SampleLevel(PointEdgeSampler, UV, 0).x;
         float3 WorldPosition = RecoverWorldPositionNDC2(C, UVToNDC2(UV), ReversedZDepthToLinearDepth(C, ReversedZDepth));
-        RWDebugTracedRaysCount[0] = 1;
-        RWDebugTracedRayDirections[0] = RayToTrace.Direction;
-        RWDebugTracedRayOrigins[0] = WorldPosition;
-        RWDebugTracedRayStates[0] = PackRayToTraceState(RayToTrace.TCurrent, true);
+        if (DbgSlot == 0) RWDebugTracedRaysCount[0] = 2;
+        RWDebugTracedRayDirections[DbgSlot] = RayToTrace.Direction;
+        RWDebugTracedRayOrigins[DbgSlot] = WorldPosition;
+        RWDebugTracedRayStates[DbgSlot] = PackRayToTraceState(RayToTrace.TCurrent, true);
     }
 #endif
 }

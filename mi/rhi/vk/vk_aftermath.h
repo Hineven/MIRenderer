@@ -47,6 +47,18 @@ void Shutdown();
 // VK_NV_device_diagnostics_config extension enabling in the device setup.
 bool IsEnabled();
 
+// Log the Aftermath shader binary hash of a SPIR-V module about to be handed
+// to vkCreateShaderModule, together with a human-readable name, and dump the
+// module binary to <cwd>/shader_binaries/<hash-hex>.spv.
+// The hash matches the "Shader hash" field in decoded .nv-gpudmp crash dumps,
+// so a faulting shader can be identified by grepping the log. The dumped .spv
+// lets Nsight Graphics resolve shader binaries (add the directory under
+// Tools > Options > Search Paths > Shader Binaries) for SASS/source correlation.
+// No-op unless Aftermath is enabled AND the build has shader debugging
+// (MI_ENABLE_SHADER_DEBUGGING: Debug / RelWithDebInfo configs).
+void TrackShaderModule(const void * spirv_data, size_t spirv_size_bytes,
+                       const char * shader_entry, const char * pipeline_name);
+
 }  // namespace aftermath
 
 MI_NAMESPACE_END

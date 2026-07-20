@@ -5,6 +5,7 @@
  */
 #include <queue>
 #include <ranges>
+#include <unordered_set>
 
 #ifndef NDEBUG
 #define RDG_DEBUG_VALIDATION
@@ -88,6 +89,32 @@ TRef<RDGTexture> RenderGraphBuilder::CreateTexture(RHITextureDesc desc) {
 
 TRef<RDGBuffer> RenderGraphBuilder::CreateBuffer (RHIBufferUsageFlags usage, size_t size, bool dedicated, bool no_warning) {
     return RDGBuffer::Create(usage, size, dedicated, no_warning);
+}
+
+std::vector<RenderGraphBuilder::RDGNamedResourceInfo> RenderGraphBuilder::EnumerateNamedResources () {
+    std::vector<RDGNamedResourceInfo> result;
+    std::unordered_set<const RDGResource *> seen;
+    auto Visit = [&](RDGResource * resource, bool is_buffer) {
+        if (!resource || !seen.insert(resource).second) return;
+        std::string name = is_buffer
+            ? static_cast<RDGBuffer *>(resource)->GetName()
+            : static_cast<RDGTexture *>(resource)->GetName();
+        if (name.empty()) return;
+        result.push_back(RDGNamedResourceInfo{std::move(name), resource, is_buffer});
+    };
+    for (auto & pass : passes_) {
+        for (auto & usage : pass->used_textures) Visit(usage.texture.Raw(), false);
+        for (auto & usage : pass->used_buffers) Visit(usage.buffer.Raw(), true);
+    }
+    return result;
+}
+
+std::vector<RenderGraphBuilder::RDGNamedResourceInfo> RenderGraphBuilder::FindResourcesByName (const std::string & exact_name) {
+    std::vector<RDGNamedResourceInfo> result;
+    for (auto & info : EnumerateNamedResources()) {
+        if (info.name == exact_name) result.push_back(std::move(info));
+    }
+    return result;
 }
 
 RDGBuffer * RenderGraphBuilder::Import(RHIBuffer *resource, RHIGPUAccessFlags prev_access, RHIPipelineStageFlags prev_stages) {

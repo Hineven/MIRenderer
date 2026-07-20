@@ -24,8 +24,23 @@ MI_NAMESPACE_BEGIN
 // - Server: ZMQ REP at cfg.bind_endpoint
 // - Client: ZMQ REQ
 // - Request: single JSON frame {"cmd": string, "args": {}}
-// - Reply: JSON meta frame (ok/err) optionally followed by binary frames (for exports)
-// - One recv -> one send; render_and_export_current_frame defers reply until ReplyExportedFrame
+// - Reply: JSON meta frame {"ok": bool, "v": 2, ...} optionally followed by
+//   binary frames (for exports). Errors carry "err" (human string) plus
+//   "err_code" (snake_case machine code).
+//
+// Commands are dispatched through a per-instance handler registry
+// (GetRpcTable); `list_commands` enumerates it together with the renderer
+// console CommandRegistry.
+//
+// Deferred commands (render_and_export_current_frame / reload_shaders /
+// step_frames / batch) start a PendingOp and reply in a later frame, driven
+// by ServicePendingOp() in PollEvents(). While a deferred op is pending, new
+// requests are not received (the single REQ client blocks until the reply).
+//
+// Frame barrier semantics: one PollEvents() call happens per main-loop
+// iteration, before that frame's render. step_frames(n) (standalone or inside
+// batch) renders exactly n frames; commands after the barrier are guaranteed
+// those n renders were submitted before they execute.
 class ViewerZmqServer {
 public:
     struct Config {
@@ -43,7 +58,9 @@ public:
     std::vector<std::string> PollEvents();
 
     // Called by the viewer to reply with exported frame data for the last export request.
-    void ReplyExportedFrame();
+    // `skipped_channels` lists requested channels that could not be read back this frame
+    // (e.g. texture missing or lacking kTransferSrc usage); they are surfaced in the reply.
+    void ReplyExportedFrame(std::vector<std::string> skipped_channels = {});
     bool ConsumeReloadShadersRequest();
     void ReplyReloadShaders(bool ok, const std::string& err = {});
 
@@ -51,13 +68,85 @@ public:
     void BroadcastInfo(const std::string& info);
 
 private:
+    // Outcome of a synchronously executed RPC handler.
+    struct RpcOutcome {
+        bool ok = true;
+        bool deferred = false;           // handler started a deferred op; reply comes later
+        nlohmann::json result;           // fields merged into the reply object
+        std::string err_code;            // snake_case machine-readable code
+        std::string err_message;         // human-readable (also sent as "err")
+
+        static RpcOutcome Ok(nlohmann::json result = nlohmann::json::object()) {
+            RpcOutcome o; o.result = std::move(result); return o;
+        }
+        static RpcOutcome Deferred() {
+            RpcOutcome o; o.deferred = true; return o;
+        }
+        static RpcOutcome Err(std::string code, std::string message) {
+            RpcOutcome o;
+            o.ok = false;
+            o.err_code = std::move(code);
+            o.err_message = std::move(message);
+            return o;
+        }
+    };
+
+    struct RpcHandler {
+        std::string name;
+        std::string description;         // help text; declare regulations/semantics here
+        std::string params_help;         // parameter documentation (informal schema)
+        std::function<RpcOutcome(const nlohmann::json& args)> fn;
+    };
+
+    // A deferred operation whose reply is sent in a later frame.
+    struct PendingOp {
+        enum class Kind { kExport, kReloadShaders, kStepFrames, kBatch } kind;
+
+        // Frame barrier countdown. >0: frames still to render. 0: barrier
+        // satisfied, complete on this PollEvents call. -1: no barrier active.
+        int frames_remaining = -1;
+
+        // kExport
+        std::vector<std::string> export_types;
+        bool export_armed = false; // the export render has been requested
+
+        // kReloadShaders: handoff flag consumed by the render loop.
+        bool reload_shaders_requested = false;
+
+        // kStepFrames
+        int step_total = 0;
+
+        // kBatch
+        struct BatchItem { std::string cmd; nlohmann::json args; };
+        std::vector<BatchItem> batch_items;
+        size_t batch_index = 0;
+        nlohmann::json batch_results = nlohmann::json::array();
+    };
+
+    std::vector<RpcHandler> BuildRpcTable();
+    RpcOutcome DispatchRpc(const std::string& cmd, const nlohmann::json& args);
+
+    // Start deferred ops (called by handlers). Return false if another op is pending.
+    bool StartExport(std::vector<std::string> types, int pre_frames);
+    bool StartReloadShaders();
+    bool StartStepFrames(int n);
+    bool StartBatch(std::vector<PendingOp::BatchItem> items);
+
+    // Advance the pending op by one frame. Returns export types to arm this frame, if any.
+    std::vector<std::string> ServicePendingOp();
+    std::vector<std::string> ServiceBatch();
+    // Request the export render for the pending kExport op and hand out its types.
+    std::vector<std::string> ArmPendingExport();
+
+    nlohmann::json MakeReply(const RpcOutcome& outcome) const;
+    void SendReply(const nlohmann::json& reply);
+    void CompletePendingOp(const nlohmann::json& reply);
+
     std::unique_ptr<::zmq::context_t> ctx_ {};
     std::unique_ptr<::zmq::socket_t> rep_ {};
 
-    bool has_pending_export_reply_ = false;
-    std::vector<std::string> pending_export_types_ {};
-    bool has_pending_reload_reply_ = false;
-    bool reload_shaders_requested_ = false;
+    std::optional<PendingOp> pending_op_;
+    std::vector<RpcHandler> rpc_table_;
 
     ViewerApp * viewer_ {};
 

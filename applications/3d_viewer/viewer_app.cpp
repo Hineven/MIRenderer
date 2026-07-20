@@ -46,6 +46,11 @@ static bool ReadbackRDGTextureToBytes(
     uint32_t& out_h
 );
 
+static bool ReadbackRDGBufferToBytes(
+    RDGBuffer* rdg_buf,
+    std::vector<std::byte>& out_bytes
+);
+
 
 const ViewerFrameExportBinding* FindViewerFrameExportBinding(std::string_view name) {
     static const std::unordered_map<std::string_view, ViewerFrameExportBinding> kBindings = {
@@ -333,6 +338,45 @@ static bool ReadbackRDGTextureToBytes(
 
     out_w = w;
     out_h = h;
+    return true;
+}
+
+// Generic helper: read back an RDG buffer into CPU bytes.
+// Storage buffers carry transfer-src usage in the Vulkan backend, so no
+// pre-marking is required; SetExport is still needed for lifetime/aliasing.
+static bool ReadbackRDGBufferToBytes(
+    RDGBuffer* rdg_buf,
+    std::vector<std::byte>& out_bytes
+) {
+    if (!rdg_buf) return false;
+    auto span = rdg_buf->GetRHI();
+    if (!span.IsValid()) return false;
+
+    // Copy the logical (user requested) size; the RHI span may be padded for pooling.
+    size_t byte_size = rdg_buf->GetAllocationSize();
+    if (byte_size == 0 || byte_size > span.size) byte_size = span.size;
+    if (byte_size == 0) return false;
+
+    auto& rhi = RHI::Get();
+    auto& queue = rhi.GetGraphicsCommandQueue();
+
+    auto readback = rhi.CreateBuffer(byte_size, RHIBufferUsageFlagBits::kReadback);
+
+    queue.MemoryBarrier();
+    queue.CopyBuffer(span, RHIBufferSpan{readback.Raw(), 0, byte_size});
+
+    // Mark usage for RDG lifetime/alias tracking as in existing patterns
+    rdg_buf->Use(RHIPipelineStageFlagBits::kTransfer, RHIGPUAccessFlagBits::kTransferRead);
+
+    queue.MemoryBarrier();
+    queue.WaitForIdle("Readback RDGBuffer");
+
+    out_bytes.resize(byte_size);
+    void* ptr = readback->Map();
+    if (ptr && byte_size > 0) {
+        std::memcpy(out_bytes.data(), ptr, byte_size);
+    }
+    readback->Unmap();
     return true;
 }
 
@@ -1224,6 +1268,12 @@ void ViewerApp::Run(std::unique_ptr<MIInfraInterface>&& infra, const MainLoopSta
         tonemapped_color_export_ = {};
         if (zmq_server_) {
             for (const auto& export_name : zmq_server_->PollEvents()) {
+                // "rdg:<name>" requests arbitrary named RDG resources (validated at
+                // marking time, once this frame's graph exists).
+                if (export_name.rfind("rdg:", 0) == 0 && export_name.size() > 4) {
+                    frame_export_requests.push_back({export_name});
+                    continue;
+                }
                 if (!FindViewerFrameExportBinding(export_name)) {
                     MI_WARN("Unexpected unsupported export type '{}' reached render loop.", export_name.c_str());
                     continue;
@@ -1277,7 +1327,59 @@ void ViewerApp::Run(std::unique_ptr<MIInfraInterface>&& infra, const MainLoopSta
             PrepareSpecialFrameExports(*this, builder, *exports, frame_export_requests);
 
             for (const auto& request : frame_export_requests) {
+                if (request.name.rfind("rdg:", 0) == 0) continue; // handled below
                 any_export_requests_pending |= MarkRequestedFrameExport(*this, *exports, request.name);
+            }
+
+            // Refresh the named-resource discovery cache once per rendered frame.
+            if (should_render_scene) {
+                rdg_named_resource_cache_.clear();
+                for (auto & info : builder.EnumerateNamedResources()) {
+                    RDGNamedResourceMeta meta;
+                    meta.name = info.name;
+                    meta.is_buffer = info.is_buffer;
+                    if (info.is_buffer) {
+                        meta.size_bytes = ((RDGBuffer*)info.resource.Raw())->GetAllocationSize();
+                    } else {
+                        auto desc = ((RDGTexture*)info.resource.Raw())->GetDesc();
+                        meta.format = desc.format;
+                        meta.width = desc.dimensions.width;
+                        meta.height = desc.dimensions.height;
+                    }
+                    rdg_named_resource_cache_.push_back(std::move(meta));
+                }
+            }
+
+            // Mark arbitrary named RDG resources for export ("rdg:<name>" requests).
+            // A null keeper entry means the name was not found and lands in skipped_channels.
+            pending_rdg_export_keepers_.clear();
+            for (const auto& request : frame_export_requests) {
+                if (request.name.rfind("rdg:", 0) != 0) continue;
+                const std::string rdg_name = request.name.substr(4);
+                auto matches = builder.FindResourcesByName(rdg_name);
+                if (matches.empty()) {
+                    MI_WARN("No RDG resource named '{}' in this frame's graph.", rdg_name.c_str());
+                    pending_rdg_export_keepers_.push_back({request.name, {}, false});
+                    any_export_requests_pending = true;
+                    continue;
+                }
+                int occurrence = 0;
+                for (auto & match : matches) {
+                    std::string out_name = request.name;
+                    if (occurrence > 0) out_name += "#" + std::to_string(occurrence + 1);
+                    occurrence++;
+                    match.resource->SetExport();
+                    if (!match.is_buffer) {
+                        auto * tex = (RDGTexture*)match.resource.Raw();
+                        // Imported textures are already allocated with a fixed usage;
+                        // readback validates kTransferSrc and skips with a warning.
+                        if (!tex->IsAllocated()) {
+                            tex->EnsureUsage(RHITextureUsageFlagBits::kTransferSrc);
+                        }
+                    }
+                    pending_rdg_export_keepers_.push_back({std::move(out_name), match.resource, match.is_buffer});
+                    any_export_requests_pending = true;
+                }
             }
 
             std::string frame_name = "Frame " + std::to_string(GetFrameIndexForCurrentThread());
@@ -1298,14 +1400,46 @@ void ViewerApp::Run(std::unique_ptr<MIInfraInterface>&& infra, const MainLoopSta
                 exported_render_results_.clear();
             }
 
+            std::vector<std::string> skipped_exports;
             for (const auto& request : frame_export_requests) {
+                if (request.name.rfind("rdg:", 0) == 0) continue; // packed from keepers below
                 if (!PackRequestedFrameExport(*this, *exports, request.name)) {
                     MI_WARN("Failed to read back '{}' texture", request.name.c_str());
+                    skipped_exports.push_back(request.name);
                 }
             }
+            // Pack arbitrary named RDG resources (rdg:<name>).
+            for (auto & keeper : pending_rdg_export_keepers_) {
+                const auto & out_name = keeper.out_name;
+                auto * resource = keeper.resource.Raw();
+                if (!resource) {
+                    skipped_exports.push_back(out_name);
+                    continue;
+                }
+                bool ok = false;
+                ViewerApp::ExportedRenderResult res;
+                res.name = out_name;
+                res.is_buffer = keeper.is_buffer;
+                if (keeper.is_buffer) {
+                    ok = ReadbackRDGBufferToBytes(static_cast<RDGBuffer*>(resource), res.bytes);
+                    res.width = 0; res.height = 0;
+                    res.format = PixelFormatType::kUnknown;
+                } else {
+                    auto * tex = static_cast<RDGTexture*>(resource);
+                    res.format = tex->GetDesc().format;
+                    ok = ReadbackRDGTextureToBytes(tex, res.format, res.bytes, res.width, res.height);
+                }
+                if (ok) {
+                    exported_render_results_.push_back(std::move(res));
+                } else {
+                    MI_WARN("Failed to read back RDG resource '{}'", out_name.c_str());
+                    skipped_exports.push_back(out_name);
+                }
+            }
+            pending_rdg_export_keepers_.clear();
             // Reply to the waiting ZMQ client with the exported results.
             if (zmq_server_) {
-                zmq_server_->ReplyExportedFrame();
+                zmq_server_->ReplyExportedFrame(std::move(skipped_exports));
             }
         }
 

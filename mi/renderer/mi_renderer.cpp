@@ -692,6 +692,8 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
     // Final composition
     Render_LightingComposition(view, builder);
 
+    Render_DebugView(view, builder);
+
     auto type = CVar_FinalOutputType.Get();
     if (type == 0) {
         auto flags = CVar_EnableTAA.Get() ? PostProcessingFlagBits::eEnableTAA : PostProcessingFlagBits::eNone;

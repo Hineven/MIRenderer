@@ -10,6 +10,8 @@
 #include <rdg/rdg_resource.h>
 #include "core/infra.h"
 #include <algorithm>
+#include <cstdlib>
+#include <exception>
 MI_NAMESPACE_BEGIN
 
 
@@ -35,7 +37,18 @@ TRef<RDGResourcePool> RDGResourcePool::Create() {
 // --- Buffer allocation ---
 
 RDGPoolBufferAllocation * RDGResourcePool::AllocateNewBufferBlock(RHIBufferDesc desc) {
-    auto rhi_buffer = RHI::Get().CreateBuffer(desc);
+    TRef<RHIBuffer> rhi_buffer;
+    try {
+        rhi_buffer = RHI::Get().CreateBuffer(desc);
+    } catch (const std::exception & e) {
+        // Fail loudly: continuing with a failed allocation would hand a null/invalid
+        // resource to shaders, surfacing later as a GPU MMU fault (VA 0 read) that is
+        // far harder to diagnose than a clear fatal at the allocation site.
+        MI_LOG(MIInfraLogType::kError,
+               "RDGResourcePool: FATAL: buffer allocation failed (size={} bytes, usage=0x{:08X}): {}. Aborting.",
+               desc.size, desc.usage.flags, e.what());
+        std::abort();
+    }
 #if MI_ENABLE_RHI_OBJECT_NAMING
     rhi_buffer->SetName("Unnamed RDG pool buffer #" + std::to_string(rhi_buffer_references_.size()));
 #endif
@@ -84,7 +97,18 @@ RDGPoolBufferAllocation * RDGResourcePool::FindOrCreateBufferAllocation(RDGBuffe
 // --- Texture allocation ---
 
 RDGPoolTextureAllocation * RDGResourcePool::AllocateNewTextureBlock(RHITextureDesc desc, uint32_t hash) {
-    auto rhi_texture = RHI::Get().CreateTexture(desc);
+    TRef<RHITexture> rhi_texture;
+    try {
+        rhi_texture = RHI::Get().CreateTexture(desc);
+    } catch (const std::exception & e) {
+        // See AllocateNewBufferBlock: allocation failures must be fatal here, not
+        // surface as null-descriptor GPU faults downstream.
+        MI_LOG(MIInfraLogType::kError,
+               "RDGResourcePool: FATAL: texture allocation failed ({}x{}x{}, format={}, mips={}, layers={}, usage=0x{:08X}): {}. Aborting.",
+               desc.dimensions.width, desc.dimensions.height, desc.dimensions.depth,
+               (unsigned)desc.format, desc.mip_levels, desc.array_layers, desc.usage.flags, e.what());
+        std::abort();
+    }
 #if MI_ENABLE_RHI_OBJECT_NAMING
     rhi_texture->SetName("RDGResourcePoolTexture #" + std::to_string(rhi_texture_references_.size()));
 #endif

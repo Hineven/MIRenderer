@@ -1060,7 +1060,89 @@ void ResolveHitLightingFromScreenHistoryAndSpecialEmitter (uint DispatchID : SV_
 	CameraParameters C = GetActiveCamera();
 	// Whether we should bypass the second level radiance cache. 
 	bool bBypass = false;
+	// TEMP DEBUG: history-resolve internals (for hardcoded tile dump)
+	float DbgReason = 0; // 0=n/a, 1=history success, 2=offscreen/w, 3=no history depth, 4=normal mismatch, 5=depth mismatch
+	float DbgDot = 0, DbgRelDepth = 0;
 	if(bHit) {
+        uint2  PackedHitResult = RWScreenProbeUpdateRayResultBuffer[RayIndex];
+        CachedHitMaterial CM = UnpackCachedHitMaterial(PackedHitResult);
+        // Specially, for GRF hits, simply decode color from hit albedo
+        if(CM.HitType == CACHED_HIT_MATERIAL_HIT_TYPE_GAUSSIAN) {
+            // Use a simple non-linear mapping to approximate radiance
+            float3 Radiance = LinearColorToRadiance(CM.Albedo) * UB.GRF_EmitterIntensityScale;
+            uint2 Packed = PackUpdateRayRadianceFlag(Radiance, true);
+            bBypass = true;
+            RWScreenProbeUpdateRayRadianceBuffer[RayIndex] = Packed;
+        } else if(CM.HitType == CACHED_HIT_MATERIAL_HIT_TYPE_SURFACE) {
+            float3 HitWorldPosition = RayOrigin + RayDirection * RayHitT;
+            // For surface hits, we try to reproject the hit point to previous frame to fetch the radiance from history if possible
+            CameraParameters PrevC = GetPreviousCamera();
+            float4 PreviousHomogeneousW = mul(PrevC.WorldToNDC, float4(HitWorldPosition, 1));
+            float3 PreviousHomogeneous = PreviousHomogeneousW.xyz / PreviousHomogeneousW.w;
+            PreviousHomogeneous.xy -= PrevC.Jitter; // Remove TAA jitter
+            if(PreviousHomogeneousW.w > 0 && all(PreviousHomogeneous.xy >= -1) && all(PreviousHomogeneous.xy <= 1)
+            && PreviousHomogeneous.z >= 0 && PreviousHomogeneous.z <= 1) {
+                float2 HistoryScreenPosition = PrevC.FilmDimensions * NDC2ToUV(PreviousHomogeneous.xy);
+                int2 HistoryScreenCoords = int2(HistoryScreenPosition + 0.5f);
+                float3 HistoryNormal = normalize(PreviousNormalTexture.Load(int3(HistoryScreenCoords, 0)).xyz * 2.f - 1.f);
+                float3 HitNormal     = CM.Normal;
+                DbgDot = dot(HistoryNormal, HitNormal);
+                float  HistoryReversedZDepth = PreviousDepthTexture.Load(int3(HistoryScreenCoords, 0)).x;
+                if(HistoryReversedZDepth > 0) {
+                    float  HistoryDepth  = ReversedZDepthToLinearDepth(PrevC, HistoryReversedZDepth);
+                    float  PreviousDepth = ZDepthToLinearDepth(PrevC, PreviousHomogeneous.z);
+                    DbgRelDepth = abs(HistoryDepth - PreviousDepth) / max(PreviousDepth, HistoryDepth);
+                    bool   bNormalVisible = dot(HistoryNormal, HitNormal) > 0.5f;
+                    bool   bDepthVisible  =
+                                abs(HistoryDepth - PreviousDepth)
+                                / max(PreviousDepth, HistoryDepth) < 5e-2f;
+                    if(bNormalVisible && bDepthVisible) {
+                        DbgReason = 1;
+                        // The irradiance is directly attained from reprojected history radiance
+                        // The radiance has been multiplied by BRDF. So no need to do shading again.
+                        float3 HistoryRadiance = PreviousShadedDiffuseRadianceWithoutEmission.Load(int3(HistoryScreenCoords, 0)).xyz;
+                        bBypass = true;
+                        uint2 Packed = PackUpdateRayRadianceFlag(HistoryRadiance, true);
+                        RWScreenProbeUpdateRayRadianceBuffer[RayIndex] = Packed;
+                    } else if (!bNormalVisible) {
+                        DbgReason = 4;
+                    } else {
+                        DbgReason = 5;
+                    }
+                } else {
+                    DbgReason = 3;
+                }
+            } else {
+                DbgReason = 2;
+            }
+        } else if(CM.HitType == CACHED_HIT_MATERIAL_HIT_TYPE_VOLUME) {
+            // Volume hit, bypass (black)
+            // TODO resolve from screen history & world cache (same as volumetric indirect lighting part)
+            bBypass = true;
+            RWScreenProbeUpdateRayRadianceBuffer[RayIndex] = PackUpdateRayRadianceFlag(float3(0.f, 0.f, 0.f), true);
+        } else {
+            // Unknown material type, bypass (black)
+            bBypass = true;
+            RWScreenProbeUpdateRayRadianceBuffer[RayIndex] = PackUpdateRayRadianceFlag(0.f.xxx, true);
+        }
+	}
+	// TEMP DEBUG: dump history-resolve internals for the hardcoded tile
+	{
+        uint2 DbgPixel = UnpackUint2x16(RWScreenProbeUpdateRayOriginScreenCoordsBuffer[RayIndex]);
+        if (all(DbgPixel / TILE_SIZE == uint2(184, 103))) {
+            float3 ProbeNDbg = normalize(G_Normal.Load(uint3(DbgPixel, 0)).xyz * 2 - 1);
+            float3 T1Dbg, B1Dbg;
+            GetOrthoVectors(ProbeNDbg, T1Dbg, B1Dbg);
+            float3 LocalDirDbg = float3(dot(RayDirection, T1Dbg), dot(RayDirection, B1Dbg), dot(RayDirection, ProbeNDbg));
+            float2 OctUVDbg = UnitVectorToHemiOctahedron01A(LocalDirDbg);
+            uint2 TexelDbg = clamp(uint2(OctUVDbg * TILE_SIZE), 0u, TILE_SIZE - 1u);
+            uint Slot = TexelDbg.x + TexelDbg.y * TILE_SIZE;
+            RWDebugTracedRayStates[64 + Slot] = asuint(DbgReason);
+            RWDebugTracedRayStates[128 + Slot] = asuint(DbgDot);
+            RWDebugTracedRayStates[192 + Slot] = asuint(DbgRelDepth);
+        }
+	}
+	if(!bBypass) {
         uint2  PackedHitResult = RWScreenProbeUpdateRayResultBuffer[RayIndex];
         CachedHitMaterial CM = UnpackCachedHitMaterial(PackedHitResult);
         // Specially, for GRF hits, simply decode color from hit albedo
@@ -1139,6 +1221,25 @@ void ResolveHitLightingFromScreenHistoryAndSpecialEmitter (uint DispatchID : SV_
             float3 Radiance = EvaluateEnvironmentMap(-RayDirection);
             if(UB.NoEnvironmentLight != 0) Radiance = 0;
             RWScreenProbeUpdateRayRadianceBuffer[RayIndex] = PackUpdateRayRadianceFlag(Radiance, true);
+            // TEMP DEBUG: compare env evaluation with flipped sign for the hardcoded tile
+            {
+                uint2 DbgPixel = UnpackUint2x16(RWScreenProbeUpdateRayOriginScreenCoordsBuffer[RayIndex]);
+                if (all(DbgPixel / TILE_SIZE == uint2(184, 103))) {
+                    float3 EnvFlipped = EvaluateEnvironmentMap(RayDirection);
+                    float3 ProbeNDbg = normalize(G_Normal.Load(uint3(DbgPixel, 0)).xyz * 2 - 1);
+                    float3 T1Dbg, B1Dbg;
+                    GetOrthoVectors(ProbeNDbg, T1Dbg, B1Dbg);
+                    float3 LocalDirDbg = float3(dot(RayDirection, T1Dbg), dot(RayDirection, B1Dbg), dot(RayDirection, ProbeNDbg));
+                    float2 OctUVDbg = UnitVectorToHemiOctahedron01A(LocalDirDbg);
+                    uint2 TexelDbg = clamp(uint2(OctUVDbg * TILE_SIZE), 0u, TILE_SIZE - 1u);
+                    uint Slot = TexelDbg.x + TexelDbg.y * TILE_SIZE;
+                    RWDebugTracedRayDirections[192 + Slot] = EnvFlipped;
+                    // TEMP DEBUG: also probe the sky at fixed known directions (settle the convention)
+                    RWDebugTracedRayDirections[245] = EvaluateEnvironmentMap(float3(0, 1, 0));   // UP texel region
+                    RWDebugTracedRayDirections[246] = EvaluateEnvironmentMap(float3(0, -1, 0));  // DOWN texel region
+                    RWDebugTracedRayDirections[247] = EvaluateEnvironmentMap(float3(0.219f, -0.972f, -0.08f)); // -dir of a real miss ray
+                }
+            }
 		}
 	}
 }
@@ -1413,18 +1514,32 @@ void UpdateScreenProbesAndCache (uint GroupID : SV_GroupID, uint LocalID : SV_Gr
     
 #ifdef DEBUG_OUTPUT_TRACED_RAY
     {
-        uint2 DebugTileIndex = Debug.CursorScreenCoords / TILE_SIZE;
+        uint2 DebugTileIndex = uint2(184, 103); // TEMP DEBUG: hardcoded dark tile (was: Debug.CursorScreenCoords / TILE_SIZE)
         if(all(TileIndex == DebugTileIndex)) {
             if(WaveIsFirstLane()) {
                 RWDebugTracedRaysCount[0] = UpdateRayCount;
+                RWDebugTracedRayDirections[248] = ProbeWorldPos;
+                RWDebugTracedRayDirections[249] = ProbeNormal;
+                RWDebugTracedRayDirections[250] = float3(ProbePixelCoords.x, ProbePixelCoords.y, ProbeLinearDepth);
             }
             for(int BaseRayRank = 0; BaseRayRank < UpdateRayCount; BaseRayRank += WAVE_SIZE) {
                 uint RayRank = BaseRayRank + LocalID;
                 uint RayIndex = ProbeUpdateRayBase + RayRank;
                 if(RayRank < UpdateRayCount) {
-                    RWDebugTracedRayOrigins[RayRank] = ProbeWorldPos;
-                    RWDebugTracedRayStates[RayRank] = RWScreenProbeUpdateRayStateBuffer[RayIndex];
-                    RWDebugTracedRayDirections[RayRank] = RWScreenProbeUpdateRayDirectionBuffer[RayIndex];
+                    CachedHitMaterial CM = UnpackCachedHitMaterial(RWScreenProbeUpdateRayResultBuffer[RayIndex]);
+                    bool bBypassDbg;
+                    float3 RayRadianceDbg = UnpackUpdateRayRadianceFlag(RWScreenProbeUpdateRayRadianceBuffer[RayIndex], bBypassDbg);
+                    float3 RayWorldDirDbg = RWScreenProbeUpdateRayDirectionBuffer[RayIndex];
+                    float3 RayLocalDirDbg = float3(dot(RayWorldDirDbg, ProbeTangent), dot(RayWorldDirDbg, ProbeBitangent), dot(RayWorldDirDbg, ProbeNormal));
+                    float2 OctUVDbg = UnitVectorToHemiOctahedron01A(RayLocalDirDbg);
+                    uint2 TexelDbg = clamp(uint2(OctUVDbg * TILE_SIZE), 0u, TILE_SIZE - 1u);
+                    uint Slot = TexelDbg.x + TexelDbg.y * TILE_SIZE;
+                    RWDebugTracedRayOrigins[Slot] = ProbeWorldPos;
+                    RWDebugTracedRayStates[Slot] = RWScreenProbeUpdateRayStateBuffer[RayIndex];
+                    RWDebugTracedRayDirections[Slot] = RayWorldDirDbg;
+                    RWDebugTracedRayDirections[64 + Slot] = CM.Normal;
+                    RWDebugTracedRayDirections[128 + Slot] = RayRadianceDbg;
+                    RWDebugTracedRayStates[100 + Slot] = CM.HitType | (bBypassDbg ? 0x200u : 0u);
                 }
             }
         }

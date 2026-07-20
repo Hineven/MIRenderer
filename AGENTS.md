@@ -465,3 +465,35 @@ These notes are intentionally brief and supplementary. They should not override 
 
 - For algorithmic or data-structure changes, prefer adding or updating focused tests under `tests/renderer/` or `tests/core/` when possible.
 - For RHI / RDG changes, validate with the smallest relevant target first before assuming `3d_viewer` coverage is sufficient.
+
+### Remote Control & Automation (pymi)
+
+`3d_viewer` hosts a ZMQ RPC server (default `tcp://127.0.0.1:25957`). `pymi` (a separate git repo at `applications/3d_viewer/pymi`) is the Python client library plus an agent-oriented CLI — prefer it over ad-hoc socket scripts.
+
+- CLI: `PYTHONPATH=applications/3d_viewer python -m pymi <cmd> ...` — stdout is always a single JSON document, exit codes are meaningful (0 ok / 2 usage / 3 connect / 4 remote / 5 client). See `applications/3d_viewer/pymi/README.md`.
+- Recommended agent loop: `suspend` once, then drive frames explicitly with `step_frames` / `batch` / `export --pre-frames N`.
+- `list_commands` is the discovery entry point (RPC help + console commands); `call <rpc> '<json>'` is the raw escape hatch; `console <line...>` runs renderer console commands.
+- `export --types a,b,c --dir <d>` saves channels client-side (uint8→PNG, float→NPY, `--format png|exr` to override). Always check `skipped_channels` in the reply — a channel listed there was NOT saved. Each file also carries `stats` (min/max/mean/nan_count) — check them before trusting the data; an all-black or NaN frame passes naive "export succeeded" checks.
+- Arbitrary named RDG resources are exportable in the same call: `export --types "rdg:<ExactName>"` (textures incl. depth → normal channel files; buffers → raw `.bin`, decode element layout from the renderer code yourself). Discover names with `list_rdg_resources [filter]` (previous frame's graph; exact case-sensitive match; duplicate names all export with `#2` suffixes). Internally: `RenderGraphBuilder::EnumerateNamedResources()` → `SetExport()` + `RDGTexture::EnsureUsage(kTransferSrc)` pre-`Compile()`, TRef-held readback after `WaitForIdle`. Imported/persistent textures with fixed usage may still land in `skipped_channels`.
+- Lighting is remote-controllable: `get_directional_light` / `set_directional_light --direction x y z --intensity v --enabled true|false` (direction = light TRAVEL direction, renderer semantics; applies next frame, sky re-integrates every frame). Console equivalents: `sun`, `sun_dir`, `sun_intensity`, `sun_color`, `sun_enabled`.
+- Shaders hot-reload at runtime: edit the `.hlsl`, then `pymi reload_shaders`, no C++ rebuild. The iteration loop is: edit → reload_shaders → step_frames/export → inspect.
+- The viewer window stays interactive while remote-controlled: local UI actions (e.g. the persistent-camera "Apply" button) can silently change state under you. Re-read `status` instead of assuming your last RPC state still holds.
+- Write debug/automation scripts under `tmp/` (scratch space), never in the repo root.
+
+### Hard-Won Platform Facts (Read Before Debugging)
+
+- `rhi.GetFrameIndex()` counts main-loop iterations, NOT scene renders; when suspended, the loop still ticks at display rate. Do not use it to count rendered frames — use `step_frames` replies.
+- The depth buffer is reversed-Z: 0 = far / no geometry, larger values = closer.
+- Default `3d_viewer` scene: GigaVoxel terrain (15x15 chunks) around the origin. The startup camera sits inside the terrain and sees nothing (backface culling). A proven debug viewpoint is bird's-eye `(0, 105, 0)` looking down (e.g. euler pitch -25°). The default far plane is 100 m — a badly placed camera renders zero geometry (depth all-zero), which looks like a renderer bug but is not.
+- A classic GPU NaN source in this codebase: `exp(-h / H)` in shaders overflows to +Inf for negative `h` (float32 exp overflows beyond ~88.7), then `exp(-Inf) * Inf` = `0 * Inf` = NaN. Blur/filter passes afterwards smear NaN into neighborhoods, growing the contaminated region. When hunting NaN, find the producing pass (export channels / Aftermath), not the pass where NaN is merely visible.
+- Textures intended for CPU readback (frame export, diagnostics) must be created with `RHITextureUsageFlagBits::kTransfer`; otherwise readback fails and the channel lands in `skipped_channels`. When advertising a new export channel, verify its usage flags first.
+- `mi_assert` compiles to nothing under NDEBUG; use `mi_check` for validation that must fire in RelWithDebInfo/Release builds.
+- GPU memory allocation failures (VMA) surface as thrown `vk::Error` exceptions, not silent nulls; the RDG pool catches them and aborts with a FATAL log. Do not assume silent OOM when analyzing GPU crashes.
+- Aftermath crash dumps name the faulting shader only by hash. In Debug/RelWithDebInfo builds, every shader module's hash→name mapping is logged and its SPIR-V is dumped to `shader_binaries/<HEXHASH>.spv` next to the exe — match the hash to identify the shader.
+
+### Windows Shell / Build Notes
+
+- `cmake --build` (Ninja) requires the MSVC environment (`vcvars64.bat`); without it, cl cannot find even STL headers. CLion's cmake lives at `C:\Program Files\JetBrains\CLion 2026.1\bin\cmake\win\x64\bin\cmake.exe`.
+- Under Git Bash: use forward slashes in paths passed to cmake (backslashes get eaten); `.bat` files must be CRLF (write them with the file tools or fix with `sed -i 's/\r*$/\r/'`), and note that `>nul` inside shell command strings may be rewritten to `>/dev/null` — prefer generating batch files from files, not heredocs.
+- Hand-rolled single-file `cl` syntax-check harnesses can produce spurious include errors in this repo; treat the real Ninja build (`--target 3d_viewer`) as the only compilation source of truth.
+- Launch `3d_viewer.exe` from its own output directory (`cmake-build-relwithdebinfo/applications/3d_viewer/`) — resource paths are relative to it.

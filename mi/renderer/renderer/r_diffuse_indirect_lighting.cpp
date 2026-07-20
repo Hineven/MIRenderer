@@ -520,7 +520,10 @@ void DiffuseIndirectLightingData::Allocate(RenderGraphBuilder &builder, Renderer
     );
     tile_screen_probe_header_texture->SetName("TileScreenProbeHeader");
     radiance = builder.CreateTexture2D(
-        view->film_width_, view->film_height_, PixelFormatType::kR16G16B16A16_FLOAT
+        view->film_width_, view->film_height_, PixelFormatType::kR16G16B16A16_FLOAT,
+        RHITextureUsageFlagBits::kUnorderedAccess
+        | RHITextureUsageFlagBits::kShaderResource
+        | RHITextureUsageFlagBits::kTransfer
     );
     radiance->SetName("DiffuseIndirectLightingRadiance");
 }

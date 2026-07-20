@@ -48,12 +48,18 @@ void DenoiserViewData::Allocate(RenderGraphBuilder &builder, RendererView *view)
     prefiltered_diffuse_direct_lighting->SetName("CurrentPreFilteredDiffuseDirectLighting");
     denoised_diffuse_indirect_lighting = builder.CreateTexture2D(
         view->film_width_, view->film_height_,
-        PixelFormatType::kR16G16B16A16_FLOAT
+        PixelFormatType::kR16G16B16A16_FLOAT,
+        RHITextureUsageFlagBits::kUnorderedAccess
+        | RHITextureUsageFlagBits::kShaderResource
+        | RHITextureUsageFlagBits::kTransfer
     );
     denoised_diffuse_indirect_lighting->SetName("CurrentDenoisedDiffuseIndirectLighting");
     denoised_diffuse_direct_lighting = builder.CreateTexture2D(
         view->film_width_, view->film_height_,
-        PixelFormatType::kR16G16B16A16_FLOAT
+        PixelFormatType::kR16G16B16A16_FLOAT,
+        RHITextureUsageFlagBits::kUnorderedAccess
+        | RHITextureUsageFlagBits::kShaderResource
+        | RHITextureUsageFlagBits::kTransfer
     );
     denoised_diffuse_direct_lighting->SetName("CurrentDenoisedDiffuseDirectLighting");
 }

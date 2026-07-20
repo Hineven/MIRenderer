@@ -182,6 +182,7 @@ void Renderer::Render_DebugView(RendererView *view, RenderGraphBuilder &builder)
             PixelFormatType::kR16G16B16A16_FLOAT,
             RHITextureUsageFlagBits::kUnorderedAccess | RHITextureUsageFlagBits::kShaderResource
             | RHITextureUsageFlagBits::kRenderTarget | RHITextureUsageFlagBits::kTransfer);
+        view->debug_views_.visualize_ray_tracing_scene_output_->SetName("Debug Vis RT Scene");
 
         auto shader = RDGShaderLibrary::Get().GetShader<VisualizeRayTracingSceneShader>();
         auto params = builder.Allocate<VisualizeRayTracingSceneShader::Params>();
@@ -223,6 +224,7 @@ void Renderer::Render_DebugView(RendererView *view, RenderGraphBuilder &builder)
             PixelFormatType::kR16G16B16A16_FLOAT,
             RHITextureUsageFlagBits::kUnorderedAccess | RHITextureUsageFlagBits::kShaderResource
             | RHITextureUsageFlagBits::kRenderTarget | RHITextureUsageFlagBits::kTransfer);
+        view->debug_views_.visualize_traced_rays_output_->SetName("Debug Vis Traced Rays");
         // Duplicate lighting to debug output
         Helpers::CopyTexture(builder, view->radiance_.Raw(), view->debug_views_.visualize_traced_rays_output_.Raw());
 
@@ -254,6 +256,7 @@ void Renderer::Render_DebugView(RendererView *view, RenderGraphBuilder &builder)
             PixelFormatType::kR16G16B16A16_FLOAT,
             RHITextureUsageFlagBits::kUnorderedAccess | RHITextureUsageFlagBits::kShaderResource
             | RHITextureUsageFlagBits::kRenderTarget | RHITextureUsageFlagBits::kTransfer);
+        view->debug_views_.visualize_world_cache_output_->SetName("Debug Vis World Cache");
         auto shader = RDGShaderLibrary::Get().GetShader<VisualizeWorldCacheShader>();
         auto params = builder.Allocate<VisualizeWorldCacheShader::Params>();
         params->View = view->view_common_params_;
@@ -279,6 +282,7 @@ void Renderer::Render_DebugView(RendererView *view, RenderGraphBuilder &builder)
             PixelFormatType::kR16G16B16A16_FLOAT,
             RHITextureUsageFlagBits::kUnorderedAccess | RHITextureUsageFlagBits::kShaderResource
             | RHITextureUsageFlagBits::kRenderTarget | RHITextureUsageFlagBits::kTransfer);
+        view->debug_views_.visualize_spatial_positions_output_->SetName("Debug Vis Spatial Positions");
         // Copy radiance to debug output first
         Helpers::CopyTexture(builder, view->radiance_.Raw(), view->debug_views_.visualize_spatial_positions_output_.Raw());
         auto shader = RDGShaderLibrary::Get().GetShader<VisualizeSpatialPositionsShader>();

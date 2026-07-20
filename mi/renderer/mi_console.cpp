@@ -5,6 +5,7 @@
  */
 #include <sstream>
 #include <algorithm>
+#include <format>
 #include <glm/glm.hpp>
 #include <core/infra.h>
 #include <core/util/command_line.h>
@@ -38,18 +39,17 @@ static std::vector<std::string> CompleteCVarId(std::string_view prefix) {
 }
 
 void Console::RegisterCommands() {
-    CommandRegistry::Get().MakeAndRegister(
+    CommandRegistry::Get().MakeAndRegisterWithResult(
         "set_cvar",
         {
             CommandTokenSpec::KeywordSet({"s"}),
             CommandTokenSpec::Free({}, "cvar", &CompleteCVarId),
             CommandTokenSpec::Free({}, "value"),
         },
-        [](const CommandMatchResult &match) {
+        [](const CommandMatchResult &match) -> CommandExecuteResult {
             // args: ["s", <cvar>, <value>]
             if (match.args.size() < 2) {
-                MI_WARN("Console: expected 's <cvar> <value>'");
-                return;
+                return {.ok = false, .message = "expected 's <cvar> <value>'"};
             }
 
             const std::string &name = match.args[1];
@@ -57,26 +57,22 @@ void Console::RegisterCommands() {
             auto& reg = CVarRegistry::GetInstance();
             CVarBase* base = reg.GetCVar(name);
             if (!base) {
-                MI_WARN("Console: unknown cvar '{}'", name);
-                return;
+                return {.ok = false, .message = std::format("unknown cvar '{}'", name)};
             }
 
-            if (match.args.size() < 3) {
-                MI_LOG(MIInfraLogType::kInfo, "{}\n{}", base->ToString(), base->GetDescription());
-                return;
+            // Query form (currently unreachable through CommandRegistry::Match since
+            // 'value' has no default; kept for direct invocation).
+            if (match.args.size() < 3 || match.args[2].empty()) {
+                return {.ok = true, .message = std::format("{}\n{}", base->ToString(), base->GetDescription())};
             }
 
             const std::string &value = match.args[2];
-            // If no value provided, print current value and type
-            if (value.empty()) {
-                MI_LOG(MIInfraLogType::kInfo, "{}\n{}", base->ToString(), base->GetDescription());
-                return;
-            }
-
             if (!base->FromString(value)) {
-                MI_WARN("Console: invalid value '{}' for cvar '{}'", value, name);
+                return {.ok = false, .message = std::format("invalid value '{}' for cvar '{}'", value, name)};
             }
-        }
+            return {.ok = true, .message = std::format("{} = {}", name, base->ToString())};
+        },
+        "Set a console variable to a new value."
     );
 }
 

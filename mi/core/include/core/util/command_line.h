@@ -20,6 +20,10 @@ MI_NAMESPACE_BEGIN
 
 // A tiny, self-contained command line tokenizer + command registry.
 // Designed for in-app consoles and renderer debug UIs.
+// Commands may optionally report structured execution results (see
+// CommandExecuteResult) so that RPC layers (e.g. the viewer ZMQ server)
+// can relay success/failure and payloads to remote clients. Core stays
+// JSON-library-free: structured payloads are serialized by the command itself.
 
 struct CommandLineToken {
     std::string text;
@@ -118,23 +122,48 @@ struct CommandMatchResult {
     std::vector<std::string> args;
 };
 
+// Outcome of executing a command.
+// `message` is human-readable: in-app consoles print it, RPC layers relay it.
+// `payload_json` carries an optional structured result, serialized by the
+// command itself (core intentionally does not depend on a JSON library).
+struct CommandExecuteResult {
+    bool ok = true;
+    std::string message;
+    std::string payload_json;
+};
+
 class Command {
 public:
     using ExecuteCallback = std::function<void(const CommandMatchResult &)>;
+    using ExecuteWithResultCallback = std::function<CommandExecuteResult(const CommandMatchResult &)>;
 
     Command(std::string name,
             std::vector<CommandTokenSpec> pattern,
-            ExecuteCallback execute = {});
+            ExecuteCallback execute = {},
+            std::string description = {});
 
     FORCEINLINE static std::unique_ptr<Command> Make(
         std::string name,
         std::vector<CommandTokenSpec> pattern,
-        ExecuteCallback execute = {}
+        ExecuteCallback execute = {},
+        std::string description = {}
     ) {
-        return std::make_unique<Command>(std::move(name), std::move(pattern), std::move(execute));
+        return std::make_unique<Command>(std::move(name), std::move(pattern), std::move(execute), std::move(description));
     }
 
+    // Create a command whose executor reports a structured result.
+    // (Separate from Make: std::function<void(...)> can wrap callables with any
+    // return type, so overloading on the callback type would be ambiguous.)
+    static std::unique_ptr<Command> MakeWithResult(
+        std::string name,
+        std::vector<CommandTokenSpec> pattern,
+        ExecuteWithResultCallback execute,
+        std::string description = {}
+    );
+
     const std::string &GetName() const { return name_; }
+    // Free-form help text (regulations, parameter semantics, ...). May be empty.
+    const std::string &GetDescription() const { return description_; }
     const std::vector<CommandTokenSpec> &GetPattern() const { return pattern_; }
 
     CommandMatchResult Match(const std::vector<std::string> &tokens) const;
@@ -149,12 +178,22 @@ public:
         const std::filesystem::path &resource_root
     ) const;
 
-    void Execute(const CommandMatchResult &match) const;
+    // Execute the command and report the outcome.
+    // Legacy void executors always report ok with an empty message.
+    CommandExecuteResult Execute(const CommandMatchResult &match) const;
 
 private:
+    // Private to keep result-reporting construction unambiguous; use MakeWithResult.
+    Command(std::string name,
+            std::vector<CommandTokenSpec> pattern,
+            ExecuteWithResultCallback execute_with_result,
+            std::string description);
+
     std::string name_;
+    std::string description_;
     std::vector<CommandTokenSpec> pattern_;
     ExecuteCallback execute_;
+    ExecuteWithResultCallback execute_with_result_;
 };
 
 class CommandRegistry {
@@ -164,9 +203,20 @@ public:
     void MakeAndRegister(
         std::string name,
         std::vector<CommandTokenSpec> pattern,
-        Command::ExecuteCallback execute = {}
+        Command::ExecuteCallback execute = {},
+        std::string description = {}
     ) {
-        Register(Command::Make(std::move(name), std::move(pattern), std::move(execute)));
+        Register(Command::Make(std::move(name), std::move(pattern), std::move(execute), std::move(description)));
+    }
+
+    // Register a command whose executor reports a structured result (see Command::MakeWithResult).
+    void MakeAndRegisterWithResult(
+        std::string name,
+        std::vector<CommandTokenSpec> pattern,
+        Command::ExecuteWithResultCallback execute,
+        std::string description = {}
+    ) {
+        Register(Command::MakeWithResult(std::move(name), std::move(pattern), std::move(execute), std::move(description)));
     }
 
     // Match best command for full execution.

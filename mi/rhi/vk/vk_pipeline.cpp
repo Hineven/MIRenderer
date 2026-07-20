@@ -12,6 +12,7 @@
 #include "rhi/rhi_texture.h"
 
 #include "rhi_device_shared.h"
+#include "vk_aftermath.h"
 #include "vk_bindless.h"
 #include "vk_root_signature.h"
 #include "core/rounding.h"
@@ -126,6 +127,12 @@ static void RelocateShaderResourceBindings (
                                     .setModule(vk_shader)
                                     .setPName(shader->GetEntryName().c_str()));
     shader_module_keepers.emplace_back(vk_shader);
+    // Track the exact module binary handed to the driver so Aftermath crash dumps
+    // ("Shader hash") can be mapped back to this shader/pipeline via the log, and
+    // dumped to disk for Nsight Graphics source correlation.
+    aftermath::TrackShaderModule(optimized_ir.data(), optimized_ir.size() * sizeof(uint32_t),
+                                 shader->GetEntryName().c_str(),
+                                 pipeline ? pipeline->GetName() : "?");
 };
 
 template<typename T>

@@ -148,8 +148,23 @@ public:
         uint32_t width, height;
         PixelFormatType format;
         std::string name;
+        // False for textures (width/height/format valid); true for raw buffers (size only).
+        bool is_buffer {false};
     };
     std::vector<ExportedRenderResult> GetAndClearExportedFrameResults ();
+
+    // Metadata of a named RDG resource seen in the most recently rendered frame's graph.
+    // For discovery (list_rdg_resources RPC); names are exact, to be used with "rdg:<name>" exports.
+    struct RDGNamedResourceMeta {
+        std::string name;
+        bool is_buffer {false};
+        // Textures only:
+        PixelFormatType format {PixelFormatType::kUnknown};
+        uint32_t width {0}, height {0};
+        // Buffers only (requested allocation size in bytes):
+        size_t size_bytes {0};
+    };
+    const std::vector<RDGNamedResourceMeta> & GetRDGNamedResourceCache () const { return rdg_named_resource_cache_; }
 
     bool LoadGLTFAbsolute(const std::filesystem::path& path, std::vector<uint32_t>* out_renderable_indices = nullptr);
     bool LoadEnvironmentMapAbsolute(const std::filesystem::path& path);
@@ -203,6 +218,20 @@ public:
     std::vector<ExportedRenderResult> exported_render_results_;
     TRef<RDGTexture> tonemapped_color_export_;
     TRef<RDGTexture> tonemapped_path_tracing_export_;
+
+    // Named RDG resources marked for export this frame (rdg:<name> requests).
+    // TRefs keep the (dedicated, non-aliased) RHI allocations alive until readback.
+    // Cleared after the post-execute readback.
+    struct PendingRDGExportKeeper {
+        std::string out_name;
+        TRef<RDGResource> resource;
+        bool is_buffer {false};
+    };
+    std::vector<PendingRDGExportKeeper> pending_rdg_export_keepers_;
+
+    // Names (+ metadata) of all RDG resources referenced by the last rendered frame's
+    // graph. Updated once per rendered frame, before Compile().
+    std::vector<RDGNamedResourceMeta> rdg_named_resource_cache_;
 
     // ZMQ server for Python integration
     std::unique_ptr<ViewerZmqServer> zmq_server_;

@@ -128,7 +128,16 @@ void ViewerImGuiConsole::ExecConsoleCommandAndReset (InputBuffer input) {
     auto match = CommandRegistry::Get().Match(command_str);
     if (match.has_value()) {
         if (match->kind == CommandMatchKind::kFull) {
-            match->command->Execute(match.value());
+            auto result = match->command->Execute(match.value());
+            if (!result.ok) {
+                if (result.message.empty()) {
+                    Print(ConsoleLogType::kError, "", "Command failed: %s", command_str.c_str());
+                } else {
+                    Print(ConsoleLogType::kError, "", "%s", result.message.c_str());
+                }
+            } else if (!result.message.empty()) {
+                PrintRaw("%s", result.message.c_str());
+            }
         } else if (match->kind == CommandMatchKind::kPartial) {
             PrintRaw("Ambiguous command: %s", command_str.c_str());
             PrintRaw("Did you mean:");

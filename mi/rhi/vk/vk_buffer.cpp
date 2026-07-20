@@ -31,7 +31,7 @@ VulkanBuffer::VulkanBuffer(RHIBufferDesc desc)
     if (GetName() && result.second) vma.setAllocationName(result.first, GetName());
     vk_buffer_ = result.second;
     allocation_ = result.first;
-    mi_assert(vk_buffer_ && allocation_, "Failed to allocate buffer!");
+    mi_check(vk_buffer_ && allocation_, "Failed to allocate buffer (size={} bytes)!", desc.size);
 
     if (desc.usage & RHIBufferUsageFlagBits::kShaderDeviceAddress) {
         cached_device_address_ = GetVulkanRHI()->GetDevice().getBufferAddress(vk_buffer_);

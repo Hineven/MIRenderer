@@ -27,6 +27,13 @@ public:
     friend class RenderGraph;
     ~RDGTexture () override ;
     FORCEINLINE RHITextureDesc GetDesc () const { return desc_; }
+    // OR additional usage flags into the desc (e.g. kTransferSrc for readback export).
+    // Only valid before the pool allocates the underlying RHI texture (i.e. before
+    // RenderGraph::Execute); imported textures already have a fixed RHI-side usage.
+    FORCEINLINE void EnsureUsage (RHITextureUsageFlags usage) {
+        assert(!IsAllocated() && "Cannot add usage after the texture is allocated (or imported).");
+        desc_.usage = desc_.usage | usage;
+    }
     uint32_t GetResourceClassHash () const override;
     void RequestRHI(RDGResourcePool * pool) override;
     void ReleaseRHI() override;
