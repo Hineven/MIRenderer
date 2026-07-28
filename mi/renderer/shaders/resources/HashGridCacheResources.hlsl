@@ -100,20 +100,27 @@ HashGridsKey HashGrids_GetEntryKey (float3 WorldPosition, float3 ViewDirection, 
     uint4 Features0 = uint4(asuint(TileIndex), uint(max(0, 100 + floor(log2(CellSize)))) + (bWithinTile ? 200 : 0));
     float3 QuantilizedViewDirection = floor(0.5f + 3 * (ViewDirection * 0.5 + 0.5)); // 3 levels for each dimension
     uint3 Features1 = QuantilizedViewDirection;
-    uint BucketHash = pcgHash(uint4(Features1, pcgHash(Features0)));
-    BucketHash = max(BucketHash, 1); // 0 is reserved for empty slot marker
     float3 CellOffset3 = WorldPosition / CellSize - TileIndex * HASHGRIDS_TILE_CELL_WIDTH;
     // Pick a plane with the most normal component
     float3 Normal = abs(ViewDirection);
     float  MaxComponent = max(Normal.x, max(Normal.y, Normal.z));
     uint2 CellOffset;
+    uint DroppedAxisCoord; // cell coordinate along the dominant (dropped) axis
     if(Normal.x == MaxComponent) {
         CellOffset = uint2(CellOffset3.y, CellOffset3.z);
+        DroppedAxisCoord = uint(CellOffset3.x);
     } else if(Normal.y == MaxComponent) {
         CellOffset = uint2(CellOffset3.x, CellOffset3.z);
+        DroppedAxisCoord = uint(CellOffset3.y);
     } else {
         CellOffset = uint2(CellOffset3.x, CellOffset3.y);
+        DroppedAxisCoord = uint(CellOffset3.z);
     }
+    // Fold the dropped axis coordinate into the hash: otherwise surfaces at different
+    // depths along the dominant view axis (e.g. sun-lit ground and a dark wall base
+    // within the same tile) collapse into the same cell and dilute each other.
+    uint BucketHash = pcgHash(uint4(Features1, pcgHash(Features0) + DroppedAxisCoord));
+    BucketHash = max(BucketHash, 1); // 0 is reserved for empty slot marker
     HashGridsKey Result = (HashGridsKey)0;
     Result.BucketHash  = BucketHash;
     Result.CellOffset = CellOffset;

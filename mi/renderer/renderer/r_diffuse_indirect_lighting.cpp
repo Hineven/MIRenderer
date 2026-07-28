@@ -77,6 +77,14 @@ static CVar<bool> CVar_NoEnvironmentLight(
     false
 );
 
+static CVar<glm::vec2> CVar_DebugProbeTile(
+    "r.diffuse_indirect_lighting.debug.probe_tile",
+    "Tile coords (in 8x8 probe tiles) of the screen probe whose update rays are dumped "
+    "when r.diffuse_indirect_lighting.debug.output_probe_update_rays is enabled. "
+    "Negative disables the dump.",
+    glm::vec2{-1.0f}
+);
+
 struct DiffuseIndirectLightingUB {
     uint32_t MaxNumUpdateRays;
     uint32_t HeaderTileDimension;
@@ -102,7 +110,10 @@ struct DiffuseIndirectLightingUB {
 
     uint32_t NoEnvironmentLight;
     float GRF_EmitterIntensityScale;
-    glm::uvec2 Padding;
+    glm::uvec2 DebugProbeTile; // was Padding
+
+    uint32_t DebugProbeTileEnabled;
+    glm::uvec3 Padding;
 };
 
 BEGIN_SHADER_PARAMETERS(DiffuseIndirectLightingParams)
@@ -876,6 +887,11 @@ void Renderer::Render_UpdateDiffuseIndirectLighting(RendererView * view, RenderG
 
             UB->NoEnvironmentLight = CVar_NoEnvironmentLight.Get() ? 1 : 0;
             UB->GRF_EmitterIntensityScale = 0;
+            {
+                glm::vec2 tile = CVar_DebugProbeTile.Get();
+                UB->DebugProbeTileEnabled = (tile.x >= 0.0f && tile.y >= 0.0f) ? 1 : 0;
+                UB->DebugProbeTile = glm::uvec2(glm::max(glm::ivec2(0), glm::ivec2(glm::round(tile))));
+            }
             UB->Padding = glm::uvec3{0};
         }
         params->UB = UB;

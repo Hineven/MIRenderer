@@ -197,7 +197,6 @@ GigaVoxelChunkHandle GigaVoxel::UploadChunk_Async(GigaVoxelChunkId id,
         meta.subchunk_index_count = next_ioffset - subchunk_index_offsets[i];
         meta.subchunk_y = subchunk_metadata[i].subchunk_y;
         meta.opaque = subchunk_metadata[i].opaque;
-        subchunk_meta_structs.push_back(meta);
     }
     chunk_subchunks_[id] = ChunkSubchunkMetadataList{.subchunks = subchunk_meta_structs};
     // Assign a per-asset slot (for customIndex) + a global partition id (for
@@ -406,33 +405,41 @@ void GigaVoxel::BuildDirtyChunkBLAS_Async(DeviceBindlessResourceAllocator * allo
             if (!blas_slot) {
                 blas_slot = RHI::Get().CreateAccelerationStructure(RHIAccelerationStructureType::kBottomLevel);
             }
-            auto num_subchunks = static_cast<uint32_t>(subchunk_meta.size());
-            auto as_geom = queue.Allocate<RHIASGeometry[]>(num_subchunks);
-            for (uint32_t i = 0; i < num_subchunks; i++) {
-                auto cur_subchunk_meta = subchunk_meta[i];
-                as_geom[i] = RHIASGeometry{
-                    RHIASGeometryType::kTriangles,
-                    cur_subchunk_meta.opaque ? (uint32_t)RHIASGeometryFlagBits::kOpaque : 0,
-                    {
-                        RHIBufferSpan{gpu_vbuf, h.vertex_offset * sizeof(GigaVoxelVertex),
-                                      h.vertex_count * sizeof(GigaVoxelVertex)},
-                        sizeof(GigaVoxelVertex),
-                        h.vertex_count,
-                        RHIVertexAttributeFormatType::k3xFp32,
-                        RHIBufferSpan{gpu_ibuf, (h.index_offset + cur_subchunk_meta.subchunk_index_offset) * sizeof(uint32_t),
-                                      cur_subchunk_meta.subchunk_index_count * sizeof(uint32_t)},
-                        cur_subchunk_meta.subchunk_index_count,
-                        RHIIndexType::kUint32
-                    }
-                };
-            }
+            // Build ONE geometry spanning the chunk's full index range. RT
+            // PrimitiveIndex() is GEOMETRY-local, but every GigaVoxel hit shader
+            // decodes it as a chunk-global triangle index
+            // (CH.IndexOffset + PrimitiveIndex * 3, see GigaVoxelResources.hlsl).
+            // The previous per-subchunk geometry split broke that contract: hits
+            // in geometry > 0 fetched another subchunk's triangle from the uber
+            // buffer (correct hit position from the BLAS, wrong normal/UV), which
+            // zeroed NEE on sun-lit ground hits and blacked out GI on block sides.
+            // The subchunk opaque flags still apply, conservatively: any
+            // non-opaque subchunk forces anyhit (alpha test) for the whole chunk.
+            bool all_opaque = true;
+            for (const auto & sm : subchunk_meta) all_opaque &= (sm.opaque != 0);
+            auto as_geom = queue.Allocate<RHIASGeometry[]>(1);
+            as_geom[0] = RHIASGeometry{
+                RHIASGeometryType::kTriangles,
+                all_opaque ? (uint32_t)RHIASGeometryFlagBits::kOpaque : 0,
+                {
+                    RHIBufferSpan{gpu_vbuf, h.vertex_offset * sizeof(GigaVoxelVertex),
+                                  h.vertex_count * sizeof(GigaVoxelVertex)},
+                    sizeof(GigaVoxelVertex),
+                    h.vertex_count,
+                    RHIVertexAttributeFormatType::k3xFp32,
+                    RHIBufferSpan{gpu_ibuf, h.index_offset * sizeof(uint32_t),
+                                  h.index_count * sizeof(uint32_t)},
+                    h.index_count,
+                    RHIIndexType::kUint32
+                }
+            };
             auto build_info = RHIAccelerationStructureBuildGeometryInfo{
                 RHIAccelerationStructureType::kBottomLevel,
                 RHIAccelerationStructureBuildFlagBits::kPreferFastTrace,
                 RHIAccelerationStructureBuildMode::kBuild,
                 {},
                 blas_slot.Raw(),
-                {as_geom, num_subchunks}, {}, {}
+                {as_geom, 1}, {}, {}
             };
             auto sizes = blas_slot->GetBuildSizes(build_info);
             blas_slot->Create(sizes.acceleration_structure_size);

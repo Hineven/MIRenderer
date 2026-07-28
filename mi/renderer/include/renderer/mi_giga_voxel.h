@@ -24,7 +24,7 @@
 #include <renderer/mi_texture.h>
 #include <rdg/rdg_ray_tracing_registry.h>
 
-#include "../shaders/shared/SharedGigaVoxel.hlsl"
+#include "../../shaders/shared/SharedGigaVoxel.hlsl"
 
 MI_NAMESPACE_BEGIN
 

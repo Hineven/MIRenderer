@@ -493,6 +493,8 @@ void RendererView::SetupViewCommonShaderParameters(RenderGraphBuilder &builder) 
     glm::mat4 proj_matrix = glm::perspectiveRH_ZO(
         camera_.fov_Y, float(film_width_) / float(film_height_), camera_.near_plane, camera_.far_plane
     );
+    // Keep an un-jittered copy for building the temporal reprojection matrix below.
+    glm::dmat4 unjittered_world_to_ndc = glm::dmat4(proj_matrix) * glm::dmat4(view_matrix);
     // Apply jitter to projection (shift the projection center).
     proj_matrix[2][0] += - camera_jitter_.x;
     proj_matrix[2][1] += - camera_jitter_.y;
@@ -509,11 +511,15 @@ void RendererView::SetupViewCommonShaderParameters(RenderGraphBuilder &builder) 
             persistent_data_->prev_camera.fov_Y, float(film_width_) / float(film_height_),
             persistent_data_->prev_camera.near_plane, persistent_data_->prev_camera.far_plane
         );
-        // Apply prev jitter to projection (shift the projection center).
-        prev_camera_proj_matrix[2][0] += - persistent_data_->prev_camera_jitter_.x;
-        prev_camera_proj_matrix[2][1] += - persistent_data_->prev_camera_jitter_.y;
+        // Build the reprojection matrix from UN-JITTERED matrices on both ends. Temporal
+        // reprojection (lighting/denoiser history fetch) must be jitter-free, matching the
+        // motion vector convention (see DrawStaticMeshes.hlsl: velocity subtracts both
+        // jitters). If jitter leaks in here, a static camera produces a per-frame subpixel
+        // walk of (prevJitter - currJitter); every history bilinear resample then re-filters
+        // the image with a moving tent kernel and the feedback loop accumulates it into an
+        // unbounded blur of the lighting buffers.
         auto PrevWorldToNDC = prev_camera_proj_matrix * prev_camera_view_matrix;
-        camera.Reprojection = glm::mat4(PrevWorldToNDC * glm::inverse(glm::dmat4(camera.WorldToNDC)));
+        camera.Reprojection = glm::mat4(PrevWorldToNDC * glm::inverse(unjittered_world_to_ndc));
     }
     // Reverse the Z axis ([0, 1] -> [1, 0]) in the projection matrix
     auto proj_matrix_reversed_z = proj_matrix;
@@ -542,12 +548,22 @@ void RendererView::SetupDebugCommonShaderParameters(RenderGraphBuilder &builder)
 }
 
 void RendererView::DebugBuffers::CreateTracedRayBuffers(RenderGraphBuilder &builder, uint32_t max_num_rays) {
-    traced_ray_count = builder.CreateBuffer<uint32_t>(RHIBufferUsageFlagBits::kStorage);
+    // Lazily create the persistent RHI backing once, then import it into this
+    // frame's graph. Persistent storage keeps debug dumps readable across
+    // frames (the RDG pool recycles transient buffers every frame).
+    if (!traced_ray_count_rhi_) {
+        traced_ray_count_rhi_ = RHI::Get().CreateBuffer(sizeof(uint32_t), RHIBufferUsageFlagBits::kStorage);
+        traced_ray_origins_rhi_ = RHI::Get().CreateBuffer(sizeof(glm::vec3) * max_num_rays, RHIBufferUsageFlagBits::kStorage);
+        traced_ray_directions_rhi_ = RHI::Get().CreateBuffer(sizeof(glm::vec3) * max_num_rays, RHIBufferUsageFlagBits::kStorage);
+        traced_ray_states_rhi_ = RHI::Get().CreateBuffer(sizeof(uint32_t) * max_num_rays, RHIBufferUsageFlagBits::kStorage);
+    }
+    traced_ray_count = builder.Import(traced_ray_count_rhi_.Raw());
     traced_ray_count->SetName("Debug_TracedRaysCount");
-    traced_ray_origins = builder.CreateBuffer<glm::vec3>(RHIBufferUsageFlagBits::kStorage, max_num_rays);
-    traced_ray_directions = builder.CreateBuffer<glm::vec3>(RHIBufferUsageFlagBits::kStorage, max_num_rays);
+    traced_ray_origins = builder.Import(traced_ray_origins_rhi_.Raw());
+    traced_ray_origins->SetName("Debug_TracedRayOrigins");
+    traced_ray_directions = builder.Import(traced_ray_directions_rhi_.Raw());
     traced_ray_directions->SetName("Debug_TracedRayDirections");
-    traced_ray_states = builder.CreateBuffer<uint32_t>(RHIBufferUsageFlagBits::kStorage, max_num_rays);
+    traced_ray_states = builder.Import(traced_ray_states_rhi_.Raw());
     traced_ray_states->SetName("Debug_TracedRayStates");
 }
 

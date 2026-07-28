@@ -21,7 +21,7 @@
 #include <rhi/rhi_desc.h>
 #include <rhi/rhi_types.h>
 
-#include "../shaders/shared/SharedGigaVoxel.hlsl"
+#include "../../shaders/shared/SharedGigaVoxel.hlsl"
 
 MI_NAMESPACE_BEGIN
 

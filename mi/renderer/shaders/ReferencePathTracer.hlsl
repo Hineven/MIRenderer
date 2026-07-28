@@ -670,7 +670,6 @@ void ReferencePathTracerRaygen() {
     // If no surface hit was made (miss or volume), we fall back to far-plane reprojection.
     float2 MotionVector = 0;
     {
-        CameraParameters PrevC = GetPreviousCamera();
         float2 UV = ((float2)RayIndex + 0.5f.xx) / (float2)DispatchSize;
         float2 NDC2 = UVToNDC2(UV);
         // Use actual perspective Z depth for reprojection. The Reprojection matrix is built with
@@ -680,8 +679,9 @@ void ReferencePathTracerRaygen() {
         float NDC_Z = PrimaryHitSurface ? LinearDepthToZDepth(C, LinearDepth) : 1.0f;
         float3 Reprojected = ReprojectToPreviousNDCFromNDC(C, float3(NDC2, NDC_Z));
         float2 PrevNDC2 = Reprojected.xy;
-        // Remove jitter from both frames to get pure camera/object motion
-        MotionVector = (NDC2 - C.Jitter) - (PrevNDC2 - PrevC.PrevJitter);
+        // The Reprojection matrix is built jitter-free on both ends (see mi_renderer_view.cpp),
+        // so this difference is already pure camera/object motion — no jitter terms to remove.
+        MotionVector = NDC2 - PrevNDC2;
     }
     RWMotionVector[RayIndex] = MotionVector;
 

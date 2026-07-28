@@ -23,8 +23,8 @@
 #include <renderer/mi_resource_allocator_slot.h>
 
 #include "mi_partition_allocator.h"
-#include "../shaders/shared/SharedStaticMesh.hlsl"
-#include "../shaders/shared/SharedGigaVoxel.hlsl"
+#include "../../shaders/shared/SharedStaticMesh.hlsl"
+#include "../../shaders/shared/SharedGigaVoxel.hlsl"
 
 MI_NAMESPACE_BEGIN
 

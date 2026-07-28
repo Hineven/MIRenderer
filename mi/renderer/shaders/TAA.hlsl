@@ -152,14 +152,14 @@ void TAA_Main(uint2 tid: SV_DispatchThreadID)
     if(any(tid >= C.FilmDimensions)) return;
     float2 UV = (tid + 0.5f) * C.InvFilmDimensions;
 
-    // Un-jitter the current-frame sample: the projection jittered the whole image by C.Jitter (NDC),
-    // so sampling at UV - JcUV with a LINEAR filter reverses that shift and lands the sample on the
-    // un-jittered pixel grid. This keeps the history texture aligned to the un-jittered grid across
-    // frames (Playdead INSIDE convention).
-    // NB: a POINT sampler makes the -JcUV offset a no-op because |Jc| < 0.5 texel, so the nearest
-    // neighbor is always pixel tid itself. Linear is required for the reverse shift to take effect.
-    float2 JcUV = 0.5f * float2(C.Jitter.x, -C.Jitter.y); // NDC jitter -> UV delta (y flips with NDC->UV)
-    float4 CurrentSample = CurrentRadianceTexture.SampleLevel(LinearEdgeSampler, UV - JcUV, 0);
+    // Take the current-frame sample directly with a POINT load. The rasterizer already jittered
+    // the projection, so this pixel's value IS a sample at a jittered subpixel position; blending
+    // such samples into the history over frames is what accumulates a supersampled (anti-aliased)
+    // result. Do NOT "un-jitter" by resampling with a bilinear filter at UV +/- 0.5*Jitter: that
+    // rewrites every frame with a ~1px tent filter (regardless of the offset's sign) and the 7/8
+    // history feedback accumulates it into an unbounded blur — this was the cause of the visible
+    // static-camera softness far beyond 1px.
+    float4 CurrentSample = CurrentRadianceTexture.Load(uint3(tid, 0));
     float3 CurrRadiance  = CurrentSample.rgb;
 
     // Use velocity dilation to find the most prominent motion in the neighborhood.

@@ -156,6 +156,15 @@ struct RendererView {
         TRef<RDGBuffer> traced_ray_states;
         TRef<RDGBuffer> traced_ray_colors;
 
+        // Persistent RHI backing for the traced-ray debug buffers. Imported
+        // into the graph every frame so dump contents survive across frames
+        // (transient RDG buffers are recycled by the pool each frame, which
+        // makes cross-frame debug dumps unreliable).
+        TRef<RHIBuffer> traced_ray_count_rhi_;
+        TRef<RHIBuffer> traced_ray_origins_rhi_;
+        TRef<RHIBuffer> traced_ray_directions_rhi_;
+        TRef<RHIBuffer> traced_ray_states_rhi_;
+
         // Visualizing a series of spatial positions in the scene
         TRef<RDGBuffer> visualize_spatial_positions_count;
         TRef<RDGBuffer> visualize_spatial_positions;

@@ -17,7 +17,7 @@
 #include "renderer/mi_volume_texture.h"
 #include <rdg/rdg_ray_tracing_registry.h>
 
-#include "../shaders/shared/SharedVolumeGrid.hlsl"
+#include "../../shaders/shared/SharedVolumeGrid.hlsl"
 
 MI_NAMESPACE_BEGIN
 

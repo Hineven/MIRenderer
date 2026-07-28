@@ -123,6 +123,15 @@ void ScreenSpaceRayTrace(
 
     float LastAboveSurfaceT = CurrentT;
     float LastValidT = CurrentT;
+    // Whether the ray has ever been observed above a sampled surface by more
+    // than the thickness tolerance. A real occluder is entered by crossing from
+    // open space to below a surface; a ray that stays within the thickness band
+    // of the surfaces it samples is grazing the surface it spawned from
+    // (self-intersection) and must not be reported as a hit. Note the margin
+    // must match the hit-test tolerance: a graze that is "above" by less than
+    // the thickness band would otherwise arm the hit test and instantly pass it
+    // one texel later.
+    bool bEverAboveSurface = false;
 
 
     // Stackless HZB traversal
@@ -181,6 +190,8 @@ void ScreenSpaceRayTrace(
 
         bool bAboveSurface = CurrentUVZ.z > ReversedTileZ;
         bool bSkippedTile = bAboveSurface;
+        bEverAboveSurface = bEverAboveSurface
+            || CurrentUVZ.z - ReversedTileZ > RelTexelThickness * max(1.0f - ReversedTileZ, .00001f);
 
         UpdateT = min(UpdateT, PlaneIntersections.z);
         bSkippedTile &= UpdateT != PlaneIntersections.z;
@@ -214,7 +225,8 @@ void ScreenSpaceRayTrace(
         float HitZDepth  = 1 - ReversedTileZ;
         float CurrZDepth = 1 - CurrentUVZ.z;
 
-        bHit = abs(CurrZDepth - HitZDepth) < RelTexelThickness * max(HitZDepth, .00001f);
+        bHit = bEverAboveSurface
+            && abs(CurrZDepth - HitZDepth) < RelTexelThickness * max(HitZDepth, .00001f);
 
         if (!bHit)
         {

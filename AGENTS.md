@@ -491,6 +491,24 @@ These notes are intentionally brief and supplementary. They should not override 
 - GPU memory allocation failures (VMA) surface as thrown `vk::Error` exceptions, not silent nulls; the RDG pool catches them and aborts with a FATAL log. Do not assume silent OOM when analyzing GPU crashes.
 - Aftermath crash dumps name the faulting shader only by hash. In Debug/RelWithDebInfo builds, every shader module's hash→name mapping is logged and its SPIR-V is dumped to `shader_binaries/<HEXHASH>.spv` next to the exe — match the hash to identify the shader.
 
+### Renderer Debug Facilities & Hard-Won Lessons
+
+These were learned the hard way while debugging GI artifacts remotely. Read before touching the diffuse-indirect debug path.
+
+- **GI probe ray dump (the main weapon)**: `pymi dump_probe_rays --tile X Y` sets `r.diffuse_indirect_lighting.debug.probe_tile` + `...output_probe_update_rays`, steps frames until the tile's probe spawns, and decodes the 64 update rays into JSON (dir / t / hit / hit_pos / hit_normal / radiance, plus hit/miss means). Tiles are 8x8 px; the probe pixel = tile*8 + Halton jitter, so a tile whose pixels are mostly flat top faces can have its probe land on a **wall** — always check the probe normal in the dump before interpreting results.
+- **Debug buffers must be persistent, not transient.** Transient per-frame RDG buffers are recycled by the pool every frame, so any dump/readback mechanism that writes into them and reads them after `WaitForIdle` silently returns pool garbage (this cost a day of false leads). The traced-ray debug buffers are persistent since 2026-07 (`RendererView::DebugBuffers::*_rhi_`, imported per frame); if you add debug buffers, follow that pattern.
+- **Validate dumps, don't trust them.** The dump block writes a magic tag (`Debug_TracedRayDirections[251]`) when it runs; `pymi dump_probe_rays` additionally requires count==64 and `probe.pixel//8 == tile`. A dump with garbage values (count like 1058262330, directions like (1000,0,0)) means the tile was in the spawn list but its rays were never set up that frame — retry, or hold `r.diffuse_indirect_lighting.reset` to force full clean spawns (this wipes GI history).
+- **`r.diffuse_indirect_lighting.screen_probes_ray_freeze_seed` also freezes tile spawn parity.** `TileProbeSpawnSeed` becomes 0, so `ShouldSpawnProbe` gets stuck on one parity and half the tiles never spawn. The name suggests it only freezes ray directions.
+- **Suspend+step drives spawn parity, not wall-clock.** Tile spawning alternates by `(tileX+tileY)%2 == TileProbeSpawnSeed%2` per rendered frame. If your tile never spawns, check parity or use GI reset (reset frames spawn everything).
+- **Ray dump slots are direction-keyed, collisions overwrite.** The 64 rays are scattered into 64 octahedral-hemisphere texels; ~1/3 of slots stay empty on any given dump. Empty slots read as zero, not as data.
+- **The 4-byte count buffer.** `Debug_TracedRaysCount` is a single uint32; writing magic tags at `[1]`/`[2]` is out of bounds and silently lands nowhere useful. Put stamps in the float3 directions buffer instead.
+- **There is a renderer debug cursor**: `r.debug.cursor_screen_coords_x/y` (INT_MIN = unset). Older dump code keyed off `Debug.CursorScreenCoords`.
+- **Worldgen ground truth is replicable**: `SimpleTerrainWorldgen(seed=1337)` is deterministic (16-block chunks, `terrain_height = int(64 + octaves(x*0.01, z*0.01, 4)*32)`, top face at height+1, columns solid `[0..h]`). `tmp/heightmap.py` is a bit-exact Python replica — validate it against depth-reconstructed world positions from an exported frame (agreement is ~5 mm), then use it to check whether any reported ray hit lies on real geometry.
+- **The dynamic-sky cubemap uses the "light travel direction" convention**: texel at direction D holds radiance of light *traveling* D. With the sun overhead, the sky lives around `-Y` (light falls down), so `EvaluateEnvironmentMap(-rayDir)` on an up-going ray correctly samples it, and `+Y` is black. Do not "fix" the sign without checking both consumers.
+- **Same shader file, different kernels = different pipelines.** Kernels sharing one params struct can still get different root signatures (e.g. when `DEBUG_OUTPUT_TRACED_RAY` adds bindings to only one variant). If a resource samples correctly in one kernel but reads black in another from the same params block, suspect per-variant binding/relocation, not the resource content.
+- Float-vector cvars parse as comma-separated (`"81,105"`), not space-separated and not JSON arrays.
+
+
 ### Windows Shell / Build Notes
 
 - `cmake --build` (Ninja) requires the MSVC environment (`vcvars64.bat`); without it, cl cannot find even STL headers. CLion's cmake lives at `C:\Program Files\JetBrains\CLion 2026.1\bin\cmake\win\x64\bin\cmake.exe`.
