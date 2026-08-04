@@ -14,6 +14,8 @@
 
 #include "r_persistent.h"
 #include "r_light_structure.h"
+
+#include "r_sky.h"
 #include "../shaders/shared/SharedLight.hlsl"
 #include "../shaders/shared/SharedLightClusterHierarchy.hlsl"
 MI_NAMESPACE_BEGIN
@@ -179,12 +181,9 @@ void FillUniformBufferForLightStructure(RendererView *view, LightStructureUB *UB
     else UB->FrameIndex = view->persistent_data_->frame_index_;
     UB->MaxNumLights = (uint32_t)max_num_lights;
     UB->LightGridMaxNumEntries = std::max(CVar_MaxNumLightGridEntries.Get(), 1);
-
-    if (auto env = view->scene_->GetSkyTexture()) {
-        auto num_env_mips = env->GetMipLevels();
+    {
+        auto num_env_mips = GetSceneEnvironmentMapMipLevels(view->scene_, view);
         UB->EnvironmentLightHemisphereSampleLOD = std::max(float(num_env_mips) - 1.75f, 0.f);
-    } else {
-        UB->EnvironmentLightHemisphereSampleLOD = 0;
     }
     UB->LightCullingRate = CVar_LightCullingRate.Get();
 
