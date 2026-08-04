@@ -80,6 +80,16 @@ RDGTexture *GetSceneEnvironmentMap(Scene *scene, RendererView *view, RenderGraph
     return nullptr;
 }
 
+uint32_t GetSceneEnvironmentMapNumMips(Scene *scene, RendererView *view) {
+    if (CVar_EnableDynamicSky.Get() && view && view->dynamic_sky_.out_skycube_) {
+        return view->dynamic_sky_.out_skycube_->GetDesc().mip_levels;
+    }
+    if (scene && scene->GetSkyTexture() && scene->GetSkyTexture()->GetDeviceTexture()) {
+        return scene->GetSkyTexture()->GetDeviceTexture()->GetDesc().mip_levels;
+    }
+    return 0;
+}
+
 void Renderer::Render_UpdateDynamicSky(RendererView *view, RenderGraphBuilder &builder) {
     if (!CVar_EnableDynamicSky.Get()) return;
     if (!view->dynamic_sky_.raw_skycube_ || !view->dynamic_sky_.out_skycube_) return;

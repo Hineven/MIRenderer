@@ -18,6 +18,8 @@ extern CVar<bool> CVar_EnableDynamicSky;
 
 RDGTexture *GetSceneEnvironmentMap(Scene *scene, RendererView *view, RenderGraphBuilder &builder);
 
+uint32_t GetSceneEnvironmentMapMipLevels(Scene *scene, RendererView *view);
+
 MI_NAMESPACE_END
 
 #endif // MI_R_SKY_H
