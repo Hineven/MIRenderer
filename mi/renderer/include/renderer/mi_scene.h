@@ -77,8 +77,12 @@ class Scene : public NonMovable, public NonCopyable, public IDeferredFreeOwner {
 public:
     friend class Renderable;
 
-    // Visibility buffer reserved 24 bits for renderable index.
-    constexpr static uint32_t kMaxNumRenderablesMax = 1 << 24;
+    // Visibility buffer x-channel reserves 20 bits for the renderable index
+    // (DrawStaticMeshes.hlsl DecodeVisibility: RenderableIndex = x & 0xFFFFFu).
+    // The remaining 12 bits of x carry the renderable type. Note the RT
+    // instance_custom_index is a separate 24-bit field and is NOT bit-width
+    // aligned with this (StaticMesh/VolumeGrid use the full 24 bits there).
+    constexpr static uint32_t kMaxNumRenderablesMax = 1 << 20;
     // Limit to a smaller number for memory efficiency. This can be increased if needed.
     constexpr static uint32_t kMaxNumRenderables = 4096;
 

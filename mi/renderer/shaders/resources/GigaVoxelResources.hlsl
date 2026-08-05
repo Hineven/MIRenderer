@@ -27,6 +27,11 @@ StructuredBuffer<GigaVoxelChunkHeader> GigaVoxelChunkHeaderBuffer;
 // RenderableIndex + GigaVoxelIndex. See SharedGigaVoxel.hlsl.
 StructuredBuffer<GigaVoxelInstanceRTHeader> GigaVoxelInstanceRTHeaderBuffer;
 
+// Per-subchunk metadata (one row per non-empty subchunk). Subchunks of the same chunk
+// are contiguous in this buffer, and the chunk's GigaVoxelChunkHeader carries the
+// offset/count of its subchunks in this buffer.
+StructuredBuffer<GigaVoxelChunkNonEmptySubchunkMetadata> GigaVoxelChunkNonEmptySubchunkMetadataBuffer;
+
 // =============================================================================
 // Decode a GigaVoxel RT instance_custom_index into (RTHeaderIndex, ChunkIndex).
 //
@@ -63,7 +68,8 @@ void DecodeGigaVoxelInstanceCustomIndex(uint InstanceCustomIndex,
 // =============================================================================
 IntersectionMaterial EvaluateGigaVoxelRenderableIntersectionMaterial (
     uint InstanceCustomIndex, // raw InstanceID() (encodes RenderableIndex + ChunkIndex)
-    uint PrimitiveIndex,      // chunk-local triangle index (RT builtin)
+    uint GeometryIndex,       // geometry description index (RT builtin GeometryIndex())
+    uint PrimitiveIndex,      // geometry-local triangle index (RT builtin)
     float2 Barycentrics,      // intersection barycentrics
     float3x4 ObjectToWorld,   // chunk-local -> world (RT builtin ObjectToWorld3x4())
     float3x3 NormalTransform  // world-space normal basis = transpose(WorldToObject3x4())
@@ -82,12 +88,21 @@ IntersectionMaterial EvaluateGigaVoxelRenderableIntersectionMaterial (
     // Chunk-level: geometry span in the global uber buffers.
     GigaVoxelChunkHeader CH = GigaVoxelChunkHeaderBuffer[ChunkIndex];
 
-    // Resolve the triangle's 3 indices (PrimitiveIndex is chunk-local, 0-based;
+    // Resolve the triangle's 3 indices (PrimitiveIndex is geometry-local, 0-based;
     // CH.IndexOffset rebases it into the global index uber buffer).
-    uint IndexOffset = CH.IndexOffset + PrimitiveIndex * 3;
+    uint ChunkSubchunkMetadataOffset, ChunkSubchunkMetadataCount;
+    UnpackNonEmptySubchunkMetadataListOffset_Count(
+        CH.NonEmptySubchunkMetadataListOffset_Count, ChunkSubchunkMetadataOffset, ChunkSubchunkMetadataCount
+    );
+    uint SubchunkIndexOffset = GigaVoxelChunkNonEmptySubchunkMetadataBuffer[ChunkSubchunkMetadataOffset + GeometryIndex].SubchunkIndexOffset;
+    uint SubchunkPrimitiveIndex = PrimitiveIndex;
+    uint IndexOffset = CH.IndexOffset + SubchunkIndexOffset + SubchunkPrimitiveIndex * 3;
+    // Within the index buffer, the 3 indices are relative to the chunk's vertex span (CH.VertexOffset).
+    // No extra subchunk vertex offset is needed (currently).
     uint IA = CH.VertexOffset + GigaVoxelIndexBuffer[IndexOffset + 0];
     uint IB = CH.VertexOffset + GigaVoxelIndexBuffer[IndexOffset + 1];
     uint IC = CH.VertexOffset + GigaVoxelIndexBuffer[IndexOffset + 2];
+
 
     GigaVoxelVertex VA = GigaVoxelVertexBuffer[IA];
     GigaVoxelVertex VB = GigaVoxelVertexBuffer[IB];
@@ -103,7 +118,8 @@ IntersectionMaterial EvaluateGigaVoxelRenderableIntersectionMaterial (
     float3 LocalPosition = VA.position * w0 + VB.position * w1 + VC.position * w2;
     // Local position in the intersection is relative to the renderable
     Intersection.LocalPosition = LocalPosition + CH.ChunkOrigin;
-    Intersection.WorldPosition = TransformPoint(ObjectToWorld, Intersection.LocalPosition);
+    // LocalPosition is chunk local. And ObejctToWorld is Chunk->World transform (not RenderableTransform(shell->world))
+    Intersection.WorldPosition = TransformPoint(ObjectToWorld, LocalPosition);
 
     // Geometry normal from the face (axis-aligned face normal from greedy mesh).
     // Transform to world via the caller-supplied normal basis (a pure
@@ -137,7 +153,8 @@ IntersectionMaterial EvaluateGigaVoxelRenderableIntersectionMaterial (
 
 IntersectionMaterial EvaluateGigaVoxelRenderableIntersectionMaterial (
     uint InstanceCustomIndex, // raw InstanceID() (encodes RenderableIndex + ChunkIndex)
-    uint PrimitiveIndex,      // chunk-local triangle index (RT builtin)
+    uint GeometryIndex,       // geometry description index (RT builtin GeometryIndex())
+    uint PrimitiveIndex,      // geometry-local triangle index (RT builtin)
     float2 Barycentrics       // intersection barycentrics
 ) {
     IntersectionMaterial Intersection = (IntersectionMaterial)0;
@@ -154,9 +171,17 @@ IntersectionMaterial EvaluateGigaVoxelRenderableIntersectionMaterial (
     // Chunk-level: geometry span in the global uber buffers.
     GigaVoxelChunkHeader CH = GigaVoxelChunkHeaderBuffer[ChunkIndex];
 
-    // Resolve the triangle's 3 indices (PrimitiveIndex is chunk-local, 0-based;
+    // Resolve the triangle's 3 indices (PrimitiveIndex is geometry-local, 0-based;
     // CH.IndexOffset rebases it into the global index uber buffer).
-    uint IndexOffset = CH.IndexOffset + PrimitiveIndex * 3;
+    uint ChunkSubchunkMetadataOffset, ChunkSubchunkMetadataCount;
+    UnpackNonEmptySubchunkMetadataListOffset_Count(
+        CH.NonEmptySubchunkMetadataListOffset_Count, ChunkSubchunkMetadataOffset, ChunkSubchunkMetadataCount
+    );
+    uint SubchunkIndexOffset = GigaVoxelChunkNonEmptySubchunkMetadataBuffer[ChunkSubchunkMetadataOffset + GeometryIndex].SubchunkIndexOffset;
+    uint SubchunkPrimitiveIndex = PrimitiveIndex;
+    uint IndexOffset = CH.IndexOffset + SubchunkIndexOffset + SubchunkPrimitiveIndex * 3;
+    // Within the index buffer, the 3 indices are relative to the chunk's vertex span (CH.VertexOffset).
+    // No extra subchunk vertex offset is needed (currently).
     uint IA = CH.VertexOffset + GigaVoxelIndexBuffer[IndexOffset + 0];
     uint IB = CH.VertexOffset + GigaVoxelIndexBuffer[IndexOffset + 1];
     uint IC = CH.VertexOffset + GigaVoxelIndexBuffer[IndexOffset + 2];
@@ -215,7 +240,7 @@ IntersectionMaterial EvaluateGigaVoxelRenderableIntersectionMaterial (
 // Visibility payload (GigaVoxel VC, per gigavoxel_visibility_buffer.md §3.2):
 //   x[19:0]  RenderableIndex, x[31:20] RenderableType (= kGigaVoxel)
 //   y        GlobalChunkIndex
-//   z[15:0]  PrimitiveIndex (chunk-local), z[31:16] reserved
+//   z[15:0]  ChunkPrimitiveIndex (chunk-local), z[31:16] reserved
 //   w        Barycentrics.z (f32, NON-NaN -> VC branch; NaN would mean LFC)
 //
 // Bary.x = 1 - Bary.y - Bary.z (derived). This mirrors the RT path but resolves
@@ -225,7 +250,7 @@ IntersectionMaterial EvaluateGigaVoxelRenderableIntersectionMaterial (
 IntersectionMaterial EvaluateGigaVoxelVisibilityIntersectionMaterial (
     uint RenderableIndex,
     uint GlobalChunkIndex,
-    uint PrimitiveIndex,
+    uint ChunkPrimitiveIndex,
     float2 Barycentrics    // (.y, .z); .x derived
 ) {
     IntersectionMaterial Intersection = (IntersectionMaterial)0;
@@ -237,8 +262,8 @@ IntersectionMaterial EvaluateGigaVoxelVisibilityIntersectionMaterial (
     // Chunk-level: geometry span in the global uber buffers.
     GigaVoxelChunkHeader CH = GigaVoxelChunkHeaderBuffer[GlobalChunkIndex];
 
-    // Resolve the triangle's 3 indices (PrimitiveIndex is chunk-local, 0-based).
-    uint IndexOffset = CH.IndexOffset + PrimitiveIndex * 3;
+    // Resolve the triangle's 3 indices (ChunkPrimitiveIndex is chunk-local, 0-based).
+    uint IndexOffset = CH.IndexOffset + ChunkPrimitiveIndex * 3;
     uint IA = CH.VertexOffset + GigaVoxelIndexBuffer[IndexOffset + 0];
     uint IB = CH.VertexOffset + GigaVoxelIndexBuffer[IndexOffset + 1];
     uint IC = CH.VertexOffset + GigaVoxelIndexBuffer[IndexOffset + 2];

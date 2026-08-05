@@ -8,30 +8,31 @@
 
 ### 1.1 现状
 
-MIRenderer 的 static mesh 走 **visibility buffer + deferred decode** 路径：
+MIRenderer 的 opaque 几何走 **visibility buffer + deferred decode** 路径：
 
 ```
-DrawDeferredStaticMeshes (HW raster)
-  PS 写 G_visibility_ (R32G32B32A32_UINT) + G_depth_ (D32, reversed-z)
+DrawDeferredStaticMeshes (HW raster)   — kClear 清空 + 写 G_visibility_ + G_depth_
+DrawGigaVoxelVC (HW raster, kLoad)     — GigaVoxel VC chunk 叠层写同一 target
        ↓
 DecodeVisibility (compute, 16x16 tiles)
-  读 G_visibility_ + G_depth_ → 解码出 RenderableIndex / PrimitiveIndex / Barycentrics
+  读 G_visibility_ + G_depth_（Depth == 0 判空）→ 按 RenderableType 解码
   → 查 RenderableHeader / Material / Geometry 表 → 写出 G_albedo / G_normal / ... G_motion_vector
 ```
 
 当前 visibility 位分配（`mi/renderer/shaders/DrawStaticMeshes.hlsl`）：
 
 ```
-uint4 Visibility:
-  x = DescriptorIndex(8) << 24 | RenderableIndex(24)
-  y = PrimitiveIndex (32bit)
-  z = Barycentrics.y (f32)
-  w = Barycentrics.z (f32)
+uint4 Visibility (128bit):
+  x[19:0]   RenderableIndex   (20bit)  ← 路由键: 指向 Scene 的 renderable 槽
+  x[31:20]  RenderableType    (12bit)  ← 第一时间决定 decode 分支
+  y/z/w     Payload (96bit)            ← 按 RenderableType 自由编码（见 §3）
 ```
 
-- `RenderableIndex` 占 24bit（实际仅用了高位打包），但 ray tracing 的 `InstanceCustomIndex` 只用 20bit（`RENDERABLE_INDEX_NUM_BITS = 20`，见 `SharedRenderable.hlsl`），两套编码不对齐。
-- `DescriptorIndex` 硬编码在 x 高 8 位，限制了 `kMaxNumGeometries = 256`。
-- 整个 payload 语义绑定在 static mesh 的"三角形 + bary"模型上，无法容纳 GigaVoxel 这类非三角形几何。
+- `RenderableIndex` 占 20bit（decode 掩码 `x & 0xFFFFFu`），`Scene::kMaxNumRenderables` 上限受此约束。
+- `RenderableType` 直接进 x 高 12bit（值来自 `MI_RENDERABLE_TYPE_*` 宏，RDGShader 按光追类注册序注入），decode 无需先查 `RenderableHeaderBuffer`。
+- `StaticMesh` payload：`y[7:0] = DescriptorIndex`（≤ `kMaxNumGeometries = 256`）、`y[31:8] = PrimitiveIndex`（24bit）、`z/w = Bary.y/.z`（f32）。
+- `GigaVoxel` payload：`y = GlobalChunkIndex`（`GigaVoxelChunkHeaderBuffer` 行号）、`z[15:0] = chunk-local PrimitiveIndex`、`z[31:16] = f16(Bary.y)`、`w[15:0] = f16(Bary.z)`、`w[31:16] = 0`。
+- 注意 RT 的 `InstanceCustomIndex` 是独立的 **24bit** 字段，与 visibility 的 20bit **不对齐**：StaticMesh/VolumeGrid 用满 24bit 存 plain RenderableIndex，GigaVoxel 编码 `[RTHeaderIndex:8][chunk_header_index:16]`（见 `SharedGigaVoxel.hlsl`）。
 
 ### 1.2 目标
 
@@ -68,7 +69,7 @@ uint4 Visibility (128bit):
   w         Payload2          (32bit)
 ```
 
-- **RenderableIndex 20bit**：容量 1M，与 ray tracing 的 `INSTANCE_CUSTOM_INDEX_INDEX_MASK`（`SharedRenderable.hlsl`）对齐。这是 visibility 与 ray tracing 共享 renderable index 编码的收敛点。
+- **RenderableIndex 20bit**：容量 1M，是 visibility 的路由键。注意它与 RT `InstanceCustomIndex`（24bit）**不再位宽对齐**：StaticMesh/VolumeGrid 用满 24bit 存 plain RenderableIndex，GigaVoxel 编码 `[RTHeaderIndex:8][chunk_header_index:16]`——visibility 与 RT 共享的是"RenderableIndex 语义"（同一 scene 槽），而非位宽或布局。
 - **RenderableType 12bit**：现 `RenderableType` 枚举仅 5 个值（3bit），12bit 留富余。decode 第一条指令即可 `switch(type)` 分支，无需先查 `RenderableHeaderBuffer`——对全屏 decode pass（1080p ≈ 2M 像素）省掉 2M 次 header 表随机读，cache 友好。
 - **Payload y/z/w 共 96bit**：语义由 `RenderableType` 决定，decode 时按类型解释。不追求跨类型形状统一。
 
@@ -310,7 +311,7 @@ DecodeVisibility(pixel):
 | 决策 | 结论 | 理由 |
 |------|------|------|
 | 单 visibility target vs 多 target | 单 target | 下游光照统一，pass 数少 |
-| RenderableIndex 位数 | 20bit | 与 ray tracing 对齐；GigaVoxel 单槽使容量充足 |
+| RenderableIndex 位数 | 20bit | 容量 1M 充足；注意与 RT 侧 24bit `InstanceCustomIndex` 不对齐（共享语义而非位宽，见 §2.1） |
 | RenderableType 进 visibility | 是（12bit） | decode 第一时间分支，省 header 查表 |
 | Payload 形状是否跨类型统一 | 否 | 各类型按最优编码，LFC 直存颜色最务实 |
 | VC/LFC 区分机制 | NaN sentinel (w) | 零位成本，零 header 查询 |
@@ -320,12 +321,15 @@ DecodeVisibility(pixel):
 
 ---
 
-## 附录 A：与现有代码的对照
+## 附录 A：当前实现对照
 
-| 现有位置 | 现状 | 新方案 |
-|----------|------|--------|
-| `mi/renderer/include/renderer/mi_static_mesh.h:149-150` | `kMaxNumGeometries = 256`, 注释提"visibility buffer reserved 8 bits" | 8bit DescriptorIndex 保留，但从 x 挪到 y[7:0] |
-| `mi/renderer/shaders/DrawStaticMeshes.hlsl:50` | `DescriptorIndex << 24 \| RenderableIndex` | `x = RenderableIndex(20) \| Type(12)<<20`; `y = DescriptorIndex(8) \| PrimitiveIndex(24)<<8` |
-| `mi/renderer/shaders/DrawStaticMeshes.hlsl:131-132` | `RenderableIndex = Visibility.x & 0xFFFFFF; DescriptorRank = (Visibility.x>>24)&0xFF` | `RenderableIndex = Visibility.x & 0xFFFFF; Type = (Visibility.x>>20)&0xFFF; Descriptor = Visibility.y & 0xFF; Primitive = Visibility.y >> 8` |
-| `mi/renderer/include/renderer/mi_renderable.h:81` | `kRenderableIndexNumBits = 20` (ray tracing) | visibility 对齐此值 |
-| `mi/renderer/shaders/shared/SharedRenderable.hlsl:50` | `RENDERABLE_INDEX_NUM_BITS 20` (ray tracing) | 共享定义 |
+§7.1 的 static mesh 格式迁移已完成，以下为当前实现位置（若与代码不符，以代码为准）：
+
+| 位置 | 内容 |
+|------|------|
+| `mi/renderer/include/renderer/mi_scene.h` | `kMaxNumRenderablesMax = 1 << 20`（visibility x[19:0] 容量上限，实际限 `kMaxNumRenderables = 4096`） |
+| `mi/renderer/shaders/DrawStaticMeshes.hlsl` DrawDeferredStaticMeshesVS/PS | 打包 `x = (RenderableIndex & 0xFFFFFu) \| (MI_RENDERABLE_TYPE_* << 20)`；PS 写 `y = DescriptorIndex(8) \| PrimitiveIndex(24)<<8`，`z/w = Bary.y/.z` |
+| `mi/renderer/shaders/DrawStaticMeshes.hlsl` DecodeVisibility | `RenderableIndex = x & 0xFFFFFu; Type = (x >> 20) & 0xFFFu`；按 Type switch，StaticMesh / GigaVoxel 各自解码 payload |
+| `mi/renderer/shaders/DrawGigaVoxel.hlsl` DrawGigaVoxelVCPS | GigaVoxel payload：`y = GlobalChunkIndex`，`z = (ChunkPrimitiveIndex \| f16(Bary.y)<<16)`，`w = f16(Bary.z)`（w 高 16 位保持 0） |
+| `mi/renderer/include/renderer/mi_renderable.h` | RT `InstanceCustomIndex`（24bit）契约按类型定义：StaticMesh/VolumeGrid = plain RenderableIndex；GigaVoxel = `[RTHeaderIndex:8][chunk_header_index:16]`（编码见 `mi_giga_voxel.cpp` `GigaVoxelInstance::RebuildCachedInstances`，解码见 `SharedGigaVoxel.hlsl`） |
+| `mi/renderer/include/renderer/mi_static_mesh.h` | `kMaxNumGeometries = 256`（8bit DescriptorIndex，位于 payload y[7:0]） |

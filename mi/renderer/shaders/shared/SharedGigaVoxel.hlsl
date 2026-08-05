@@ -35,8 +35,10 @@ struct GigaVoxelHeader {
 // GigaVoxelGeometryHeap), indexed by a stable global chunk index assigned at
 // AllocateChunk time. This is what lets a visibility-buffer pixel / RT hit
 // recover the chunk's vertex/index span in the global uber buffers from just a
-// chunk index — the RT instance_custom_index encodes (RenderableIndex | chunk
-// index << 20), and the visibility-buffer payload stores the chunk index.
+// chunk index — the RT instance_custom_index low 16 bits carry the
+// chunk_header_index ([RTHeaderIndex:8][chunk_header_index:16], see
+// GigaVoxelInstanceRTHeader below), and the visibility-buffer payload y stores
+// the same global chunk index.
 //
 // Offsets follow the same convention as elsewhere:
 //   - VertexOffset is measured in elements (sizeof(GigaVoxelVertex) units).
@@ -58,8 +60,19 @@ struct GigaVoxelChunkHeader {
     uint VertexCount;
     uint IndexCount;
     float3 ChunkOrigin;       // World position of the chunk's local-space origin
-    uint _Padding0;           // explicit pad -> 32 bytes, 16-byte aligned
+    // Offset (in elements) into the per-chunk non-empty subchunk metadata list, and count of entries (24 + 8 bits)
+    uint NonEmptySubchunkMetadataListOffset_Count;
 };
+
+FORCEINLINE uint PackNonEmptySubchunkMetadataListOffset_Count(uint Offset, uint Count) {
+    return (Count << 24) | (Offset & 0xFFFFFFu);
+}
+#ifndef __cplusplus
+void UnpackNonEmptySubchunkMetadataListOffset_Count(uint Packed, out uint Offset, out uint Count) {
+    Offset = Packed & 0xFFFFFFu;
+    Count  = (Packed >> 24) & 0xFFu;
+}
+#endif
 
 // =============================================================================
 // GigaVoxelVertex: GPU-friendly vertex format for VC (Vanilla Chunk) geometry.
@@ -120,6 +133,16 @@ struct GigaVoxelInstanceRTHeader {
 #define GIGA_VOXEL_RT_HEADER_INDEX_SHIFT 16u
 #define GIGA_VOXEL_RT_HEADER_INDEX_MASK  (0xFFu << GIGA_VOXEL_RT_HEADER_INDEX_SHIFT)
 #define GIGA_VOXEL_RT_CHUNK_INDEX_MASK   0xFFFFu
+
+// Metadata for a non-empty 16x16 subchunk within a chunk
+struct GigaVoxelChunkNonEmptySubchunkMetadata {
+    uint32_t SubchunkVertexOffset;
+    uint32_t SubchunkVertexCount;
+    uint32_t SubchunkIndexOffset;
+    uint32_t SubchunkIndexCount;
+//     uint32_t SubchunkY;
+//     uint32_t Opaque; // 0 or 1
+};
 
 #ifndef __cplusplus
 // Decode a GigaVoxel RT InstanceCustomIndex into (header_idx, chunk_header_idx).

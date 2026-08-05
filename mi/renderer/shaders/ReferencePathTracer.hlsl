@@ -498,8 +498,8 @@ void ReferencePathTracerRaygen() {
                 );
             } else if(Payload.HitType == HIT_TYPE_GIGA_VOXELS) {
                 uint InstanceIndex = Payload.HitInstanceCustomIndex;
-                IntersectionMaterial Intersection = EvaluateGigaVoxelRenderableIntersectionMaterial(
-                    InstanceIndex, HitGeometryIndex, Payload.HitPrimitiveIndex, Payload.HitBarycentrics
+                Intersection = EvaluateGigaVoxelRenderableIntersectionMaterial(
+                    InstanceIndex, Payload.HitGeometryIndex, Payload.HitPrimitiveIndex, Payload.HitBarycentrics
                 );
             } else {
                 // Should not happen: we hit a mysterious surface that is neither static mesh nor giga voxel. Just forward the ray.
@@ -754,7 +754,7 @@ void ReferencePathTracerAnyHit_VolumeGrid(inout RayPayload Payload: SV_RayPayloa
 void ReferencePathTracerAnyHit_GigaVoxel(inout RayPayload Payload: SV_RayPayload,
                                BuiltInTriangleIntersectionAttributes Attributes: SV_IntersectionAttributes) {
     IntersectionMaterial Intersection = EvaluateGigaVoxelRenderableIntersectionMaterial(
-        InstanceID(), PrimitiveIndex(), Attributes.barycentrics,
+        InstanceID(), GeometryIndex(), PrimitiveIndex(), Attributes.barycentrics,
         ObjectToWorld3x4(), transpose(To3x3(WorldToObject3x4())));
     if(Intersection.Opacity < 0.01) {
         IgnoreHit();

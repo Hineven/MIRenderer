@@ -144,6 +144,9 @@ public:
     static GigaVoxelGeometryHeap * GetGlobalGeometryHeap();
     static GigaVoxelGeometryHeap * GetGeometryHeap() { return GetGlobalGeometryHeap(); }
 
+    // Chunk non-empty subchunk metadata buffer (per-chunk).
+    static DeviceUberBufferArrayInterface * GetChunkNonEmptySubchunkMetadataBuffer ();
+
     // ---- TLAS instance gathering (per-chunk BLAS → N instances) ----
     // shellIndex is the dense index of this asset in its GigaVoxelShellRegistry
     // (0..255). It occupies the low 8 bits of instance customIndex. Set once
@@ -251,8 +254,8 @@ protected:
     std::unordered_map<GigaVoxelChunkId, TRef<RHIAccelerationStructure>> chunk_BLAS_;
     // chunk ids whose BLAS needs (re)building this frame.
     std::unordered_set<GigaVoxelChunkId> chunk_blas_dirty_;
-    struct ChunkSubchunkMetadataList {
-        struct ChunkSubchunkMetadata {
+    struct ChunkNonEmptySubchunkMetadataList {
+        struct ChunkNonEmptySubchunkMetadata { // Non-empty subchunks
             uint32_t subchunk_vertex_offset;
             uint32_t subchunk_vertex_count;
             uint32_t subchunk_index_offset;
@@ -260,9 +263,10 @@ protected:
             uint32_t subchunk_y : 31;
             uint32_t opaque : 1;
         };
-        std::vector<ChunkSubchunkMetadata> subchunks;
+        std::vector<ChunkNonEmptySubchunkMetadata> subchunks;
+        TRef<DeviceUberBufferArrayAllocation> subchunks_device;
     };
-    std::unordered_map<GigaVoxelChunkId, ChunkSubchunkMetadataList> chunk_subchunks_;
+    std::unordered_map<GigaVoxelChunkId, ChunkNonEmptySubchunkMetadataList> chunk_subchunks_;
     // chunk id -> partition id (one partition per chunk). Allocated from the
     // renderer's PartitionAllocator; freed on chunk removal.
     std::unordered_map<GigaVoxelChunkId, uint32_t> chunk_partitions_;

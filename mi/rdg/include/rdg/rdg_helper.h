@@ -104,11 +104,11 @@ public:
     // Enqueue upload commands to the RHI graphics command queue and place barriers.
     // If you want that happen immediately, launch a submit on the queue and wait idle.
     static void Upload_Async (RHIBufferSpan buffer, const void * data, size_t size) ;
-    // You should manually barrier / wait for idle on the queue before the buffer is used.
+    // Async. Barriers placed automatically
     static void Upload_Async (RHICommandQueueGraphics & queue, RHIBufferSpan buffer, const void * data, size_t size) ;
-    // You should manually barrier / wait for idle on the queue before the buffer is used.
+    // Async. Barriers placed automatically
     static void Upload_Async (RHICommandQueueGraphics & queue, RHITexture * texture, const void * data, size_t size, RHITextureLayoutType dst_layout, RHIGPUAccessFlags dst_access) ;
-    // You should manually barrier / wait for idle on the queue before the buffer is used.
+    // Async. Barriers placed automatically
     template<CMemTrivial T>
     static void Upload_Async (RHICommandQueueGraphics & queue, RHIBuffer * buffer, size_t offset, const T & data) {
         Upload_Async(queue, RHIBufferSpan{buffer, offset, sizeof(T)}, &data, sizeof(T));

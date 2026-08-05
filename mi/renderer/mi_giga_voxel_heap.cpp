@@ -14,6 +14,7 @@
 #include <rhi/rhi.h>
 #include <rhi/rhi_buffer.h>
 
+#include "renderer/mi_buffer_heap.h"
 #include "renderer/mi_renderer_view.h"
 
 MI_NAMESPACE_BEGIN
@@ -177,6 +178,7 @@ void GigaVoxelGeometryHeap::FreeChunk(const GigaVoxelChunkHandle & handle) {
 
 void GigaVoxelGeometryHeap::UpdateChunkHeader(
     const GigaVoxelChunkHandle & handle,
+    DeviceUberBufferArrayAllocation * non_empty_subchunk_metadata_allocation,
     RHICommandQueueGraphics * queue,
     BatchedUploadContext * ctx) {
     if (!handle.valid || handle.chunk_header_index == 0xFFFFFFFFu) return;
@@ -190,6 +192,10 @@ void GigaVoxelGeometryHeap::UpdateChunkHeader(
     // visibility path reads this to place them into world space. (The RT path
     // gets the same placement via the per-chunk TLAS instance transform.)
     row.ChunkOrigin = GigaVoxelChunkWorldOrigin(handle.coord);
+    // Referring to non-empty subchunk metadata. Useful for raytracing shader decode.
+    row.NonEmptySubchunkMetadataListOffset_Count = PackNonEmptySubchunkMetadataListOffset_Count(
+        non_empty_subchunk_metadata_allocation->GetElementOffset(), non_empty_subchunk_metadata_allocation->GetElementCount()
+    );
     cpu_chunk_headers_[handle.chunk_header_index] = row;
     EnsureGPUChunkHeaderCapacity(handle.chunk_header_index + 1, queue);
     if (ctx) {

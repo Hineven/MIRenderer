@@ -174,6 +174,7 @@ protected:
     uint32_t allocation_alignment {};
 };
 
+// An uber buffer with fixed size elements.
 class DeviceUberBufferArrayInterface : public NonMovable, public NonCopyable, public RefCounted<> {
 public:
     friend class DeviceUberBufferArrayAllocation;
@@ -185,11 +186,13 @@ public:
         DeviceBindlessResourceAllocator * allocator
     ): descs_(std::move(descs)), allocation_alignment_elements_(allocation_alignment_elements), allocator_(allocator) {}
 
+    // Return .second == true if successful
     virtual std::pair<uint32_t, bool> Allocate(uint32_t element_count, bool allow_expansion = true) = 0;
 
+    // Return .second == true if successful
     FORCEINLINE std::pair<TRef<DeviceUberBufferArrayAllocation>, bool> AllocateRefCounted(uint32_t element_count, bool allow_expansion = true) {
         auto result = Allocate(element_count, allow_expansion);
-        if (result.first != UINT32_MAX) return {CreateAllocation(result.first, element_count), true};
+        if (result.first != UINT32_MAX) return {CreateAllocation(result.first, element_count), result.second};
         return {};
     }
 

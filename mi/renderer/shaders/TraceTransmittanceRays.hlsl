@@ -237,7 +237,7 @@ void TraceTransmittanceRaysAnyHit_GigaVoxel(inout RayPayload Payload: SV_RayPayl
                                BuiltInTriangleIntersectionAttributes Attributes: SV_IntersectionAttributes) {
 
     IntersectionMaterial Intersection = EvaluateGigaVoxelRenderableIntersectionMaterial(
-        InstanceID(), PrimitiveIndex(), Attributes.barycentrics,
+        InstanceID(), GeometryIndex(), PrimitiveIndex(), Attributes.barycentrics,
         ObjectToWorld3x4(), transpose(To3x3(WorldToObject3x4())));
     // Intersection.Opacity is the atlas alpha; transmittance loss = (1 - opacity).
     Payload.Transmittance *= saturate(1.f - Intersection.Opacity);

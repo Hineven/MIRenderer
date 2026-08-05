@@ -191,6 +191,7 @@ public:
     // with better performance.
     void UpdateChunkHeader(
         const GigaVoxelChunkHandle & handle,
+        DeviceUberBufferArrayAllocation * non_empty_subchunk_metadata,
         RHICommandQueueGraphics * queue = nullptr,
         BatchedUploadContext * ctx = nullptr
     );

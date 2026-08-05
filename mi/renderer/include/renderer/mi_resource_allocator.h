@@ -232,6 +232,12 @@ public:
         return giga_voxel_instance_rt_header_buffer_.Raw();
     }
 
+    // ---- Gigavoxel per-chunk subchunk metadata buffer ----
+    // used to decode hit primitive in raytracing shaders.
+    FORCEINLINE DeviceUberBufferArrayInterface * GetGigaVoxelChunkNonEmptySubchunkMetadataBuffer() const {
+        return giga_voxel_chunk_non_empty_subchunk_metadata_buffer_.Raw();
+    }
+
     // ---- Global GigaVoxel geometry heap + block atlas ----
     // These are process-global GigaVoxel resources that previously lived as
     // class-statics on GigaVoxel (mi_giga_voxel.h). Owning them here guarantees
@@ -307,6 +313,8 @@ protected:
     // Per-instance RT header side table for GigaVoxel (GigaVoxelInstanceRTHeader rows,
     // indexed by the high 8 bits of a GigaVoxel RT InstanceCustomIndex).
     TRef<RHIBuffer> giga_voxel_instance_rt_header_buffer_;
+    // Per-chunk subchunk metadata buffer. Allocated per-chunk with non-uniform sizes.
+    TRef<DeviceUberBufferArrayInterface> giga_voxel_chunk_non_empty_subchunk_metadata_buffer_;
 
     // Global GigaVoxel geometry heap (shared vertex/index/chunk-header GPU buffers
     // for all GigaVoxel assets) + global block atlas. Owned here so they die before

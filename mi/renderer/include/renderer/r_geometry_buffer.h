@@ -11,9 +11,14 @@
 MI_NAMESPACE_BEGIN
 
 struct GeometryBufferData : public RefCounted<> {
-    // Visibility buffer
-    // 0: Renderable index, 1: Descriptor Index (8bits) + Primitive Index (24bits)
-    // 2, 3: Barycentrics (yz)
+    // Visibility buffer (R32G32B32A32_UINT, opaque raster only). Unified format:
+    //   x[19:0]  RenderableIndex, x[31:20] RenderableType (routing key)
+    //   y/z/w    payload, interpreted PER-RENDERABLE-TYPE:
+    //     StaticMesh: y[7:0]=DescriptorIndex, y[31:8]=PrimitiveIndex, z/w=Bary.yz
+    //     GigaVoxel : y=GlobalChunkIndex, z=(chunk-local PrimitiveIndex | f16(Bary.y)<<16),
+    //                 w=f16(Bary.z) with high 16 bits 0
+    // See gigavoxel_visibility_buffer.md §2/§3 and DrawStaticMeshes.hlsl
+    // DecodeVisibility for the authoritative contract.
     TRef<RDGTexture> G_visibility_;
     // Depth buffer for deferred shading. Reversed-Z D32 float
     TRef<RDGTexture> G_depth_;

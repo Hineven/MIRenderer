@@ -41,6 +41,10 @@ GigaVoxelGeometryHeap * GigaVoxel::GetGlobalGeometryHeap() {
     return Renderer::Get().GetDeviceAllocator()->GetGigaVoxelGeometryHeap();
 }
 
+DeviceUberBufferArrayInterface * GigaVoxel::GetChunkNonEmptySubchunkMetadataBuffer () {
+    return Renderer::Get().GetDeviceAllocator()->GetGigaVoxelChunkNonEmptySubchunkMetadataBuffer();
+}
+
 GigaVoxel::GigaVoxel(): chunk_slots_allocator_(kMaxNumChunkSlots) {
     // Ensure the global geometry heap exists (lazily created on first access).
     (void) GetGlobalGeometryHeap();
@@ -142,7 +146,7 @@ GigaVoxelChunkHandle GigaVoxel::UploadChunk_Async(GigaVoxelChunkId id,
                                              GigaVoxelChunkCoord coord,
                                              std::vector<uint32_t> subchunk_vertex_offsets,
                                              std::vector<uint32_t> subchunk_index_offsets,
-                                             std::vector<GigaVoxelSubchunkMetadata> subchunk_metadata,
+                                             std::vector<GigaVoxelSubchunkMetadata> in_subchunk_metadata,
                                              std::vector<GigaVoxelVertex> vertices,
                                              std::vector<uint32_t> indices,
                                              BatchedUploadContext * ctx) {
@@ -181,27 +185,59 @@ GigaVoxelChunkHandle GigaVoxel::UploadChunk_Async(GigaVoxelChunkId id,
     // is valid before any BLAS build / raster / RT access this frame.
     auto & upload_queue = RHI::Get().GetGraphicsCommandQueue();
     GetGlobalGeometryHeap()->UpdateChunk_Async(h, vertices, indices, &upload_queue, ctx);
-    GetGlobalGeometryHeap()->UpdateChunkHeader(h, &upload_queue, ctx);
     chunk_handles_[id] = h;
     chunk_coords_[id] = coord;
     mi_assert(subchunk_metadata.size() == subchunk_vertex_offsets.size(), "Must equal");
     mi_assert(subchunk_metadata.size() == subchunk_index_offsets.size(), "Must equal");
-    auto subchunk_meta_structs = std::vector<ChunkSubchunkMetadataList::ChunkSubchunkMetadata>(subchunk_metadata.size());
-    for (size_t i = 0; i < subchunk_metadata.size(); ++i) {
-        ChunkSubchunkMetadataList::ChunkSubchunkMetadata & meta = subchunk_meta_structs[i];
+    auto subchunk_meta_structs = std::vector<ChunkNonEmptySubchunkMetadataList::ChunkNonEmptySubchunkMetadata>();
+    for (size_t i = 0; i < in_subchunk_metadata.size(); ++i) {
+        // Filter non-empty subchunks
+        ChunkNonEmptySubchunkMetadataList::ChunkNonEmptySubchunkMetadata meta {};
         meta.subchunk_vertex_offset = subchunk_vertex_offsets[i];
         meta.subchunk_index_offset = subchunk_index_offsets[i];
-        uint32_t next_voffset = (i < (subchunk_metadata.size() - 1)) ? subchunk_vertex_offsets[i + 1] : (uint32_t)vertices.size();
+        uint32_t next_voffset = (i < (in_subchunk_metadata.size() - 1)) ? subchunk_vertex_offsets[i + 1] : (uint32_t)vertices.size();
         meta.subchunk_vertex_count = next_voffset - subchunk_vertex_offsets[i];
-        uint32_t next_ioffset = (i < (subchunk_metadata.size() - 1)) ? subchunk_index_offsets[i + 1] : (uint32_t)indices.size();
+        uint32_t next_ioffset = (i < (in_subchunk_metadata.size() - 1)) ? subchunk_index_offsets[i + 1] : (uint32_t)indices.size();
         meta.subchunk_index_count = next_ioffset - subchunk_index_offsets[i];
-        meta.subchunk_y = subchunk_metadata[i].subchunk_y;
-        meta.opaque = subchunk_metadata[i].opaque;
+        meta.subchunk_y = in_subchunk_metadata[i].subchunk_y;
+        meta.opaque = in_subchunk_metadata[i].opaque;
+        if (meta.subchunk_vertex_count > 0 && meta.subchunk_index_count > 0) {
+            subchunk_meta_structs.push_back(meta);
+        }
     }
-    chunk_subchunks_[id] = ChunkSubchunkMetadataList{.subchunks = subchunk_meta_structs};
+    auto meta_list = ChunkNonEmptySubchunkMetadataList{.subchunks = subchunk_meta_structs};
+    // Allocate a per-chunk non-empty subchunk metadata list.
+    using SubchunkMetaDevice = GigaVoxelChunkNonEmptySubchunkMetadata;
+    meta_list.subchunks_device = GetChunkNonEmptySubchunkMetadataBuffer()
+        ->AllocateRefCounted(meta_list.subchunks.size()).first;
+    // Trannslate to SubchunkMetaDevice for upload
+    std::vector<SubchunkMetaDevice> subchunk_meta_device(meta_list.subchunks.size());
+    for (size_t i = 0; i < meta_list.subchunks.size(); ++i) {
+        subchunk_meta_device[i].SubchunkVertexOffset = meta_list.subchunks[i].subchunk_vertex_offset;
+        subchunk_meta_device[i].SubchunkIndexOffset = meta_list.subchunks[i].subchunk_index_offset;
+        subchunk_meta_device[i].SubchunkVertexCount = meta_list.subchunks[i].subchunk_vertex_count;
+        subchunk_meta_device[i].SubchunkIndexCount = meta_list.subchunks[i].subchunk_index_count;
+    }
+    // Uplaod
+    if (ctx) {
+        ctx->AddWithBarrier(
+            meta_list.subchunks_device->GetRHI(0), subchunk_meta_device.data(),
+            subchunk_meta_device.size() * sizeof(SubchunkMetaDevice), RHIPipelineStageFlagBits::kAllGraphics
+        );
+    } else {
+        Helpers::Upload_Async(upload_queue, meta_list.subchunks_device->GetRHI(0),
+            subchunk_meta_device.data(), subchunk_meta_device.size() * sizeof(SubchunkMetaDevice)
+        );
+    }
+    chunk_subchunks_[id] = meta_list;
+
+    // Update chunk header.
+    GetGlobalGeometryHeap()->UpdateChunkHeader(h, meta_list.subchunks_device.Raw(), &upload_queue, ctx);
+
     // Assign a per-asset slot (for customIndex) + a global partition id (for
     // PTLAS). Both are stable until this chunk is removed.
     AcquireChunkSlotAndPartition(id);
+
     // Per-chunk LOCAL AABB from uploaded vertices (vertices are chunk-local, so
     // this is the bounds in the chunk's local space). The world AABB for PTLAS
     // explicit_aabb is this translated by the chunk's world origin.
@@ -351,7 +387,8 @@ void GigaVoxel::CompactChunks() {
         mi_assert(h.valid, "CompactChunks re-alloc failed (should always fit).");
         h.coord = chunk_coords_[s.id];  // preserve chunk identity -> world origin
         GetGlobalGeometryHeap()->UpdateChunk_Async(h, s.v, s.i, &compact_queue);
-        GetGlobalGeometryHeap()->UpdateChunkHeader(h, &compact_queue);
+        auto subchunk_meta = chunk_subchunks_[s.id]; // Simply reuse the allocated device subchunk meta buffer
+        GetGlobalGeometryHeap()->UpdateChunkHeader(h, subchunk_meta.subchunks_device.Raw(), &compact_queue);
         chunk_handles_[s.id] = h;
         chunk_blas_dirty_.insert(s.id);  // new offset -> BLAS needs rebuild
     }
@@ -405,41 +442,34 @@ void GigaVoxel::BuildDirtyChunkBLAS_Async(DeviceBindlessResourceAllocator * allo
             if (!blas_slot) {
                 blas_slot = RHI::Get().CreateAccelerationStructure(RHIAccelerationStructureType::kBottomLevel);
             }
-            // Build ONE geometry spanning the chunk's full index range. RT
-            // PrimitiveIndex() is GEOMETRY-local, but every GigaVoxel hit shader
-            // decodes it as a chunk-global triangle index
-            // (CH.IndexOffset + PrimitiveIndex * 3, see GigaVoxelResources.hlsl).
-            // The previous per-subchunk geometry split broke that contract: hits
-            // in geometry > 0 fetched another subchunk's triangle from the uber
-            // buffer (correct hit position from the BLAS, wrong normal/UV), which
-            // zeroed NEE on sun-lit ground hits and blacked out GI on block sides.
-            // The subchunk opaque flags still apply, conservatively: any
-            // non-opaque subchunk forces anyhit (alpha test) for the whole chunk.
-            bool all_opaque = true;
-            for (const auto & sm : subchunk_meta) all_opaque &= (sm.opaque != 0);
-            auto as_geom = queue.Allocate<RHIASGeometry[]>(1);
-            as_geom[0] = RHIASGeometry{
-                RHIASGeometryType::kTriangles,
-                all_opaque ? (uint32_t)RHIASGeometryFlagBits::kOpaque : 0,
-                {
-                    RHIBufferSpan{gpu_vbuf, h.vertex_offset * sizeof(GigaVoxelVertex),
-                                  h.vertex_count * sizeof(GigaVoxelVertex)},
-                    sizeof(GigaVoxelVertex),
-                    h.vertex_count,
-                    RHIVertexAttributeFormatType::k3xFp32,
-                    RHIBufferSpan{gpu_ibuf, h.index_offset * sizeof(uint32_t),
-                                  h.index_count * sizeof(uint32_t)},
-                    h.index_count,
-                    RHIIndexType::kUint32
-                }
-            };
+            auto num_subchunks = static_cast<uint32_t>(subchunk_meta.size());
+            auto as_geom = queue.Allocate<RHIASGeometry[]>(num_subchunks);
+            // Each subchunk is a geometry.
+            for (uint32_t i = 0; i < num_subchunks; i++) {
+                auto cur_subchunk_meta = subchunk_meta[i];
+                as_geom[i] = RHIASGeometry{
+                    RHIASGeometryType::kTriangles,
+                    cur_subchunk_meta.opaque ? (uint32_t)RHIASGeometryFlagBits::kOpaque : 0,
+                    {
+                        RHIBufferSpan{gpu_vbuf, h.vertex_offset * sizeof(GigaVoxelVertex),
+                                      h.vertex_count * sizeof(GigaVoxelVertex)},
+                        sizeof(GigaVoxelVertex),
+                        h.vertex_count,
+                        RHIVertexAttributeFormatType::k3xFp32,
+                        RHIBufferSpan{gpu_ibuf, (h.index_offset + cur_subchunk_meta.subchunk_index_offset) * sizeof(uint32_t),
+                                      cur_subchunk_meta.subchunk_index_count * sizeof(uint32_t)},
+                        cur_subchunk_meta.subchunk_index_count,
+                        RHIIndexType::kUint32
+                    }
+                };
+            }
             auto build_info = RHIAccelerationStructureBuildGeometryInfo{
                 RHIAccelerationStructureType::kBottomLevel,
                 RHIAccelerationStructureBuildFlagBits::kPreferFastTrace,
                 RHIAccelerationStructureBuildMode::kBuild,
                 {},
                 blas_slot.Raw(),
-                {as_geom, 1}, {}, {}
+                {as_geom, num_subchunks}, {}, {}
             };
             auto sizes = blas_slot->GetBuildSizes(build_info);
             blas_slot->Create(sizes.acceleration_structure_size);

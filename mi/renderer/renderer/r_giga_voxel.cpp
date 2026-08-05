@@ -73,7 +73,7 @@ void Renderer::Render_PrepareGigaVoxel(RendererView * view, [[maybe_unused]] Ren
     auto & data = ctx.giga_voxel_vc;
     data.draw_invocation_sorting_headers.clear();
     data.draw_indirect_commands.clear();
-
+    // TODO per-subchunk culling for VC.
     auto SpawnDraws = [&] {
         for (auto & e : ctx.visible_renderables) {
             auto gv_inst = e->As<GigaVoxelInstance>();

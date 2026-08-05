@@ -1341,7 +1341,14 @@ RDGShaderLibrary &RDGShaderLibrary::Get() {
     return *shader_library_instance_ptr;
 }
 
-RDGShaderLibrary::~RDGShaderLibrary() {}
+RDGShaderLibrary::~RDGShaderLibrary() {
+    if (!cached_shaders_.empty()) {
+        MI_WARN("RDGShaderLibrary dtor: {} cached shader(s) still alive (leaked beyond Deinit!)", cached_shaders_.size());
+        for (const auto & [hash, shader] : cached_shaders_) {
+            MI_WARN("  leaked shader: {}", shader->GetName());
+        }
+    }
+}
 
 static bool ValidateMacroDecl (std::string macro_decl) {
     // Check for invalid characters in macro declaration
@@ -1695,6 +1702,7 @@ void RDGShaderLibrary::RegisterShaderClass(
 }
 
 void RDGShaderLibrary::ReleaseCompiledShaders() {
+    MI_INFO("RDGShaderLibrary::ReleaseCompiledShaders: releasing {} cached shader(s)", cached_shaders_.size());
     cached_shaders_.clear();
     RDGShaderRootSignatureCache::Get().Clear();
 }

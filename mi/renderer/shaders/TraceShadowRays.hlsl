@@ -144,7 +144,7 @@ void TraceShadowRaysClosestHit_VolumeGrid(inout RayPayload Payload: SV_RayPayloa
 void TraceShadowRaysAnyHit_GigaVoxel(inout RayPayload Payload: SV_RayPayload,
                                BuiltInTriangleIntersectionAttributes Attributes: SV_IntersectionAttributes) {
     IntersectionMaterial Intersection = EvaluateGigaVoxelRenderableIntersectionMaterial(
-        InstanceID(), PrimitiveIndex(), Attributes.barycentrics,
+        InstanceID(), GeometryIndex(), PrimitiveIndex(), Attributes.barycentrics,
         ObjectToWorld3x4(), transpose(To3x3(WorldToObject3x4())));
     if(Intersection.Opacity < 0.1f) { IgnoreHit(); }
 }

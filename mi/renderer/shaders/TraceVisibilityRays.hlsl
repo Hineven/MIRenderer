@@ -220,7 +220,7 @@ void TraceVisibilityRaysClosestHit_VolumeGrid(inout RayPayload Payload: SV_RayPa
 void TraceVisibilityRaysAnyHit_GigaVoxel(inout RayPayload Payload: SV_RayPayload,
                                BuiltInTriangleIntersectionAttributes Attributes: SV_IntersectionAttributes) {
     IntersectionMaterial Intersection = EvaluateGigaVoxelRenderableIntersectionMaterial(
-        InstanceID(), PrimitiveIndex(), Attributes.barycentrics,
+        InstanceID(), GeometryIndex(), PrimitiveIndex(), Attributes.barycentrics,
         ObjectToWorld3x4(), transpose(To3x3(WorldToObject3x4())));
     if(Intersection.Opacity < Payload.U) {
         Payload.U = (Payload.U - Intersection.Opacity) / (1.f - Intersection.Opacity);
@@ -235,7 +235,7 @@ void TraceVisibilityRaysClosestHit_GigaVoxel(inout RayPayload Payload: SV_RayPay
     uint Triangle = PrimitiveIndex();
     Payload.HitDistance = RayTCurrent();
     IntersectionMaterial Intersection = EvaluateGigaVoxelRenderableIntersectionMaterial(
-        InstanceID(), Triangle, Attributes.barycentrics,
+        InstanceID(), GeometryIndex(), Triangle, Attributes.barycentrics,
         ObjectToWorld3x4(), transpose(To3x3(WorldToObject3x4())));
     float3 GeometryNormal = Intersection.GeometryNormal;
     if(dot(GeometryNormal, WorldRayDirection()) > 0) GeometryNormal = -GeometryNormal;

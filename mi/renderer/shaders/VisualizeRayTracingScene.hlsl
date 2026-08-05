@@ -191,9 +191,11 @@ void VisualizeRayTracingSceneClosestHit_GigaVoxel(inout RayPayload Payload: SV_R
                                    BuiltInTriangleIntersectionAttributes Attributes: SV_IntersectionAttributes) {
 
     IntersectionMaterial Intersection = EvaluateGigaVoxelRenderableIntersectionMaterial(
-        InstanceID(), PrimitiveIndex(), Attributes.barycentrics,
+        InstanceID(), GeometryIndex(), PrimitiveIndex(), Attributes.barycentrics,
         ObjectToWorld3x4(), transpose(To3x3(WorldToObject3x4())));
-    Payload.Color = float4(Intersection.Albedo, Intersection.Opacity);
+//     Payload.Color = float4(Intersection.Albedo, Intersection.Opacity);
+
+    Payload.Color = float4(Intersection.GeometryNormal, Intersection.Opacity);
     Payload.bSurfaceHit = true;
     Payload.THit = RayTCurrent();
 }

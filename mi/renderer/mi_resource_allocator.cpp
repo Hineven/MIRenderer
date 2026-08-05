@@ -183,6 +183,19 @@ volume_grid_slots_(kMaxNumVolumeGrids){
         {sizeof(GigaVoxelInstanceRTHeader) * kMaxNumGigaVoxelInstances, RHIBufferUsageFlagBits::kStorage}
     );
     giga_voxel_instance_rt_header_buffer_->SetName("GigaVoxelInstanceRTHeaderBuffer");
+    {
+        auto desc = DeviceUberBufferArrayDesc {
+            RHIBufferUsageFlagBits::kStorage | RHIBufferUsageFlagBits::kTransferSrc,
+            sizeof(GigaVoxelChunkNonEmptySubchunkMetadata),
+            "GigaVoxelChunkNonEmptySubchunkMetadataBuffer"
+        };
+        giga_voxel_chunk_non_empty_subchunk_metadata_buffer_ = Create<DefaultDeviceUberBufferArray>(
+            std::vector{desc},
+            1, 1024,
+            this
+        );
+        giga_voxel_chunk_non_empty_subchunk_metadata_buffer_->SetName("GigaVoxelChunkNonEmptySubchunkMetadataBuffer");
+    }
 
     partition_allocator_ = Create<PartitionAllocator>();
 }
