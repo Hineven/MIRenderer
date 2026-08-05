@@ -153,6 +153,11 @@ protected:
         RendererView * view, RenderGraphBuilder & builder
     );
 
+    // Bake the atmosphere transmittance LUT (optical depth) used by the dynamic sky.
+    void Render_UpdateTransmittanceLUT (
+        RendererView * view, RenderGraphBuilder & builder
+    );
+
     // Update light structure history for temporal reuse, usually at the end of frames
     void Render_UpdateLightStructureHistory (
         RendererView * view, RenderGraphBuilder & builder

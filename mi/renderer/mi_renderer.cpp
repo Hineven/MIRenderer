@@ -604,6 +604,7 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
     Render_BuildLightStructure(view, builder);
 
     // Update dynamic sky (if enabled)
+    Render_UpdateTransmittanceLUT(view, builder);
     Render_UpdateDynamicSky(view, builder);
 
     // Note: the sky is not drawn here. It is evaluated per-pixel in LightingComposition

@@ -15,6 +15,7 @@
 MI_NAMESPACE_BEGIN
 
 extern CVar<bool> CVar_EnableDynamicSky;
+extern CVar<bool> CVar_EnableTransmittanceLUT;
 
 RDGTexture *GetSceneEnvironmentMap(Scene *scene, RendererView *view, RenderGraphBuilder &builder);
 

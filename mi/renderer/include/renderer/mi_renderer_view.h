@@ -140,6 +140,12 @@ struct RendererView {
         TRef<RDGTexture> out_skycube_;
     } dynamic_sky_;
 
+    // Precomputed atmosphere transmittance LUT (256x64 R16G16B16A16_FLOAT; RGB = optical depth
+    // per channel to the atmosphere top, A = normalized height). Baked per frame by
+    // Render_UpdateTransmittanceLUT, independent of the camera. Consumed by the dynamic sky
+    // integration (and later by multi-scatter / aerial perspective passes).
+    TRef<RDGTexture> transmittance_lut_;
+
     struct {
         // Outputs from debug paasses, can be used as we like
         TRef<RDGTexture> visualize_ray_tracing_scene_output_;

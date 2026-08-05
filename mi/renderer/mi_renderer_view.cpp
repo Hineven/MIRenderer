@@ -396,6 +396,14 @@ void RendererView::InitFrame () {
     );
     dynamic_sky_.out_skycube_->SetName("DynamicSky");
 
+    transmittance_lut_ = RDGTexture::Create2D(
+        256, 64, PixelFormatType::kR16G16B16A16_FLOAT,
+        RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kUnorderedAccess
+        | RHITextureUsageFlagBits::kTransferSrc
+    );
+    transmittance_lut_->SetName("TransmittanceLUT");
+    transmittance_lut_->SetExport();
+
     debug_output_ = RDGTexture::Create2D(film_width_, film_height_, PixelFormatType::kR16G16B16A16_FLOAT,
         RHITextureUsageFlagBits::kUnorderedAccess | RHITextureUsageFlagBits::kRenderTarget
         | RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kTransfer);
