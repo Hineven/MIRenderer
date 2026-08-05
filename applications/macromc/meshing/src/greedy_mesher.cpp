@@ -140,9 +140,6 @@ void GreedyMesher::MeshFaceDirection(const ChunkData& chunk,
     glm::ivec3 subchunk_world_origin = glm::ivec3(chunk.GetCoord().x * kChunkSizeX, chunk_local_y_base, chunk.GetCoord().z * kChunkSizeZ);
 
     for (int L = 0; L < N; ++L) {
-        if (L == 15 && chunk.GetCoord().x == 0 && chunk.GetCoord().z == 1 && d == 2 && normal_sign == 1) {
-            puts("here i am!");
-        }
         // Build the visibility mask for this sweep layer.
         for (int iu = 0; iu < N; ++iu) {
             for (int iv = 0; iv < N; ++iv) {

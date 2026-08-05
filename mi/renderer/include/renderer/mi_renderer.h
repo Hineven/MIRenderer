@@ -158,6 +158,11 @@ protected:
         RendererView * view, RenderGraphBuilder & builder
     );
 
+    // Bake the multi-scattering LUTs (isotropic source + multi-scattered radiance).
+    void Render_UpdateMultiScatterLUTs (
+        RendererView * view, RenderGraphBuilder & builder
+    );
+
     // Update light structure history for temporal reuse, usually at the end of frames
     void Render_UpdateLightStructureHistory (
         RendererView * view, RenderGraphBuilder & builder

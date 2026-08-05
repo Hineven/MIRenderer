@@ -404,6 +404,24 @@ void RendererView::InitFrame () {
     transmittance_lut_->SetName("TransmittanceLUT");
     transmittance_lut_->SetExport();
 
+    multi_scatter_.source_lut_ = RDGTexture::Create2D(
+        64, 64, PixelFormatType::kR16G16B16A16_FLOAT,
+        RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kUnorderedAccess
+        | RHITextureUsageFlagBits::kTransferSrc
+    );
+    multi_scatter_.source_lut_->SetName("MultiScatterSourceLUT");
+    multi_scatter_.source_lut_->SetExport();
+
+    for (int i = 0; i < 2; i++) {
+        multi_scatter_.lut_[i] = RDGTexture::Create2DArray(
+            32, 32, 32, PixelFormatType::kR16G16B16A16_FLOAT,
+            RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kUnorderedAccess
+            | RHITextureUsageFlagBits::kTransferSrc
+        );
+        multi_scatter_.lut_[i]->SetName(i == 0 ? "MultiScatterLUT_0" : "MultiScatterLUT_1");
+        multi_scatter_.lut_[i]->SetExport();
+    }
+
     debug_output_ = RDGTexture::Create2D(film_width_, film_height_, PixelFormatType::kR16G16B16A16_FLOAT,
         RHITextureUsageFlagBits::kUnorderedAccess | RHITextureUsageFlagBits::kRenderTarget
         | RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kTransfer);

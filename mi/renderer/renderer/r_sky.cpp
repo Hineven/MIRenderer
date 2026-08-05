@@ -6,6 +6,8 @@
 #include "r_sky.h"
 #include <renderer/mi_scene.h>
 
+#include <cmath>
+
 #include "../include/renderer/r_geometry_buffer.h"
 #include "r_internal_common.h"
 #include "r_view_common.h"
@@ -19,6 +21,7 @@ MI_NAMESPACE_BEGIN
 
 CVar<bool> CVar_EnableDynamicSky("r.sky.enable_dynamic_sky", "Enable dynamic sky rendering", true);
 CVar<bool> CVar_EnableTransmittanceLUT("r.sky.transmittance_lut", "Use the precomputed transmittance LUT for sun transmittance instead of marching", true);
+CVar<bool> CVar_EnableMultiScatterLUT("r.sky.multiscatter", "Add the precomputed multi-scattering approximation to the dynamic sky", true);
 
 struct AtmosphereUB {
     glm::vec3 RayleighScattering; // β_R at sea level
@@ -40,7 +43,9 @@ struct AtmosphereUB {
     glm::vec3 SunDirection;
     uint SkyCubeResolution;
     uint UseTransmittanceLUT;
-    glm::vec3 Padding; // keep 16-byte alignment (must match the HLSL cbuffer size 112)
+    uint UseMultiScatterLUT;
+    uint UsePreviousMultiScatterLUT;
+    float Padding; // keep 16-byte alignment (must match the HLSL cbuffer size 112)
 };
 
 
@@ -53,6 +58,7 @@ public:
         SHADER_RESOURCE_PARAMETER(SamplerState, LinearWrapSampler)
         SHADER_RESOURCE_PARAMETER(SamplerState, LinearEdgeSampler)
         SHADER_RESOURCE_PARAMETER(Texture2D, TransmittanceLUT)
+        SHADER_RESOURCE_PARAMETER(Texture2DArray, MultiScatterLUT)
         SHADER_RESOURCE_PARAMETER(RWTexture2DArray, DynamicSkyOutput)
     END_SHADER_PARAMETERS()
     RDG_SHADER_USE_PARAMETERS(Parameters)
@@ -87,8 +93,88 @@ public:
 
 IMPLEMENT_RDG_COMPUTE_SHADER(TransmittanceLUTBakeShader, "mi/renderer/shaders/Sky.hlsl", "BakeTransmittanceLUT")
 
+class MultiScatterSourceBakeShader : public RDGShader {
+public:
+    DECLARE_SHADER()
+    BEGIN_SHADER_PARAMETERS(Parameters)
+        SHADER_UNIFORM_BUFFER(AtmosphereUB, Atmosphere)
+        SHADER_RESOURCE_PARAMETER(Texture2D, TransmittanceLUT)
+        SHADER_RESOURCE_PARAMETER(Texture2DArray, PreviousMultiScatterLUT)
+        SHADER_RESOURCE_PARAMETER(SamplerState, LinearEdgeSampler)
+        SHADER_RESOURCE_PARAMETER(RWTexture2D, MultiScatterSourceLUTOutput)
+    END_SHADER_PARAMETERS()
+    RDG_SHADER_USE_PARAMETERS(Parameters)
+};
+
+IMPLEMENT_RDG_COMPUTE_SHADER(MultiScatterSourceBakeShader, "mi/renderer/shaders/Sky.hlsl", "BakeMultiScatterSource")
+
+class MultiScatterLUTBakeShader : public RDGShader {
+public:
+    DECLARE_SHADER()
+    BEGIN_SHADER_PARAMETERS(Parameters)
+        SHADER_UNIFORM_BUFFER(AtmosphereUB, Atmosphere)
+        SHADER_RESOURCE_PARAMETER(Texture2D, MultiScatterSourceLUT)
+        SHADER_RESOURCE_PARAMETER(SamplerState, LinearEdgeSampler)
+        SHADER_RESOURCE_PARAMETER(RWTexture2DArray, MultiScatterLUTOutput)
+    END_SHADER_PARAMETERS()
+    RDG_SHADER_USE_PARAMETERS(Parameters)
+};
+
+IMPLEMENT_RDG_COMPUTE_SHADER(MultiScatterLUTBakeShader, "mi/renderer/shaders/Sky.hlsl", "BakeMultiScatterLUT")
+
+// --- Atmosphere physical constants (fixed for now; CVars when dynamic tuning is needed) ---
+// Must stay in sync with the shader-side physics in Sky.hlsl (GetExtinction / GetScattering
+// / the bake kernels) and with the CPU transmittance replica below.
+constexpr glm::vec3 kRayleighScattering{5.802e-6f, 13.558e-6f, 33.1e-6f}; // β_R at sea level
+constexpr float kRayleighHeight = 8.0e3f;                                 // H_R
+constexpr glm::vec3 kMieScattering{3.996e-6f};                            // β_M at sea level
+constexpr float kMieHeight = 1.2e3f;                                      // H_M
+constexpr float kMieAbsorption = 4.4e-6f;                                 // α_M
+constexpr float kMiePhaseG = 0.76f;                                       // g
+constexpr glm::vec2 kOzoneHeightRange{10.0e3f, 40.0e3f};
+constexpr glm::vec3 kOzoneAbsorption{0.650e-6f, 1.881e-6f, 0.085e-6f};    // κ_O3
+constexpr float kPlanetRadius = 6360.0e3f;
+constexpr float kAtmosphereRadius = 6460.0e3f;                            // 100km top
+
+static glm::vec3 OzoneExtinctionAtHeight(float h) {
+    // Replica of Sky.hlsl GetOzoneExtinction (tent density between OzoneHeightRange).
+    if (h <= kOzoneHeightRange.x || h >= kOzoneHeightRange.y) return glm::vec3(0.0f);
+    float mid = 0.5f * (kOzoneHeightRange.x + kOzoneHeightRange.y);
+    float density = (h < mid) ? ((h - kOzoneHeightRange.x) / (mid - kOzoneHeightRange.x))
+                              : ((kOzoneHeightRange.y - h) / (kOzoneHeightRange.y - mid));
+    return kOzoneAbsorption * density;
+}
+
+static glm::vec3 ExtinctionAtHeight(float h) {
+    // Replica of Sky.hlsl GetExtinction: Rayleigh + Mie scattering + Mie absorption + ozone.
+    return kRayleighScattering * std::exp(-h / kRayleighHeight)
+         + kMieScattering * std::exp(-h / kMieHeight)
+         + glm::vec3(kMieAbsorption * std::exp(-h / kMieHeight))
+         + OzoneExtinctionAtHeight(h);
+}
+
+glm::vec3 ComputeAtmosphereSunTransmittance(const glm::vec3 & to_sun) {
+    // CPU replica of the shader's transmittance-LUT physics for the ground-level sun ray:
+    // march from the surface along the sun direction to the atmosphere top and accumulate
+    // the optical depth (32 steps, same midpoint rule as the LUT bake).
+    const glm::vec3 dir = glm::normalize(to_sun);
+    const glm::vec3 p(0.0f, kPlanetRadius, 0.0f);
+    const float b = glm::dot(p, dir);
+    if (b < 0.0f) return glm::vec3(0.0f); // sun below the local horizon: fully occluded
+    const float t_exit = -b + std::sqrt(b * b + kAtmosphereRadius * kAtmosphereRadius - glm::dot(p, p));
+    constexpr int kSteps = 32;
+    const float dt = t_exit / float(kSteps);
+    glm::vec3 optical_depth(0.0f);
+    for (int i = 0; i < kSteps; i++) {
+        const float t = (float(i) + 0.5f) * dt;
+        const glm::vec3 ps = p + dir * t;
+        const float hs = glm::length(ps) - kPlanetRadius;
+        optical_depth += ExtinctionAtHeight(hs) * dt;
+    }
+    return glm::exp(-optical_depth);
+}
+
 // Fill the per-frame atmosphere parameters shared by all sky / atmosphere passes.
-// All constants are fixed for now; they will become CVars when dynamic tuning is needed.
 static void FillAtmosphereUB(AtmosphereUB & atmosphere, RendererView *view) {
     // Direction TOWARD the sun (used by the atmosphere). Note: directional_light_.direction is
     // the light's *travel* direction (the rest of the renderer negates it to get ToLightDirection),
@@ -104,22 +190,27 @@ static void FillAtmosphereUB(AtmosphereUB & atmosphere, RendererView *view) {
     if (glm::length(to_sun) < 1e-6f) to_sun = glm::vec3(0.0f, 1.0f, 0.0f);
     to_sun = glm::normalize(to_sun);
 
-    // Use fixed constants currently
-    atmosphere.RayleighScattering = glm::vec3(5.802e-6f, 13.558e-6f, 33.1e-6f);
-    atmosphere.RayleighHeight = 8.0e3f;
-    atmosphere.MieScattering = glm::vec3(3.996e-6f);
-    atmosphere.MieHeight = 1.2e3f;
-    atmosphere.MieAbsorption = 4.4e-6f;
-    atmosphere.MiePhaseG = 0.76f;
-    atmosphere.OzoneHeightRange = glm::vec2(10.0e3f, 40.0e3f);
-    atmosphere.OzoneAbsorption = glm::vec3(0.650e-6f, 1.881e-6f, 0.085e-6f);
-    atmosphere.PlanetRadius = 6360.0e3f;
-    atmosphere.SolarIrradiance = sun_color * sun_intensity;
-    atmosphere.AtmosphereRadius = 6460.0e3f;
+    atmosphere.RayleighScattering = kRayleighScattering;
+    atmosphere.RayleighHeight = kRayleighHeight;
+    atmosphere.MieScattering = kMieScattering;
+    atmosphere.MieHeight = kMieHeight;
+    atmosphere.MieAbsorption = kMieAbsorption;
+    atmosphere.MiePhaseG = kMiePhaseG;
+    atmosphere.OzoneHeightRange = kOzoneHeightRange;
+    atmosphere.OzoneAbsorption = kOzoneAbsorption;
+    atmosphere.PlanetRadius = kPlanetRadius;
+    // TOA solar spectrum (E_sun) modulated by the user color/intensity knobs. The sky's own
+    // transmittance integrals apply the atmospheric attenuation internally, so E_sun here is
+    // the top-of-atmosphere value; the scene's directional light separately applies the
+    // ground-level transmittance (see FillUniformBufferForDirectionalLight).
+    atmosphere.SolarIrradiance = kSolarIrradianceTOA * sun_color * sun_intensity;
+    atmosphere.AtmosphereRadius = kAtmosphereRadius;
     atmosphere.SunDirection = to_sun;
     atmosphere.SkyCubeResolution = view->dynamic_sky_.raw_skycube_
         ? view->dynamic_sky_.raw_skycube_->GetDesc().dimensions.width : 0;
     atmosphere.UseTransmittanceLUT = CVar_EnableTransmittanceLUT.Get() ? 1u : 0u;
+    atmosphere.UseMultiScatterLUT = CVar_EnableMultiScatterLUT.Get() ? 1u : 0u;
+    atmosphere.UsePreviousMultiScatterLUT = 0u; // set per frame by Render_UpdateMultiScatterLUTs
 }
 
 RDGTexture *GetSceneEnvironmentMap(Scene *scene, RendererView *view, RenderGraphBuilder &builder) {
@@ -163,6 +254,7 @@ void Renderer::Render_UpdateDynamicSky(RendererView *view, RenderGraphBuilder &b
         params->LinearWrapSampler = RHI::Get().GetGlobalSamplers().linear_wrap;
         params->LinearEdgeSampler = RHI::Get().GetGlobalSamplers().linear_edge;
         params->TransmittanceLUT = view->transmittance_lut_.Raw();
+        params->MultiScatterLUT = view->multi_scatter_.lut_[view->multi_scatter_.lut_write_index_].Raw();
         params->DynamicSkyOutput = view->dynamic_sky_.raw_skycube_.Raw();
 
         uint32_t groups = DivideAndRoundUp(face_size, 8u);
@@ -203,6 +295,51 @@ void Renderer::Render_UpdateTransmittanceLUT(RendererView *view, RenderGraphBuil
     params->TransmittanceLUTOutput = view->transmittance_lut_.Raw();
 
     Helpers::AddComputePass(builder, bake_shader, params, 256 / 8, 64 / 8, 1, RDGPassFlagBits::kNeverCull);
+}
+
+// Bake the multi-scattering LUTs: the isotropic source A(h, mu_sun) (2D 64x64) and the
+// multi-scattered radiance M(h, mu_sun, mu_view) (32^3 as a 32-layer 2D-array). Depends on
+// the transmittance LUT (RDG orders the passes by resource dependency).
+// Cross-frame fixed-point iteration: the source term is A_single + A_multi, where A_multi is
+// the average over view directions of the PREVIOUS frame's M-LUT (sampled in the shader).
+// The two M-LUTs ping-pong; the iteration converges geometrically over a few frames and also
+// low-pass filters atmosphere-parameter changes over time.
+void Renderer::Render_UpdateMultiScatterLUTs(RendererView *view, RenderGraphBuilder &builder) {
+    auto & ms = view->multi_scatter_;
+    if (!ms.source_lut_ || !ms.lut_[0] || !ms.lut_[1]) return;
+    auto &lib = RDGShaderLibrary::Get();
+    auto source_shader = lib.GetShader<MultiScatterSourceBakeShader>();
+    auto lut_shader = lib.GetShader<MultiScatterLUTBakeShader>();
+    if (!source_shader || !lut_shader) return;
+
+    // This frame writes the partner of the last frame's write; the source pass reads the
+    // last frame's write as iteration history (skipped on the first frame, no history yet).
+    uint32_t write_index = 1 - ms.lut_write_index_;
+
+    auto atmosphere = builder.Allocate<AtmosphereUB>();
+    FillAtmosphereUB(*atmosphere, view);
+    atmosphere->UsePreviousMultiScatterLUT = ms.lut_initialized_ ? 1u : 0u;
+    ms.lut_initialized_ = true;
+
+    {
+        auto params = builder.Allocate<MultiScatterSourceBakeShader::ShaderParameters>();
+        params->Atmosphere = atmosphere;
+        params->TransmittanceLUT = view->transmittance_lut_.Raw();
+        params->PreviousMultiScatterLUT = ms.lut_[ms.lut_write_index_].Raw();
+        params->LinearEdgeSampler = RHI::Get().GetGlobalSamplers().linear_edge;
+        params->MultiScatterSourceLUTOutput = ms.source_lut_.Raw();
+        Helpers::AddComputePass(builder, source_shader, params, 64 / 8, 64 / 8, 1, RDGPassFlagBits::kNeverCull);
+    }
+    {
+        auto params = builder.Allocate<MultiScatterLUTBakeShader::ShaderParameters>();
+        params->Atmosphere = atmosphere;
+        params->MultiScatterSourceLUT = ms.source_lut_.Raw();
+        params->LinearEdgeSampler = RHI::Get().GetGlobalSamplers().linear_edge;
+        params->MultiScatterLUTOutput = ms.lut_[write_index].Raw();
+        Helpers::AddComputePass(builder, lut_shader, params, 32 / 4, 32 / 4, 32 / 4, RDGPassFlagBits::kNeverCull);
+    }
+
+    ms.lut_write_index_ = write_index; // the integrate pass samples this frame's write
 }
 
 MI_NAMESPACE_END

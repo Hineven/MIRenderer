@@ -38,7 +38,9 @@ struct AtmosphereParameters {
     float3 SunDirection;
     uint   SkyCubeResolution;
     uint   UseTransmittanceLUT;
-    float3 Padding; // keep 16-byte alignment (cbuffer size rounds to 112)
+    uint   UseMultiScatterLUT;
+    uint   UsePreviousMultiScatterLUT;
+    float  Padding; // keep 16-byte alignment (cbuffer size rounds to 112)
 };
 ConstantBuffer<AtmosphereParameters> Atmosphere;
 
@@ -73,6 +75,26 @@ RWTexture2DArray<float4> DynamicSkyOutput;
 // depth space does not amplify relative error (exp(OD1 - OD2) for two-point transmittance).
 Texture2D<float4> TransmittanceLUT;
 RWTexture2D<float4> TransmittanceLUTOutput;
+
+// --- Multi-scatter LUTs ---
+// MultiScatterSourceLUT (2D 64x64: h x mu_sun): A(h, mu_sun) = average over all directions of
+// the single-scattered sun radiance at height h - the "equivalent isotropic source" that
+// multiple-scattered light is scattered from (after the first scattering, radiance is nearly
+// isotropic; the average phase over the sphere is 1/4pi for both normalized phase functions).
+Texture2D<float4> MultiScatterSourceLUT;
+RWTexture2D<float4> MultiScatterSourceLUTOutput;
+
+// MultiScatterLUT (2D-array of 32 slices, 32x32 each: h x mu_sun x mu_view): M(h, mu_sun,
+// mu_view) = multi-scattered (>= 2nd order) radiance seen from height h along mu_view with
+// the sun at mu_sun:  M = integral along the view ray of T_view(s) * A(h_s, mu_sun) * beta_scat(h_s) ds
+// (stored as a 2D-array because the RDG parameter system has no Texture3D support;
+// indexing and sampling are identical to a 3D texture).
+static const float kMultiScatterLUTSize = 32.0f;
+Texture2DArray<float4> MultiScatterLUT;
+RWTexture2DArray<float4> MultiScatterLUTOutput;
+// Previous frame's MultiScatterLUT (the ping-pong partner): read by the source bake for the
+// cross-frame fixed-point iteration of the isotropic source term.
+Texture2DArray<float4> PreviousMultiScatterLUT;
 
 static const float kPI = 3.14159265f;
 
@@ -124,6 +146,13 @@ float3 GetExtinction(float h) {
     float3 MieExt = GetMieExt(h);
     float3 MieAbsorption = Atmosphere.MieAbsorption * exp(-h / Atmosphere.MieHeight);
     return RayleighExt + MieExt + MieAbsorption + GetOzoneExtinction(h);
+}
+
+// Per-channel scattering coefficient at altitude h (Rayleigh + Mie scattering only, no
+// absorption). Used by the multi-scatter LUTs: the isotropic source term scatters light
+// but does not absorb it.
+float3 GetScattering(float h) {
+    return GetRayleighExt(h) + GetMieExt(h);
 }
 
 // Sky radiance for a given BSDF view direction.
@@ -221,6 +250,20 @@ float3 GetAtmosphereRadiance(float3 ViewDirection, float3 SunDirection) {
 
     radiance *= Atmosphere.SolarIrradiance;
 
+    // Multiple scattering (>= 2nd order): sample the precomputed isotropic-source LUT. The
+    // camera sits on the planet surface (Origin.y = PlanetRadius), so the LUT's height
+    // coordinate is 0 and both zenith cosines are measured against the local up (+y).
+    // The LUT is stored as a 2D-array (no Texture3D in the RDG param system): the mu_view
+    // axis is the array layer, so the layer coordinate is v_view * kMultiScatterLUTSize - 0.5.
+    if (Atmosphere.UseMultiScatterLUT != 0) {
+        float mu_sun_prime  = sign(SunDirection.y) * sqrt(abs(SunDirection.y));
+        float mu_view_prime = sign(RayDir.y) * sqrt(abs(RayDir.y));
+        float3 multi = MultiScatterLUT.SampleLevel(LinearEdgeSampler,
+            float3(0.0f, (mu_sun_prime + 1.0f) * 0.5f,
+                   (mu_view_prime + 1.0f) * 0.5f * kMultiScatterLUTSize - 0.5f), 0).rgb;
+        radiance += multi;
+    }
+
 //   High frequency sunlight is accounted for by DirectionalLight, so we don't need to add it here.
 //     float cos_sun = dot(RayDir, SunDirection);
 //     float sun_angular_radius = 0.004675f;
@@ -303,6 +346,111 @@ void BakeTransmittanceLUT(uint3 DispatchThreadID : SV_DispatchThreadID) {
     }
 
     TransmittanceLUTOutput[DispatchThreadID.xy] = float4(optical_depth, u * u);
+}
+
+// --- Multi-scatter source (isotropic average) bake ---
+// Axis mappings match the transmittance LUT (sqrt on h and mu). 64x64 texels.
+static const float kMultiScatterSourceLUTWidth  = 64.0f;
+static const float kMultiScatterSourceLUTHeight = 64.0f;
+
+[numthreads(8, 8, 1)]
+void BakeMultiScatterSource(uint3 DispatchThreadID : SV_DispatchThreadID) {
+    if (DispatchThreadID.x >= kMultiScatterSourceLUTWidth
+    || DispatchThreadID.y >= kMultiScatterSourceLUTHeight) return;
+
+    float u = (float(DispatchThreadID.x) + 0.5f) / kMultiScatterSourceLUTWidth;
+    float v = (float(DispatchThreadID.y) + 0.5f) / kMultiScatterSourceLUTHeight;
+    float h = u * u * (Atmosphere.AtmosphereRadius - Atmosphere.PlanetRadius);
+    float mu_sun_prime = v * 2.0f - 1.0f;
+    float v_sun = (mu_sun_prime + 1.0f) * 0.5f;
+
+    // Average over all directions of the single-scattered sun radiance at height h. The
+    // average phase over the sphere is 1/4pi (both phase functions are normalized) and the
+    // average view transmittance is approximated by the vertical one (standard practice).
+    //   A(h, mu_sun) = E_sun / 4pi * integral_0^top T_vert(s) * T_sun(s) * beta_scat(h_s) ds
+    // Transmittances come from the transmittance LUT (vertical lookup at v = 1 clamps to the
+    // top row, mu ~ 0.97 - a ~2% underestimate of the vertical transmittance, acceptable).
+    float t_exit = Atmosphere.AtmosphereRadius - (Atmosphere.PlanetRadius + h); // vertical ray
+    const int kSteps = 24;
+    float dt = t_exit / float(kSteps);
+    float3 A = 0.0f;
+    for (int i = 0; i < kSteps; i++) {
+        float hs = h + (float(i) + 0.5f) * dt;
+        float h_frac = saturate(sqrt(hs / (Atmosphere.AtmosphereRadius - Atmosphere.PlanetRadius)));
+        float3 t_vert = exp(-TransmittanceLUT.SampleLevel(LinearEdgeSampler, float2(h_frac, 1.0f), 0).rgb);
+        float3 t_sun  = exp(-TransmittanceLUT.SampleLevel(LinearEdgeSampler, float2(h_frac, v_sun), 0).rgb);
+        A += t_vert * t_sun * GetScattering(hs) * dt;
+    }
+    A *= Atmosphere.SolarIrradiance / (4.0f * kPI);
+
+    // Cross-frame fixed-point iteration: add the average over all view directions of the
+    // PREVIOUS frame's multi-scatter radiance, so higher-order scattering feeds back into
+    // the isotropic source and the iteration converges to the full multiple scattering.
+    //   A_multi = (1/4pi)∫_4pi M dΩ = (1/2)∫_{-1}^{1} M dmu_view   (azimuth symmetry)
+    //           = ∫_{-1}^{1} M(mu')·|mu'| dmu'   (sqrt-mapped mu axis: dmu = 2|mu'| dmu')
+    //           ≈ (1/16) Σ_i M(mu'_i)·|mu'_i|    (32 uniform layers)
+    // Skipped on the first frame (no history yet) via UsePreviousMultiScatterLUT.
+    if (Atmosphere.UsePreviousMultiScatterLUT != 0) {
+        float3 A_multi = 0.0f;
+        for (int i = 0; i < 32; i++) {
+            float mu_v_prime = (float(i) + 0.5f) / 32.0f * 2.0f - 1.0f;
+            A_multi += PreviousMultiScatterLUT.SampleLevel(LinearEdgeSampler,
+                float3(u, v_sun, float(i) + 0.5f), 0).rgb * abs(mu_v_prime);
+        }
+        A += A_multi / 16.0f;
+    }
+
+    MultiScatterSourceLUTOutput[DispatchThreadID.xy] = float4(A, u * u);
+}
+
+// --- Multi-scatter LUT bake ---
+// 32^3 texels (h x mu_sun x mu_view) as a 32-layer 2D-array, sqrt-mapped axes like the
+// transmittance LUT. DispatchThreadID.z = mu_view slice.
+
+[numthreads(4, 4, 4)]
+void BakeMultiScatterLUT(uint3 DispatchThreadID : SV_DispatchThreadID) {
+    if (DispatchThreadID.x >= kMultiScatterLUTSize
+    || DispatchThreadID.y >= kMultiScatterLUTSize
+    || DispatchThreadID.z >= kMultiScatterLUTSize) return;
+
+    float u = (float(DispatchThreadID.x) + 0.5f) / kMultiScatterLUTSize;
+    float v = (float(DispatchThreadID.y) + 0.5f) / kMultiScatterLUTSize;
+    float w = (float(DispatchThreadID.z) + 0.5f) / kMultiScatterLUTSize;
+    float h = u * u * (Atmosphere.AtmosphereRadius - Atmosphere.PlanetRadius);
+    float mu_sun_prime  = v * 2.0f - 1.0f;
+    float mu_view_prime = w * 2.0f - 1.0f;
+    float mu_view = mu_view_prime * abs(mu_view_prime);
+
+    // Multi-scattered radiance: integral along the view ray of the scattering of the
+    // isotropic source A. T_view is accumulated in-march (exact for the discretized path;
+    // avoids the two-point LUT difference, whose parallel-ray offset is invalid in
+    // spherical geometry).
+    float sin_view = sqrt(max(1.0f - mu_view * mu_view, 0.0f));
+    float3 p = float3(0.0f, Atmosphere.PlanetRadius + h, 0.0f);
+    float3 dir = float3(sin_view, mu_view, 0.0f);
+    float b = dot(p, dir);
+    float c = dot(p, p) - Atmosphere.PlanetRadius * Atmosphere.PlanetRadius;
+
+    float3 M = 0.0f;
+    if (!((b < 0.0f) && (b * b >= c))) {
+        float t_exit = -b + sqrt(b * b + Atmosphere.AtmosphereRadius * Atmosphere.AtmosphereRadius - dot(p, p));
+        const int kSteps = 24;
+        float dt = t_exit / float(kSteps);
+        float3 T_view = 1.0f;
+        for (int i = 0; i < kSteps; i++) {
+            float t = (float(i) + 0.5f) * dt;
+            float3 ps = p + dir * t;
+            float hs = length(ps) - Atmosphere.PlanetRadius;
+            T_view *= exp(-GetExtinction(hs) * dt);
+
+            float h_frac = saturate(sqrt(hs / (Atmosphere.AtmosphereRadius - Atmosphere.PlanetRadius)));
+            // The source LUT's v axis is (mu_sun' + 1) / 2 - exactly this texel's v.
+            float3 A = MultiScatterSourceLUT.SampleLevel(LinearEdgeSampler, float2(h_frac, v), 0).rgb;
+            M += T_view * A * GetScattering(hs) * dt;
+        }
+    }
+
+    MultiScatterLUTOutput[DispatchThreadID] = float4(M, 0.0f);
 }
 
 TextureCube<float4> DynamicSkyInput;

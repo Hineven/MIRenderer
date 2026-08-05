@@ -146,6 +146,18 @@ struct RendererView {
     // integration (and later by multi-scatter / aerial perspective passes).
     TRef<RDGTexture> transmittance_lut_;
 
+    // Precomputed multi-scattering LUTs: source_lut_ (2D 64x64: h x mu_sun) stores the
+    // isotropic multiple-scattering source A(h, mu_sun) = A_single + A_multi, where A_multi
+    // is the average over view directions of the previous frame's M-LUT (cross-frame
+    // fixed-point iteration); lut_[2] are the ping-pong M-LUTs (32^3 as 32-layer 2D arrays:
+    // h x mu_sun x mu_view), holding the multi-scattered (>= 2nd order) radiance.
+    struct {
+        TRef<RDGTexture> source_lut_;
+        TRef<RDGTexture> lut_[2];
+        uint8_t lut_write_index_ = 0;  // lut_[lut_write_index_] was written by the last bake
+        bool lut_initialized_ = false; // false until the first bake (no iteration history)
+    } multi_scatter_;
+
     struct {
         // Outputs from debug paasses, can be used as we like
         TRef<RDGTexture> visualize_ray_tracing_scene_output_;
