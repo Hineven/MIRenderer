@@ -161,9 +161,9 @@ void TrackShaderModule(const void * spirv_data, size_t spirv_size_bytes,
         != GFSDK_Aftermath_Result_Success) {
         return;
     }
-    MI_INFO("Aftermath: shader module hash {} -> '{}' (pipeline '{}')",
-            hash.hash, shader_entry ? shader_entry : "?",
-            pipeline_name ? pipeline_name : "?");
+    // MI_INFO("Aftermath: shader module hash {} -> '{}' (pipeline '{}')",
+    //         hash.hash, shader_entry ? shader_entry : "?",
+    //         pipeline_name ? pipeline_name : "?");
 
     // Dump the module binary for Nsight Graphics crash-dump source correlation.
     // The file is named by the Aftermath hash (as shown in the dump viewer).

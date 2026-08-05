@@ -177,6 +177,8 @@ public:
         glm::vec2 InTextureDimensions;
         float Exposure;
         uint  MappingType;
+        uint  OverrideAlphaMaskTo1;
+        glm::uvec3 Padding;
     };
     BEGIN_SHADER_PARAMETERS(Parameters)
         SHADER_UNIFORM_BUFFER(DrawToOutputUB, UB)
@@ -269,6 +271,7 @@ void Renderer::Render_DrawToOutput(
         params->UB->InTextureDimensions = glm::vec2(dims.width, dims.height);
         params->UB->Exposure = CVar_Exposure.Get();
         params->UB->MappingType = static_cast<uint>(mapping_type);
+        params->UB->OverrideAlphaMaskTo1 = (flags & PostProcessingFlagBits::eOverrideAlphaMaskTo1) ? 1 : 0;
         params->Output = output_texture ? output_texture : builder.Import(RHI::Get().GetBackBuffer());
         params->Output.load_op = output_load_op;
         params->Output.store_op = RHIStoreOpType::kStore;

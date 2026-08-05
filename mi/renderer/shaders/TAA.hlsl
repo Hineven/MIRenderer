@@ -34,8 +34,17 @@ float3 ReverseMap(float3 color) {
     return color / denom;
 }
 
-float4 ClampHistory(float4 hist, float2 uv) {
-    // Gather 3x3 neighborhood statistics
+float4 ClampHistory(float4 hist, float2 uv, float2 jitterUV, float stiffness) {
+    // Gather 3x3 neighborhood statistics. Two subtleties, both required to keep the clamp
+    // stable frame-over-frame under camera jitter (otherwise thin sub-pixel features - e.g.
+    // a silhouette line seen at grazing angle - are only rasterized on SOME jitter phases;
+    // on the phases where the feature misses the whole 3x3, the stats collapse to the
+    // background and the clamp destroys the accumulated history, producing a strong
+    // jitter-periodic flicker far worse than no TAA at all):
+    //  - Sample with a LINEAR filter, so a sub-pixel feature contributes partially instead
+    //    of all-or-nothing.
+    //  - Compensate the jitter offset, so the stats footprint is anchored to the un-jittered
+    //    grid like the reconstructed current sample, instead of sliding with the jitter.
     float3 m1 = 0, m2 = 0;
     float min_a = 1.0f, max_a = 0.0f; // Use Min/Max for Alpha (AABB)
 
@@ -43,8 +52,10 @@ float4 ClampHistory(float4 hist, float2 uv) {
     for(int j=-1;j<=1;j++) {
         [unroll]
         for(int i=-1;i<=1;i++) {
-            float2 uvn = uv + float2(i,j) / UB.FilmDimensions;
-            float4 Sample = CurrentRadianceTexture.SampleLevel(PointEdgeSampler, uvn, 0);
+            // Texel t holds the scene evaluated at un-jittered position (t - JitterPx), so to
+            // gather stats AT un-jittered offset positions we sample at (target + jitter).
+            float2 uvn = uv + jitterUV + float2(i,j) / UB.FilmDimensions;
+            float4 Sample = CurrentRadianceTexture.SampleLevel(LinearEdgeSampler, uvn, 0);
             float3 c = Map(Sample.rgb);
             float3 yc = RGBToYCoCg(c.rgb);
             m1 += yc;
@@ -62,8 +73,17 @@ float4 ClampHistory(float4 hist, float2 uv) {
     float3 minN = mu - gamma * sigma;
     float3 maxN = mu + gamma * sigma;
 
+    // Soft clamp: a HARD clamp destroys the accumulated history in a single frame whenever a
+    // sub-pixel feature (grazing-angle silhouette stripe) fails to rasterize on this jitter
+    // phase - the neighborhood stats collapse to the background (sigma ~ 0) and the history is
+    // snapped to it, so the pixel swings at full input amplitude with the jitter period.
+    // Instead, pull the out-of-bounds excess back only partially ('stiffness'), letting the
+    // history retain cross-phase memory. Stiffness is driven by motion: static pixels get a
+    // forgiving clamp (flicker matters, ghosting cannot build up), moving pixels get the
+    // original hard clamp (ghosting matters).
     float4 clamped;
-    clamped.rgb = clamp(hist.rgb, minN, maxN);
+    float3 lo = clamp(hist.rgb, minN, maxN);
+    clamped.rgb = lerp(hist.rgb, lo, stiffness);
     clamped.w = clamp(hist.w, min_a, max_a);
     return clamped;
 }
@@ -152,14 +172,46 @@ void TAA_Main(uint2 tid: SV_DispatchThreadID)
     if(any(tid >= C.FilmDimensions)) return;
     float2 UV = (tid + 0.5f) * C.InvFilmDimensions;
 
-    // Take the current-frame sample directly with a POINT load. The rasterizer already jittered
-    // the projection, so this pixel's value IS a sample at a jittered subpixel position; blending
-    // such samples into the history over frames is what accumulates a supersampled (anti-aliased)
-    // result. Do NOT "un-jitter" by resampling with a bilinear filter at UV +/- 0.5*Jitter: that
-    // rewrites every frame with a ~1px tent filter (regardless of the offset's sign) and the 7/8
-    // history feedback accumulates it into an unbounded blur — this was the cause of the visible
-    // static-camera softness far beyond 1px.
-    float4 CurrentSample = CurrentRadianceTexture.Load(uint3(tid, 0));
+    // Reconstruct the current-frame sample AT THE UN-JITTERED PIXEL CENTER by resampling the
+    // 3x3 neighborhood with a (truncated, renormalized) Catmull-Rom kernel. Rationale:
+    //  - A raw point Load feeds the jittered sample straight into the 7/8 feedback loop; the
+    //    converged history is then a recency-weighted sum of differently-shifted frames whose
+    //    effective sample center wanders with the jitter cycle. Invisible on textured geometry,
+    //    but on smooth gradients (sky) the subpixel wander modulates the banding contours into
+    //    visibly crawling color bands, and a non-zero-mean jitter sequence adds a constant
+    //    image shift.
+    //  - A bilinear "un-jitter" resample of the HISTORY (the pre-2026/07 code) compounds a tent
+    //    filter through the feedback loop into unbounded blur. Filtering only the CURRENT term
+    //    does not compound: each frame contributes one fixed reconstruction kernel.
+    //  - Catmull-Rom (vs a gaussian/tent) keeps sharpness via its negative lobes and is
+    //    interpolating: at zero jitter the weights collapse to an exact point sample.
+    // JitterPx = subpixel offset (in texels) the jittered projection moved the image contents by.
+    float2 JitterPx = 0.5f * float2(C.Jitter.x, -C.Jitter.y) * UB.FilmDimensions;
+    float4 CurrentSample = 0.0f;
+    float  KernelWeightSum = 0.0f;
+    float4 NeighborhoodMin = 1e30f, NeighborhoodMax = -1e30f;
+    int2 FilmMax = int2(UB.FilmDimensions) - 1;
+    [unroll]
+    for (int fj = -1; fj <= 1; ++fj) {
+        [unroll]
+        for (int fi = -1; fi <= 1; ++fi) {
+            int2 p = clamp(int2(tid) + int2(fi, fj), int2(0, 0), FilmMax);
+            // Texel (tid + o) holds the scene evaluated at un-jittered position (tid + o - JitterPx);
+            // Catmull-Rom weight by its (per-axis) distance to the reconstruction target (tid).
+            float2 d = abs(float2(fi, fj) - JitterPx); // |d| <= 1.5 within the 3x3 support
+            float2 k = select(d < 1.0f, (1.5f * d - 2.5f) * d * d + 1.0f,
+                              ((-0.5f * d + 2.5f) * d - 4.0f) * d + 2.0f);
+            float w = k.x * k.y;
+            float4 Tap = CurrentRadianceTexture.Load(uint3(p, 0));
+            CurrentSample += w * Tap;
+            KernelWeightSum += w;
+            NeighborhoodMin = min(NeighborhoodMin, Tap);
+            NeighborhoodMax = max(NeighborhoodMax, Tap);
+        }
+    }
+    // Anti-ringing: Catmull-Rom negative lobes overshoot at high-contrast edges (grazing-angle
+    // silhouettes easily have 10x radiance contrast); clamp to the raw tap range.
+    CurrentSample = clamp(CurrentSample / KernelWeightSum, NeighborhoodMin, NeighborhoodMax);
     float3 CurrRadiance  = CurrentSample.rgb;
 
     // Use velocity dilation to find the most prominent motion in the neighborhood.
@@ -167,11 +219,13 @@ void TAA_Main(uint2 tid: SV_DispatchThreadID)
     // and C.PrevJitter), so for static pixels mv == 0 even while jitter is active.
     float2 mv = GetClosestDepthMotionVector(int2(tid)); // NDC space motion vector
 
+    bool bBypass = CurrentSample.w == 0.f;
+
     // History reset: on the first frame, after a resize, or when TAA was just toggled on, the
     // previous-frame texture holds uninitialized/recycled GPU memory. Reading it spreads NaN/Inf
     // through the feedback loop. Bypass history entirely and seed it with the current sample.
-    if (UB.Reset != 0) {
-        RWRadianceTexture[tid] = CurrentSample;
+    if (UB.Reset != 0 || bBypass) {
+        RWRadianceTexture[tid] = float4(CurrentSample.rgb, 1.f);
         return;
     }
 
@@ -198,10 +252,25 @@ void TAA_Main(uint2 tid: SV_DispatchThreadID)
     
     // Combine YCoCg and Alpha into one vector for clamping
     float4 HistVec = float4(PrevYCoCg, PrevSample.w);
-    float4 ClampedHist = ClampHistory(HistVec, UV);
+    // Clamp stiffness from screen-space motion: hard for moving pixels, soft for static ones.
+    float MotionPx = length(0.5f * mv * float2(UB.FilmDimensions));
+    float MotionFactor = saturate(MotionPx / 2.0f); // 0 = static, 1 = moving fast
+    float ClampStiffness = lerp(0.2f, 1.0f, MotionFactor);
+    float4 ClampedHist = ClampHistory(HistVec, UV, JitterPx * C.InvFilmDimensions, ClampStiffness);
 
     float4 TargetVec = float4(CurrYCoCg, CurrentSample.w);
-    float4 OutVec = lerp(TargetVec, ClampedHist, 1.f - 1.0f / 8.0f);
+    // Anti-flicker: a fixed 1/8 blend still passes amplitude/8 of the input oscillation.
+    // Sub-pixel features at grazing angles flip their raster coverage with the jitter phase,
+    // so the pre-TAA radiance genuinely alternates between extremes and the residual 1/8
+    // leak-through is very visible. Scale the current-frame contribution down when the
+    // temporal contrast against the (already clamped) history is large. Motion-gated like the
+    // clamp stiffness: moving pixels keep the responsive 1/8 blend.
+    float TemporalContrast = abs(CurrYCoCg.x - ClampedHist.x)
+                           / max(max(CurrYCoCg.x, ClampedHist.x), 0.2f);
+    float MaxHistoryWeight = lerp(1.0f - 1.0f / 32.0f, 1.0f - 1.0f / 8.0f, MotionFactor);
+    float HistoryWeight = lerp(1.0f - 1.0f / 8.0f, MaxHistoryWeight,
+                               smoothstep(0.1f, 0.5f, TemporalContrast));
+    float4 OutVec = lerp(TargetVec, ClampedHist, HistoryWeight);
 
     float3 OutRGB = YCoCgToRGB(OutVec.rgb);
     float3 OutRadiance = ReverseMap(OutRGB);

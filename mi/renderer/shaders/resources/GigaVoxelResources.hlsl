@@ -1,16 +1,16 @@
 #ifndef GIGA_VOXEL_RESOURCES_HLSL
 #define GIGA_VOXEL_RESOURCES_HLSL
 
-// NOTE: This header only declares the GigaVoxel-specific buffers + the hit
-// evaluation helper. It intentionally does NOT include RenderableResources /
-// CommonSamplerResources / BindlessTextureResources, because the host shader
-// already includes those (re-including would cause redefinition errors). The
-// host shader MUST include this AFTER those so that RenderableHeaderBuffer,
-// GetBindlessSRV, LinearWrapSampler etc. are already visible.
+// Relies on renderable resources to work.
+#include "CommonSamplerResources.hlsl"
+#include "BindlessTextureResources.hlsl"
+#include "RenderableResources.hlsl"
+
 #include "../shared/SharedGigaVoxel.hlsl"
 #include "../shared/SharedRenderable.hlsl"
 #include "../headers/Intersection.hlsl"
 #include "../headers/Transform.hlsl"
+
 
 // Global GigaVoxel vertex/index uber buffers (shared by ALL GigaVoxel assets,
 // analogous to the StaticMesh VertexBuffer/IndexBuffer in GeometryResources.hlsl).
@@ -101,8 +101,9 @@ IntersectionMaterial EvaluateGigaVoxelRenderableIntersectionMaterial (
     // Vertices are chunk-local; ObjectToWorld (per-chunk TLAS instance transform)
     // maps them to world space.
     float3 LocalPosition = VA.position * w0 + VB.position * w1 + VC.position * w2;
-    Intersection.LocalPosition = LocalPosition;
-    Intersection.WorldPosition = TransformPoint(ObjectToWorld, LocalPosition);
+    // Local position in the intersection is relative to the renderable
+    Intersection.LocalPosition = LocalPosition + CH.ChunkOrigin;
+    Intersection.WorldPosition = TransformPoint(ObjectToWorld, Intersection.LocalPosition);
 
     // Geometry normal from the face (axis-aligned face normal from greedy mesh).
     // Transform to world via the caller-supplied normal basis (a pure
@@ -134,6 +135,80 @@ IntersectionMaterial EvaluateGigaVoxelRenderableIntersectionMaterial (
     return Intersection;
 }
 
+IntersectionMaterial EvaluateGigaVoxelRenderableIntersectionMaterial (
+    uint InstanceCustomIndex, // raw InstanceID() (encodes RenderableIndex + ChunkIndex)
+    uint PrimitiveIndex,      // chunk-local triangle index (RT builtin)
+    float2 Barycentrics       // intersection barycentrics
+) {
+    IntersectionMaterial Intersection = (IntersectionMaterial)0;
+
+    uint RTHeaderIndex, ChunkIndex;
+    DecodeGigaVoxelInstanceCustomIndex(InstanceCustomIndex, RTHeaderIndex, ChunkIndex);
+
+    // Asset-level: atlas bindless index. RTHeaderBuffer carries this instance's
+    // GigaVoxelIndex directly (no detour through RenderableHeaderBuffer, unlike
+    // the visibility path).
+    GigaVoxelInstanceRTHeader RT = GigaVoxelInstanceRTHeaderBuffer[RTHeaderIndex];
+    GigaVoxelHeader GV = GigaVoxelHeaderBuffer[RT.GigaVoxelIndex];
+
+    // Chunk-level: geometry span in the global uber buffers.
+    GigaVoxelChunkHeader CH = GigaVoxelChunkHeaderBuffer[ChunkIndex];
+
+    // Resolve the triangle's 3 indices (PrimitiveIndex is chunk-local, 0-based;
+    // CH.IndexOffset rebases it into the global index uber buffer).
+    uint IndexOffset = CH.IndexOffset + PrimitiveIndex * 3;
+    uint IA = CH.VertexOffset + GigaVoxelIndexBuffer[IndexOffset + 0];
+    uint IB = CH.VertexOffset + GigaVoxelIndexBuffer[IndexOffset + 1];
+    uint IC = CH.VertexOffset + GigaVoxelIndexBuffer[IndexOffset + 2];
+
+    GigaVoxelVertex VA = GigaVoxelVertexBuffer[IA];
+    GigaVoxelVertex VB = GigaVoxelVertexBuffer[IB];
+    GigaVoxelVertex VC = GigaVoxelVertexBuffer[IC];
+
+    // Barycentric interpolation (weights: A=1-bary.x-bary.y, B=bary.x, C=bary.y).
+    float w0 = 1.0 - Barycentrics.x - Barycentrics.y;
+    float w1 = Barycentrics.x;
+    float w2 = Barycentrics.y;
+
+    // Vertices are chunk-local; ObjectToWorld (per-chunk TLAS instance transform)
+    // maps them to world space.
+    float3 LocalPosition = VA.position * w0 + VB.position * w1 + VC.position * w2;
+    Intersection.LocalPosition = LocalPosition + CH.ChunkOrigin;
+    float3x4 ShellToWorld = RenderableTransformBuffer[RT.RenderableIndex];
+    Intersection.WorldPosition = TransformPoint(ShellToWorld, Intersection.LocalPosition);
+
+    // Geometry normal from the face (axis-aligned face normal from greedy mesh).
+    // Transform to world via the caller-supplied normal basis (a pure
+    // translation leaves the normal unchanged).
+    float3x3 NormalTransform = transpose(RenderableNormalTransformBuffer[RT.RenderableIndex]);
+    float3 LocalGeoNormal = normalize(cross(VB.position - VA.position, VC.position - VA.position));
+    float3 LocalShadingNormal   = normalize(VA.normal * w0 + VB.normal * w1 + VC.normal * w2);
+    Intersection.GeometryNormal = normalize(TransformVector(NormalTransform, LocalGeoNormal));
+    Intersection.ShadingNormal  = normalize(TransformVector(NormalTransform, LocalShadingNormal));
+
+    // Interpolate atlas-local UV, then map into the atlas tile.
+    float2 LocalUV = VA.uv_base * w0 + VB.uv_base * w1 + VC.uv_base * w2;
+    float2 UVScale = VA.uv_scale; // uniform per quad
+    float2 AtlasUV = LocalUV + frac(LocalUV * UVScale) * (1.0 / 256.0);
+
+    // Sample the block atlas (global bindless texture). RGB = albedo, A = opacity.
+    Intersection.Albedo = 1.0;
+    Intersection.Opacity = 1.0;
+    if (GV.AtlasBindlessIndex != 0xFFFFFFFFu) {
+        float4 AlbedoOpacity = GetBindlessSRV(GV.AtlasBindlessIndex).SampleLevel(LinearWrapSampler, AtlasUV, 0);
+        Intersection.Albedo = AlbedoOpacity.rgb;
+        Intersection.Opacity = AlbedoOpacity.a;
+    }
+
+    // GigaVoxel blocks: no emission, no PBR metalness (treat as diffuse dielectric).
+    Intersection.Emission = 0;
+    Intersection.MetallicRoughness = float2(0.0, 1.0);
+    Intersection.bDoubleSided = true;
+
+    return Intersection;
+}
+
+
 // =============================================================================
 // Evaluate a GigaVoxel visibility-buffer pixel into an IntersectionMaterial.
 //
@@ -146,17 +221,12 @@ IntersectionMaterial EvaluateGigaVoxelRenderableIntersectionMaterial (
 // Bary.x = 1 - Bary.y - Bary.z (derived). This mirrors the RT path but resolves
 // the chunk from the payload's GlobalChunkIndex instead of InstanceID().
 //
-// Vertices are chunk-local; `ObjectToWorld` is the chunk-local -> world transform
-// (a pure translation = the chunk's world origin from GigaVoxelChunkHeader), as
-// the raster path has no ObjectToWorld3x4() builtin. The caller builds it from
-// GigaVoxelChunkHeaderBuffer[GlobalChunkIndex].ChunkOrigin.
 // =============================================================================
 IntersectionMaterial EvaluateGigaVoxelVisibilityIntersectionMaterial (
     uint RenderableIndex,
     uint GlobalChunkIndex,
     uint PrimitiveIndex,
-    float2 Barycentrics,    // (.y, .z); .x derived
-    float3x4 ObjectToWorld  // chunk-local -> world (chunk origin translation)
+    float2 Barycentrics    // (.y, .z); .x derived
 ) {
     IntersectionMaterial Intersection = (IntersectionMaterial)0;
 
@@ -182,13 +252,22 @@ IntersectionMaterial EvaluateGigaVoxelVisibilityIntersectionMaterial (
     float w1 = Barycentrics.x;
     float w2 = Barycentrics.y;
 
+    // Chunk-local position
     float3 LocalPosition = VA.position * w0 + VB.position * w1 + VC.position * w2;
-    Intersection.LocalPosition = LocalPosition;
-    Intersection.WorldPosition = TransformPoint(ObjectToWorld, LocalPosition);
+    // Local position in the intersection is relative to the renderable
+    Intersection.LocalPosition = LocalPosition + CH.ChunkOrigin;
+    // Translate to world space by 1.translate to shell-space (+ChunkOrigin). 2.translate to world-space (RenderableTransform).
+    float3x4 ShellToWorldTransform = RenderableTransformBuffer[RenderableIndex];
+    Intersection.WorldPosition = TransformPoint(ShellToWorldTransform, Intersection.LocalPosition);
 
-    float3 GeoNormal = normalize(cross(VB.position - VA.position, VC.position - VA.position));
-    Intersection.GeometryNormal = GeoNormal;
-    Intersection.ShadingNormal = normalize(VA.normal * w0 + VB.normal * w1 + VC.normal * w2);
+    float3 GeometryNormal = cross(VB.position - VA.position, VC.position - VA.position);
+    float3 ShadingNormal = normalize(VA.normal * w0 + VB.normal * w1 + VC.normal * w2);
+    // Transform to world space.
+    float3x3 NormalTransform = transpose(RenderableNormalTransformBuffer[RenderableIndex]);
+    ShadingNormal  = normalize(TransformVector(NormalTransform, ShadingNormal));
+    GeometryNormal = normalize(TransformVector(NormalTransform, GeometryNormal));
+    Intersection.GeometryNormal = GeometryNormal;
+    Intersection.ShadingNormal  = ShadingNormal;
 
     float2 LocalUV = VA.uv_base * w0 + VB.uv_base * w1 + VC.uv_base * w2;
     float2 UVScale = VA.uv_scale;

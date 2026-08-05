@@ -7,12 +7,13 @@
 #include "shared/SharedVertex.hlsl"
 #include "resources/BindlessTextureResources.hlsl"
 #include "resources/CommonSamplerResources.hlsl"
+
 #include "headers/HybridTracing.hlsl"
 #include "headers/GeometryBuffers.hlsl"
 
 RaytracingAccelerationStructure PTLAS;
 
-StructuredBuffer<RenderableHeader> RenderableHeaderBuffer;
+// StructuredBuffer<RenderableHeader> RenderableHeaderBuffer;
 StructuredBuffer<StaticMeshHeader> StaticMeshHeaderBuffer;
 StructuredBuffer<GeometryHeader> GeometryHeaderBuffer;
 StructuredBuffer<uint2> StaticMeshDescriptionBuffer;

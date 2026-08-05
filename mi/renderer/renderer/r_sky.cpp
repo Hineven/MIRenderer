@@ -80,7 +80,7 @@ RDGTexture *GetSceneEnvironmentMap(Scene *scene, RendererView *view, RenderGraph
     return nullptr;
 }
 
-uint32_t GetSceneEnvironmentMapNumMips(Scene *scene, RendererView *view) {
+uint32_t GetSceneEnvironmentMapMipLevels(Scene *scene, RendererView *view) {
     if (CVar_EnableDynamicSky.Get() && view && view->dynamic_sky_.out_skycube_) {
         return view->dynamic_sky_.out_skycube_->GetDesc().mip_levels;
     }

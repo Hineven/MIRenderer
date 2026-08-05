@@ -33,6 +33,8 @@ enum class PostProcessingFlagBits : unsigned {
     eNone = 0,
     // Use TAA (using visibility buffer and motion vectors)
     eEnableTAA = 1 << 0,
+    // Override alpha mask to 1 for all pixels (useful for full-screen drawing)
+    eOverrideAlphaMaskTo1 = 1 << 1
 };
 MAKE_FLAGS(PostProcessing);
 

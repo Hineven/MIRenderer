@@ -292,8 +292,24 @@ void InitializeScreenProbeCache (uint DispatchID : SV_DispatchThreadID) {
 
 uint2 GetProbeSpawnSubTileJitter (uint2 ProbeIndex) {
     uint ProbeRank = ProbeIndex.x + ProbeIndex.y * UB.TileDimensions.x;
-    uint ProbeSequenceOffset = ProbeRank * 8;
-    uint SequenceIndex = (ProbeSequenceOffset + UB.ProbeSpawnSubTileJitterSeed) % TILE_TEXEL_COUNT; 
+    // Walk the Halton sequence with a per-cycle shuffled order instead of a fixed
+    // linear stride. The previous linear walk (Phase + OddPattern * Seed) had a
+    // fixed period (the seed advances once per frame but tiles respawn every other
+    // frame, so the effective stride 2*Pattern only visits 32 of the 64 texels and
+    // repeats every 64 frames). On tiles covering heterogeneous geometry the probe
+    // luminance thus became a coherent periodic signal with power concentrated at
+    // ~16-32 frame harmonics — right in the most flicker-sensitive few-Hz band.
+    // Here every 64-respawn cycle still enumerates all 64 texels exactly once
+    // (stratified coverage, no clustering), but the visiting order is reshuffled
+    // per (tile, cycle) with an affine 6-bit permutation, which decorrelates the
+    // cycles and spreads the residual variance into broadband noise.
+    uint RespawnCounter = UB.ProbeSpawnSubTileJitterSeed >> 1; // advances once per respawn
+    uint CycleIndex   = RespawnCounter / TILE_TEXEL_COUNT;
+    uint IndexInCycle = RespawnCounter % TILE_TEXEL_COUNT;
+    uint Hash = pcgHash(ProbeRank ^ pcgHash(CycleIndex));
+    uint MulOdd = Hash | 1u;                            // odd multiplier -> bijection mod 64
+    uint XorMask = (Hash >> 8) % TILE_TEXEL_COUNT;      // xor -> bijection on the 6-bit domain
+    uint SequenceIndex = ((IndexInCycle * MulOdd) ^ XorMask) % TILE_TEXEL_COUNT;
     return min(CalculateHaltonSequence(SequenceIndex) * TILE_SIZE, TILE_SIZE - 1.0f);
 }
 
@@ -1971,11 +1987,32 @@ void ComputeDiffuseIndirectLighting(uint2 GroupID : SV_GroupID, uint2 LocalID : 
 
     if (dot(NearbyProbeWeights, NearbyProbeWeights) < 1e-8f)
     {
-        NearbyProbeWeights = 
-            float4(1.0f, 
-                IsValid(NearbyProbes.y) ? 1.0f : 0.0f,
-                IsValid(NearbyProbes.z) ? 1.0f : 0.0f,
-                IsValid(NearbyProbes.w) ? 1.0f : 0.0f);
+        // All probes failed the plane test. Relax the plane constraint but KEEP
+        // normal compatibility: a probe on a perpendicular face stores radiance
+        // in a hemisphere that does not cover this pixel's normal, so evaluating
+        // its SH here extrapolates outside its data and systematically darkens
+        // the result (visible as dark seams along block edges, and as flicker
+        // when pixels oscillate between the weighted and backup paths).
+        for (uint j = 0; j < 4; j++)
+        {
+            ScreenProbeHeader Header = UnpackProbeHeader(NearbyProbes[j]);
+            if (Header.bValid)
+            {
+                float3 ProbeNormal = normalize(G_Normal.Load(int3(Header.PixelCoords, 0)).xyz * 2 - 1);
+                NearbyProbeWeights[j] = pow(saturate(dot(Normal, ProbeNormal)), 8.f);
+            }
+        }
+
+        // Only when not even a normal-compatible probe exists, fall back to
+        // fully uniform weights as the last resort.
+        if (dot(NearbyProbeWeights, NearbyProbeWeights) < 1e-8f)
+        {
+            NearbyProbeWeights = 
+                float4(1.0f, 
+                    IsValid(NearbyProbes.y) ? 1.0f : 0.0f,
+                    IsValid(NearbyProbes.z) ? 1.0f : 0.0f,
+                    IsValid(NearbyProbes.w) ? 1.0f : 0.0f);
+        }
 
         bUseBackup = true;  // for 'relaxed' interpolation in failure cases
     }

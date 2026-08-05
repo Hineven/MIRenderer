@@ -54,10 +54,13 @@ void LightingComposition(uint2 DispatchID : SV_DispatchThreadID)
 
     // Emission
     float3 Emission = G_Emission.SampleLevel(PointEdgeSampler, UV, 0).rgb;
+    bool bIsSky = false;
     if(AlbedoAlpha.w == 0.f) {
+        // Sample the environment map for sky pixels (alpha = 0)
         float3 RayDirection = NDC2ToCameraDirection(C, UVToNDC2(UV));
         float3 EnvironmentColor = EvaluateEnvironmentMap_Raw(-RayDirection, UB.EnvironmentMapLOD, UB.EnvironmentMapMultiplier);
         Emission = EnvironmentColor;
+        bIsSky = true;
     }
 
     // Diffuse direct
@@ -101,7 +104,7 @@ void LightingComposition(uint2 DispatchID : SV_DispatchThreadID)
         LerpFactor = 1;
     }
 
-    RWRadiance[PixelIndex] = float4(lerp(OldVisualizeRadiance, VisualizeRadiance, LerpFactor), 1.0f);
+    RWRadiance[PixelIndex] = float4(lerp(OldVisualizeRadiance, VisualizeRadiance, LerpFactor), bIsSky ? 0.f : 1.f);
 
     // Specially for screen space radiance reuse
     RWShadedRadianceWithoutEmission[PixelIndex] = float4(SurfaceRadiance, 1);

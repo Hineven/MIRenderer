@@ -695,30 +695,32 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
     Render_DebugView(view, builder);
 
     auto type = CVar_FinalOutputType.Get();
+    PostProcessingFlags flags = PostProcessingFlagBits::eOverrideAlphaMaskTo1;
     if (type == 0) {
-        auto flags = CVar_EnableTAA.Get() ? PostProcessingFlagBits::eEnableTAA : PostProcessingFlagBits::eNone;
+        flags |= CVar_EnableTAA.Get() ? PostProcessingFlagBits::eEnableTAA : PostProcessingFlagBits::eNone;
         Render_DrawToOutput(view, builder, view->radiance_.Raw(), DrawToOutputMappingType::eRadianceToSRGB, flags);
     }
     else if (type == 1)
-        Render_DrawToOutput(view, builder, view->g_buffer_->G_albedo_.Raw());
+        Render_DrawToOutput(view, builder, view->g_buffer_->G_albedo_.Raw(), {}, flags);
     else if (type == 2)
-        Render_DrawToOutput(view, builder, view->g_buffer_->G_depth_.Raw());
+        Render_DrawToOutput(view, builder, view->g_buffer_->G_depth_.Raw(), {}, flags);
     else if (type == 3)
-        Render_DrawToOutput(view, builder, view->g_buffer_->G_normal_.Raw());
+        Render_DrawToOutput(view, builder, view->g_buffer_->G_normal_.Raw(), {}, flags);
     else if (type == 4)
-        Render_DrawToOutput(view, builder, view->g_buffer_->G_motion_vector_.Raw());
+        Render_DrawToOutput(view, builder, view->g_buffer_->G_motion_vector_.Raw(), {}, flags);
     else if (type == 5)
-        Render_DrawToOutput(view, builder, view->diffuse_direct_lighting_->radiance.Raw());
-    else if (type == 6)
+        Render_DrawToOutput(view, builder, view->diffuse_direct_lighting_->radiance.Raw(), {}, flags);
+    else if (type == 6) // Deprecated.
         Render_DrawToOutput(view, builder, nullptr);
     else if (type == 7)
-        Render_DrawToOutput(view, builder, view->diffuse_indirect_lighting_->radiance.Raw());
+        Render_DrawToOutput(view, builder, view->diffuse_indirect_lighting_->radiance.Raw(), {}, flags);
     else if (type == 8) {
         Render_PathTracing(view, builder);
-        Render_DrawToOutput(view, builder, view->debug_output_.Raw());
+        Render_DrawToOutput(view, builder, view->debug_output_.Raw(), {}, flags);
     } else if (type == 9) {
-        Render_DrawToOutput(view, builder, view->diffuse_indirect_lighting_->screen_probe_radiance_depth.Raw());
-    } else Render_DrawToOutput(view, builder, view->debug_output_.Raw());
+        Render_DrawToOutput(view, builder,
+            view->diffuse_indirect_lighting_->screen_probe_radiance_depth.Raw(), {}, flags);
+    } else Render_DrawToOutput(view, builder, view->debug_output_.Raw(), {}, flags);
 
     // Clear overlay
     Helpers::Clear(builder, view->overlay_.Raw(), glm::vec4(0,0,0,0));

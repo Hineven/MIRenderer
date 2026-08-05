@@ -91,7 +91,7 @@ void ViewerControlUI::DrawControlUI(ViewerApp& app, ViewerApp::FrameInternalDela
     }
 
     // Existing UI moved from ViewerApp::HandleControlUILogic
-    if (ImGui::TreeNode("Pinned CVars")) {
+    if (ImGui::TreeNodeEx("Pinned CVars", ImGuiTreeNodeFlags_DefaultOpen)) {
         auto DrawImGuiControlForCVar = [&](CVarBase& e) {
             auto cvar_name = e.GetId();
             if (e.GetType() == CVarType::kBool) {

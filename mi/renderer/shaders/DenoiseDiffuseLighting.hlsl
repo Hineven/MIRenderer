@@ -168,6 +168,7 @@ void PreFilterDiffuseLightingAndTemporalAccumulate (uint2 DispatchID : SV_Dispat
 	float  CenterLinearDepth = ReversedZDepthToLinearDepth(C, CenterReversedZDepth);
 	float3 CenterWorldPosition = RecoverWorldPositionNDC2(C, UVToNDC2(CenterUV), CenterLinearDepth);
 	float3 SumDiffuseDirectRadiance = 0;
+	float3 SumDiffuseDirectRadiance2 = 0;
 	float3 SumDiffuseIndirectRadiance = 0;
 	float SumDiffusePreFilterWeight = 0;
 
@@ -194,6 +195,7 @@ void PreFilterDiffuseLightingAndTemporalAccumulate (uint2 DispatchID : SV_Dispat
 				Weight *= 0;
 			}
 			SumDiffuseDirectRadiance   += SampleDiffuseDirectRadiance   * Weight;
+			SumDiffuseDirectRadiance2  += SampleDiffuseDirectRadiance * SampleDiffuseDirectRadiance * Weight;
 			SumDiffuseIndirectRadiance += SampleDiffuseIndirectRadiance * Weight;
 			SumDiffusePreFilterWeight  += Weight;
 		}
@@ -232,10 +234,42 @@ void PreFilterDiffuseLightingAndTemporalAccumulate (uint2 DispatchID : SV_Dispat
 			);
 			float4 DepthDistances = abs(HistoryLinearDepths - PrevLinearDepth);
 			float  Noise = InterleavedGradientNoise(CenterFilmPosition, UB.FrameIndex);
-			float4 DepthThresholds = UB.DepthHistoryThreshold * lerp(0.5, 1.5, Noise);
+			float4 BaseThresholds = UB.DepthHistoryThreshold * lerp(0.5, 1.5, Noise);
 			// UE's solution to false-positive disocclusions on smooth geometry edges
-			DepthThresholds /= clamp(saturate(dot(ViewDirection, Normal)), .1f, 1.0f); 
-			float4 OcclusionWeights   = select(DepthDistances < PrevLinearDepth * DepthThresholds, 1, 0);
+			// (applies to the raw depth test only, see below)
+			float4 DepthThresholds = BaseThresholds / clamp(saturate(dot(ViewDirection, Normal)), .1f, 1.0f);
+			// Disocclusion test = raw depth test OR planar-predicted depth test.
+			// The raw |depth - depth| test alone breaks on grazing-angle surfaces: the
+			// in-plane depth gradient across one pixel exceeds any reasonable threshold,
+			// and with camera jitter the rasterized depth swings every frame, so all four
+			// taps get rejected, history collapses and lighting noise flickers through.
+			// The planar test predicts where the tap's view ray would intersect the
+			// center pixel's tangent plane and compares that against the tap's actual
+			// depth (the tap sits at t = 1 along its own ray). Taps lying on the plane
+			// have zero error regardless of viewing angle, while mismatched geometry
+			// along the ray shows up directly as a relative depth error - unlike a raw
+			// point-to-plane distance, which degenerates at grazing angles (the plane
+			// nearly contains the view ray, so distant geometry gets falsely accepted,
+			// causing ghosting).
+			const float2 TapOffsets[4] = { float2(0, 0), float2(1, 0), float2(0, 1), float2(1, 1) };
+			float4 OcclusionWeights;
+			[unroll]
+			for (uint TapIndex = 0; TapIndex < 4; TapIndex++) {
+				// Raw depth test, identical to the original: covers taps whose G-buffer
+				// normal is unreliable.
+				bool bAccept = DepthDistances[TapIndex] < PrevLinearDepth * DepthThresholds[TapIndex];
+				float2 TapUV = (HistoryBillinearPixel + TapOffsets[TapIndex] + 0.5f) * PrevC.InvFilmDimensions;
+				float3 TapWorldPosition = RecoverWorldPositionNDC2(PrevC, UVToNDC2(TapUV), HistoryLinearDepths[TapIndex]);
+				float3 TapRay = TapWorldPosition - PrevC.Position;
+				float  TapRayDotN = dot(TapRay, Normal);
+				if (abs(TapRayDotN) > 1e-6f) {
+					float PlaneT = dot(CenterWorldPosition - PrevC.Position, Normal) / TapRayDotN;
+					// 4x base threshold absorbs G-buffer normal quantization, which tilts
+					// the predicted plane and inflates the error at steep depth gradients.
+					bAccept = bAccept || abs(PlaneT - 1.0f) < 4.0f * BaseThresholds[TapIndex];
+				}
+				OcclusionWeights[TapIndex] = bAccept ? 1 : 0;
+			}
 			float4 BillinearWeights = float4(
 				(1.f - HistoryBillinearSubPixel.x) * (1.f - HistoryBillinearSubPixel.y),
 				HistoryBillinearSubPixel.x * (1.f - HistoryBillinearSubPixel.y),
@@ -297,6 +331,24 @@ void PreFilterDiffuseLightingAndTemporalAccumulate (uint2 DispatchID : SV_Dispat
 	// Update fast history
 	// float3 OldFastRadiance = RWPreFilteredFastRadianceTexture[CenterPixelCoords].xyz;
 	// float3 OutFastRadiance = lerp(OldFastRadiance, NewDiffuseDirectRadianceVariance.rgb, OutFastAlpha);
+
+	// Variance-clip the DIRECT lighting history against the spatial envelope of
+	// the 8 prefilter samples. Direct lighting around shadow boundaries and
+	// convex edges is view-dependent, so under camera motion a fully-trusted
+	// 1/32 EMA drags stale lighting for dozens of frames (visible ghosting).
+	// Where the local neighborhood is noisy (grazing surfaces, penumbra) the
+	// envelope is wide and the clamp is inactive, preserving the anti-flicker
+	// accumulation; where the neighborhood agrees, stale history outside the
+	// envelope is pulled back and converges within a few frames.
+	{
+		float3 MeanDD = NewDiffuseDirectRadianceVariance.rgb;
+		float3 MomentDD = SumDiffuseDirectRadiance2 / max(SumDiffusePreFilterWeight, 1e-5f);
+		float3 SigmaDD = sqrt(max(MomentDD - MeanDD * MeanDD, 0));
+		const float ClipGamma = 2.0f;
+		float3 ClipMin = MeanDD - ClipGamma * SigmaDD;
+		float3 ClipMax = MeanDD + ClipGamma * SigmaDD;
+		OldDiffuseDirectRadianceVariance.rgb = clamp(OldDiffuseDirectRadianceVariance.rgb, ClipMin, ClipMax);
+	}
 
 	// Update history
 	float4 OutDiffuseDirectRadianceVariance = float4(

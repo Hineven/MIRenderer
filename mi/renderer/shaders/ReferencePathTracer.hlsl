@@ -45,12 +45,15 @@ struct ReferencePathTracerUB {
 
 ConstantBuffer<ReferencePathTracerUB> UB;
 
+#define HIT_TYPE_NO_HIT      0
+#define HIT_TYPE_STATIC_MESH 1
+#define HIT_TYPE_VOLUME_GRID 2
+#define HIT_TYPE_GIGA_VOXELS 3
 
 struct [raypayload] RayPayload {
     uint Mode; // 0: regular path ray, 1: directional shadow ray
     uint ShadowVisible;
-    uint bIsSurfaceHit; // True if hit a surface, false if miss or hit a volume
-    uint bIsVolumeGridHit; // True if hit a volume grid boundary
+    uint HitType;
     uint bIsFrontFace;
     float TCurrent;
     uint HitInstanceCustomIndex;
@@ -458,8 +461,7 @@ void ReferencePathTracerRaygen() {
 
         RayPayload Payload = (RayPayload) 0;
         Payload.TCurrent = Ray.TMax;
-        Payload.bIsSurfaceHit = false;
-        Payload.bIsVolumeGridHit = false;
+        Payload.HitType  = HIT_TYPE_NO_HIT;
 
         // Trace surface ray first
         TraceRay(
@@ -473,58 +475,36 @@ void ReferencePathTracerRaygen() {
             Payload
         );
 
+        bool bIsSurfaceHit = (Payload.HitType == HIT_TYPE_STATIC_MESH || Payload.HitType == HIT_TYPE_GIGA_VOXELS);
+
+        bool bBypassIntersection = false; // If true, we will ignore the intersection and continue tracing the ray.
+
         // ----------------------------------------------
         // Step 3: Decide which case should be chosen
         // ----------------------------------------------
 
-        // Case A: Overlapping Volume Primitives Scatter
-        if (T_VolumeScatter < Infinity && Payload.TCurrent >= T_VolumeScatter)
+        // Case A: Hit Surface
+        if (Payload.TCurrent < T_VolumeScatter && bIsSurfaceHit)
         {
-            float3 ScatterPosition = Ray.Origin + Ray.Direction * T_VolumeScatter;
-
-            // NEE: Direct lighting from directional light + area lights
-            {
-                float3 NEERadiance = NEESampleDirectLighting(
-                    ScatterPosition, float3(0,0,0), -Ray.Direction,
-                    (ShadingMaterial)0, false, VolumeSampledColor, g, rng
+            IntersectionMaterial Intersection = (IntersectionMaterial)0;
+            if(Payload.HitType == HIT_TYPE_STATIC_MESH) {
+                uint InstanceIndex = Payload.HitInstanceCustomIndex;
+                Intersection = EvaluateStaticMeshRenderableIntersectionMaterial(
+                    InstanceIndex,
+                    Payload.HitGeometryIndex,
+                    Payload.HitPrimitiveIndex,
+                    Payload.HitBarycentrics,
+                    0
                 );
-                Radiance += Throughput * NEERadiance;
+            } else if(Payload.HitType == HIT_TYPE_GIGA_VOXELS) {
+                uint InstanceIndex = Payload.HitInstanceCustomIndex;
+                IntersectionMaterial Intersection = EvaluateGigaVoxelRenderableIntersectionMaterial(
+                    InstanceIndex, HitGeometryIndex, Payload.HitPrimitiveIndex, Payload.HitBarycentrics
+                );
+            } else {
+                // Should not happen: we hit a mysterious surface that is neither static mesh nor giga voxel. Just forward the ray.
+                bBypassIntersection = true;
             }
-
-            // 1. Update ray throughtput. Phase function cancelled out naturally due to perfect sampling
-            Throughput *= VolumeSampledColor;
-
-            // 2. Sample ray scatter direction
-            // In fact, wo do not need to tak account of the value and pdf because of perfect sampling.
-            float Pdf;
-            float3 LocalSampledDirection = SampleHenyeyGreenstein(g, rng.rand2(), Pdf);
-
-            // Rebuild orthogonal space.
-            float3 Tangent, Bitangent;
-            GetOrthoVectors(Ray.Direction, Tangent, Bitangent);
-            Ray.Direction = normalize(
-                LocalSampledDirection.x * Tangent
-                + LocalSampledDirection.y * Bitangent
-                + LocalSampledDirection.z * Ray.Direction
-            );
-
-            // 3. Forward the ray ray origin to scatter position
-            Ray.Origin = ScatterPosition;
-            Ray.TMin = 1e-4f;
-            // Add a bounce.
-            BounceIndex++;
-        }
-        // Case B: Hit Surface of Static Mesh
-        else if (Payload.TCurrent < T_VolumeScatter && Payload.bIsSurfaceHit)
-        {
-            uint InstanceIndex = Payload.HitInstanceCustomIndex;  // StaticMesh: InstanceID() == RenderableIndex
-            IntersectionMaterial Intersection = EvaluateStaticMeshRenderableIntersectionMaterial(
-                InstanceIndex,
-                Payload.HitGeometryIndex,
-                Payload.HitPrimitiveIndex,
-                Payload.HitBarycentrics,
-                0
-            );
 
 #ifdef ENABLE_DLSS_RR
             if (BounceIndex == 0) {
@@ -541,10 +521,9 @@ void ReferencePathTracerRaygen() {
                 PrimaryHitRoughness = M0.Roughness;
             }
 #endif
-
-
+//             Intersection.Opacity = 1;
             // Simple alpha test
-            if (rng.rand() > Intersection.Opacity)
+            if (bBypassIntersection || rng.rand() > Intersection.Opacity)
             {
                 // Pass static mesh: keep direction and move forward a little.
                 Ray.TMin = Payload.TCurrent + 1e-6f;
@@ -575,15 +554,15 @@ void ReferencePathTracerRaygen() {
 
                 float3 SampledDirection;
                 // Sample BSDF
-                float BsdfPdf = SampleBDSF(M, -Ray.Direction, rng.rand2(), SampledDirection);
+                float BSDFPdf = SampleBDSF(M, -Ray.Direction, rng.rand2(), SampledDirection);
 
                 // Update throughput
                 float3 BsdfVal = EvaluateBSDF(M, -Ray.Direction, SampledDirection);
                 float CosTerm = abs(dot(M.Normal, SampledDirection));
 
-                if (BsdfPdf > 1e-6f)
+                if (BSDFPdf > 1e-6f)
                 {
-                    Throughput *= BsdfVal * CosTerm / max(BsdfPdf, 1e-5f);
+                    Throughput *= BsdfVal * CosTerm / max(BSDFPdf, 1e-5f);
                 }
                 else
                 {
@@ -597,16 +576,15 @@ void ReferencePathTracerRaygen() {
                 BounceIndex++;
             }
         }
-        // Case C: Volume Boundary Crossing (bIsSurfaceHit == false, Primitive or Grid)
-        else if (Payload.TCurrent < T_VolumeScatter && !Payload.bIsSurfaceHit)
+        // Case B: Volume Grid Boundary Crossing (bIsSurfaceHit == false)
+        else if (Payload.TCurrent < T_VolumeScatter && !bIsSurfaceHit)
         {
 #ifndef ENABLE_DLSS_RR
             // Now we hit a proxy box. Update processing volume list and forward.
             uint InstanceIndex = Payload.HitInstanceCustomIndex;  // VolumeGrid: InstanceID() == RenderableIndex
-
-            // Determinate if it is a Primitive or a Grid based on Payload Flag
-            if (Payload.bIsVolumeGridHit)
-            {
+            
+            // If this is a volume grid hit
+            if(Payload.HitType == HIT_TYPE_VOLUME_GRID) {
                 // --- Processing Volume Grid ---
                 VolumeGridInstanceHeader Renderable = GetVolumeGridInstanceHeader(RenderableHeaderBuffer[InstanceIndex]);
                 uint GridIndex = Renderable.VolumeGridIndex;
@@ -632,12 +610,14 @@ void ReferencePathTracerRaygen() {
                         OverlappingVolumeGridsInstanceIndices
                     );
                 }
+            } else {
+                // Should not happen: we hit a mysterious proxy box that is not a volume grid. Just forward the ray.
             }
 #endif
             // Forward a bit.
             Ray.TMin = Payload.TCurrent + 1e-6f;
         }
-        // Case D: Miss (Environment)
+        // Case C: Miss (Environment)
         else
         {
             float3 EnvironmentColor = EvaluateEnvironmentMap_Raw(-Ray.Direction, UB.EnvironmentMapLOD, UB.EnvironmentMapMultiplier);
@@ -753,12 +733,10 @@ void ReferencePathTracerAnyHit_StaticMesh(inout RayPayload Payload: SV_RayPayloa
     if (Material.AlbedoMap != INVALID_UINT) {
         ColorOpacity = GetBindlessSRV(Material.AlbedoMap).SampleLevel(LinearWrapSampler, InterpolatedVertex.UV, 0);
     }
-    if (ColorOpacity.a < 0.1f) {
+    if (ColorOpacity.a < 0.01f) {
         IgnoreHit();
     }
 }
-
-
 
 // VolumeGrid anyhit: shadow rays should not hit volume grids
 [shader("anyhit")]
@@ -768,6 +746,19 @@ void ReferencePathTracerAnyHit_VolumeGrid(inout RayPayload Payload: SV_RayPayloa
         return;
     }
     IgnoreHit();
+}
+
+
+// GigaVoxel: VC chunk geometry with atlas-sampled albedo/opacity.
+[shader("anyhit")]
+void ReferencePathTracerAnyHit_GigaVoxel(inout RayPayload Payload: SV_RayPayload,
+                               BuiltInTriangleIntersectionAttributes Attributes: SV_IntersectionAttributes) {
+    IntersectionMaterial Intersection = EvaluateGigaVoxelRenderableIntersectionMaterial(
+        InstanceID(), PrimitiveIndex(), Attributes.barycentrics,
+        ObjectToWorld3x4(), transpose(To3x3(WorldToObject3x4())));
+    if(Intersection.Opacity < 0.01) {
+        IgnoreHit();
+    }
 }
 
 // ============================================================================
@@ -799,35 +790,20 @@ void ReferencePathTracerRecordClosestHitCommon(inout RayPayload Payload: SV_RayP
 void ReferencePathTracerClosestHit_StaticMesh(inout RayPayload Payload: SV_RayPayload,
                                        BuiltInTriangleIntersectionAttributes Attributes: SV_IntersectionAttributes) {
     ReferencePathTracerRecordClosestHitCommon(Payload, Attributes);
-    Payload.bIsSurfaceHit = 1;
-    Payload.bIsVolumeGridHit = 0;
+    Payload.HitType = HIT_TYPE_STATIC_MESH;
 }
-
-
 
 [shader("closesthit")]
 void ReferencePathTracerClosestHit_VolumeGrid(inout RayPayload Payload: SV_RayPayload,
                                        BuiltInTriangleIntersectionAttributes Attributes: SV_IntersectionAttributes) {
     ReferencePathTracerRecordClosestHitCommon(Payload, Attributes);
-    Payload.bIsSurfaceHit = 0;
-    Payload.bIsVolumeGridHit = 1;
+    Payload.HitType = HIT_TYPE_VOLUME_GRID;
 }
 
-// GigaVoxel: VC chunk geometry. Shadow rays ignore it; path-trace rays record hit.
-[shader("anyhit")]
-void ReferencePathTracerAnyHit_GigaVoxel(inout RayPayload Payload: SV_RayPayload,
-                               BuiltInTriangleIntersectionAttributes Attributes: SV_IntersectionAttributes) {
-    if (Payload.Mode != 1) {
-        return;
-    }
-    IgnoreHit();
-}
+// GigaVoxel: VC chunk geometry.
 [shader("closesthit")]
 void ReferencePathTracerClosestHit_GigaVoxel(inout RayPayload Payload: SV_RayPayload,
                                    BuiltInTriangleIntersectionAttributes Attributes: SV_IntersectionAttributes) {
     ReferencePathTracerRecordClosestHitCommon(Payload, Attributes);
-    // GigaVoxel hits currently have no dedicated shading branch in the main loop;
-    // flag neither surface nor volume grid so the generic miss/no-hit path applies.
-    Payload.bIsSurfaceHit = 0;
-    Payload.bIsVolumeGridHit = 0;
+    Payload.HitType = HIT_TYPE_GIGA_VOXELS;
 }

@@ -5,6 +5,8 @@ struct DrawToOutputUB {
     float2 InTextureDimensions;
     float  Exposure;
     uint   MappingType;
+    uint   OverrideAlphaMaskTo1;
+    uint3  Padding;
 };
 ConstantBuffer<DrawToOutputUB> UB;
 
@@ -34,5 +36,6 @@ float4 PS_Main (float4 Position : SV_POSITION) : SV_TARGET {
     float3 Mapped = 0;
     if(UB.MappingType == 0) Mapped = ACEStonemap(InValue.rgb * exp(UB.Exposure));
     else if(UB.MappingType == 1) Mapped = InValue.rgb; // Mapped automatically by specifying SRGB format on the output target
-    return float4(Mapped, saturate(InValue.a));
+    float Alpha = UB.OverrideAlphaMaskTo1 == 1 ? 1.0f : InValue.a;
+    return float4(Mapped, saturate(Alpha));
 }
