@@ -113,6 +113,9 @@ struct RendererView {
     TRef<DiffuseDirectLightingData> diffuse_direct_lighting_;
     // Shared data from volume grid direct lighting
     TRef<VolumeGridDirectLightingData> volume_grid_direct_lighting_;
+    // Shared data from the procedural cloud ray march (independent channel so a
+    // dedicated cloud denoiser can consume it later; see r_cloud.h)
+    TRef<CloudLightingData> cloud_lighting_;
     // Shared data from diffuse indirect lighting (mesh)
     TRef<DiffuseIndirectLightingData> diffuse_indirect_lighting_;
     // Shared data from denoiser

@@ -35,6 +35,7 @@
 #include "renderer/r_internal_common.h"
 #include "renderer/r_light_structure.h"
 #include "renderer/r_persistent.h"
+#include "renderer/r_cloud.h"
 #include "renderer/r_volume_grid_direct_lighting.h"
 #include "renderer/r_world_radiance_cache.h"
 
@@ -690,6 +691,16 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
     if (view->denoiser_) {
         exports->RegisterResource("denoised_diffuse_direct", view->denoiser_->denoised_diffuse_direct_lighting.Raw());
         exports->RegisterResource("denoised_diffuse_indirect", view->denoiser_->denoised_diffuse_indirect_lighting.Raw());
+    }
+
+    // Procedural clouds: re-bake the density field when its generation cvars changed
+    // (and upload the CPU coverage map on demand), then ray-march the cloud layer into
+    // an independent channel - composed by Render_LightingComposition. Cloud lighting
+    // stays a separate channel so a dedicated denoiser can consume it later.
+    Render_UpdateCloudDensity(view, builder);
+    Render_CloudRayMarch(view, builder);
+    if (view->cloud_lighting_) {
+        exports->RegisterResource("cloud_radiance", view->cloud_lighting_->radiance.Raw());
     }
 
     // Final composition

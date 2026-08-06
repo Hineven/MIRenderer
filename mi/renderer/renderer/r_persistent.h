@@ -12,7 +12,23 @@
 #include "r_view_common.h"
 
 MI_NAMESPACE_BEGIN
-    // The data kept across frames for a view.
+
+// TODO move this to a internal header.
+// Snapshot of the *shape* generation CVars at the last bake; compare every frame to
+// detect changes and re-bake (independent of the CVar dirty mechanism). Coverage /
+// height / scale / octave-mix are march-time parameters and intentionally not part of
+// the snapshot.
+struct CloudDensityParams {
+    float tile_size, frequency, tile_size_y;
+    int seed;
+
+    bool operator==(const CloudDensityParams & o) const {
+        return tile_size == o.tile_size && frequency == o.frequency && tile_size_y == o.tile_size_y
+            && seed == o.seed;
+    }
+};
+
+// The data kept across frames for a view.
 struct RendererViewPersistentData {
 
     RendererViewPersistentData() ;
@@ -55,6 +71,25 @@ struct RendererViewPersistentData {
     // transmittance over the same segment.
     TRef<RDGTexture> aerial_perspective_lut_;
     TRef<RDGTexture> aerial_perspective_transmittance_lut_;
+
+    // --- Procedural cloud density field (r_cloud) ---
+    // 128^3 R8 world-tiling raw shape noise texture, created once in Init() and
+    // re-baked only when the shape CVars change (snapshot comparison in r_cloud.cpp).
+    // Coverage / weather is applied at march time, not baked. Both textures live here -
+    // never recreated per frame, same rule as the atmosphere LUTs above.
+    // The optional 2D weather map is CPU-generated data (the "CPU data channel",
+    // R = coverage, G = cloud type); it is uploaded through a dedicated RDG pass
+    // (staging buffer + CopyBufferToTexture, see r_cloud.cpp).
+    struct {
+        TRef<RDGTexture> density_;          // 3D 128^3 RGBA8 world-tiling Worley shape noise (bake target)
+        TRef<RDGTexture> detail_;           // 3D 64^3 RGBA8 high-frequency Worley detail (edge erosion, bake target)
+        TRef<RDGTexture> coverage_;         // 2D 512^2 RGBA8 CPU-generated weather map (upload target)
+        bool need_bake_ { true };           // density / detail fields need re-baking
+        bool need_coverage_update_ { true }; // coverage map needs CPU regeneration + upload
+        bool params_valid_ { false };       // baked_params_ holds a snapshot of the last bake
+        // Density CVar snapshot at the last bake (compared every frame in r_cloud.cpp).
+        CloudDensityParams baked_params_ {};
+    } cloud_;
 
      // Per view persistent data
      TRef<DebugPersistentData> debug_persistent_data_;

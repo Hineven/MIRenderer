@@ -23,6 +23,7 @@
 #include "renderer/r_light_structure.h"
 #include "renderer/r_geometry_buffer.h"
 #include "renderer/r_debug.h"
+#include "renderer/r_cloud.h"
 #include "renderer/r_diffuse_direct_lighting.h"
 #include "renderer/r_diffuse_indirect_lighting.h"
 #include "renderer/r_volume_grid_direct_lighting.h"
@@ -335,6 +336,37 @@ void RendererViewPersistentData::Init() {
     );
     aerial_perspective_transmittance_lut_->SetName("AerialPerspectiveTransmittanceLUT");
     aerial_perspective_transmittance_lut_->SetExport();
+
+    // Procedural cloud shape field: 128^3 RGBA8 world-tiling Worley noise texture
+    // (four octave channels), created once and re-baked only when the shape cvars
+    // change (see r_cloud.cpp Render_UpdateCloudDensity). Same "never recreate per
+    // frame" rule as the LUTs. The optional 2D CPU weather map lives here too - it is
+    // uploaded through a dedicated RDG pass (staging + CopyBufferToTexture) on demand.
+    cloud_.density_ = RDGTexture::Create3D(
+        128, 128, 128, PixelFormatType::kR8G8B8A8_UNORM,
+        RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kUnorderedAccess
+        | RHITextureUsageFlagBits::kTransferSrc
+    );
+    cloud_.density_->SetName("CloudDensity");
+    cloud_.density_->SetExport();
+    
+    // High-frequency detail field for edge erosion (phase 3): 64^3 RGBA8 Worley noise
+    // tiled at a much smaller world extent (r.cloud.detail.tile_size), baked alongside
+    // the shape field.
+    cloud_.detail_ = RDGTexture::Create3D(
+        64, 64, 64, PixelFormatType::kR8G8B8A8_UNORM,
+        RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kUnorderedAccess
+        | RHITextureUsageFlagBits::kTransferSrc
+    );
+    cloud_.detail_->SetName("CloudDetail");
+    cloud_.detail_->SetExport();
+
+    cloud_.coverage_ = RDGTexture::Create2D(
+        512, 512, PixelFormatType::kR8G8B8A8_UNORM,
+        RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kTransferDst
+    );
+    cloud_.coverage_->SetName("CloudCoverageMap");
+    cloud_.coverage_->SetExport();
 }
 
 void RendererViewPersistentData::FinalUpdate(RendererView *view) {

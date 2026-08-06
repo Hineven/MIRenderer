@@ -17,13 +17,15 @@
 #include "r_world_radiance_cache.h"
 #include "r_debug.h"
 #include "r_light_structure.h"
+#include "r_cloud.h"
 #include "../shaders/shared/SharedLight.hlsl"
 #include "r_sky.h"
 #include "renderer/mi_buffer_heap.h"
 MI_NAMESPACE_BEGIN
     static CVar<int> CVar_DebugViewMode(
     "r.debug.view_mode",
-    "Debug view mode. 0: visualize raytracing scene, 1: visualize traced rays",
+    "Debug view mode. 0: visualize raytracing scene, 1: visualize traced rays, "
+    "5: cloud channel (requires r.cloud.enable 1)",
     0
 );
 
@@ -309,6 +311,10 @@ void Renderer::Render_DebugView(RendererView *view, RenderGraphBuilder &builder)
     } else if (CVar_DebugViewMode.Get() == 3) {
     } else if (CVar_DebugViewMode.Get() == 4) {
         Helpers::CopyTexture(builder, view->debug_views_.visualize_spatial_positions_output_.Raw(), view->debug_output_.Raw());
+    } else if (CVar_DebugViewMode.Get() == 5 && view->cloud_lighting_) {
+        // Cloud channel (r_cloud): RGB = cloud radiance, A = transmittance; the
+        // r.cloud.debug.mode cvars rewrite the channel for density-field debugging.
+        Helpers::CopyTexture(builder, view->cloud_lighting_->radiance.Raw(), view->debug_output_.Raw());
     }
 }
 

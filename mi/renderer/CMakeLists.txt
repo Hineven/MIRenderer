@@ -21,6 +21,7 @@ set(SOURCES
         mi_dirty_tracker.cpp
         mi_cvar.cpp
         # Implementing the renderer
+        renderer/r_cloud.cpp
         renderer/r_geometry_buffer.cpp
         renderer/r_composition.cpp
         renderer/r_sky.cpp

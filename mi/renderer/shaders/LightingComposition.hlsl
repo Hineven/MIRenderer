@@ -15,7 +15,7 @@ struct LightingCompositionUB {
     uint EnableVolumeIndirect;
     uint EnableVolumeGridDirect;
     float EnvironmentMapLOD;
-    uint Padding1;
+    uint EnableCloud;
     float3 EnvironmentMapMultiplier;
     float Padding2;
     uint EnableAerialPerspective;
@@ -29,6 +29,11 @@ Texture2D<float4> DiffuseIndirectLightingTexture;
 Texture2D<float4> VolumeDirectLightingTexture;
 Texture2D<float4> VolumeIndirectLightingTexture;
 Texture2D<float4> VolumeGridDirectLightingTexture;
+
+// Screen-space marched cloud layer (r_cloud): RGB = in-scattered radiance, A =
+// transmittance to the march end (clipped at the geometry depth). Same compositing
+// semantics as the volume terms: radiance * transmittance + in-scatter.
+Texture2D<float4> CloudRadiance;
 
 Texture2D<float4> G_Albedo;
 Texture2D<float4> G_Emission;
@@ -104,8 +109,18 @@ void LightingComposition(uint2 DispatchID : SV_DispatchThreadID)
 
     float Transmittance = G_Transmittance.SampleLevel(PointEdgeSampler, UV, 0);
 
-    float3 VisualizeRadiance = (Emission + VisualizeSurfaceRadiance) * Transmittance + VisualizeVolumeLighting + VisualizeVolumeGridLighting;
-    float3 Radiance = (Emission + SurfaceRadiance) * Transmittance + VolumeRadiance + VolumeGridRadiance;
+    // Clouds: the march is clipped at the geometry depth (Cloud.hlsl CloudRayMarch), so
+    // the transmittance below only attenuates pixels whose ray actually crossed the cloud
+    // layer in front of the geometry; sky pixels get the cloud composited over the
+    // environment. Kept as a separate channel so a dedicated cloud denoiser can consume
+    // it later (denoised_cloud_radiance + a use_denoised switch, mirroring the direct
+    // lighting channel).
+    float4 Cloud = CloudRadiance.SampleLevel(PointEdgeSampler, UV, 0);
+    float3 CloudRadianceTerm = UB.EnableCloud != 0 ? Cloud.rgb : 0.0f;
+    float CloudTransmittance = UB.EnableCloud != 0 ? Cloud.a : 1.0f;
+
+    float3 VisualizeRadiance = (Emission + VisualizeSurfaceRadiance) * Transmittance * CloudTransmittance + VisualizeVolumeLighting + VisualizeVolumeGridLighting + CloudRadianceTerm;
+    float3 Radiance = (Emission + SurfaceRadiance) * Transmittance * CloudTransmittance + VolumeRadiance + VolumeGridRadiance + CloudRadianceTerm;
 
     // Aerial perspective: atmospheric transmittance and in-scattering between the camera and
     // the surface, from the per-frame LUTs baked by r_sky. Sky pixels are skipped - their
@@ -114,10 +129,11 @@ void LightingComposition(uint2 DispatchID : SV_DispatchThreadID)
     if (UB.EnableAerialPerspective != 0 && !bIsSky) {
         float LinearDepth = ReversedZDepthToLinearDepth(C, G_Depth.Load(uint3(PixelIndex, 0)));
         float t = sqrt(saturate((LinearDepth - C.NearPlane) / (C.FarPlane - C.NearPlane)));
-        // Slice coordinate: the 3D texture's z axis is normalized [0, 1]; the -0.5 offset
-        // aligns the sample with the slice centers baked at (z + 0.5) / 32 (as with the old
-        // 2D-array layer coordinate), while the linear filter now interpolates between slices.
-        float3 LayerUVW = float3(UV, t - 1.0f / (2.0f * kAerialPerspectiveLUTSize));
+        // Slice coordinate: the 3D texture's z axis is normalized [0, 1]. The hardware
+        // reconstruction knots sit on the baked slice centers (z + 0.5) / 32, so the raw
+        // texel-center coordinate t is used directly - no half-texel offset applies here
+        // (unlike the old 2D-array layer indexing).
+        float3 LayerUVW = float3(UV, t);
         float3 InScattering = AerialPerspectiveLUT.SampleLevel(LinearEdgeSampler, LayerUVW, 0).rgb;
         float3 AerialTransmittance = AerialPerspectiveTransmittanceLUT.SampleLevel(LinearEdgeSampler, LayerUVW, 0).rgb;
         VisualizeRadiance = VisualizeRadiance * AerialTransmittance + InScattering;

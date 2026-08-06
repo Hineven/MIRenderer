@@ -198,6 +198,17 @@ protected:
         RendererView * view, RenderGraphBuilder & builder
     ) ;
 
+    // Procedural cloud density field: re-bake when the density cvars changed (snapshot
+    // compare), upload the CPU coverage map on demand (see r_cloud.cpp).
+    void Render_UpdateCloudDensity (
+        RendererView * view, RenderGraphBuilder & builder
+    );
+    // Screen-space ray-marched cloud lighting into the independent cloud channel
+    // (CloudLightingData, composed by Render_LightingComposition).
+    void Render_CloudRayMarch (
+        RendererView * view, RenderGraphBuilder & builder
+    );
+
     void Render_LightingComposition (
         RendererView * view, RenderGraphBuilder & builder
     ) ;

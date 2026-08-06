@@ -31,6 +31,7 @@ struct DiffuseIndirectLightingData;
 struct DenoiserViewData;
 struct VolumeGridDirectLightingData;
 struct DiffuseDirectLightingData;
+struct CloudLightingData;
 // struct VolumeGridIndirectLightingData;
 struct DebugCommonShaderParameters;
 

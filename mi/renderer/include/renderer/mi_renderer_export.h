@@ -37,6 +37,9 @@ MI_NAMESPACE_BEGIN
 //   "volume_indirect"       - Volume indirect lighting (R16G16B16A16_FLOAT)
 //   "denoised_diffuse_direct"   - Denoised diffuse direct (R16G16B16A16_FLOAT)
 //   "denoised_diffuse_indirect" - Denoised diffuse indirect (R16G16B16A16_FLOAT)
+//   "cloud_radiance"        - Ray-marched cloud channel (R16G16B16A16_FLOAT; RGB =
+//                             in-scattered radiance, A = transmittance; requires
+//                             r.cloud.enable 1)
 //   "grf_depth"             - Gaussian radiance field depth (D32_FLOAT)
 //   "grf_opacity"           - Gaussian radiance field opacity (R8_UNORM)
 //   "path_tracing_film"     - Path tracing accumulation film (R32G32B32A32_FLOAT)

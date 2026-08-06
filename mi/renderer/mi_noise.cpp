@@ -6,6 +6,7 @@
 
 #include <utility>
 #include <vector>
+#include <cstdint>
 #include <renderer/mi_noise.h>
 #include <random>
 #include <algorithm>
@@ -52,71 +53,56 @@ namespace {
         float v = h < 2 ? y : x;
         return ((h & 1) ? -u : u) + ((h & 2) ? -2.0f * v : 2.0f * v);
     }
-    static const int perm[512] = {
-        151,160,137,91,90,15,
-        131,13,201,95,96,53,194,233,7,225,140,36,103,30,69,142,8,99,37,240,21,10,23,
-        190, 6,148,247,120,234,75,0,26,197,62,94,252,219,203,117,35,11,32,57,177,33,
-        88,237,149,56,87,174,20,125,136,171,168, 68,175,74,165,71,134,139,48,27,166,
-        77,146,158,231,83,111,229,122,60,211,133,230,220,105,92,41,55,46,245,40,244,
-        102,143,54, 65,25,63,161, 1,216,80,73,209,76,132,187,208,89,18,169,200,196,
-        135,130,116,188,159,86,164,100,109,198,173,186, 3,64,52,217,226,250,124,123,
-        5,202,38,147,118,126,255,82,85,212,207,206,59,227,47,16,58,17,182,189,28,42,
-        223,183,170,213,119,248,152, 2,44,154,163, 70,221,153,101,155,167, 43,172,9,
-        129,22,39,253, 19,98,108,110,79,113,224,232,178,185,112,104,218,246,97,228,
-        251,34,242,193,238,210,144,12,191,179,162,241, 81,51,145,235,249,14,239,107,
-        49,192,214, 31,181,199,106,157,184, 84,204,176,115,121,50,45,127, 4,150,254,
-        138,236,205,93,222,114,67,29,24,72,243,141,128,195,78,66,215,61,156,180,
-        // repeat
-        151,160,137,91,90,15,
-        131,13,201,95,96,53,194,233,7,225,140,36,103,30,69,142,8,99,37,240,21,10,23,
-        190, 6,148,247,120,234,75,0,26,197,62,94,252,219,203,117,35,11,32,57,177,33,
-        88,237,149,56,87,174,20,125,136,171,168, 68,175,74,165,71,134,139,48,27,166,
-        77,146,158,231,83,111,229,122,60,211,133,230,220,105,92,41,55,46,245,40,244,
-        102,143,54, 65,25,63,161, 1,216,80,73,209,76,132,187,208,89,18,169,200,196,
-        135,130,116,188,159,86,164,100,109,198,173,186, 3,64,52,217,226,250,124,123,
-        5,202,38,147,118,126,255,82,85,212,207,206,59,227,47,16,58,17,182,189,28,42,
-        223,183,170,213,119,248,152, 2,44,154,163, 70,221,153,101,155,167, 43,172,9,
-        129,22,39,253, 19,98,108,110,79,113,224,232,178,185,112,104,218,246,97,228,
-        251,34,242,193,238,210,144,12,191,179,162,241, 81,51,145,235,249,14,239,107,
-        49,192,214, 31,181,199,106,157,184, 84,204,176,115,121,50,45,127, 4,150,254,
-        138,236,205,93,222,114,67,29,24,72,243,141,128,195,78,66,215,61,156,180
-    };
+    // Integer lattice hash. Replaces the classic perm-table lookup: a perm table cannot
+    // wrap lattice indices at an arbitrary repeat period, so wrapping only the continuous
+    // coordinate (the old behavior) left a gradient discontinuity on the tile boundary.
+    inline uint32_t lattice_hash(int x, int y) {
+        uint32_t h = (uint32_t)x * 374761393u + (uint32_t)y * 668265263u;
+        h = (h ^ (h >> 13)) * 1274126177u;
+        return h ^ (h >> 16);
+    }
+    // Wrap a lattice index into [0, repeat) so the noise tiles with exactly this period.
+    inline int wrap_index(int i, int repeat) {
+        if (repeat <= 0) return i;
+        int r = i % repeat;
+        return r < 0 ? r + repeat : r;
+    }
 }
 
 float NoiseHelpers::PerlinNoise1D(float x, int repeat) {
-    if (repeat > 0) x = fmod(x, (float)repeat);
-    int xi = (int)floor(x) & 255;
+    // Lattice indices are wrapped mod repeat (wrap_index), so the noise tiles exactly
+    // with period `repeat` - no coordinate fmod + perm-table approximation.
+    int x0i = (int)floor(x);
     float xf = x - floor(x);
     float u = fade(xf);
-    int a = perm[xi];
-    int b = perm[xi + 1];
-    float gradA = grad1(a, xf);
-    float gradB = grad1(b, xf - 1.0f);
+    float gradA = grad1((int)lattice_hash(wrap_index(x0i, repeat), 0), xf);
+    float gradB = grad1((int)lattice_hash(wrap_index(x0i + 1, repeat), 0), xf - 1.0f);
     return lerp(gradA, gradB, u);
 }
 
 float NoiseHelpers::PerlinNoise2D(float x, float y, int repeat) {
-    if (repeat > 0) {
-        x = fmod(x, (float)repeat);
-        y = fmod(y, (float)repeat);
-    }
-    int xi = (int)floor(x) & 255;
-    int yi = (int)floor(y) & 255;
-    float xf = x - floor(x);
-    float yf = y - floor(y);
+    // Lattice indices are wrapped mod repeat (wrap_index), so the noise tiles exactly
+    // with period `repeat` - the old version wrapped only the continuous coordinate and
+    // read the perm table with un-wrapped indices, leaving a gradient discontinuity on
+    // the tile boundary.
+    float xfl = floor(x), yfl = floor(y);
+    float xf = x - xfl, yf = y - yfl;
+    int x0i = (int)xfl, y0i = (int)yfl;
+    int x0 = wrap_index(x0i, repeat), y0 = wrap_index(y0i, repeat);
+    int x1 = wrap_index(x0i + 1, repeat), y1 = wrap_index(y0i + 1, repeat);
     float u = fade(xf);
     float v = fade(yf);
-    int aa = perm[xi + perm[yi]];
-    int ab = perm[xi + perm[yi + 1]];
-    int ba = perm[xi + 1 + perm[yi]];
-    int bb = perm[xi + 1 + perm[yi + 1]];
+    int aa = (int)lattice_hash(x0, y0);
+    int ba = (int)lattice_hash(x1, y0);
+    int ab = (int)lattice_hash(x0, y1);
+    int bb = (int)lattice_hash(x1, y1);
     float gradAA = grad2(aa, xf, yf);
     float gradBA = grad2(ba, xf - 1.0f, yf);
     float gradAB = grad2(ab, xf, yf - 1.0f);
     float gradBB = grad2(bb, xf - 1.0f, yf - 1.0f);
-    float x1 = lerp(gradAA, gradBA, u);
-    float x2 = lerp(gradAB, gradBB, u);
-    return lerp(x1, x2, v);
+    float x1_ = lerp(gradAA, gradBA, u);
+    float x2_ = lerp(gradAB, gradBB, u);
+    return lerp(x1_, x2_, v);
 }
 
 std::vector<float> NoiseHelpers::BlueNoiseTexture2D(int width, int height, int seed) {

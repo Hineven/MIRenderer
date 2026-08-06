@@ -251,12 +251,15 @@ float3 GetAtmosphereRadiance(float3 ViewDirection, float3 SunDirection) {
     // Multiple scattering (>= 2nd order): sample the precomputed isotropic-source LUT. The
     // camera sits on the planet surface (Origin.y = PlanetRadius), so the LUT's height
     // coordinate is 0 and both zenith cosines are measured against the local up (+y).
+    // Both axes use the raw texel-center coordinate (x + 1) / 2: with linear filtering the
+    // hardware reconstruction knots sit on the baked slice centers (z + 0.5) / 32, so no
+    // half-texel offset applies here (unlike the old 2D-array layer indexing).
     if (Atmosphere.UseMultiScatterLUT != 0) {
         float mu_sun_prime  = sign(SunDirection.y) * sqrt(abs(SunDirection.y));
         float mu_view_prime = sign(RayDir.y) * sqrt(abs(RayDir.y));
         float3 multi = MultiScatterLUT.SampleLevel(LinearEdgeSampler,
             float3(0.0f, (mu_sun_prime + 1.0f) * 0.5f,
-                   (mu_view_prime + 1.0f) * 0.5f - 1.0f / (2.0f * kMultiScatterLUTSize)), 0).rgb;
+                   (mu_view_prime + 1.0f) * 0.5f), 0).rgb;
         radiance += multi;
     }
 

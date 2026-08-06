@@ -67,6 +67,7 @@ const ViewerFrameExportBinding* FindViewerFrameExportBinding(std::string_view na
         {"diffuse_indirect",        {"diffuse_indirect", nullptr, PixelFormatType::kUnknown, false}},
         {"denoised_diffuse_direct", {"denoised_diffuse_direct", nullptr, PixelFormatType::kUnknown, false}},
         {"denoised_diffuse_indirect", {"denoised_diffuse_indirect", nullptr, PixelFormatType::kUnknown, false}},
+        {"cloud_radiance",          {"cloud_radiance", nullptr, PixelFormatType::kUnknown, false}},
         {"motion_vector",           {"motion_vector", nullptr, PixelFormatType::kUnknown, false}},
         {"pathtracing",             {"path_tracing_film", nullptr, PixelFormatType::kUnknown, false}},
         {"tonemapped_pathtracing",  {"tonemapped_path_tracing", "path_tracing_film", PixelFormatType::kB8G8R8A8_SRGB, true}},
@@ -92,6 +93,7 @@ const std::vector<std::string>& GetSupportedViewerFrameExportNames() {
         result.emplace_back("diffuse_indirect");
         result.emplace_back("denoised_diffuse_direct");
         result.emplace_back("denoised_diffuse_indirect");
+        result.emplace_back("cloud_radiance");
         result.emplace_back("motion_vector");
         result.emplace_back("pathtracing");
         result.emplace_back("tonemapped_pathtracing");

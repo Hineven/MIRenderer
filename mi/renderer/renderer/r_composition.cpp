@@ -10,6 +10,7 @@
 #include "r_sky.h"
 #include "../include/renderer/r_geometry_buffer.h"
 #include "r_volume_grid_direct_lighting.h"
+#include "r_cloud.h"
 #include "rdg/rdg_shader.h"
 #include "rdg/rdg_builder.h"
 #include "rdg/rdg_cmd.h"
@@ -86,7 +87,7 @@ public:
         uint32_t EnableVolumeIndirect;
         uint32_t EnableVolumeGridDirect;
         float  EnvironmentMapLOD;
-        uint   Padding1;
+        uint   EnableCloud;
         float3 EnvironmentMapMultiplier;
         float  Padding2;
         uint   EnableAerialPerspective;
@@ -100,6 +101,7 @@ public:
         SHADER_RESOURCE_PARAMETER(Texture2D, VolumeDirectLightingTexture)
         SHADER_RESOURCE_PARAMETER(Texture2D, VolumeIndirectLightingTexture)
         SHADER_RESOURCE_PARAMETER(Texture2D, VolumeGridDirectLightingTexture)
+        SHADER_RESOURCE_PARAMETER(Texture2D, CloudRadiance)
         SHADER_RESOURCE_PARAMETER(TextureCube, EnvironmentMap)
         SHADER_RESOURCE_PARAMETER(Texture2D, G_Albedo)
         SHADER_RESOURCE_PARAMETER(Texture2D, G_Emission)
@@ -141,6 +143,7 @@ void Renderer::Render_LightingComposition(RendererView *view, RenderGraphBuilder
         UB->EnableVolumeDirect     = CVar_EnableVolumeDirect.Get()     ? 1 : 0;
         UB->EnableVolumeIndirect   = CVar_EnableVolumeIndirect.Get()   ? 1 : 0;
         UB->EnableVolumeGridDirect = CVar_EnableVolumeGridDirect.Get() ? 1 : 0;
+        UB->EnableCloud = CVar_EnableCloud.Get() ? 1 : 0;
         UB->EnvironmentMapLOD = CVar_EnvironmentLightEvaluateLOD.Get();
         UB->EnvironmentMapMultiplier = CVar_EnvironmentLightMultiplier.Get();
         UB->EnableAerialPerspective = (CVar_EnableDynamicSky.Get() && CVar_EnableAerialPerspective.Get()) ? 1 : 0;
@@ -163,6 +166,7 @@ void Renderer::Render_LightingComposition(RendererView *view, RenderGraphBuilder
         params->VolumeIndirectLightingTexture = nullptr;
     }
     params->EnvironmentMap = GetSceneEnvironmentMap(view->scene_, view, builder);
+    params->CloudRadiance = view->cloud_lighting_ ? view->cloud_lighting_->radiance.Raw() : nullptr;
     params->G_Albedo = view->g_buffer_->G_albedo_.Raw();
     params->G_Emission = view->g_buffer_->G_emission_.Raw();
     params->G_Transmittance = view->g_buffer_->G_transmittance_.Raw();
