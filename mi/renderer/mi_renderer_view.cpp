@@ -311,7 +311,7 @@ void RendererViewPersistentData::Init() {
     multi_scatter_.source_lut_->SetExport();
 
     for (int i = 0; i < 2; i++) {
-        multi_scatter_.lut_[i] = RDGTexture::Create2DArray(
+        multi_scatter_.lut_[i] = RDGTexture::Create3D(
             32, 32, 32, PixelFormatType::kR16G16B16A16_FLOAT,
             RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kUnorderedAccess
             | RHITextureUsageFlagBits::kTransferSrc
@@ -320,7 +320,7 @@ void RendererViewPersistentData::Init() {
         multi_scatter_.lut_[i]->SetExport();
     }
 
-    aerial_perspective_lut_ = RDGTexture::Create2DArray(
+    aerial_perspective_lut_ = RDGTexture::Create3D(
         32, 32, 32, PixelFormatType::kR16G16B16A16_FLOAT,
         RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kUnorderedAccess
         | RHITextureUsageFlagBits::kTransferSrc
@@ -328,7 +328,7 @@ void RendererViewPersistentData::Init() {
     aerial_perspective_lut_->SetName("AerialPerspectiveLUT");
     aerial_perspective_lut_->SetExport();
 
-    aerial_perspective_transmittance_lut_ = RDGTexture::Create2DArray(
+    aerial_perspective_transmittance_lut_ = RDGTexture::Create3D(
         32, 32, 32, PixelFormatType::kR16G16B16A16_FLOAT,
         RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kUnorderedAccess
         | RHITextureUsageFlagBits::kTransferSrc

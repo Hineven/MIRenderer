@@ -14,6 +14,7 @@
 
 #include "rhi/rhi.h"
 #include "rhi/rhi_pipeline.h"
+#include "rhi/rhi_types_string.h"
 #include "core/infra.h"
 #include "core/platform.h"
 
@@ -93,6 +94,24 @@ static std::string LoadFile(const std::string & path) {
     std::string content(size, '\0');
     reader->ReadBlob(0, size, content.data());
     return content;
+}
+
+// Map a C++ shader param type name to the expected shader texture view type.
+// Returns kMax for non-texture types (buffers, samplers, ...) - validation is
+// skipped then.
+static RHITextureType TypeNameCrcToViewType (uint32_t crc) {
+    switch (crc) {
+        case ConstStrHash32("Texture2D"): case ConstStrHash32("RWTexture2D"):
+            return RHITextureType::k2D;
+        case ConstStrHash32("Texture2DArray"): case ConstStrHash32("RWTexture2DArray"):
+            return RHITextureType::k2DArray;
+        case ConstStrHash32("Texture3D"): case ConstStrHash32("RWTexture3D"):
+            return RHITextureType::k3D;
+        case ConstStrHash32("TextureCube"): case ConstStrHash32("RWTextureCube"):
+            return RHITextureType::kCube;
+        default:
+            return RHITextureType::kMax;
+    }
 }
 
 bool RDGShader::CheckShaderReflection(RHIShader * shader, const RDGShaderParamStructAndSizeInfo &info) {
@@ -220,6 +239,20 @@ bool RDGShader::CheckShaderReflection(RHIShader * shader, const RDGShaderParamSt
                        class_registry_->source_location, entry, uav.name, ToString(member.type));
                 passed_checking = false;
             }
+            // The C++ declared texture type must match the shader's reflected image
+            // dimension (e.g. RWTexture3D param bound to a RWTexture2D shader resource
+            // would bind a mismatched image view at runtime).
+            auto expected_view_type = TypeNameCrcToViewType(member.type_name_crc);
+            if (expected_view_type != RHITextureType::kMax
+             && uav.view_type != RHITextureType::kMax
+             && expected_view_type != uav.view_type) {
+                MI_LOG(MIInfraLogType::kWarning,
+                       "Shader '{}:{}' declares '{}' with texture dimension {} but the parameter "
+                       "type expects {}.",
+                       class_registry_->source_location, entry, uav.name,
+                       ToString(uav.view_type), ToString(expected_view_type));
+                passed_checking = false;
+            }
         }
     }
     // Check SRV textures
@@ -237,6 +270,19 @@ bool RDGShader::CheckShaderReflection(RHIShader * shader, const RDGShaderParamSt
                        "Shader '{}:{}' defines '{}' as SRV texture but parameter has incompatible type."
                        "Parameter type: {}",
                        class_registry_->source_location, entry, srv.name, ToString(member.type));
+                passed_checking = false;
+            }
+            // See the UAV check above: the C++ declared texture type must match the
+            // shader's reflected image dimension.
+            auto expected_view_type = TypeNameCrcToViewType(member.type_name_crc);
+            if (expected_view_type != RHITextureType::kMax
+             && srv.view_type != RHITextureType::kMax
+             && expected_view_type != srv.view_type) {
+                MI_LOG(MIInfraLogType::kWarning,
+                       "Shader '{}:{}' declares '{}' with texture dimension {} but the parameter "
+                       "type expects {}.",
+                       class_registry_->source_location, entry, srv.name,
+                       ToString(srv.view_type), ToString(expected_view_type));
                 passed_checking = false;
             }
         }

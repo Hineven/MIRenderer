@@ -39,8 +39,8 @@ Texture2D<float>  G_Depth; // reversed-Z depth
 // in-scattered radiance from the camera to the slice's view depth, and per-channel
 // transmittance over the same segment. kAerialPerspectiveLUTSize must match Sky.hlsl.
 static const float kAerialPerspectiveLUTSize = 32.0f;
-Texture2DArray<float4> AerialPerspectiveLUT;
-Texture2DArray<float4> AerialPerspectiveTransmittanceLUT;
+Texture3D<float4> AerialPerspectiveLUT;
+Texture3D<float4> AerialPerspectiveTransmittanceLUT;
 
 Texture2D<float4> HistoryRadiance;
 [[vk::image_format("rgba16f")]]
@@ -114,7 +114,10 @@ void LightingComposition(uint2 DispatchID : SV_DispatchThreadID)
     if (UB.EnableAerialPerspective != 0 && !bIsSky) {
         float LinearDepth = ReversedZDepthToLinearDepth(C, G_Depth.Load(uint3(PixelIndex, 0)));
         float t = sqrt(saturate((LinearDepth - C.NearPlane) / (C.FarPlane - C.NearPlane)));
-        float3 LayerUVW = float3(UV, t * kAerialPerspectiveLUTSize - 0.5f);
+        // Slice coordinate: the 3D texture's z axis is normalized [0, 1]; the -0.5 offset
+        // aligns the sample with the slice centers baked at (z + 0.5) / 32 (as with the old
+        // 2D-array layer coordinate), while the linear filter now interpolates between slices.
+        float3 LayerUVW = float3(UV, t - 1.0f / (2.0f * kAerialPerspectiveLUTSize));
         float3 InScattering = AerialPerspectiveLUT.SampleLevel(LinearEdgeSampler, LayerUVW, 0).rgb;
         float3 AerialTransmittance = AerialPerspectiveTransmittanceLUT.SampleLevel(LinearEdgeSampler, LayerUVW, 0).rgb;
         VisualizeRadiance = VisualizeRadiance * AerialTransmittance + InScattering;

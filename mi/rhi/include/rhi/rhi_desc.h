@@ -346,6 +346,9 @@ namespace ShaderReflection {
         std::string name;
         RHIGPUAccessFlags access_flags;
         uint32_t array_size;
+        // Reflected image view type of the shader resource (from SPIR-V image type).
+        // kMax = not an image / unknown dimension; used for C++-vs-shader type validation.
+        RHITextureType view_type {RHITextureType::kMax};
         FORCEINLINE PipelineReflection::UAVDesc ToPipelineDesc() const {
             return {name_crc, 0, name,  access_flags, array_size};
         }
@@ -355,6 +358,9 @@ namespace ShaderReflection {
         uint32_t name_crc;
         std::string name;
         uint32_t array_size;
+        // Reflected image view type of the shader resource (from SPIR-V image type).
+        // kMax = not an image / unknown dimension; used for C++-vs-shader type validation.
+        RHITextureType view_type {RHITextureType::kMax};
         FORCEINLINE PipelineReflection::SRVDesc ToPipelineDesc() const {
             return {name_crc, 0, name, array_size};
         }

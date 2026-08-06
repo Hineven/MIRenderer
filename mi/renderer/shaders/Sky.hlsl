@@ -84,17 +84,15 @@ RWTexture2D<float4> TransmittanceLUTOutput;
 Texture2D<float4> MultiScatterSourceLUT;
 RWTexture2D<float4> MultiScatterSourceLUTOutput;
 
-// MultiScatterLUT (2D-array of 32 slices, 32x32 each: h x mu_sun x mu_view): M(h, mu_sun,
+// MultiScatterLUT (32^3: h x mu_sun x mu_view): M(h, mu_sun,
 // mu_view) = multi-scattered (>= 2nd order) radiance seen from height h along mu_view with
 // the sun at mu_sun:  M = integral along the view ray of T_view(s) * A(h_s, mu_sun) * beta_scat(h_s) ds
-// (stored as a 2D-array because the RDG parameter system has no Texture3D support;
-// indexing and sampling are identical to a 3D texture).
 static const float kMultiScatterLUTSize = 32.0f;
-Texture2DArray<float4> MultiScatterLUT;
-RWTexture2DArray<float4> MultiScatterLUTOutput;
+Texture3D<float4> MultiScatterLUT;
+RWTexture3D<float4> MultiScatterLUTOutput;
 // Previous frame's MultiScatterLUT (the ping-pong partner): read by the source bake for the
 // cross-frame fixed-point iteration of the isotropic source term.
-Texture2DArray<float4> PreviousMultiScatterLUT;
+Texture3D<float4> PreviousMultiScatterLUT;
 
 static const float kPI = 3.14159265f;
 
@@ -253,14 +251,12 @@ float3 GetAtmosphereRadiance(float3 ViewDirection, float3 SunDirection) {
     // Multiple scattering (>= 2nd order): sample the precomputed isotropic-source LUT. The
     // camera sits on the planet surface (Origin.y = PlanetRadius), so the LUT's height
     // coordinate is 0 and both zenith cosines are measured against the local up (+y).
-    // The LUT is stored as a 2D-array (no Texture3D in the RDG param system): the mu_view
-    // axis is the array layer, so the layer coordinate is v_view * kMultiScatterLUTSize - 0.5.
     if (Atmosphere.UseMultiScatterLUT != 0) {
         float mu_sun_prime  = sign(SunDirection.y) * sqrt(abs(SunDirection.y));
         float mu_view_prime = sign(RayDir.y) * sqrt(abs(RayDir.y));
         float3 multi = MultiScatterLUT.SampleLevel(LinearEdgeSampler,
             float3(0.0f, (mu_sun_prime + 1.0f) * 0.5f,
-                   (mu_view_prime + 1.0f) * 0.5f * kMultiScatterLUTSize - 0.5f), 0).rgb;
+                   (mu_view_prime + 1.0f) * 0.5f - 1.0f / (2.0f * kMultiScatterLUTSize)), 0).rgb;
         radiance += multi;
     }
 
@@ -394,8 +390,10 @@ void BakeMultiScatterSource(uint3 DispatchThreadID : SV_DispatchThreadID) {
         float3 A_multi = 0.0f;
         for (int i = 0; i < 32; i++) {
             float mu_v_prime = (float(i) + 0.5f) / 32.0f * 2.0f - 1.0f;
+            // (i + 0.5) / 32 is exactly the slice-center coordinate, so the 3D linear
+            // interpolation weights 1.0 on the slice - identical to the old per-layer read.
             A_multi += PreviousMultiScatterLUT.SampleLevel(LinearEdgeSampler,
-                float3(u, v_sun, float(i) + 0.5f), 0).rgb * abs(mu_v_prime);
+                float3(u, v_sun, (float(i) + 0.5f) / 32.0f), 0).rgb * abs(mu_v_prime);
         }
         A += A_multi / 16.0f;
     }
@@ -404,8 +402,8 @@ void BakeMultiScatterSource(uint3 DispatchThreadID : SV_DispatchThreadID) {
 }
 
 // --- Multi-scatter LUT bake ---
-// 32^3 texels (h x mu_sun x mu_view) as a 32-layer 2D-array, sqrt-mapped axes like the
-// transmittance LUT. DispatchThreadID.z = mu_view slice.
+// 32^3 texels (h x mu_sun x mu_view), sqrt-mapped axes like the transmittance LUT.
+// DispatchThreadID.z = mu_view slice.
 
 [numthreads(4, 4, 4)]
 void BakeMultiScatterLUT(uint3 DispatchThreadID : SV_DispatchThreadID) {
@@ -454,7 +452,7 @@ void BakeMultiScatterLUT(uint3 DispatchThreadID : SV_DispatchThreadID) {
 }
 
 // --- Aerial perspective LUT bake ---
-// Per-frame, per-camera LUTs (32 layers of 32x32, R16G16B16A16_FLOAT). AerialPerspectiveLUT:
+// Per-frame, per-camera LUTs (32^3, R16G16B16A16_FLOAT). AerialPerspectiveLUT:
 // RGB = in-scattered radiance integrated from the camera to the slice's view depth; A = slice
 // index (debug). AerialPerspectiveTransmittanceLUT: RGB = per-channel transmittance over the
 // same segment (a float3 cannot fit in the RGBA alpha channel without losing the Rayleigh
@@ -467,8 +465,8 @@ void BakeMultiScatterLUT(uint3 DispatchThreadID : SV_DispatchThreadID) {
 // multi-scatter isotropic source, gated by UseMultiScatterLUT), so at the atmosphere boundary
 // the mesh fog converges to the sky color by construction.
 static const float kAerialPerspectiveLUTSize = 32.0f;
-RWTexture2DArray<float4> AerialPerspectiveLUTOutput;
-RWTexture2DArray<float4> AerialPerspectiveTransmittanceLUTOutput;
+RWTexture3D<float4> AerialPerspectiveLUTOutput;
+RWTexture3D<float4> AerialPerspectiveTransmittanceLUTOutput;
 
 [numthreads(4, 4, 4)]
 void BakeAerialPerspective(uint3 DispatchThreadID : SV_DispatchThreadID) {

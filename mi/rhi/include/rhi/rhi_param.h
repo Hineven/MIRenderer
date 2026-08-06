@@ -67,9 +67,11 @@ FORCEINLINE std::string ToString (RHIParamType type) {
 
 FORCEINLINE RHIParamType RHITypeNameStringToParamType (std::string_view type) {
     if(type == "Texture2D") return RHIParamType::kSRVTexture;
+    if(type == "Texture3D") return RHIParamType::kSRVTexture;
     if(type == "TextureCube" || type == "Texture2DArray") return RHIParamType::kSRVTextureArray;
     if(type == "RWTexture2DArray") return RHIParamType::kUAVTextureArray;
     if(type == "RWTexture2D") return RHIParamType::kUAVTexture;
+    if(type == "RWTexture3D") return RHIParamType::kUAVTexture;
     if(type == "SamplerState") return RHIParamType::kSampler;
     if(type == "Buffer") return RHIParamType::kStorageBuffer;
     if(type == "Buffer[]") return RHIParamType::kStorageBufferArray;
@@ -104,6 +106,7 @@ FORCEINLINE RHIGPUAccessFlags TypeNameStringToRHIAccessFlags (std::string_view t
         return write ? RHIGPUAccessFlagBits::kShaderStorageRW : RHIGPUAccessFlagBits::kShaderStorageRead;
     }
     if (view.starts_with("Texture2D")
+        || view.starts_with("Texture3D")
         || view.starts_with("TextureCube")
         || view.starts_with("Texture2DArray")) {
         // texture.SampleXXX() is translated into OpImageSampleXXX, which is considered a sampled read operation.

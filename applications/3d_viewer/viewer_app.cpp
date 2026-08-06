@@ -306,6 +306,14 @@ static bool ReadbackRDGTextureToBytes(
     auto& rhi = RHI::Get();
     auto& queue = rhi.GetGraphicsCommandQueue();
 
+    // 3D texture readback is not supported yet: the readback buffer below only covers
+    // w*h texels while CopyTextureToBuffer copies the full depth extent, which would
+    // overflow the buffer. 2DArray textures are fine (depth == 1, only layer 0 is
+    // copied). mi_check (not mi_assert) so the guard also fires under NDEBUG builds.
+    mi_check(tex->GetDepth() == 1,
+        "ReadbackRDGTextureToBytes: 3D texture readback is not supported yet "
+        "(texture '{}' has depth {}).", rdg_tex->GetName(), tex->GetDepth());
+
     const uint32_t w = tex->GetWidth();
     const uint32_t h = tex->GetHeight();
     const size_t bpp = GetPixelFormatBytesPerPixel(fmt);

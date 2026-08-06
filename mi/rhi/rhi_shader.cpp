@@ -52,6 +52,30 @@ struct THasArraySize : std::false_type {};
 template<typename T>
 struct THasArraySize <T, std::void_t<decltype(std::declval<T>().array_size)>> : std::true_type {};
 
+// Reflect the SPIR-V image type (dimension / arrayed) of a shader resource variable
+// into an RHITextureType. Returns kMax for non-image resources or unknown dimensions.
+static RHITextureType ReflectShaderResourceImageViewType (
+    spirv_cross::CompilerHLSL & compiler, const spirv_cross::Resource & resource
+) {
+    // base_type_id skips the pointer / array layers of the variable type and points
+    // straight at the underlying OpTypeImage (see Resource's docs in spirv_cross.hpp).
+    auto image_type = compiler.get_type(resource.base_type_id);
+    if (image_type.basetype != spirv_cross::SPIRType::Image
+     && image_type.basetype != spirv_cross::SPIRType::SampledImage) {
+        return RHITextureType::kMax;
+    }
+    switch (image_type.image.dim) {
+        case spv::Dim2D:
+            return image_type.image.arrayed ? RHITextureType::k2DArray : RHITextureType::k2D;
+        case spv::Dim3D:
+            return RHITextureType::k3D;
+        case spv::DimCube:
+            return RHITextureType::kCube;
+        default:
+            return RHITextureType::kMax;
+    }
+}
+
 bool RHIShader::ReflectShaderResourcesSPIRV() {
     if(ir_size_ % 4 != 0) {
         MI_LOG(MIInfraLogType::kWarning, "SPIRV IR code size must be a multiple of 4");
@@ -131,6 +155,10 @@ bool RHIShader::ReflectShaderResourcesSPIRV() {
             compiler_hlsl.get_binary_offset_for_decoration(resource.id, spv::DecorationBinding, desc.locations.binding_offset);
             compiler_hlsl.get_binary_offset_for_decoration(resource.id, spv::DecorationDescriptorSet, desc.locations.set_offset);
             desc.name_crc = CRC32(desc.name.data(), desc.name.size());
+            if constexpr (requires { desc.view_type; }) {
+                // Reflected image type of this SRV (dimension / arrayed) for C++-vs-shader validation.
+                desc.view_type = ReflectShaderResourceImageViewType(compiler_hlsl, resource);
+            }
             out_resources.push_back(desc);
         }
     };
@@ -194,6 +222,7 @@ bool RHIShader::ReflectShaderResourcesSPIRV() {
             compiler_hlsl.get_binary_offset_for_decoration(resource.id, spv::DecorationBinding, desc.locations.binding_offset);
             compiler_hlsl.get_binary_offset_for_decoration(resource.id, spv::DecorationDescriptorSet, desc.locations.set_offset);
             desc.name_crc = CRC32(desc.name.data(), desc.name.size());
+            desc.view_type = ReflectShaderResourceImageViewType(compiler_hlsl, resource);
 
             // TODO analyse the read-write access for storage images
             // now defaults to RW

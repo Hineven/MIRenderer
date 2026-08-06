@@ -66,6 +66,10 @@ struct RDGShaderIndexBufferInfo {
 struct RDGShaderParamInfo : public RHIParamInfo {
     // (cpp side) Specify how the parameter lives in the shader parameter struct.
     uint32_t cpp_offset {UINT32_MAX};
+    // CRC of the HLSL type name declared in the C++ param struct (e.g. "Texture2D",
+    // "RWTexture3D"). Used to validate the C++ declared texture type against the
+    // shader's reflected image dimension.
+    uint32_t type_name_crc {};
     // Extra info about render target / vertex buffer / vertex attribute / index buffer
     union {
         RDGShaderRenderTargetInfo * render_targets_info;
@@ -163,10 +167,16 @@ template<> struct TRDGShaderParamPlaceHolderType<ConstStrHash32("TextureCube")>
 template<> struct TRDGShaderParamPlaceHolderType<ConstStrHash32("Texture2DArray")>
 : public TRDGShaderParamPlaceHolderType<ConstStrHash32("Texture2D")> {};
 
+template<> struct TRDGShaderParamPlaceHolderType<ConstStrHash32("Texture3D")>
+: public TRDGShaderParamPlaceHolderType<ConstStrHash32("Texture2D")> {};
+
 template<> struct TRDGShaderParamPlaceHolderType<ConstStrHash32("RWTexture2D")>
 : public TRDGShaderParamPlaceHolderType<ConstStrHash32("Texture2D")> {};
 
 template<> struct TRDGShaderParamPlaceHolderType<ConstStrHash32("RWTexture2DArray")>
+    : public TRDGShaderParamPlaceHolderType<ConstStrHash32("Texture2D")> {};
+
+template<> struct TRDGShaderParamPlaceHolderType<ConstStrHash32("RWTexture3D")>
     : public TRDGShaderParamPlaceHolderType<ConstStrHash32("Texture2D")> {};
 
 template<> struct TRDGShaderParamPlaceHolderType<ConstStrHash32("SamplerState")> {
@@ -204,6 +214,7 @@ FORCEINLINE RDGShaderParamInfo RDGMakeShaderParamInfo (
     RDGShaderParamInfo info {};
     info.name = std::move(param_name);
     info.type = RHITypeNameStringToParamType(type_name);
+    info.type_name_crc = CRC32String(type_name);
     if (type_name == "VertexBuffer") {
         info.access_flags = RHIGPUAccessFlagBits::kVertexAttributeRead;
     } else if (type_name == "RenderTarget" || type_name == "VertexAttribute") {
