@@ -89,6 +89,8 @@ public:
         uint   Padding1;
         float3 EnvironmentMapMultiplier;
         float  Padding2;
+        uint   EnableAerialPerspective;
+        float3 Padding3; // keep 16-byte alignment (cbuffer size rounds to 64)
     };
     BEGIN_SHADER_PARAMETERS(Params)
         SHADER_UNIFORM_BUFFER(ViewCommonShaderParameters, View)
@@ -102,12 +104,16 @@ public:
         SHADER_RESOURCE_PARAMETER(Texture2D, G_Albedo)
         SHADER_RESOURCE_PARAMETER(Texture2D, G_Emission)
         SHADER_RESOURCE_PARAMETER(Texture2D, G_Transmittance)
+        SHADER_RESOURCE_PARAMETER(Texture2D, G_Depth)
+        SHADER_RESOURCE_PARAMETER(Texture2DArray, AerialPerspectiveLUT)
+        SHADER_RESOURCE_PARAMETER(Texture2DArray, AerialPerspectiveTransmittanceLUT)
         SHADER_RESOURCE_PARAMETER(Texture2D, HistoryRadiance)
         SHADER_RESOURCE_PARAMETER(RWTexture2D, RWRadiance)
         SHADER_RESOURCE_PARAMETER(RWTexture2D, RWShadedRadianceWithoutEmission)
         SHADER_RESOURCE_PARAMETER(RWTexture2D, RWShadedVolumeRadiance)
         SHADER_RESOURCE_PARAMETER(SamplerState, PointEdgeSampler)
         SHADER_RESOURCE_PARAMETER(SamplerState, LinearWrapSampler)
+        SHADER_RESOURCE_PARAMETER(SamplerState, LinearEdgeSampler)
     END_SHADER_PARAMETERS()
     RDG_SHADER_USE_PARAMETERS(Params)
     DECLARE_SHADER()
@@ -137,6 +143,7 @@ void Renderer::Render_LightingComposition(RendererView *view, RenderGraphBuilder
         UB->EnableVolumeGridDirect = CVar_EnableVolumeGridDirect.Get() ? 1 : 0;
         UB->EnvironmentMapLOD = CVar_EnvironmentLightEvaluateLOD.Get();
         UB->EnvironmentMapMultiplier = CVar_EnvironmentLightMultiplier.Get();
+        UB->EnableAerialPerspective = (CVar_EnableDynamicSky.Get() && CVar_EnableAerialPerspective.Get()) ? 1 : 0;
     }
     params->UB = UB;
     if (!CVar_UseDenoisedDirectLighting.Get()) {
@@ -159,12 +166,16 @@ void Renderer::Render_LightingComposition(RendererView *view, RenderGraphBuilder
     params->G_Albedo = view->g_buffer_->G_albedo_.Raw();
     params->G_Emission = view->g_buffer_->G_emission_.Raw();
     params->G_Transmittance = view->g_buffer_->G_transmittance_.Raw();
+    params->G_Depth = view->g_buffer_->G_depth_.Raw();
+    params->AerialPerspectiveLUT = view->persistent_data_->aerial_perspective_lut_.Raw();
+    params->AerialPerspectiveTransmittanceLUT = view->persistent_data_->aerial_perspective_transmittance_lut_.Raw();
     params->HistoryRadiance = view->persistent_data_->prev_radiance_.Raw();
     params->RWRadiance = view->radiance_.Raw();
     params->RWShadedRadianceWithoutEmission = view->shaded_radiance_no_emission_.Raw();
     params->RWShadedVolumeRadiance = view->shaded_volume_radiance_.Raw();
     params->PointEdgeSampler = RHI::Get().GetGlobalSamplers().point_edge;
     params->LinearWrapSampler = RHI::Get().GetGlobalSamplers().linear_wrap;
+    params->LinearEdgeSampler = RHI::Get().GetGlobalSamplers().linear_edge;
     auto groups_x = DivideAndRoundUp(view->film_width_, LightingCompositionShader::kTileSize);
     auto groups_y = DivideAndRoundUp(view->film_height_, LightingCompositionShader::kTileSize);
     Helpers::AddComputePass(builder, shader, params, groups_x, groups_y, 1, RDGPassFlagBits::kNeverCull);

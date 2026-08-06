@@ -29,6 +29,33 @@ struct RendererViewPersistentData {
     TRef<RDGTexture> prev_shaded_volume_radiance_;
     // TAA-resolved radiance from last frame
     TRef<RDGTexture> prev_taa_radiance_;
+
+    // --- Persistent sky / atmosphere textures ---
+    // Created once in Init() and reused every frame. They MUST NOT be recreated per frame:
+    // the pool recycles released physical textures through a free list keyed by the texture
+    // desc (the M-LUTs and the aerial LUTs share one bucket - identical 32x32x32 2D-array
+    // descs), so per-frame recreation hands each LUT an arbitrary physical texture and
+    // corrupts the multi-scatter cross-frame iteration state (sky flicker).
+    // NOTE: the dynamic sky cubemaps (raw/out) are NOT here - they are fully rewritten every
+    // frame and carry no cross-frame state, so the per-frame recreation in InitFrame is fine.
+    // Precomputed atmosphere transmittance LUT (256x64 R16G16B16A16_FLOAT; RGB = optical
+    // depth per channel to the atmosphere top, A = normalized height).
+    TRef<RDGTexture> transmittance_lut_;
+    // Multi-scattering LUTs: source_lut_ (2D 64x64: h x mu_sun) and the ping-pong M-LUTs
+    // (32^3 as 32-layer 2D arrays: h x mu_sun x mu_view). lut_write_index_ /
+    // lut_initialized_ track the cross-frame fixed-point iteration.
+    struct {
+        TRef<RDGTexture> source_lut_;
+        TRef<RDGTexture> lut_[2];
+        uint8_t lut_write_index_ = 0;  // lut_[lut_write_index_] was written by the last bake
+        bool lut_initialized_ = false; // false until the first bake (no iteration history)
+    } multi_scatter_;
+    // Per-frame aerial perspective LUTs (32 layers of 32x32, R16G16B16A16_FLOAT): RGB =
+    // in-scattered radiance from the camera to the slice's view depth and the per-channel
+    // transmittance over the same segment.
+    TRef<RDGTexture> aerial_perspective_lut_;
+    TRef<RDGTexture> aerial_perspective_transmittance_lut_;
+
      // Per view persistent data
      TRef<DebugPersistentData> debug_persistent_data_;
 

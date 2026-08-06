@@ -163,6 +163,11 @@ protected:
         RendererView * view, RenderGraphBuilder & builder
     );
 
+    // Bake the per-frame aerial perspective LUTs (in-scattering + transmittance from the camera).
+    void Render_UpdateAerialPerspectiveLUT (
+        RendererView * view, RenderGraphBuilder & builder
+    );
+
     // Update light structure history for temporal reuse, usually at the end of frames
     void Render_UpdateLightStructureHistory (
         RendererView * view, RenderGraphBuilder & builder

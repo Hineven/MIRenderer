@@ -135,28 +135,18 @@ struct RendererView {
 
     constexpr static uint32_t kDynamicSkyResolution = 2048;
     constexpr static uint32_t kDynamicSkyMips       = 12;
+    // Dynamic sky cubemaps. Recreated per frame in InitFrame - safe because both are fully
+    // rewritten every frame (integrate / blur) and carry no cross-frame state.
     struct {
         TRef<RDGTexture> raw_skycube_;
         TRef<RDGTexture> out_skycube_;
     } dynamic_sky_;
 
-    // Precomputed atmosphere transmittance LUT (256x64 R16G16B16A16_FLOAT; RGB = optical depth
-    // per channel to the atmosphere top, A = normalized height). Baked per frame by
-    // Render_UpdateTransmittanceLUT, independent of the camera. Consumed by the dynamic sky
-    // integration (and later by multi-scatter / aerial perspective passes).
-    TRef<RDGTexture> transmittance_lut_;
-
-    // Precomputed multi-scattering LUTs: source_lut_ (2D 64x64: h x mu_sun) stores the
-    // isotropic multiple-scattering source A(h, mu_sun) = A_single + A_multi, where A_multi
-    // is the average over view directions of the previous frame's M-LUT (cross-frame
-    // fixed-point iteration); lut_[2] are the ping-pong M-LUTs (32^3 as 32-layer 2D arrays:
-    // h x mu_sun x mu_view), holding the multi-scattered (>= 2nd order) radiance.
-    struct {
-        TRef<RDGTexture> source_lut_;
-        TRef<RDGTexture> lut_[2];
-        uint8_t lut_write_index_ = 0;  // lut_[lut_write_index_] was written by the last bake
-        bool lut_initialized_ = false; // false until the first bake (no iteration history)
-    } multi_scatter_;
+    // NOTE: the sky / atmosphere persistent LUTs (transmittance_lut_, multi_scatter_,
+    // aerial_perspective_lut_ / _transmittance_lut_) live in RendererViewPersistentData
+    // (r_persistent.h) - they are created once and reused every frame. Recreating them per
+    // frame churns the pool free list and corrupts the multi-scatter cross-frame iteration
+    // state.
 
     struct {
         // Outputs from debug paasses, can be used as we like

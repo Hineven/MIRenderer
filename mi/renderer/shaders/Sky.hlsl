@@ -453,6 +453,116 @@ void BakeMultiScatterLUT(uint3 DispatchThreadID : SV_DispatchThreadID) {
     MultiScatterLUTOutput[DispatchThreadID] = float4(M, 0.0f);
 }
 
+// --- Aerial perspective LUT bake ---
+// Per-frame, per-camera LUTs (32 layers of 32x32, R16G16B16A16_FLOAT). AerialPerspectiveLUT:
+// RGB = in-scattered radiance integrated from the camera to the slice's view depth; A = slice
+// index (debug). AerialPerspectiveTransmittanceLUT: RGB = per-channel transmittance over the
+// same segment (a float3 cannot fit in the RGBA alpha channel without losing the Rayleigh
+// chromaticity of long-range fog). LightingComposition applies them to mesh pixels:
+// Radiance = Radiance * T(d) + L_in(d); sky pixels are excluded because the sky already
+// integrates the full atmosphere. The depth axis is quadratic-distributed between the camera
+// near and far planes (dense near the camera, where the atmosphere changes fastest); the
+// sampling side in LightingComposition.hlsl inverts the same mapping. The in-scattering
+// integral mirrors GetAtmosphereRadiance (same source term: single scattering plus the
+// multi-scatter isotropic source, gated by UseMultiScatterLUT), so at the atmosphere boundary
+// the mesh fog converges to the sky color by construction.
+static const float kAerialPerspectiveLUTSize = 32.0f;
+RWTexture2DArray<float4> AerialPerspectiveLUTOutput;
+RWTexture2DArray<float4> AerialPerspectiveTransmittanceLUTOutput;
+
+[numthreads(4, 4, 4)]
+void BakeAerialPerspective(uint3 DispatchThreadID : SV_DispatchThreadID) {
+    if (DispatchThreadID.x >= kAerialPerspectiveLUTSize
+    || DispatchThreadID.y >= kAerialPerspectiveLUTSize
+    || DispatchThreadID.z >= kAerialPerspectiveLUTSize) return;
+
+    CameraParameters C = View.Camera;
+    float2 uv = (float2(DispatchThreadID.xy) + 0.5f) / kAerialPerspectiveLUTSize;
+    float2 NDC2 = UVToNDC2(uv);
+    float3 RayDir = NDC2ToCameraDirection(C, NDC2);
+    // Atmosphere frame: the planet center is at the origin and the surface at
+    // y = PlanetRadius (see GetAtmosphereRadiance's hardcoded origin, which corresponds to a
+    // camera at world ground level). World space has the ground at y = 0, so the camera
+    // position must be lifted by the planet radius before any sphere math - using the raw
+    // world position would put the camera 6360 km underground (h ~ -6360000, exp(-h/H)
+    // overflows to +Inf, sqrt of negative h in h_frac -> NaN everywhere).
+    float3 Origin = NDC2ToCameraOrigin(C, NDC2) + float3(0.0f, Atmosphere.PlanetRadius, 0.0f);
+
+    // Slice view depth: quadratic distribution (w^2) between the near and far planes.
+    float w = (float(DispatchThreadID.z) + 0.5f) / kAerialPerspectiveLUTSize;
+    float ViewDepth = lerp(C.NearPlane, C.FarPlane, w * w);
+
+    // The LUT depth axis is the view-axis depth (what the depth buffer reconstructs); off the
+    // view axis the same view depth corresponds to a longer Euclidean path (1 / cos(theta)).
+    float CosTheta = dot(RayDir, C.Direction);
+    float t_slice = ViewDepth / max(CosTheta, 1e-4f);
+
+    // Sphere intersections from the camera: the planet surface (occlusion) and the atmosphere
+    // top. The march stops there and the values saturate: T -> 0 through the planet (opaque),
+    // L_in / T freeze at the atmosphere exit (no mesh can lie beyond it).
+    float b = dot(Origin, RayDir);
+    float c = dot(Origin, Origin) - Atmosphere.PlanetRadius * Atmosphere.PlanetRadius;
+    bool hits_ground = (b < 0.0f) && (b * b >= c);
+    float t_ground = hits_ground ? (-b - sqrt(b * b - c)) : 1e30f;
+    float t_atmosphere = -b + sqrt(max(
+        b * b + Atmosphere.AtmosphereRadius * Atmosphere.AtmosphereRadius - dot(Origin, Origin), 0.0f));
+    float t_max = min(t_slice, min(t_ground, t_atmosphere));
+
+    float3 InScatteringSingle = 0.0f;
+    float3 InScatteringMulti = 0.0f;
+    float3 ViewOpticalDepth = 0.0f;
+    float3 SunDirection = normalize(Atmosphere.SunDirection);
+    const int kSteps = 24;
+    float dt = t_max / float(kSteps);
+    for (int i = 0; i < kSteps; i++) {
+        float t = (float(i) + 0.5f) * dt;
+        float3 p = Origin + RayDir * t;
+        float h = length(p) - Atmosphere.PlanetRadius;
+        ViewOpticalDepth += GetExtinction(h) * dt;
+        float3 T_view = exp(-ViewOpticalDepth);
+
+        // Sun transmittance from the transmittance LUT, identical to GetAtmosphereRadiance
+        // (same sqrt-mapped lookup and planet-occlusion rule).
+        float p_dot_sun = dot(p, SunDirection);
+        float sun_b = p_dot_sun;
+        float sun_c = dot(p, p) - Atmosphere.PlanetRadius * Atmosphere.PlanetRadius;
+        bool sun_occluded = (sun_b < 0.0f) && (sun_b * sun_b >= sun_c);
+        // max(h, 0): |p| - PlanetRadius loses precision near the ground (fp32 ulp of ~6360 km
+        // is ~0.5 m), so a camera only a few meters up can compute h slightly negative;
+        // sqrt of a negative would poison h_frac with NaN.
+        float h_frac = saturate(sqrt(max(h, 0.0f) / (Atmosphere.AtmosphereRadius - Atmosphere.PlanetRadius)));
+        float mu_sun = p_dot_sun / length(p);
+        float mu_sun_prime = sign(mu_sun) * sqrt(abs(mu_sun));
+        float v_sun = (mu_sun_prime + 1.0f) * 0.5f;
+        float3 T_sun = 0.0f;
+        if (!sun_occluded) {
+            T_sun = exp(-TransmittanceLUT.SampleLevel(LinearEdgeSampler, float2(h_frac, v_sun), 0).rgb);
+        }
+
+        float CosThetaSun = dot(RayDir, SunDirection);
+        // Single scattering (E_sun applied after the march, mirroring GetAtmosphereRadiance).
+        InScatteringSingle += T_view * T_sun * dt * (
+            GetRayleighExt(h) * RayleighPhase(CosThetaSun)
+            + GetMieExt(h) * HenyeyGreenstein(CosThetaSun, Atmosphere.MiePhaseG));
+        // Multiple scattering: isotropic source A(h, mu_sun) from the source LUT. A already
+        // includes E_sun and the average phase 1/4pi (see BakeMultiScatterSource), matching the
+        // M-LUT integration in BakeMultiScatterLUT.
+        if (Atmosphere.UseMultiScatterLUT != 0) {
+            float3 A = MultiScatterSourceLUT.SampleLevel(LinearEdgeSampler, float2(h_frac, v_sun), 0).rgb;
+            InScatteringMulti += T_view * A * GetScattering(h) * dt;
+        }
+    }
+
+    float3 InScattering = InScatteringSingle * Atmosphere.SolarIrradiance + InScatteringMulti;
+
+    // Per-channel transmittance to the slice; 0 when the planet blocks the ray first.
+    float3 T_view = exp(-ViewOpticalDepth);
+    if (hits_ground && t_ground < t_slice) T_view = 0.0f;
+
+    AerialPerspectiveLUTOutput[DispatchThreadID] = float4(InScattering, w);
+    AerialPerspectiveTransmittanceLUTOutput[DispatchThreadID] = float4(T_view, 0.0f);
+}
+
 TextureCube<float4> DynamicSkyInput;
 RWTexture2DArray<float4> DynamicSkyBlurredOutput;
 

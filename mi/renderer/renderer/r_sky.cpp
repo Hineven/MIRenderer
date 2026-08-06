@@ -19,9 +19,10 @@
 
 MI_NAMESPACE_BEGIN
 
-CVar<bool> CVar_EnableDynamicSky("r.sky.enable_dynamic_sky", "Enable dynamic sky rendering", true);
+CVar<bool> CVar_EnableDynamicSky("r.sky.enable_dynamic_sky", "Enable dynamic sky rendering", true); 
 CVar<bool> CVar_EnableTransmittanceLUT("r.sky.transmittance_lut", "Use the precomputed transmittance LUT for sun transmittance instead of marching", true);
 CVar<bool> CVar_EnableMultiScatterLUT("r.sky.multiscatter", "Add the precomputed multi-scattering approximation to the dynamic sky", true);
+CVar<bool> CVar_EnableAerialPerspective("r.sky.aerial_perspective", "Apply atmospheric transmittance and in-scattering (aerial perspective) to meshes in lighting composition", true);
 
 struct AtmosphereUB {
     glm::vec3 RayleighScattering; // β_R at sea level
@@ -121,6 +122,23 @@ public:
 };
 
 IMPLEMENT_RDG_COMPUTE_SHADER(MultiScatterLUTBakeShader, "mi/renderer/shaders/Sky.hlsl", "BakeMultiScatterLUT")
+
+class AerialPerspectiveLUTBakeShader : public RDGShader {
+public:
+    DECLARE_SHADER()
+    BEGIN_SHADER_PARAMETERS(Parameters)
+        SHADER_UNIFORM_BUFFER(ViewCommonShaderParameters, View)
+        SHADER_UNIFORM_BUFFER(AtmosphereUB, Atmosphere)
+        SHADER_RESOURCE_PARAMETER(Texture2D, TransmittanceLUT)
+        SHADER_RESOURCE_PARAMETER(Texture2D, MultiScatterSourceLUT)
+        SHADER_RESOURCE_PARAMETER(SamplerState, LinearEdgeSampler)
+        SHADER_RESOURCE_PARAMETER(RWTexture2DArray, AerialPerspectiveLUTOutput)
+        SHADER_RESOURCE_PARAMETER(RWTexture2DArray, AerialPerspectiveTransmittanceLUTOutput)
+    END_SHADER_PARAMETERS()
+    RDG_SHADER_USE_PARAMETERS(Parameters)
+};
+
+IMPLEMENT_RDG_COMPUTE_SHADER(AerialPerspectiveLUTBakeShader, "mi/renderer/shaders/Sky.hlsl", "BakeAerialPerspective")
 
 // --- Atmosphere physical constants (fixed for now; CVars when dynamic tuning is needed) ---
 // Must stay in sync with the shader-side physics in Sky.hlsl (GetExtinction / GetScattering
@@ -253,8 +271,8 @@ void Renderer::Render_UpdateDynamicSky(RendererView *view, RenderGraphBuilder &b
         params->Atmosphere = atmosphere;
         params->LinearWrapSampler = RHI::Get().GetGlobalSamplers().linear_wrap;
         params->LinearEdgeSampler = RHI::Get().GetGlobalSamplers().linear_edge;
-        params->TransmittanceLUT = view->transmittance_lut_.Raw();
-        params->MultiScatterLUT = view->multi_scatter_.lut_[view->multi_scatter_.lut_write_index_].Raw();
+        params->TransmittanceLUT = view->persistent_data_->transmittance_lut_.Raw();
+        params->MultiScatterLUT = view->persistent_data_->multi_scatter_.lut_[view->persistent_data_->multi_scatter_.lut_write_index_].Raw();
         params->DynamicSkyOutput = view->dynamic_sky_.raw_skycube_.Raw();
 
         uint32_t groups = DivideAndRoundUp(face_size, 8u);
@@ -282,7 +300,7 @@ void Renderer::Render_UpdateDynamicSky(RendererView *view, RenderGraphBuilder &b
 // spherical geometry, so it is re-baked every frame at negligible cost (2048 threads).
 // Consumers: GetAtmosphereRadiance (dynamic sky) and later multi-scatter / aerial passes.
 void Renderer::Render_UpdateTransmittanceLUT(RendererView *view, RenderGraphBuilder &builder) {
-    if (!view->transmittance_lut_) return;
+    if (!view->persistent_data_->transmittance_lut_) return;
     auto &lib = RDGShaderLibrary::Get();
     auto bake_shader = lib.GetShader<TransmittanceLUTBakeShader>();
     if (!bake_shader) return;
@@ -292,7 +310,7 @@ void Renderer::Render_UpdateTransmittanceLUT(RendererView *view, RenderGraphBuil
 
     auto params = builder.Allocate<TransmittanceLUTBakeShader::ShaderParameters>();
     params->Atmosphere = atmosphere;
-    params->TransmittanceLUTOutput = view->transmittance_lut_.Raw();
+    params->TransmittanceLUTOutput = view->persistent_data_->transmittance_lut_.Raw();
 
     Helpers::AddComputePass(builder, bake_shader, params, 256 / 8, 64 / 8, 1, RDGPassFlagBits::kNeverCull);
 }
@@ -305,7 +323,7 @@ void Renderer::Render_UpdateTransmittanceLUT(RendererView *view, RenderGraphBuil
 // The two M-LUTs ping-pong; the iteration converges geometrically over a few frames and also
 // low-pass filters atmosphere-parameter changes over time.
 void Renderer::Render_UpdateMultiScatterLUTs(RendererView *view, RenderGraphBuilder &builder) {
-    auto & ms = view->multi_scatter_;
+    auto & ms = view->persistent_data_->multi_scatter_;
     if (!ms.source_lut_ || !ms.lut_[0] || !ms.lut_[1]) return;
     auto &lib = RDGShaderLibrary::Get();
     auto source_shader = lib.GetShader<MultiScatterSourceBakeShader>();
@@ -324,7 +342,7 @@ void Renderer::Render_UpdateMultiScatterLUTs(RendererView *view, RenderGraphBuil
     {
         auto params = builder.Allocate<MultiScatterSourceBakeShader::ShaderParameters>();
         params->Atmosphere = atmosphere;
-        params->TransmittanceLUT = view->transmittance_lut_.Raw();
+        params->TransmittanceLUT = view->persistent_data_->transmittance_lut_.Raw();
         params->PreviousMultiScatterLUT = ms.lut_[ms.lut_write_index_].Raw();
         params->LinearEdgeSampler = RHI::Get().GetGlobalSamplers().linear_edge;
         params->MultiScatterSourceLUTOutput = ms.source_lut_.Raw();
@@ -340,6 +358,35 @@ void Renderer::Render_UpdateMultiScatterLUTs(RendererView *view, RenderGraphBuil
     }
 
     ms.lut_write_index_ = write_index; // the integrate pass samples this frame's write
+}
+
+// Bake the per-frame aerial perspective LUTs (32^3 as 32-layer 2D arrays: screen uv x view
+// depth). AerialPerspectiveLUT holds the in-scattered radiance integrated from the camera to
+// each slice; AerialPerspectiveTransmittanceLUT holds the per-channel transmittance over the
+// same segment. LightingComposition applies them to mesh pixels (Radiance * T + L_in); sky
+// pixels are excluded because the sky already integrates the full atmosphere. Baked whenever
+// the dynamic sky is on (the CVar r.sky.aerial_perspective only gates the application, so
+// toggling it at runtime never samples a stale LUT).
+void Renderer::Render_UpdateAerialPerspectiveLUT(RendererView *view, RenderGraphBuilder &builder) {
+    if (!CVar_EnableDynamicSky.Get()) return;
+    if (!view->persistent_data_->aerial_perspective_lut_ || !view->persistent_data_->aerial_perspective_transmittance_lut_) return;
+    auto &lib = RDGShaderLibrary::Get();
+    auto bake_shader = lib.GetShader<AerialPerspectiveLUTBakeShader>();
+    if (!bake_shader) return;
+
+    auto atmosphere = builder.Allocate<AtmosphereUB>();
+    FillAtmosphereUB(*atmosphere, view);
+
+    auto params = builder.Allocate<AerialPerspectiveLUTBakeShader::ShaderParameters>();
+    params->View = view->view_common_params_;
+    params->Atmosphere = atmosphere;
+    params->TransmittanceLUT = view->persistent_data_->transmittance_lut_.Raw();
+    params->MultiScatterSourceLUT = view->persistent_data_->multi_scatter_.source_lut_.Raw();
+    params->LinearEdgeSampler = RHI::Get().GetGlobalSamplers().linear_edge;
+    params->AerialPerspectiveLUTOutput = view->persistent_data_->aerial_perspective_lut_.Raw();
+    params->AerialPerspectiveTransmittanceLUTOutput = view->persistent_data_->aerial_perspective_transmittance_lut_.Raw();
+
+    Helpers::AddComputePass(builder, bake_shader, params, 32 / 4, 32 / 4, 32 / 4, RDGPassFlagBits::kNeverCull);
 }
 
 MI_NAMESPACE_END

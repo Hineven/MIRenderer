@@ -17,6 +17,7 @@ MI_NAMESPACE_BEGIN
 extern CVar<bool> CVar_EnableDynamicSky;
 extern CVar<bool> CVar_EnableTransmittanceLUT;
 extern CVar<bool> CVar_EnableMultiScatterLUT;
+extern CVar<bool> CVar_EnableAerialPerspective;
 
 // TOA (top-of-atmosphere) solar spectral irradiance used by the atmosphere: Bruneton's
 // constants, sampled from the solar spectrum at 630/532/465 nm. They pair with the

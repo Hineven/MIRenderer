@@ -289,6 +289,52 @@ RendererView::~RendererView() {
 
 void RendererViewPersistentData::Init() {
     *this = {};
+
+    // Create the persistent sky / atmosphere LUTs exactly once. See the member comments in
+    // r_persistent.h: recreating them per frame (as InitFrame does for the per-frame
+    // textures) churns them through the pool's free list at nondeterministic times and
+    // corrupts the multi-scatter cross-frame iteration state.
+    transmittance_lut_ = RDGTexture::Create2D(
+        256, 64, PixelFormatType::kR16G16B16A16_FLOAT,
+        RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kUnorderedAccess
+        | RHITextureUsageFlagBits::kTransferSrc
+    );
+    transmittance_lut_->SetName("TransmittanceLUT");
+    transmittance_lut_->SetExport();
+
+    multi_scatter_.source_lut_ = RDGTexture::Create2D(
+        64, 64, PixelFormatType::kR16G16B16A16_FLOAT,
+        RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kUnorderedAccess
+        | RHITextureUsageFlagBits::kTransferSrc
+    );
+    multi_scatter_.source_lut_->SetName("MultiScatterSourceLUT");
+    multi_scatter_.source_lut_->SetExport();
+
+    for (int i = 0; i < 2; i++) {
+        multi_scatter_.lut_[i] = RDGTexture::Create2DArray(
+            32, 32, 32, PixelFormatType::kR16G16B16A16_FLOAT,
+            RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kUnorderedAccess
+            | RHITextureUsageFlagBits::kTransferSrc
+        );
+        multi_scatter_.lut_[i]->SetName(i == 0 ? "MultiScatterLUT_0" : "MultiScatterLUT_1");
+        multi_scatter_.lut_[i]->SetExport();
+    }
+
+    aerial_perspective_lut_ = RDGTexture::Create2DArray(
+        32, 32, 32, PixelFormatType::kR16G16B16A16_FLOAT,
+        RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kUnorderedAccess
+        | RHITextureUsageFlagBits::kTransferSrc
+    );
+    aerial_perspective_lut_->SetName("AerialPerspectiveLUT");
+    aerial_perspective_lut_->SetExport();
+
+    aerial_perspective_transmittance_lut_ = RDGTexture::Create2DArray(
+        32, 32, 32, PixelFormatType::kR16G16B16A16_FLOAT,
+        RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kUnorderedAccess
+        | RHITextureUsageFlagBits::kTransferSrc
+    );
+    aerial_perspective_transmittance_lut_->SetName("AerialPerspectiveTransmittanceLUT");
+    aerial_perspective_transmittance_lut_->SetExport();
 }
 
 void RendererViewPersistentData::FinalUpdate(RendererView *view) {
@@ -376,7 +422,8 @@ void RendererView::InitFrame () {
     );
     shaded_volume_radiance_->SetName("Shaded Volume Radiance");
 
-
+    // Dynamic sky cubemaps: recreated per frame (fully rewritten every frame by the
+    // integrate / blur passes, no cross-frame state).
     dynamic_sky_.raw_skycube_ = RDGTexture::Create(
         RHITextureDesc {
             RHITextureType::kCube, RHITextureDimensions {
@@ -396,31 +443,9 @@ void RendererView::InitFrame () {
     );
     dynamic_sky_.out_skycube_->SetName("DynamicSky");
 
-    transmittance_lut_ = RDGTexture::Create2D(
-        256, 64, PixelFormatType::kR16G16B16A16_FLOAT,
-        RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kUnorderedAccess
-        | RHITextureUsageFlagBits::kTransferSrc
-    );
-    transmittance_lut_->SetName("TransmittanceLUT");
-    transmittance_lut_->SetExport();
-
-    multi_scatter_.source_lut_ = RDGTexture::Create2D(
-        64, 64, PixelFormatType::kR16G16B16A16_FLOAT,
-        RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kUnorderedAccess
-        | RHITextureUsageFlagBits::kTransferSrc
-    );
-    multi_scatter_.source_lut_->SetName("MultiScatterSourceLUT");
-    multi_scatter_.source_lut_->SetExport();
-
-    for (int i = 0; i < 2; i++) {
-        multi_scatter_.lut_[i] = RDGTexture::Create2DArray(
-            32, 32, 32, PixelFormatType::kR16G16B16A16_FLOAT,
-            RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kUnorderedAccess
-            | RHITextureUsageFlagBits::kTransferSrc
-        );
-        multi_scatter_.lut_[i]->SetName(i == 0 ? "MultiScatterLUT_0" : "MultiScatterLUT_1");
-        multi_scatter_.lut_[i]->SetExport();
-    }
+    // The sky / atmosphere persistent LUTs (transmittance LUT, multi-scatter LUTs, aerial
+    // perspective LUTs) are created once in RendererViewPersistentData::Init - they must NOT
+    // be recreated here every frame (see the comments in r_persistent.h).
 
     debug_output_ = RDGTexture::Create2D(film_width_, film_height_, PixelFormatType::kR16G16B16A16_FLOAT,
         RHITextureUsageFlagBits::kUnorderedAccess | RHITextureUsageFlagBits::kRenderTarget

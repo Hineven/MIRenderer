@@ -18,6 +18,8 @@ struct LightingCompositionUB {
     uint Padding1;
     float3 EnvironmentMapMultiplier;
     float Padding2;
+    uint EnableAerialPerspective;
+    float3 Padding3; // keep 16-byte alignment (cbuffer size rounds to 64)
 };
 
 ConstantBuffer<LightingCompositionUB> UB;
@@ -31,6 +33,14 @@ Texture2D<float4> VolumeGridDirectLightingTexture;
 Texture2D<float4> G_Albedo;
 Texture2D<float4> G_Emission;
 Texture2D<float>  G_Transmittance;
+Texture2D<float>  G_Depth; // reversed-Z depth
+
+// Per-frame aerial perspective LUTs (baked by Sky.hlsl BakeAerialPerspective): RGB =
+// in-scattered radiance from the camera to the slice's view depth, and per-channel
+// transmittance over the same segment. kAerialPerspectiveLUTSize must match Sky.hlsl.
+static const float kAerialPerspectiveLUTSize = 32.0f;
+Texture2DArray<float4> AerialPerspectiveLUT;
+Texture2DArray<float4> AerialPerspectiveTransmittanceLUT;
 
 Texture2D<float4> HistoryRadiance;
 [[vk::image_format("rgba16f")]]
@@ -96,6 +106,20 @@ void LightingComposition(uint2 DispatchID : SV_DispatchThreadID)
 
     float3 VisualizeRadiance = (Emission + VisualizeSurfaceRadiance) * Transmittance + VisualizeVolumeLighting + VisualizeVolumeGridLighting;
     float3 Radiance = (Emission + SurfaceRadiance) * Transmittance + VolumeRadiance + VolumeGridRadiance;
+
+    // Aerial perspective: atmospheric transmittance and in-scattering between the camera and
+    // the surface, from the per-frame LUTs baked by r_sky. Sky pixels are skipped - their
+    // radiance already integrates the full atmosphere to the boundary. Applied before the
+    // accumulation lerp so the history is never fogged twice.
+    if (UB.EnableAerialPerspective != 0 && !bIsSky) {
+        float LinearDepth = ReversedZDepthToLinearDepth(C, G_Depth.Load(uint3(PixelIndex, 0)));
+        float t = sqrt(saturate((LinearDepth - C.NearPlane) / (C.FarPlane - C.NearPlane)));
+        float3 LayerUVW = float3(UV, t * kAerialPerspectiveLUTSize - 0.5f);
+        float3 InScattering = AerialPerspectiveLUT.SampleLevel(LinearEdgeSampler, LayerUVW, 0).rgb;
+        float3 AerialTransmittance = AerialPerspectiveTransmittanceLUT.SampleLevel(LinearEdgeSampler, LayerUVW, 0).rgb;
+        VisualizeRadiance = VisualizeRadiance * AerialTransmittance + InScattering;
+        Radiance = Radiance * AerialTransmittance + InScattering;
+    }
 
     float3 OldVisualizeRadiance = HistoryRadiance.SampleLevel(PointEdgeSampler, UV, 0).rgb;
     float LerpFactor = 0.01f;
