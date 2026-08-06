@@ -110,9 +110,12 @@ void VulkanTexture::CreateDefaultImageViews () {
                     GetArrayLayers()
             }
     });
-    // Optionally, if this is a cube texture, create a 2D array view for it (for RW access)
-    if (GetType() == RHITextureType::kCube) {
-        vk_cube_array_image_view_ = device.createImageView(vk::ImageViewCreateInfo{
+    // Cube / 2DArray textures get an arrayed 2D view over all layers for RW access
+    // (RWTexture2DArray). Mip 0 only: storage image descriptors require a view with
+    // levelCount == 1 (VUID-VkDescriptorImageInfo-01979); higher mips are bound via
+    // the per-(layer, mip) views in vk_layer_image_views_.
+    if (GetType() == RHITextureType::kCube || GetType() == RHITextureType::k2DArray) {
+        vk_array_image_view_ = device.createImageView(vk::ImageViewCreateInfo{
                 vk::ImageViewCreateFlags{},
                 vk_image_,
                 vk::ImageViewType::e2DArray,
@@ -121,22 +124,32 @@ void VulkanTexture::CreateDefaultImageViews () {
                 vk::ImageSubresourceRange{
                         GetVulkanImageAspectFlags(GetUsage()),
                         0,
-                        GetMipLevels(),
+                        1,
                         0,
                         GetArrayLayers()
                 }
         });
     }
-    // If the image is layered, create a view for each layer
+    // Create one view per (layer, mip) combination for per-slice / per-mip bindings
+    // (render target slices, UAV / SRV binds of a specific mip level or array layer).
+    // The view type follows the texture type: 3D textures get an e3D view per mip
+    // level (a 3D image may only be viewed as e3D, VUID-VkImageViewCreateInfo-image-
+    // 01024; each mip's depth extent is taken from the image automatically). All
+    // other types get the usual e2D view per (layer, mip).
     if (GetArrayLayers() > 1 || GetMipLevels() > 1) {
         assert(vk_layer_image_views_.empty());
+        bool is_3d = GetType() == RHITextureType::k3D;
         for (int j = 0; j < (int)GetMipLevels(); j++) {
             for (int i = 0; i < (int)GetArrayLayers(); i++) {
+                // 3D images have no array layers: baseArrayLayer must be 0 and
+                // layerCount must be 1 (VUID-VkImageViewCreateInfo-subresourceRange-
+                // 02479). i is always 0 for 3D anyway (k3D creation enforces
+                // array_layers == 1).
                 vk_layer_image_views_.push_back(
                     device.createImageView(vk::ImageViewCreateInfo{
                     vk::ImageViewCreateFlags{},
                     vk_image_,
-                    vk::ImageViewType::e2D,
+                    is_3d ? vk::ImageViewType::e3D : vk::ImageViewType::e2D,
                     GetVulkanPixelFormat(GetFormat()),
                     vk::ComponentMapping{}, // identity swizzle by default
                     vk::ImageSubresourceRange{
@@ -156,8 +169,8 @@ void VulkanTexture::CreateDefaultImageViews () {
 VulkanTexture::~VulkanTexture () {
     auto device = GetVulkanRHI()->GetDevice();
     device.destroyImageView(vk_default_image_view_);
-    if (GetType() == RHITextureType::kCube) {
-        device.destroyImageView(vk_cube_array_image_view_);
+    if (GetType() == RHITextureType::kCube || GetType() == RHITextureType::k2DArray) {
+        device.destroyImageView(vk_array_image_view_);
     }
     for (auto e : vk_layer_image_views_) {
         device.destroyImageView(e);

@@ -135,8 +135,10 @@ struct RDGShaderTextureParameter {
     // Keep this as the first member because somewhere in my code may use *(RDGTexture**)(ptr+offset)
     // as a way to access the texture pointer (for legacy reasons).
     RDGTexture * texture {};
-    // The layer of the texture to bind to. This is used for 3D textures and cube maps.
-    // Leave UINT_MAX for whole texture arrays / defaults. And for Texture2DArray and TextureCube, this has to be UINT_MAX.
+    // The array layer of the texture to bind to. Leave UINT_MAX for the whole texture
+    // (default view) and for Texture2DArray / TextureCube, where UINT_MAX is required.
+    // Note: 3D textures have no array layers - layer is always 0 (or UINT_MAX for the
+    // whole texture); use mip_level to bind a specific mip level of a 3D texture.
     uint32_t array_layer {UINT_MAX};
     // The mip level of the texture to bind to. Defaults to 0. Makes no sense when the texture is only sampled.
     uint32_t mip_level {0};

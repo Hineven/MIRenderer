@@ -104,8 +104,14 @@ public:
     }
 
     FORCEINLINE vk::ImageView GetReadWriteImageView () {
-        // Get an arrayed texture view for the texture for RW access.
-        return (GetType() == RHITextureType::kCube) ? vk_cube_array_image_view_ : vk_default_image_view_;
+        // CubeMap / 2DArray: arrayed 2D view over all layers (RWTexture2DArray access;
+        // mip 0 only, storage images require levelCount == 1, VUID-VkDescriptorImageInfo-01979)
+        // Other types: Mip0, Layer0. (Including 2D / 3D textures)
+        if (GetType() == RHITextureType::kCube || GetType() == RHITextureType::k2DArray) {
+            return vk_array_image_view_;
+        }
+        if (GetArrayLayers() == 1 && GetMipLevels() == 1) return vk_default_image_view_;
+        return vk_layer_image_views_[0]; // (mip 0, layer 0)
     }
 
     FORCEINLINE vk::ImageView GetImageViewForLayer (uint32_t layer, uint32_t mip_level = 0) {
@@ -137,8 +143,9 @@ protected:
 
     // Default image view that will be used most of the time
     vk::ImageView vk_default_image_view_;
-    // An arrayed texture view specially created for cubemap textures
-    vk::ImageView vk_cube_array_image_view_;
+    // An arrayed (e2DArray) texture view specially created for cube / 2DArray
+    // textures, for RW access over all layers (see GetReadWriteImageView)
+    vk::ImageView vk_array_image_view_;
 
     std::vector<vk::ImageView> vk_layer_image_views_ {};
     vk::ImageAspectFlags vk_aspect_ {};
