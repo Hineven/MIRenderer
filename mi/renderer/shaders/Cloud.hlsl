@@ -76,6 +76,22 @@ struct CloudParameters {
     float  DetailErosion;     // detail erosion amount subtracted from shape density
     uint   UseDetail;         // sample the detail erosion texture
     uint   DetailRes;         // detail texture resolution (per axis)
+    float  CoverageDriftScale; // coverage drift (density modulation) world scale (m)
+    uint   UsePerCloudTop;    // derive the cloud top height per coverage patch
+    uint   UsePWShape;        // channel A holds Perlin-Worley (M-4) instead of clustering
+    uint   UseCumulusProfile; // prototype asymmetric profile + per-cloud top (M-2)
+    uint   CoverageSeed;      // march-time coverage field seed (drift seed = seed + 31)
+    // --- lighting / temporal extensions ---
+    float  PhaseG;            // HG phase function anisotropy g
+    float  Ambient;           // ambient/sky scattering term [0,1]
+    uint   RenderScale;       // downsample factor (1/2/4)
+    uint   TemporalEnable;    // 1 = run temporal accumulation pass
+    float  TemporalAlpha;     // current-frame blend weight for temporal accumulation
+    uint   TemporalReset;     // 1 = reset history this frame
+    uint   HalfFilmDimensions_X; // half-resolution film width
+    uint   HalfFilmDimensions_Y; // half-resolution film height
+    float  _pad0; float _pad1; float _pad2; float _pad3;
+    float  _pad4; float _pad5; float _pad6; float _pad7;
 };
 ConstantBuffer<CloudParameters> Cloud;
 
@@ -84,6 +100,7 @@ Texture3D<float4>  CloudDetail;          // 64^3 high-frequency Worley detail (R
 Texture2D<float4>  CloudCoverageMap;     // CPU weather map: R = coverage, G = cloud type
 Texture2D<float>   G_Depth;              // reversed-Z geometry depth (march clip)
 RWTexture2D<float4> CloudOutput;         // RGB = cloud radiance, A = transmittance
+RWTexture2D<float>  CloudDepthOutput;    // march-end t distance (R32_FLOAT, for temporal reprojection + upscale)
 RWTexture3D<float4> CloudDensityOutput;  // shape bake target
 RWTexture3D<float4> CloudDetailOutput;   // detail bake target
 
@@ -153,6 +170,192 @@ float PValueNoise (float3 p, float3 cells) {
 }
 
 // ------------------------------------------------------------------
+// Prototype-aligned noise (march time, 1:1 with cloud_prototype/noise.py)
+// ------------------------------------------------------------------
+// The cumulus recipe was validated in the Python prototype (cloud_prototype/). These
+// functions replicate its lattice hash / Worley / gradient-Perlin so the march-time
+// coverage field and per-cloud parameters behave identically in HLSL.
+uint ProtoHash (int3 c, uint seed) {
+    uint h = uint(c.x) * 374761393u + uint(c.y) * 668265263u + uint(c.z) * 1274126177u + seed;
+    h = (h ^ (h >> 13u)) * 1103515245u;
+    return h ^ (h >> 16u);
+}
+
+float ProtoRand1 (int3 c, uint seed) {
+    return float(ProtoHash(c, seed)) / 4294967296.0f;
+}
+
+// 2D Worley F1 (coverage patch field). Returns the F1 distance and the hash id of the
+// cell holding the nearest feature point (consumed for the per-cloud top height).
+void Worley2DF1 (float2 p, uint seed, out float f1, out uint cell_id) {
+    int2 xi = int2(floor(p));
+    float best = 1e30f;
+    cell_id = 0u;
+    [unroll]
+    for (int dy = -1; dy <= 1; dy++) {
+        [unroll]
+        for (int dx = -1; dx <= 1; dx++) {
+            int2 c = xi + int2(dx, dy);
+            float jx = ProtoRand1(int3(c, 0), seed);
+            float jy = ProtoRand1(int3(c, 0), seed + 1013904223u);
+            float2 d = float2(c) + float2(jx, jy) - p;
+            float d2 = dot(d, d);
+            if (d2 < best) {
+                best = d2;
+                cell_id = ProtoHash(int3(c, 0), seed ^ 0x5F3759DFu);
+            }
+        }
+    }
+    f1 = sqrt(best);
+}
+
+// Classic 12-gradient Perlin gradient term (prototype _grad3).
+float ProtoGrad (uint h, float x, float y, float z) {
+    uint g = h & 15u;
+    if (g == 0u) return  x + y;
+    if (g == 1u) return -x + y;
+    if (g == 2u) return  x - y;
+    if (g == 3u) return -x - y;
+    if (g == 4u) return  x + z;
+    if (g == 5u) return -x + z;
+    if (g == 6u) return  x - z;
+    if (g == 7u) return -x - z;
+    if (g == 8u) return  y + z;
+    if (g == 9u) return -y + z;
+    if (g == 10u) return  y - z;
+    if (g == 11u) return -y - z;
+    if (g == 12u) return  y + x;
+    if (g == 13u) return -y + z;
+    if (g == 14u) return  y - x;
+    return -y - z;
+}
+
+float ProtoPerlinCorner (int3 i0, int3 off, float3 f, uint seed) {
+    return ProtoGrad(ProtoHash(i0 + off, seed), float(off.x) - f.x, float(off.y) - f.y, float(off.z) - f.z);
+}
+
+// 3D gradient Perlin, ~[-0.85, 0.85] (prototype perlin3: quintic fade, 12 gradients,
+// 0.85 normalization). Non-periodic: the march-time coverage drift field spans an
+// unbounded world; the baked shape texture uses the periodic Worley / value noise above.
+float ProtoPerlin3 (float3 p, uint seed) {
+    int3 i0 = int3(floor(p));
+    float3 f = p - float3(i0);
+    float3 u = f * f * f * (f * (f * 6.0f - 15.0f) + 10.0f);
+    float v000 = ProtoPerlinCorner(i0, int3(0, 0, 0), f, seed);
+    float v100 = ProtoPerlinCorner(i0, int3(1, 0, 0), f, seed);
+    float v010 = ProtoPerlinCorner(i0, int3(0, 1, 0), f, seed);
+    float v110 = ProtoPerlinCorner(i0, int3(1, 1, 0), f, seed);
+    float v001 = ProtoPerlinCorner(i0, int3(0, 0, 1), f, seed);
+    float v101 = ProtoPerlinCorner(i0, int3(1, 0, 1), f, seed);
+    float v011 = ProtoPerlinCorner(i0, int3(0, 1, 1), f, seed);
+    float v111 = ProtoPerlinCorner(i0, int3(1, 1, 1), f, seed);
+    // Trilinear interpolation. The previous version swapped the y and z weights:
+    //   y0 = lerp(x00, x01, u.y); y1 = lerp(x10, x11, u.y); return lerp(y0, y1, u.z);
+    // where x00/x01 are the z=0 / z=1 layers. Mixing z-layers with the y weight (and
+    // then y-pairs with the z weight) produces a field that is C0-DISCONTINUOUS across
+    // every integer y=0 and z=0 plane — the "world-space x-z quadrant split" seam.
+    // Correct order: build each z-layer by interpolating x then y, then mix the two
+    // z-layers with u.z. (Equivalent to any valid trilinear nesting; the key is that
+    // each axis weight is applied to the pair that differs ONLY along that axis.)
+    float x00 = lerp(v000, v100, u.x); // z=0, y=0
+    float x10 = lerp(v010, v110, u.x); // z=0, y=1
+    float y0  = lerp(x00, x10, u.y);   // z=0 plane
+    float x01 = lerp(v001, v101, u.x); // z=1, y=0
+    float x11 = lerp(v011, v111, u.x); // z=1, y=1
+    float y1  = lerp(x01, x11, u.y);   // z=1 plane
+    return lerp(y0, y1, u.z) * 0.85f;
+}
+
+// 2D Perlin FBM ~[0, 1] (coverage drift field; prototype fbm_perlin2).
+float FBMPerlin2 (float2 p, uint seed, int octaves) {
+    float sum = 0.0f, norm = 0.0f, amp = 0.5f;
+    for (int o = 0; o < octaves; o++) {
+        sum += amp * ProtoPerlin3(float3(p, 0.0f), seed + uint(o * 7919));
+        norm += amp;
+        amp *= 0.5f;
+        p *= 2.0f;
+    }
+    return sum / norm * 0.5f + 0.5f;
+}
+
+// Low-frequency coverage field: discrete Worley patches (cloud *envelope* — where clouds
+// can form) blended with a continuous multi-octave Perlin field (cloud *density variation*
+// within and between patches), so coverage is a continuous [0,1] field rather than the
+// hard binary blobs the single-Worley + narrow smoothstep produced (egg-carton dots).
+// Cloud.Coverage acts as a *threshold bias*: higher coverage lowers the density threshold
+// so more patches survive, each still fully dense. Returns coverage in [0, 1] + patch id.
+void EvaluateCoverageField (float2 xz, out float cov, out uint cell_id) {
+    // Coverage field redesign to kill disk artifacts.
+    //
+    // Root cause of the recurring "disk-like" circular cloud silhouettes: the original
+    // field was dominated by a single-point Worley (1 - F1). Each Voronoi feature point
+    // produces a RADIALLY SYMMETRIC dome, and no amount of domain warping removes that
+    // per-point radial symmetry — a warped dome is still locally circular, so threshold
+    // slices still read as disks (confirmed objectively: max disk-score 0.85 vs 0.45 for
+    // a genuinely irregular blob). Anisotropic stretch only turns circles into ellipses.
+    //
+    // Fix: drive the patch envelope primarily from multi-octave Perlin (whose iso-contours
+    // are inherently irregular and never circular), and demote the Worley to a secondary
+    // term that supplies per-patch discrete identity (cell_id for the per-cloud seed)
+    // without dictating the silhouette. The Worley is also domain-warped so even its
+    // secondary contribution cannot re-impose a round shape.
+    float2 wuv = xz / Cloud.CoverageMapScale;
+    float2 warp_off;
+    warp_off.x = FBMPerlin2(xz / (Cloud.CoverageMapScale * 1.4f), Cloud.CoverageSeed + 911u, 3) - 0.5f;
+    warp_off.y = FBMPerlin2(xz / (Cloud.CoverageMapScale * 1.4f) + 57.3f, Cloud.CoverageSeed + 977u, 3) - 0.5f;
+    float f1;
+    Worley2DF1(wuv + warp_off * 1.2f, Cloud.CoverageSeed, f1, cell_id);
+    float cell = 1.0f - f1;  // kept only for cell_id + a mild discrete boost
+    // Broad drift (km scale): modulates cloud CLUSTER density (where decks form), but is
+    // NOT the silhouette driver — too broadband alone, it connects everything into a sheet.
+    float drift = FBMPerlin2(xz / Cloud.CoverageDriftScale, Cloud.CoverageSeed + 31u, 4) - 0.5f;
+    // Patch-scale Perlin (PRIMARY silhouette driver, non-integer ratio of map_scale for
+    // delocking): its iso-contours are irregular, so thresholding it carves discrete,
+    // organic-edged cloud bodies — NOT circular Worley domes. Higher octave count gives
+    // enough high-frequency detail that the carved bodies have varied, non-round outlines.
+    float patch = FBMPerlin2(xz / (Cloud.CoverageMapScale / 1.7f), Cloud.CoverageSeed + 71u, 4) - 0.5f;
+    float cov_bias = (saturate(Cloud.Coverage) - 0.30f) * 0.9f;
+    // Envelope: patch-scale Perlin dominates the silhouette (carves discrete bodies via
+    // its iso-contours); drift only biases WHERE clusters form (broad); the Worley cell
+    // adds a mild discrete modulation so the field still feels patchy rather than sheet.
+    // The narrow smoothstep window keeps the carved bodies distinct (clear sky between).
+    float envelope = patch + 0.35f * drift + 0.20f * cell + cov_bias;
+    cov = smoothstep(0.10f, 0.40f, envelope);
+    cov = saturate(cov);
+}
+
+// Periodic gradient Perlin (prototype perlin3) for the bake: lattice corners wrap mod
+// `period` per axis so the noise tiles with exactly that period.
+float ProtoPerlin3Periodic (float3 p, uint seed, float3 period) {
+    int3 i0 = int3(floor(p));
+    float3 f = p - float3(i0);
+    float3 u = f * f * f * (f * (f * 6.0f - 15.0f) + 10.0f);
+    float corners[8];
+    [unroll]
+    for (int k = 0; k < 2; k++) {
+        [unroll]
+        for (int j = 0; j < 2; j++) {
+            [unroll]
+            for (int i = 0; i < 2; i++) {
+                float3 c = float3(i0 + int3(i, j, k));
+                c = c - floor(c / period) * period; // lattice wrap (tile period)
+                corners[i + j * 2 + k * 4] = ProtoGrad(
+                    ProtoHash(int3(c), seed), float(i) - f.x, float(j) - f.y, float(k) - f.z);
+            }
+        }
+    }
+    // Trilinear with correct axis/weight pairing (see ProtoPerlin3 for the bug this
+    // fixes: swapping y/z weights makes the field C0-discontinuous across integer y/z).
+    float x00 = lerp(corners[0], corners[1], u.x); // z=0, y=0
+    float x10 = lerp(corners[2], corners[3], u.x); // z=0, y=1
+    float y0  = lerp(x00, x10, u.y);               // z=0 plane
+    float x01 = lerp(corners[4], corners[5], u.x); // z=1, y=0
+    float x11 = lerp(corners[6], corners[7], u.x); // z=1, y=1
+    float y1  = lerp(x01, x11, u.y);               // z=1 plane
+    return lerp(y0, y1, u.z) * 0.85f;
+}
+
+// ------------------------------------------------------------------
 // Density field bake (warped Worley octaves + clustering into RGBA)
 // ------------------------------------------------------------------
 [numthreads(4, 4, 4)]
@@ -165,8 +368,20 @@ void BakeCloudDensity (uint3 DispatchThreadID : SV_DispatchThreadID) {
     // x / z; rounding keeps the residual anisotropy under ~7%). The octave multipliers
     // {1, 2, 4} double/halve these counts, and each octave's wrap period equals its
     // coverage exactly - seamless on the texture wrap for all channels.
+    // Prototype semantics: one noise feature spans DensityTileSize (x/z) and
+    // DensityTileSizeY (y); `DensityFrequency` = feature cells per texture period
+    // (x / z), the vertical stacks enough periods to cover the cloud layer.
     float cells_xz = clamp(round(Cloud.DensityFrequency), 4.0f, 32.0f);
-    float cells_y = max(1.0f, round(cells_xz * Cloud.DensityTileSizeY / Cloud.DensityTileSize));
+    float layer_thick = max(Cloud.HeightCeil - Cloud.HeightFloor, 1e-4f);
+    // Y banding root cause: the 3D shape texture wraps in Y with `cells_y` Worley cells,
+    // and each cell's 1-F1 dome center sits at a fixed world height -> N stacked horizontal
+    // slabs ("repeat N times"). For low cumulus only, pin cells_y = 1 so there is exactly
+    // ONE vertical cell through the whole layer: no slab repeat at all. The trilinear Y
+    // interpolation collapses to bilinear, but Y is then sampled only in [0.5, 1.0) of the
+    // single cell (cloud base/top are killed by the height profile anyway), so the loss of
+    // vertical noise variation is immaterial. Higher/taller cloud types will use a separate
+    // generation path later.
+    float cells_y = 1.0f;
     float3 base_cells = float3(cells_xz, cells_y, cells_xz);
 
     // Noise coordinate in cell units: q spans exactly base_cells across the texture.
@@ -204,6 +419,64 @@ void BakeCloudDensity (uint3 DispatchThreadID : SV_DispatchThreadID) {
     float m1 = PValueNoise(q + float3(77.7f, 3.1f, 19.6f), base_cells);
     shape.w = saturate(m0 * 0.667f + m1 * 0.333f);
 
+    if (Cloud.UsePWShape != 0) {
+        // Disk-pattern root cause: a raw Worley octave 1 - F1 is a single spherical
+        // dome per cell, so its 3D projection reads as a round disk. FBM-summing several
+        // unwarped domes (the previous w1/w_mid/w_small all sampled the *same* unwarped
+        // coordinate q) does NOT break the symmetry - the dominant w1 dome still dictates
+        // a circular silhouette. The fix is to warp EVERY octave's sampling coordinate
+        // with independent low-frequency Perlin fields, so each dome is stretched /
+        // translated differently and their sum is an irregular, connected body rather
+        // than a nest of aligned spheres.
+        // Shared coarse warp (low freq so neighboring cells move coherently into clumps).
+        float3 pw_warp;
+        pw_warp.x = ProtoPerlin3Periodic(q * 0.5f + float3(0.0f, 13.7f, 5.1f), Cloud.DensitySeed + 100u, base_cells * 0.5f);
+        pw_warp.y = ProtoPerlin3Periodic(q * 0.5f + float3(31.7f, 47.3f, 0.0f), Cloud.DensitySeed + 200u, base_cells * 0.5f);
+        pw_warp.z = ProtoPerlin3Periodic(q * 0.5f + float3(71.1f, 93.7f, 0.0f), Cloud.DensitySeed + 300u, base_cells * 0.5f);
+        // Warp amplitude ~0.6 cell units: large enough to slide feature points past cell
+        // boundaries and merge neighbors into irregular bodies, but below 1.0 so the
+        // periodic tiling stays intact (warp is added before WorleyShape's own mod wrap).
+        float3 qw1 = q + pw_warp * 0.60f;
+        // Per-octave secondary warps at different phases so the medium / fine domes do
+        // not sit on top of the main dome (which was the other reason the sum stayed round).
+        float3 pw_warp2;
+        pw_warp2.x = ProtoPerlin3Periodic(q * 0.5f + float3(91.3f, 5.7f, 64.1f), Cloud.DensitySeed + 400u, base_cells * 0.5f);
+        pw_warp2.y = ProtoPerlin3Periodic(q * 0.5f + float3(12.9f, 80.3f, 33.0f), Cloud.DensitySeed + 500u, base_cells * 0.5f);
+        pw_warp2.z = ProtoPerlin3Periodic(q * 0.5f + float3(54.5f, 21.7f, 9.9f), Cloud.DensitySeed + 600u, base_cells * 0.5f);
+
+        // Large scale: main convective towers (vertical stretch via anisotropic cells).
+        float w1 = WorleyShape(qw1, base_cells);
+        // Medium scale: bumps on tower surfaces, warped with a different field so their
+        // dome centers land away from w1's centers, breaking the aligned-sphere sum.
+        float3 mid_cells = base_cells * 2.5f;
+        mid_cells.y = base_cells.y * 2.5f * 0.77f;
+        float3 qw_mid = q * 2.5f + (pw_warp + pw_warp2 * 0.5f) * 0.45f * 2.5f;
+        float w_mid = WorleyShape(qw_mid, mid_cells);
+        // Small scale: fine detail on bumps (isotropic), own warp.
+        float3 qw_small = q * 6.0f + pw_warp2 * 0.30f * 6.0f;
+        float w_small = WorleyShape(qw_small, base_cells * 6.0f);
+        // Warped octave at an intermediate scale for connected rolling bodies.
+        float3 warped_cells = base_cells * 1.8f;
+        warped_cells.y = base_cells.y * 1.8f * 0.77f;
+        float3 qw2 = q * 1.8f + pw_warp * 0.55f * 1.8f;
+        float w2 = WorleyShape(qw2, warped_cells);
+        // Weighted FBM combine: center-high octaves (1 - F1) summed with decreasing
+        // weights. The main octave w1 dominates for connected billowy bodies; the finer
+        // octaves fill small-scale detail on the body surface. The previous max combine
+        // of *inverted* octaves (1 - w) concentrated density in the clearings (where F1
+        // distance is largest) and let a single nearest blob dominate each pixel - a
+        // sign-reversed field of isolated lumps.
+        float worley_fbm = w1 * 0.5f + w_mid * 0.25f + w2 * 0.15f + w_small * 0.1f;
+        // High-frequency Perlin detail: surface texture only
+        float perlin_detail = ProtoPerlin3Periodic(q * 4.0f + float3(31.0f, 31.0f, 31.0f), Cloud.DensitySeed + 31u, base_cells * 4.0f) * 0.5f + 0.5f;
+        float shape_raw = worley_fbm * 0.75f + perlin_detail * 0.25f;
+        // Soft remap preserving transitions (matches prototype remap(0.25, 0.70))
+        float pw_result = saturate((shape_raw - 0.25f) / (0.70f - 0.25f));
+        // CombineShapePerlinWorley reads shape.rgb as center-high Worley octaves for
+        // low_fbm and shape.a as the Perlin-Worley signal - both center-high now.
+        shape = float4(w1, w_mid, w_small, pw_result);
+    }
+
     CloudDensityOutput[DispatchThreadID] = shape;
 }
 
@@ -219,9 +492,10 @@ void BakeCloudDetail (uint3 DispatchThreadID : SV_DispatchThreadID) {
     uint3 res = Cloud.DetailRes.xxx;
     if (any(DispatchThreadID >= res)) return;
 
-    // 3 base cells per axis: octave multipliers {1, 2, 4, 8} -> 3 / 6 / 12 / 24 cells,
-    // i.e. erosion features from tile_size / 3 down to tile_size / 24.
-    const float cells = 3.0f;
+    // 1 feature cell per axis per texture period: octave multipliers {1, 2, 4, 8}
+    // give erosion features of tile_size / 1, /2, /4, /8 (prototype parity: the detail
+    // tile is the erosion *feature* scale, ~1/8 of the shape blob scale).
+    const float cells = 3.0f; // 3 cells for vertical variation (avoid banding from single-cell repeat)
     float3 q = (float3(DispatchThreadID) + 0.5f) / float(Cloud.DetailRes) * cells
              + float3(0.61f, 0.29f, 0.83f) * float(Cloud.DensitySeed);
 
@@ -265,67 +539,215 @@ float CombineShapeDensity (float4 shape) {
     return base * lerp(1.0f, clustering, 0.55f);
 }
 
+// Perlin-Worley shape combine (prototype stage P1-1 / GPU Pro 7): channel A is the
+// Perlin-Worley signal, RGB are the three center-high Worley octaves (1 - F1) forming a
+// low-frequency FBM that reinforces dense cores - "clumpy inflation" with round, rolling
+// edges instead of faceted Worley spheres. Both shape.a and shape.rgb are center-high
+// (max near cloud centers, min in clearings), so the combine multiplies them rather than
+// the previous sign-flipping affine form that was a workaround for the reversed bake.
+float CombineShapePerlinWorley (float4 shape) {
+    float3 w = float3(0.625f, 0.25f, 0.125f);
+    if (Cloud.DensityOctaves < 2) w.y = 0.0f;
+    if (Cloud.DensityOctaves < 3) w.z = 0.0f;
+    // low_fbm source = shape.rgb (center-high Worley octaves); shape.a = Perlin-Worley.
+    float low_fbm = dot(shape.rgb, w);
+    // pw_result (center-high) sets the body envelope; low_fbm boosts the dense core
+    // (up to 2x at cloud centers) and leaves clearings near zero.
+    float s = shape.a * lerp(0.5f, 1.0f, low_fbm);
+    // pw window recalibrated for the periodic bake: s clusters ~[0.5, 0.95] at cloud
+    // centers, so the remap lower bound moves up to leave genuine low values for
+    // coverage to carve. The pow(., 1.4) sharpens the core/edge contrast so the shape
+    // has solid centers with wispy fringes instead of a uniform mush.
+    float remapped = saturate((s - 0.42f) / (0.92f - 0.42f));
+    return pow(remapped, 1.4f);
+}
+
 // The Worley octave mix is naturally bright (every 1 - F1 channel stays high near its
 // feature points, and the fine octaves fill the gaps), so the raw combination centers
 // around ~0.85 - a mushy field where the coverage remap erodes almost nothing. Push
 // the distribution toward a cloud-like balance (dense cores, open sky between).
 float ShapeContrast (float shape) {
-    return saturate(smoothstep(0.25f, 0.95f, shape) * 1.15f);
+    return saturate(smoothstep(0.35f, 1.05f, shape) * 1.15f); // higher lower-bound for internal density gradient
 }
 
 // Combine the four baked detail octave channels (same decreasing-weight scheme as the
 // shape mix; all four octaves always contribute - the detail texture is tiny, so there
 // is no cvar to gate them).
 float CombineDetailDensity (float4 detail) {
-    float4 w = float4(0.625f, 0.25f, 0.125f, 0.0625f);
+    // All four octaves contribute; the previous 0.0 weight on W wasted the finest
+    // erosion channel baked into the texture.
+    float4 w = float4(0.5f, 0.25f, 0.15f, 0.1f);
     return saturate(dot(detail, w));
 }
 
-// Compose the cloud density at a world position: the baked raw shape remapped by the
-// march-time coverage, eroded by the high-frequency detail, shaped by the cloud-type
-// height profile, scaled.
+// Henyey-Greenstein phase function: probability of scattering from direction `wi` into
+// direction `wo`, parameterized by anisotropy g (>0 forward, <0 back, 0 isotropic).
+// Used to weight the single-scatter sun contribution by the view/light angle.
+float HenyeyGreenstein (float cos_theta, float g) {
+    float g2 = g * g;
+    float denom = 1.0f + g2 - 2.0f * g * cos_theta;
+    return (1.0f - g2) / (4.0f * 3.14159265f * max(denom * sqrt(denom), 1e-8f));
+}
+
+// Compose the cloud density at a world position. Prototype (cloud_prototype) order:
+// shape noise -> cumulus height profile (flat base, per-cloud top) -> coverage
+// threshold remap -> edge-only detail erosion -> density scale. The legacy path
+// (coverage map disabled) keeps the original global-coverage behavior for A/B.
 float EvaluateCloudDensity (float3 world) {
-    float3 tile_scale = float3(Cloud.DensityTileSize, Cloud.DensityTileSizeY, Cloud.DensityTileSize);
+    // cells per texture period (x/z); vertical: one period per DensityTileSizeY,
+    // stacked to cover the layer (no vertical wrap inside the cloud band).
+    float cells_xz = clamp(round(Cloud.DensityFrequency), 4.0f, 32.0f);
+    float layer_thick0 = max(Cloud.HeightCeil - Cloud.HeightFloor, 1e-4f);
+    // Y banding root cause: the 3D shape texture wraps in Y with period `tile_size_y * cells_y`.
+    // When that period < layer thickness, the texture repeats several times through the cloud
+    // band and each repeat's high-density ridge aligns into a horizontal slab. Fix: make the Y
+    // period EXACTLY the layer thickness (one period spans the whole band), so the texture
+    // never repeats in Y and there is no slab. This is the cumulus-only assumption (one
+    // vertical Worley cell covers the whole layer); taller cloud types will use a separate path.
+    float cells_y = 1.0f;
+    float3 tile_scale = float3(Cloud.DensityTileSize * cells_xz,
+                               layer_thick0,
+                               Cloud.DensityTileSize * cells_xz);
 
-    // Coverage / type: global multiplier modulated by the world-space weather map.
-    // Sampled at march time with the map's own period (CoverageMapScale), independent
-    // of the density tile period - no tiling seam - and the large-scale weather
-    // variation spans the whole map instead of repeating every density tile.
-    float coverage = saturate(Cloud.Coverage);
-    float cloud_type = 0.5f; // cumulus when the weather map is disabled
+    // ---- coverage field (prototype P0-1): 2km Worley patches * 8km Perlin drift ----
+    float cov = saturate(Cloud.Coverage);
+    uint cov_cell_id = 0u;
     if (Cloud.UseCoverageMap != 0) {
-        float4 weather = CloudCoverageMap.SampleLevel(LinearWrapSampler, world.xz / Cloud.CoverageMapScale, 0);
-        coverage *= weather.r;
-        cloud_type = weather.g;
+        EvaluateCoverageField(world.xz, cov, cov_cell_id);
+        // Cheap early-out (M1): the threshold remap below hard-zeros cov <= 0.02 anyway,
+        // so clear-sky pixels can skip the shape / detail texture samples entirely.
+        if (cov <= 0.02f) return 0.0f;
     }
-    if (coverage <= 0.0f) return 0.0f;
 
-    float4 shape4 = CloudDensity.SampleLevel(LinearWrapSampler, world / tile_scale, 0);
-    float shape = ShapeContrast(CombineShapeDensity(shape4));
-    // The classic coverage remap: erode the shape wherever it falls below the coverage
-    // level (coverage = 1 keeps the full shape, coverage -> 0 erodes everything).
-    float density = saturate((shape - (1.0f - coverage)) / max(coverage, 1e-4f));
+    // ---- shape noise (baked; octave weights applied at march time) ----
+    // With tile_scale.y == layer_thick (see above), the texture's [0,1] in Y maps exactly
+    // to the cloud band, so it never wraps and cannot produce slab repeats. A small vertical
+    // domain warp (driven by horizontal position) still adds per-column vertical variety so
+    // the single Worley cell's dome doesn't read as one flat sheet — but the amplitude is
+    // kept modest in world units (the texture coordinate space is now 1 period = full layer).
+    float3 shape_uv = world / tile_scale;
+    float2 warp_freq = world.xz / (Cloud.DetailTileSize * 3.0f);
+    float warp_x = FBMPerlin2(warp_freq + float2(0.0f, 17.3f), Cloud.DensitySeed + 8800u, 3) - 0.5f;
+    float warp_z = FBMPerlin2(warp_freq + float2(53.1f, 0.0f), Cloud.DensitySeed + 9900u, 3) - 0.5f;
+    float vert_warp = (warp_x + warp_z) * 0.5f; // ~[-0.5, 0.5]
+    shape_uv.y += vert_warp * 0.08f; // ~8% of the layer thickness — gentle vertical swirl
+    float4 shape4 = CloudDensity.SampleLevel(LinearWrapSampler, shape_uv, 0);
+    float shape = Cloud.UsePWShape != 0
+        ? CombineShapePerlinWorley(shape4)
+        : ShapeContrast(CombineShapeDensity(shape4));
 
-    // Cloud-type height profile: flat bottom (quick ramp from the base), soft top fade
-    // at the type's own ceiling - replaces the phase-1 tent profile.
-    float4 profile = CloudTypeProfile(cloud_type);
-    float h = (world.y - Cloud.HeightFloor) / max(Cloud.HeightCeil - Cloud.HeightFloor, 1e-4f);
+    // ---- height profile ----
+    float layer_thick = max(Cloud.HeightCeil - Cloud.HeightFloor, 1e-4f);
+    float h_global = (world.y - Cloud.HeightFloor) / layer_thick;
+    float height_gradient;
+    float h;
+    if (Cloud.UseCumulusProfile != 0) {
+        // ----------------------------------------------------------------
+        // FREQUENCY-DELOCKED cumulus profile.
+        // The previous design keyed local_top / width / bump all to CoverageMapScale
+        // with INTEGER cell counts (3, 2, 8). Because every one of those periodic
+        // fields shares the same base period (CoverageMapScale), they phase-lock into
+        // a standing pattern whose features line up across the whole deck — the root
+        // cause of the recurring "vertical separation axis" / columnar-grid / ridge
+        // artifacts. The fix is structural: give each modulator a NON-integer,
+        // mutually-prime frequency ratio so no two fields ever re-align in space.
+        // ----------------------------------------------------------------
+        // Per-cloud top height: ~2.7 cells per coverage patch (was 3.0). 2.7 shares no
+        // common factor with the Worley lattice (1.0) or the width field below (3.3),
+        // so tower-height variation never sits on the same grid as the coverage blobs.
+        float top_noise = ProtoPerlin3Periodic(
+            float3(world.x * 2.7f / Cloud.CoverageMapScale, 0.0f, world.z * 2.7f / Cloud.CoverageMapScale),
+            Cloud.DensitySeed + 4000u,
+            float3(2.7f, 1.0f, 2.7f)) * 0.5f + 0.5f;
+        // WIDE height range from this low-frequency field only (gentle horizontal
+        // gradient -> no vertical walls); the high-frequency bump that caused ridges
+        // is gone. Cauliflower detail comes from the shape texture + detail erosion.
+        float local_top = 0.50f + 0.70f * top_noise;
+        h = h_global / local_top;
+        h = min(h, 1.5f); // allow slight overshoot
+        // Asymmetric cumulus profile: very steep bottom ramp (flat base), and a top decay
+        // that starts LATE (0.70) so the cloud body stays thick instead of thinning over
+        // the whole upper half (an early 0.45 start was a major cause of the "pancake"
+        // look - the body was only dense in the lower ~40% of its height).
+        float bottom = smoothstep(0.0f, 0.08f, h);
+        float top = 1.0f - smoothstep(0.70f, 1.15f, h);
+        height_gradient = bottom * top;
+        // Width modulation: ~3.3 cells per coverage patch (was 2.0). 3.3 is coprime with
+        // both the Worley lattice and top_noise's 2.7, so it cannot reinforce either.
+        // A small vertical (Y) component is included so this is NOT a pure XZ field — a
+        // pure-horizontal modulation smears its gradient down entire vertical columns,
+        // which reads as a vertical wall / axis. Letting it vary with Y breaks that.
+        float width_noise = ProtoPerlin3Periodic(
+            float3(world.x * 3.3f / Cloud.CoverageMapScale, (world.y - Cloud.HeightFloor) * 1.0f / layer_thick, world.z * 3.3f / Cloud.CoverageMapScale),
+            Cloud.DensitySeed + 3000u,
+            float3(3.3f, 1.0f, 3.3f)) * 0.5f + 0.5f;
+        float width_mod = 0.75f + 0.25f * width_noise; // [0.75, 1.0] - gentle
+        float h_factor = sin(3.14159f * min(h, 1.0f)); // mid=1, ends=0
+        float width_effect = 1.0f - (1.0f - width_mod) * (1.0f - h_factor);
+        height_gradient *= width_effect;
+    } else {
+        // Legacy: global smoothstep envelope (all clouds share one profile).
+        h = h_global;
+        height_gradient = smoothstep(0.0f, 0.25f, h) * (1.0f - smoothstep(0.55f, 1.0f, h));
+    }
+    float density = shape * height_gradient;
 
-    // HZD-style detail erosion: the high-frequency field bites into the shape density,
-    // strongest near the cloud base (ragged, torn bottoms) and fading toward the layer
-    // top so the crowns stay billowing. Applied in shape space (before the height
-    // gradient and density scale) so the erosion amount is coverage-independent.
+    // ---- coverage application ----
+    if (Cloud.UseCoverageMap != 0) {
+        // Coverage modulates where the shape survives: high cov = cloud region (lower
+        // threshold so more of the shape field survives), low cov = clearing. The previous
+        // hard linear remap saturate((d-(1-cov))/cov) zeroed everything below d = 1-cov,
+        // which — combined with a low DensityScale — left only isolated shape peaks as
+        // tiny fragmented blobs. The soft smoothstep window preserves connected bodies:
+        // the lower edge fades in gradually instead of a hard cut, so mid-density shape
+        // regions survive as coherent cloud masses rather than being chopped into specks.
+        // Threshold tracks cov (more coverage -> lower survival threshold); the window is
+        // kept narrow so clearings stay clear instead of filling with faint haze.
+        float thr_lo = saturate(1.0f - cov * 1.15f);
+        float thr_hi = saturate(thr_lo + 0.18f);
+        density = smoothstep(thr_lo, thr_hi, density);
+        if (cov <= 0.02f) density = 0.0f;
+    } else {
+        // Legacy: global coverage multiplier (keeps the old A/B behavior).
+        density *= cov;
+    }
+
+    // ---- detail erosion ----
     if (Cloud.UseDetail != 0 && density > 0.0f) {
-        float4 detail4 = CloudDetail.SampleLevel(LinearWrapSampler, world / Cloud.DetailTileSize, 0);
-        float detail = CombineDetailDensity(detail4);
-        float base_falloff = pow(saturate(1.0f - h), 1.5f); // 1 at the base -> 0 at the top
-        float erosion = Cloud.DetailErosion * (1.0f - detail) * (0.25f + 0.75f * base_falloff);
-        density = max(0.0f, density - erosion);
+        // Detail texture is isotropic (equal cells per axis, see BakeCloudDetail). On XZ it
+        // wraps many times across the deck — that is fine, it is high-frequency surface
+        // erosion. But a Y wrap smaller than the layer thickness stacks horizontal ridges
+        // (detail banding). So scale the Y coordinate to exactly one period across the layer
+        // (matching the shape texture's Y convention): one detail period covers the whole band,
+        // no horizontal repeat. The XZ channels keep their fine erosion frequency.
+        float3 detail_coord = world / Cloud.DetailTileSize;
+        detail_coord.y = (world.y - Cloud.HeightFloor) / layer_thick0; // one period over the layer
+        float4 detail4 = CloudDetail.SampleLevel(LinearWrapSampler, detail_coord, 0);
+        float hf = CombineDetailDensity(detail4);
+        float modifier;
+        float amount;
+        if (Cloud.UseCumulusProfile != 0) {
+            // Consistent erosion direction: (1 - hf) erodes where the detail field is thin
+            // (cloud fringe), leaving the billowy Worley centers intact. Previously the
+            // base used hf (eroding the densest detail points = pitting cores) and flipped
+            // to (1 - hf) near the top, an unphysical sign change that produced smeared
+            // texture. The base gets a stronger dose (wispy frayed base), tapering to a
+            // lighter top dose so cauliflower bumps keep their rounded silhouette.
+            float base_boost = 1.0f - smoothstep(0.0f, 0.5f, h_global); // 1 at base, 0 by mid
+            modifier = (1.0f - hf) * (0.5f + 0.5f * base_boost);
+            amount = modifier * Cloud.DetailErosion;
+            amount *= saturate(1.0f - density * 0.8f); // protect solid cores
+        } else {
+            // Legacy: strongest at the base, fades toward the top.
+            float base_falloff = pow(saturate(1.0f - h_global), 1.5f);
+            amount = Cloud.DetailErosion * (1.0f - hf) * (0.25f + 0.75f * base_falloff);
+        }
+        density = saturate((density - amount) / max(1.0f - amount, 1e-4f));
+        density = pow(saturate(density), 0.95f); // contrast push: lower densities drop faster
     }
 
-    float height_gradient = smoothstep(0.0f, profile.x, h) * (1.0f - smoothstep(profile.y, profile.z, h));
-
-    return density * height_gradient * profile.w * Cloud.DensityScale;
+    if (h_global <= 0.0f || h_global >= 1.0f) return 0.0f;
+    return density * Cloud.DensityScale;
 }
 
 // ------------------------------------------------------------------
@@ -375,21 +797,30 @@ bool IntersectCloudLayer (float3 ro, float3 rd, out float t_near, out float t_fa
 [numthreads(8, 8, 1)]
 void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
     CameraParameters C = GetActiveCamera();
-    if (any(DispatchThreadID >= C.FilmDimensions)) return;
+    // The march runs at a downsampled resolution: guard against the half-res film
+    // dimensions (HalfFilmDimensions), NOT the full-res C.FilmDimensions.
+    uint2 half_dims = uint2(Cloud.HalfFilmDimensions_X, Cloud.HalfFilmDimensions_Y);
+    if (any(DispatchThreadID >= half_dims)) return;
 
-    float2 NDC2 = ScreenCoordsToNDC2(C, DispatchThreadID);
+    // Map the half-res pixel to NDC. The half-res grid spans the same UV [0,1] range as
+    // full-res, so UV = (pixel + 0.5) / half_dims. Use the shared UVToNDC2 conversion
+    // (which applies the renderer's Y-flip convention: NDC.y = -2*(UV.y-0.5)).
+    float2 half_uv = (float2(DispatchThreadID) + 0.5f) / float2(half_dims);
+    float2 NDC2 = UVToNDC2(half_uv);
     float3 ro = NDC2ToCameraOrigin(C, NDC2);
     float3 rd = NDC2ToCameraDirectionUnnormalized(C, NDC2); // t in meters
 
     float t_near, t_far;
     if (!IntersectCloudLayer(ro, rd, t_near, t_far)) {
         CloudOutput[DispatchThreadID] = float4(0.0f, 0.0f, 0.0f, 1.0f);
+        CloudDepthOutput[DispatchThreadID] = 1e9f;
         return;
     }
 
-    // Clip the march at the geometry depth: clouds behind geometry contribute nothing,
-    // clouds in front occlude it (the composition applies the transmittance uniformly).
-    float ReversedZDepth = G_Depth.Load(uint3(DispatchThreadID, 0));
+    // Sample the full-res geometry depth at the corresponding full-res pixel. Map the
+    // half-res pixel back to full-res coordinates for the depth lookup.
+    float2 full_pixel = half_uv * float2(C.FilmDimensions);
+    float ReversedZDepth = G_Depth.Load(uint3(uint2(full_pixel), 0));
     // Empty pixels (ReversedZDepth = 0) are treated as infinitely far away (not far plane).
     float linear_depth = ReversedZDepth == 0 ? 1e9f : ReversedZDepthToLinearDepth(C, ReversedZDepth);
     t_far = min(t_far, linear_depth);
@@ -400,39 +831,105 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
     t_far = min(t_far, t_near + kCloudMaxMarchDistance);
     if (t_far <= t_near) {
         CloudOutput[DispatchThreadID] = float4(0.0f, 0.0f, 0.0f, 1.0f);
+        CloudDepthOutput[DispatchThreadID] = 1e9f;
         return;
     }
 
-    uint steps = max(Cloud.MarchSteps, 1u);
-    float dt = (t_far - t_near) / float(steps);
-    float t = t_near;
-    float3 radiance = 0.0f;
+    uint MaxSteps = max(Cloud.MarchSteps, 1u);
 
+    // Per-frame temporal jitter: golden-ratio low-discrepancy sequence (aperiodic, uniform).
+    uint FrameIdx = GetViewFrameIndex();
+    float GoldenJitter = frac(float(FrameIdx) * 0.61803398875f);
+    float PixelJitter = float(pcgHash(uint2(DispatchThreadID.x, DispatchThreadID.y ^ 0x5F3759DFu)) & 0x00FFFFFF) / float(0x00FFFFFF);
+    float JitterSeed = frac(GoldenJitter + PixelJitter);
+
+    float3 radiance = 0.0f;
     float transmittance = 1.0f;
     float accumulated_density = 0.0f;
-    for (uint i = 0; i < steps; i++) {
-        float3 p = ro + rd * (t + dt * 0.5f); // midpoint
+    float march_end_t = t_far;
+
+    // Phase function + ambient (precomputed once for the whole march).
+    float3 view_dir = normalize(-rd);
+    float cos_theta = dot(view_dir, Cloud.SunDirection);
+    float phase = HenyeyGreenstein(cos_theta, Cloud.PhaseG);
+    float3 ambient_term = Cloud.SunIrradiance * Cloud.Ambient * 0.25f;
+
+    // -------------------------------------------------------------------------
+    // Distance-dependent step march with transmittance early-out.
+    //
+    // CRITICAL design constraint for temporal stability: the step size must be a pure
+    // function of the ray parameter t (and the fixed step index i), NOT of the sampled
+    // density. If step size reacted to a discrete density test (e.g. "if density > 0 use
+    // small step, else use big step"), a tiny camera move could flip a sample from 0 to >0
+    // at a coverage boundary, cascading a completely different step sequence down the rest
+    // of the ray — the temporal pass cannot reproject that, so it reads as shape flickering.
+    //
+    // Strategy: step size grows with distance along the ray. Near the camera (looking up
+    // through a thin vertical cloud band) steps are small and uniform → accurate, stable.
+    // Far away (grazing the horizon, long path through the layer) steps grow large → the
+    // ray is covered efficiently and distant clouds (which are small in screen space) don't
+    // need per-meter resolution. Both regimes are handled by one smooth formula.
+    //
+    // Empty-space efficiency comes from EvaluateCloudDensity's internal coverage early-out
+    // (cov <= 0.02 → return 0 in a few instructions) plus the transmittance early-out below
+    // (stop entirely once the cloud column is opaque).
+    // -------------------------------------------------------------------------
+    const float TransmittanceCutoff = 0.02f;
+
+    // The march range determines the regime: a short path (looking up, ~2 km) gets near-
+    // uniform fine steps; a long path (horizon, 10+ km) gets exponentially growing steps.
+    float MarchRange = t_far - t_near;
+
+    // Exponential step distribution parameterized so that near steps are small and far steps
+    // are large, but the growth rate adapts to the total path length. For a short path the
+    // distribution is nearly uniform; for a long path it becomes aggressively exponential.
+    // log_base controls the ratio between the first and last step:
+    //   step[i] ∝ exp(log_base * i / MaxSteps), so step_last/step_first = exp(log_base).
+    // Short paths (≤4 km): log_base ≈ 1.5 (mild, near-uniform).
+    // Long paths (>4 km): log_base scales up to ~4.0 (aggressive skipping).
+    float LogBase = lerp(1.5f, 4.0f, saturate((MarchRange - 4000.0f) / 16000.0f));
+
+    // Precompute the exponential step CDF so step i maps to a ray parameter t deterministically.
+    // t(i) = t_near + MarchRange * (exp(LogBase * frac) - 1) / (exp(LogBase) - 1)
+    float ExpDenom = exp(LogBase) - 1.0f;
+
+    for (uint i = 0; i < MaxSteps; i++) {
+        // Deterministic step position: frac goes from ~0 to ~1 across the march, jittered
+        // per-frame for temporal anti-aliasing. The golden-ratio jitter shifts all sample
+        // points coherently (same offset for all steps) — no phase instability.
+        float frac_cur = (float(i) + JitterSeed) / float(MaxSteps);
+        float frac_next = (float(i + 1) + JitterSeed) / float(MaxSteps);
+        float t_cur = t_near + MarchRange * (exp(LogBase * frac_cur) - 1.0f) / ExpDenom;
+        float t_next = t_near + MarchRange * (exp(LogBase * min(frac_next, 1.0f)) - 1.0f) / ExpDenom;
+        t_next = min(t_next, t_far);
+        if (t_cur >= t_far) break;
+
+        float step_dt = t_next - t_cur;
+        float3 p = ro + rd * (t_cur + step_dt * 0.5f); // midpoint
         float density = EvaluateCloudDensity(p);
         if (density > 0.0f) {
             float sigma = density * Cloud.Extinction;
-            float step_transmittance = exp(-sigma * dt);
+            float step_transmittance = exp(-sigma * step_dt);
             transmittance *= step_transmittance;
 
-            // Simplified single scattering: the sun light path is estimated vertically
-            // from the layer top down to the sample (exact for overhead suns, cheap).
-            // Phase 1: isotropic scattering, no phase function.
+            // Light transmittance: vertical approximation (light path from layer top to
+            // sample). Cheap but produces soft self-shadowing that reads correctly for
+            // cumulus. A full light-direction march can replace this later.
             float light_dist = (Cloud.HeightCeil - p.y) / max(Cloud.SunDirection.y, 1e-4f);
             float light_transmittance = exp(-sigma * light_dist);
 
-            // Powder boost: accumulated density brightens the scattering - a cheap proxy
-            // for the extra light that multiple scattering bounces back out of the cloud.
             float powder = 1.0f - exp(-Cloud.Powder * accumulated_density);
 
-            radiance += transmittance * sigma * dt
-                      * Cloud.SunIrradiance * light_transmittance * (1.0f + powder);
+            float3 scatter = Cloud.SunIrradiance * light_transmittance * phase * (1.0f + powder)
+                           + ambient_term;
+            radiance += transmittance * sigma * step_dt * scatter;
+
+            accumulated_density += density * step_dt;
+            march_end_t = t_next;
+
+            // Early-out: cloud column is opaque, remaining samples contribute negligibly.
+            if (transmittance < TransmittanceCutoff) break;
         }
-        accumulated_density += density * dt;
-        t += dt;
     }
 
     // Debug modes rewrite the output for density-field debugging (see file header).
@@ -452,7 +949,29 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
         } else {
             out_rgb = 0.0f;
         }
+    } else if (Cloud.DebugMode == 4) {
+        // Y-profile diagnostic: each pixel column samples the RAW composed density along a
+        // vertical line through the cloud layer at a FIXED world (x,z), parameterized only by Y.
+        // The horizontal axis of the image maps to Y from HeightFloor (left) to HeightCeil (right).
+        // Each pixel row uses a slightly different (x,z) probe column so the whole image shows
+        // many independent Y-profiles stacked vertically — a vertical bright stripe in this image
+        // means a Y-height where density is systematically high/low across MANY xz columns (true
+        // banding), NOT a rendering/march artifact. Bypasses ray marching entirely.
+        float diag_layer_thick = max(Cloud.HeightCeil - Cloud.HeightFloor, 1e-4f);
+        float u = float(DispatchThreadID.x) / max(float(C.FilmDimensions.x - 1), 1.0f);
+        float y_world = Cloud.HeightFloor + u * diag_layer_thick;
+        // Probe column: scan a range of x across the image rows so we see spatial variation.
+        float v = float(DispatchThreadID.y) / max(float(C.FilmDimensions.y - 1), 1.0f);
+        float x_probe = lerp(-1500.0f, 1500.0f, v);
+        float z_probe = 0.0f;
+        float3 probe = float3(x_probe, y_world, z_probe);
+        float d = EvaluateCloudDensity(probe);
+        out_rgb = lerp(float3(0.02f, 0.05f, 0.15f), 1.0f.xxx, saturate(d * 5.0f));
     }
 
     CloudOutput[DispatchThreadID] = float4(out_rgb, transmittance);
+    // Cloud depth for temporal reprojection + bilateral upscale. Store the march-exit t
+    // distance; sky / no-cloud pixels get a sentinel far value so the temporal pass and
+    // upscale treat them as "no depth constraint".
+    CloudDepthOutput[DispatchThreadID] = (transmittance >= 0.999f) ? 1e9f : march_end_t;
 }

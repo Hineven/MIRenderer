@@ -11,21 +11,24 @@ using namespace MI_NAMESPACE;
 int main (int argc, char** argv) {
     MainLoopStartConfig cfg {};
 
-    cfg.window_width = 1920;
-    cfg.window_height = 1080;
+    cfg.width = 1920;
+    cfg.height = 1080;
 
     argparse::ArgumentParser program("3D Viewer Application");
     program.add_argument("--width")
-        .help("Window width")
-        .default_value(cfg.window_width)
+        .help("Rendering width")
+        .default_value(cfg.width)
         .scan<'u', uint32_t>();
     program.add_argument("--height")
-        .help("Window height")
-        .default_value(cfg.window_height)
+        .help("Rendering height")
+        .default_value(cfg.height)
         .scan<'u', uint32_t>();
     program.add_argument("--scene")
         .help("Scene file path (json)")
         .default_value("");
+    program.add_argument("--scale")
+        .help("Scale factor")
+        .default_value(cfg.window_scale);
 
     program.add_argument("--empty")
         .help("Start without loading anything (overrides --scene)")
@@ -41,8 +44,9 @@ int main (int argc, char** argv) {
     }
 
     // parse args
-    cfg.window_width = program.get<uint32_t>("--width");
-    cfg.window_height = program.get<uint32_t>("--height");
+    cfg.width = program.get<uint32_t>("--width");
+    cfg.height = program.get<uint32_t>("--height");
+    cfg.window_scale = program.get<float>("--scale");
     std::string scene_path = program.get<std::string>("--scene");
     bool start_empty = program.get<bool>("--empty");
     cfg.scene_config_path = scene_path;

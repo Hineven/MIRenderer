@@ -578,8 +578,10 @@ static GLFWwindow* StartWindow(const MainLoopStartConfig& cfg) {
 
     std::string window_name = "MIRenderer";
     if (!cfg.window_name.empty()) window_name = cfg.window_name;
+    uint scaled_width = cfg.width * cfg.window_scale;
+    uint scaled_height = cfg.height * cfg.window_scale;
     GLFWwindow* window = glfwCreateWindow(
-        cfg.window_width, cfg.window_height, window_name.c_str(),
+        scaled_width, scaled_height, window_name.c_str(),
         nullptr, nullptr
     );
     if (!window) {
@@ -658,6 +660,8 @@ static void SaveConfig(const nlohmann::json &config) {
 void ViewerApp::Initialize(std::unique_ptr<MIInfraInterface>&& infra, const MainLoopStartConfig& cfg) {
     auto pwd = std::filesystem::current_path();
 
+    render_scale_ = cfg.window_scale;
+
     TransferInfra(std::move(infra));
     GetInfra().Init();
 
@@ -694,7 +698,7 @@ void ViewerApp::Initialize(std::unique_ptr<MIInfraInterface>&& infra, const Main
         info.extra_device_extension_count = (uint32_t)dev_extensions.size();
         info.extra_device_extensions = dev_extensions.data();
         RHI::InitializeSingleton(RHIType::kVulkan, &info);
-        RHI::Get().ResetPipelineCache(4 * 1024 * 1024);
+        RHI::Get().ResetPipelineCache(16 * 1024 * 1024);
     }
 
     auto limits = GetInfra().GetResourceLimits();
@@ -753,7 +757,10 @@ void ViewerApp::Initialize(std::unique_ptr<MIInfraInterface>&& infra, const Main
             throw std::runtime_error("Failed to create window surface");
         }
     }
-    rhi.InitializeSwapChain(&surface_tmp, cfg.window_width, cfg.window_height);
+    float scale = cfg.window_scale;
+    uint scaled_width = cfg.width * scale;
+    uint scaled_height = cfg.height * scale;
+    rhi.InitializeSwapChain(&surface_tmp, scaled_width, scaled_height);
 
     pool_ = RDGResourcePool::Create();
 
@@ -1056,8 +1063,8 @@ void ViewerApp::ProcessDelayedOps(FrameInternalDelayedOps& ops, const TRef<Rende
     auto & io = ImGui::GetIO();
     if (ops.should_process_click_select) {
         ops.should_process_click_select = false;
-        float mouse_x = io.MousePos.x;
-        float mouse_y = io.MousePos.y;
+        float mouse_x_render = io.MousePos.x / render_scale_;
+        float mouse_y_render = io.MousePos.y / render_scale_;
         RDGTexture* visibility_tex = exports ? exports->GetTexture("visibility") : nullptr;
         if (visibility_tex) {
             auto rhi_visibility = visibility_tex->GetRHI();
@@ -1091,9 +1098,9 @@ void ViewerApp::ProcessDelayedOps(FrameInternalDelayedOps& ops, const TRef<Rende
             queue.MemoryBarrier();
             queue.WaitForIdle("Readback Buffers");
             auto ptr = (glm::uvec4*)readback_buffer_visibility->Map();
-            glm::uvec4 pixel = ptr[(int(mouse_y) * rhi_visibility->GetWidth() + int(mouse_x))];
+            glm::uvec4 pixel = ptr[(int(mouse_y_render) * rhi_visibility->GetWidth() + int(mouse_x_render))];
             auto depth_ptr = (float*)readback_buffer_depth->Map();
-            input_state_.last_click_forward_depth_ = depth_ptr[(int(mouse_y) * rhi_fwd_depth->GetWidth() + int(mouse_x))];
+            input_state_.last_click_forward_depth_ = depth_ptr[(int(mouse_y_render) * rhi_fwd_depth->GetWidth() + int(mouse_x_render))];
             readback_buffer_visibility->Unmap();
             readback_buffer_depth->Unmap();
             float uv_x = std::bit_cast<float>(pixel.z);

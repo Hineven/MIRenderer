@@ -362,6 +362,10 @@ Shaders are in `mi/*/shaders/` directories:
 - `mi/rdg/shaders/`: Render graph utilities
 - `mi/util/shaders/`: Utility shaders
 
+### Hot Reload (no C++ rebuild needed)
+
+HLSL shaders are compiled to SPIR-V by DXC at runtime. In Debug / RelWithDebInfo builds, `3d_viewer` loads `.hlsl` files **directly from their source location** (no copy step, no resource packaging): edit the `.hlsl`, then `pymi reload_shaders`, and the change is live. Do not run `cmake --build` to "apply" a shader edit — that only triggers the resource-copy step and wastes a pass. The iteration loop is: edit `.hlsl` → `reload_shaders` → `step_frames` / `export` → inspect.
+
 ### Shader Language
 
 - Write shaders in **HLSL**

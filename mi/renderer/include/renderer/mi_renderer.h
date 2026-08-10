@@ -208,6 +208,17 @@ protected:
     void Render_CloudRayMarch (
         RendererView * view, RenderGraphBuilder & builder
     );
+    // Temporal accumulation of the half-resolution noisy cloud channel: depth reprojection
+    // + YCoCg neighborhood clamp. Reads/writes the persistent history textures in
+    // RendererViewPersistentData::cloud_. Output replaces cloud_lighting_->radiance.
+    void Render_CloudTemporal (
+        RendererView * view, RenderGraphBuilder & builder
+    );
+    // Depth-aware bilateral upscale of the (temporally denoised) half-resolution cloud
+    // channel to full film resolution, feeding Render_LightingComposition.
+    void Render_CloudUpscale (
+        RendererView * view, RenderGraphBuilder & builder
+    );
 
     void Render_LightingComposition (
         RendererView * view, RenderGraphBuilder & builder

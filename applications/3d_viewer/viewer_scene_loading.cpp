@@ -262,8 +262,8 @@ void ViewerApp::LoadScene(const MainLoopStartConfig& cfg) {
     scene_ = std::make_unique<Scene>();
 
     view_ = std::make_unique<RendererView>();
-    view_->film_width_ = cfg.window_width;
-    view_->film_height_ = cfg.window_height;
+    view_->film_width_ = cfg.width;
+    view_->film_height_ = cfg.height;
     view_->scene_ = scene_.get();
 
     default_material_ = Material::Create("default_material_", {0.8f, 0.8f, 0.8f, 1.0f}, 1.0f, {0.0f, 0.0f, 0.0f});
@@ -483,8 +483,7 @@ bool ViewerApp::ApplySceneConfig(const nlohmann::json& scene_config, bool clear_
             node->SetRenderable(renderable);
             node->SetLocalTransform(object_transform);
             node->UpdateWorldTransform();
-            scene_nodes.push_back(node);
-        };
+            scene_nodes.push_back(node);};
 
         std::string loading_format;
         if (object_j.contains("loading_format") && object_j["loading_format"].is_string()) {

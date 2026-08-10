@@ -699,8 +699,10 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
     // stays a separate channel so a dedicated denoiser can consume it later.
     Render_UpdateCloudDensity(view, builder);
     Render_CloudRayMarch(view, builder);
+    Render_CloudTemporal(view, builder);
+    Render_CloudUpscale(view, builder);
     if (view->cloud_lighting_) {
-        exports->RegisterResource("cloud_radiance", view->cloud_lighting_->radiance.Raw());
+        exports->RegisterResource("cloud_radiance", view->cloud_lighting_->radiance_full.Raw());
     }
 
     // Final composition

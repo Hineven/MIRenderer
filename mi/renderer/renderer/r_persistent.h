@@ -21,10 +21,13 @@ MI_NAMESPACE_BEGIN
 struct CloudDensityParams {
     float tile_size, frequency, tile_size_y;
     int seed;
+    float height_floor, height_ceil; // vertical cell count derives from the layer
+    int use_pw_shape;                // A channel bake content (clustering vs perlin-worley)
 
     bool operator==(const CloudDensityParams & o) const {
         return tile_size == o.tile_size && frequency == o.frequency && tile_size_y == o.tile_size_y
-            && seed == o.seed;
+            && seed == o.seed && height_floor == o.height_floor && height_ceil == o.height_ceil
+            && use_pw_shape == o.use_pw_shape;
     }
 };
 
@@ -89,6 +92,15 @@ struct RendererViewPersistentData {
         bool params_valid_ { false };       // baked_params_ holds a snapshot of the last bake
         // Density CVar snapshot at the last bake (compared every frame in r_cloud.cpp).
         CloudDensityParams baked_params_ {};
+        // --- temporal accumulation history (half-resolution, persistent) ---
+        // Created once in Init() with SetExport(); never recreated per frame (pool recycling
+        // would corrupt the cross-frame feedback loop). Resized lazily on film / scale change
+        // via the TRef swap pattern (see Render_CloudTemporal).
+        TRef<RDGTexture> history_radiance_;  // half-res R16G16B16A16_FLOAT: denoised radiance + transmittance
+        TRef<RDGTexture> history_depth_;     // half-res R32_FLOAT: cloud march depth (for reprojection disocclusion)
+        bool temporal_valid_ { false };      // history holds valid data (false until first temporal pass completes)
+        uint32_t history_w_ { 0 };           // tracked history width (for resize detection)
+        uint32_t history_h_ { 0 };           // tracked history height
     } cloud_;
 
      // Per view persistent data

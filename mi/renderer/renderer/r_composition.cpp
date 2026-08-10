@@ -166,7 +166,7 @@ void Renderer::Render_LightingComposition(RendererView *view, RenderGraphBuilder
         params->VolumeIndirectLightingTexture = nullptr;
     }
     params->EnvironmentMap = GetSceneEnvironmentMap(view->scene_, view, builder);
-    params->CloudRadiance = view->cloud_lighting_ ? view->cloud_lighting_->radiance.Raw() : nullptr;
+    params->CloudRadiance = view->cloud_lighting_ ? view->cloud_lighting_->radiance_full.Raw() : nullptr;
     params->G_Albedo = view->g_buffer_->G_albedo_.Raw();
     params->G_Emission = view->g_buffer_->G_emission_.Raw();
     params->G_Transmittance = view->g_buffer_->G_transmittance_.Raw();
@@ -198,7 +198,7 @@ public:
     BEGIN_SHADER_PARAMETERS(Parameters)
         SHADER_UNIFORM_BUFFER(DrawToOutputUB, UB)
         SHADER_RESOURCE_PARAMETER(Texture2D, InTexture)
-        SHADER_RESOURCE_PARAMETER(SamplerState, LinearWrapSampler)
+        SHADER_RESOURCE_PARAMETER(SamplerState, LinearEdgeSampler)
         SHADER_RENDER_TARGET(PixelFormatType::kB8G8R8A8_SRGB, Output, {RHIBlendOpType::kBlendAdd, RHIBlendFactorType::kSrcAlpha, RHIBlendFactorType::kOneMinusSrcAlpha})
     END_SHADER_PARAMETERS()
     RDG_SHADER_USE_PARAMETERS(Parameters)
@@ -282,16 +282,17 @@ void Renderer::Render_DrawToOutput(
     auto params = builder.Allocate<DrawToOutputShader::ShaderParameters>();
     {
         params->UB = builder.Allocate<DrawToOutputShader::DrawToOutputUB>();
-        auto dims = texture->GetDesc().dimensions;
+        auto output = output_texture ? output_texture : builder.Import(RHI::Get().GetBackBuffer());
+        auto dims = output->GetDesc().dimensions;
         params->UB->InTextureDimensions = glm::vec2(dims.width, dims.height);
         params->UB->Exposure = CVar_Exposure.Get();
         params->UB->MappingType = static_cast<uint>(mapping_type);
         params->UB->OverrideAlphaMaskTo1 = (flags & PostProcessingFlagBits::eOverrideAlphaMaskTo1) ? 1 : 0;
-        params->Output = output_texture ? output_texture : builder.Import(RHI::Get().GetBackBuffer());
+        params->Output = output;
         params->Output.load_op = output_load_op;
         params->Output.store_op = RHIStoreOpType::kStore;
         params->InTexture = texture;
-        params->LinearWrapSampler = RHI::Get().GetGlobalSamplers().linear_wrap;
+        params->LinearEdgeSampler = RHI::Get().GetGlobalSamplers().linear_edge;
     }
     builder.AddPass<DrawToOutputShader>(
         {}, shader, params,

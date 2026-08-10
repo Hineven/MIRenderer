@@ -30,8 +30,9 @@ MI_NAMESPACE_BEGIN
 
 struct MainLoopStartConfig {
     std::string window_name;
-    uint32_t window_width;
-    uint32_t window_height;
+    float window_scale {1.5f};
+    uint32_t width;
+    uint32_t height;
     std::string scene_config_path;
     bool start_empty = false;
 };
@@ -243,6 +244,8 @@ public:
 
     // Export frame handshake between ZMQ thread and render loop.
     std::atomic<bool> export_frame_request_{false};
+
+    float render_scale_ {1};
 };
 
 // Entry point for running the 3d viewer main loop.

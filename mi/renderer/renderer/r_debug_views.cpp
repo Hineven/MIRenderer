@@ -314,7 +314,7 @@ void Renderer::Render_DebugView(RendererView *view, RenderGraphBuilder &builder)
     } else if (CVar_DebugViewMode.Get() == 5 && view->cloud_lighting_) {
         // Cloud channel (r_cloud): RGB = cloud radiance, A = transmittance; the
         // r.cloud.debug.mode cvars rewrite the channel for density-field debugging.
-        Helpers::CopyTexture(builder, view->cloud_lighting_->radiance.Raw(), view->debug_output_.Raw());
+        Helpers::CopyTexture(builder, view->cloud_lighting_->radiance_full.Raw(), view->debug_output_.Raw());
     }
 }
 

@@ -21,8 +21,15 @@ MI_NAMESPACE_BEGIN
 // r.composition.use_denoised_direct_lighting).
 struct CloudLightingData : public RefCounted<> {
     // RGB = in-scattered cloud radiance, A = transmittance to the march end (clipped at
-    // the geometry depth).
-    TRef<RDGTexture> radiance;
+    // the geometry depth). `radiance` / `depth` are the march output (half-res, noisy);
+    // `denoised` / `denoised_depth` are the temporal-pass result (half-res, clean, and also
+    // used as the history source next frame); `radiance_full` is the upscaled full-res result.
+    TRef<RDGTexture> radiance;        // march output: noisy half-res radiance+transmittance
+    TRef<RDGTexture> depth;           // march output: half-res cloud depth
+    TRef<RDGTexture> denoised;        // temporal output: denoised half-res radiance+transmittance
+    TRef<RDGTexture> denoised_depth;  // temporal output: denoised half-res cloud depth
+    TRef<RDGTexture> radiance_full;   // full film resolution (after upscale), consumed by composition
+    bool use_denoised { true };       // upscale reads denoised (temporal on) or radiance (temporal off)
 
     void Allocate (RenderGraphBuilder & builder, RendererView * view);
 };
@@ -46,6 +53,13 @@ extern CVar<float> CVar_CloudMarchExtinction;
 extern CVar<float> CVar_CloudMarchPowder;
 extern CVar<int> CVar_CloudDebugMode;
 extern CVar<float> CVar_CloudDebugSliceHeight;
+// Lighting / temporal pipeline CVars.
+extern CVar<int> CVar_CloudRenderScale;
+extern CVar<float> CVar_CloudMarchPhaseG;
+extern CVar<float> CVar_CloudMarchAmbient;
+extern CVar<bool> CVar_CloudTemporalEnable;
+extern CVar<float> CVar_CloudTemporalAlpha;
+extern CVar<bool> CVar_CloudTemporalReset;
 
 MI_NAMESPACE_END
 
