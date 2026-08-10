@@ -34,20 +34,20 @@ CVar<float> CVar_CloudDensityFrequency("r.cloud.density.frequency", "Shape featu
 CVar<float> CVar_CloudDensityTileSizeY("r.cloud.density.tile_size_y", "Vertical noise feature scale (m); v8 anisotropic: cells_y *= 0.67 for vertical cumulus tower stretch", 4800.0f);
 CVar<int> CVar_CloudDensitySeed("r.cloud.density.seed", "Noise seed", 0);
 CVar<int> CVar_CloudDensityOctaves("r.cloud.density.octaves", "Worley octaves combined at march time (1..3); applies live, no re-bake", 3);
-CVar<float> CVar_CloudDensityScale("r.cloud.density.scale", "Global density multiplier; v8 contrast push (pow 0.85) requires lower base for solid cores", 0.45f);
+CVar<float> CVar_CloudDensityScale("r.cloud.density.scale", "Global density multiplier; v8 contrast push (pow 0.85) requires lower base for solid cores", 0.55f);
 CVar<float> CVar_CloudDensityHeightFloor("r.cloud.density.height_floor", "Cloud layer base height (m)", 1000.0f);
 CVar<float> CVar_CloudDensityHeightCeil("r.cloud.density.height_ceil", "Cloud layer top height (m)", 3000.0f);
-CVar<float> CVar_CloudDensityCoverage("r.cloud.density.coverage", "Coverage threshold bias [0,1]: higher = more (fully dense) clouds", 0.45f);
+CVar<float> CVar_CloudDensityCoverage("r.cloud.density.coverage", "Coverage threshold bias [0,1]: higher = more (fully dense) clouds", 0.52f);
 CVar<bool> CVar_CloudCoverageMap("r.cloud.coverage.enable_map", "Use the low-frequency coverage field (2km Worley patches + 8km Perlin drift) with threshold remap", true);
 CVar<float> CVar_CloudCoverageMapScale("r.cloud.coverage.map_scale", "Coverage patch (Worley cell) scale (m)", 2000.0f);
 CVar<float> CVar_CloudCoverageDriftScale("r.cloud.coverage.drift_scale", "Coverage drift (Perlin density modulation) scale (m)", 8000.0f);
 CVar<int> CVar_CloudCoverageSeed("r.cloud.coverage.seed", "Coverage field noise seed (march-time procedural field; the drift seed derives as seed + 31; default 7 reproduces the validated look)", 7);
-CVar<int> CVar_CloudMarchSteps("r.cloud.march.steps", "Max ray march steps", 96);
-CVar<float> CVar_CloudMarchExtinction("r.cloud.march.extinction", "Extinction coefficient per unit density (1/m); v8 tuned lower with reduced density.scale for softer light transport", 0.025f);
+CVar<int> CVar_CloudMarchSteps("r.cloud.march.steps", "Max ray march steps. The march now uses a view-stable ADAPTIVE step (step_dt = kMinStep + t*growth, clamped to kMaxStep, see Cloud.hlsl), so a step here is NOT a fixed world distance. Rough budget: ~32 (performance), ~48 (high quality, default), ~64 (ultra). Empty-space skipping + temporal accumulation fill in below the Nyquist rate, so fewer steps than the worst-case horizon path is fine. The loop exits early at t_far / transmittance cutoff regardless.", 48);
+CVar<float> CVar_CloudMarchExtinction("r.cloud.march.extinction", "Extinction coefficient per unit density (1/m); lower lets light penetrate deeper into cloud bodies (less pancake / flat look)", 0.008f);
 CVar<float> CVar_CloudMarchPowder("r.cloud.march.powder", "Powder effect strength (0 = off)", 0.0f);
 CVar<bool> CVar_CloudDetailEnable("r.cloud.detail.enable", "Enable detail erosion (wispy base / billowy top, core protected)", true);
 CVar<float> CVar_CloudDetailTileSize("r.cloud.detail.tile_size", "Detail erosion feature scale (m); v8 larger scale for broader billowy erosion on cumulus surfaces", 400.0f);
-CVar<float> CVar_CloudDetailErosion("r.cloud.detail.erosion", "Detail erosion amount; reduced from 0.50 to 0.20 for natural fluffy edges", 0.20f);
+CVar<float> CVar_CloudDetailErosion("r.cloud.detail.erosion", "Detail erosion amount; reduced for natural fluffy edges", 0.12f);
 CVar<bool> CVar_CloudDensityCumulusProfile("r.cloud.density.use_cumulus_profile", "Prototype cumulus recipe: asymmetric flat-base profile, per-cloud tops, prototype erosion ordering", true);
 CVar<bool> CVar_CloudDensityPerCloudTop("r.cloud.density.per_cloud_top", "Derive the cloud top height per coverage patch (cell hash)", true);
 CVar<bool> CVar_CloudDensityPWShape("r.cloud.density.use_pw_shape", "Perlin-Worley shape channel (GPU Pro 7 style, needs re-bake of the A channel)", true);
@@ -55,11 +55,18 @@ CVar<int> CVar_CloudDebugMode("r.cloud.debug.mode", "Debug output mode (0 normal
 CVar<float> CVar_CloudDebugSliceHeight("r.cloud.debug.slice_height", "Density slice debug height (m)", 1800.0f);
 // Lighting / temporal pipeline CVars.
 CVar<int> CVar_CloudRenderScale("r.cloud.render.scale", "Render downsample factor (1 = full res, 2 = half res, 4 = quarter res)", 2);
-CVar<float> CVar_CloudMarchPhaseG("r.cloud.march.phase_g", "Henyey-Greenstein phase function anisotropy g (-1 back, 0 isotropic, +1 forward)", 0.2f);
-CVar<float> CVar_CloudMarchAmbient("r.cloud.march.ambient", "Ambient/sky scattering term added inside the cloud to avoid pitch-black cores [0,1]", 0.15f);
+CVar<float> CVar_CloudMarchPhaseG("r.cloud.march.phase_g", "Henyey-Greenstein phase function anisotropy g (-1 back, 0 isotropic, +1 forward)", 0.4f);
+CVar<float> CVar_CloudMarchAmbient("r.cloud.march.ambient", "Ambient/sky scattering term added inside the cloud to avoid pitch-black cores [0,1]", 0.25f);
 CVar<bool> CVar_CloudTemporalEnable("r.cloud.temporal.enable", "Enable temporal accumulation (depth reprojection denoiser) at half resolution", true);
 CVar<float> CVar_CloudTemporalAlpha("r.cloud.temporal.alpha", "Current-frame blend weight for temporal accumulation (lower = smoother but more lag)", 0.1f);
+CVar<float> CVar_CloudTemporalForceBlend("r.cloud.temporal.force_blend", "DEBUG: override the temporal history blend weight (-1 = off, 0..1 = force this value regardless of dynamic/confidence terms). Use to test convergence: set high (e.g. 0.97) and check if noise converges.", -1.0f);
 CVar<bool> CVar_CloudTemporalReset("r.cloud.temporal.reset", "Trigger a temporal history reset next frame (one-shot)", false);
+// Self-shadowing / multi-scatter light CVars.
+CVar<int> CVar_CloudLightSteps("r.cloud.light.steps", "Number of samples along the light direction for per-sample self-shadowing (0 = cheap vertical approximation)", 6);
+CVar<float> CVar_CloudLightStepSize("r.cloud.light.step_size", "Light-march step length (m); the light march covers steps * step_size meters toward the sun", 250.0f);
+CVar<float> CVar_CloudMultiScatter("r.cloud.light.multi_scatter", "Multi-scattering approximation strength [0,1]: augments single-scatter sun with an isotropic ambient bounce to brighten shadowed cores", 0.4f);
+CVar<float> CVar_CloudPowderFactor("r.cloud.march.powder_factor", "Beer-Powder factor for the light term (darkens light-facing edges → volumetric rounded look); 0 disables", 2.0f);
+CVar<float> CVar_CloudLightIntensity("r.cloud.light.intensity", "Global multiplier on the sun in-scatter term; calibrates overall cloud brightness against the renderer's tonemapper (the physically-normalized HG phase + TOA irradiance render clouds far too dark by default)", 8.0f);
 
 // Must stay in sync with the shader-side CloudParameters in Cloud.hlsl (16-byte
 // register packing, cbuffer size 192: 2 vec3 + 30 scalars in 12 x 16B registers).
@@ -101,14 +108,15 @@ struct CloudUB {
     uint   TemporalReset;        // 1 = reset history this frame
     uint   HalfFilmDimensions_X; // half-resolution film width (for the march dispatch / shaders)
     uint   HalfFilmDimensions_Y; // half-resolution film height
+    // --- self-shadowing / multi-scatter light extensions ---
+    uint   LightSteps;           // light-direction march sample count (0 = vertical approximation)
+    float  LightStepSize;        // light-march step length (m)
+    float  MultiScatter;         // multi-scattering ambient bounce strength [0,1]
+    float  PowderFactor;         // Beer-Powder factor for the light term (0 disables)
+    float  LightIntensity;       // global sun in-scatter brightness multiplier
+    float  TemporalForceBlend;   // DEBUG: override temporal history weight (-1 = off)
     float  _pad0;                // padding to reach 192 bytes (12 x 16B registers)
     float  _pad1;
-    float  _pad2;
-    float  _pad3;
-    float  _pad4;
-    float  _pad5;
-    float  _pad6;
-    float  _pad7;
 };
 // Guard the UB layout: 12 x 16B registers = 192 bytes, matching the shader-side cbuffer.
 static_assert(sizeof(CloudUB) == 192, "CloudUB must match the CloudParameters cbuffer layout");
@@ -176,13 +184,15 @@ public:
     BEGIN_SHADER_PARAMETERS(Parameters)
         SHADER_UNIFORM_BUFFER(ViewCommonShaderParameters, View)
         SHADER_UNIFORM_BUFFER(CloudUB, Cloud)
-        SHADER_RESOURCE_PARAMETER(Texture2D, CurrentRadiance)  // noisy half-res radiance+transmittance
-        SHADER_RESOURCE_PARAMETER(Texture2D, CurrentDepth)     // noisy half-res cloud depth (R32 in .x)
-        SHADER_RESOURCE_PARAMETER(Texture2D, HistoryRadiance)  // prev-frame denoised half-res
-        SHADER_RESOURCE_PARAMETER(Texture2D, HistoryDepth)     // prev-frame half-res depth (.x)
+        SHADER_RESOURCE_PARAMETER(Texture2D, CurrentRadiance)  // noisy half-res radiance+transmittance (sampled read)
+        SHADER_RESOURCE_PARAMETER(Texture2D, CurrentDepth)     // noisy half-res cloud depth (sampled read)
+        SHADER_RESOURCE_PARAMETER(Texture2D, HistoryRadiance)  // prev-frame denoised half-res (sampled read, ping-pong)
+        SHADER_RESOURCE_PARAMETER(Texture2D, HistoryDepth)     // prev-frame half-res depth (sampled read, ping-pong)
         SHADER_RESOURCE_PARAMETER(SamplerState, LinearEdgeSampler)
-        SHADER_RESOURCE_PARAMETER(RWTexture2D, OutputRadiance)  // denoised half-res (written back to cloud_lighting_->radiance)
-        SHADER_RESOURCE_PARAMETER(RWTexture2D, OutputDepth)
+        // Storage write target — a distinct physical texture from the read pair (ping-pong),
+        // so each texture is purely sampled-read OR storage-write within this pass.
+        SHADER_RESOURCE_PARAMETER(RWTexture2D, OutputRadiance)  // this frame's denoised radiance (storage write)
+        SHADER_RESOURCE_PARAMETER(RWTexture2D, OutputDepth)     // this frame's denoised depth (storage write)
     END_SHADER_PARAMETERS()
     RDG_SHADER_USE_PARAMETERS(Parameters)
 };
@@ -207,8 +217,9 @@ public:
 IMPLEMENT_RDG_COMPUTE_SHADER(CloudUpscaleShader, "mi/renderer/shaders/CloudUpscale.hlsl", "CloudUpscaleMain")
 
 void CloudLightingData::Allocate(RenderGraphBuilder &builder, RendererView *view) {
-    // March + temporal run at the downsampled resolution; the upscale pass writes the
-    // full-resolution result consumed by Render_LightingComposition.
+    // March runs at the downsampled resolution; the temporal pass ping-pongs between the two
+    // persistent history pairs (read one, write the other — no transient denoised pair
+    // needed); the upscale pass writes the full-resolution result consumed by composition.
     uint32_t hs = std::max(1u, (uint32_t)CVar_CloudRenderScale.Get());
     uint32_t half_w = std::max(1u, (view->film_width_  + hs - 1u) / hs);
     uint32_t half_h = std::max(1u, (view->film_height_ + hs - 1u) / hs);
@@ -220,14 +231,6 @@ void CloudLightingData::Allocate(RenderGraphBuilder &builder, RendererView *view
         half_w, half_h, PixelFormatType::kR32_FLOAT
     );
     depth->SetName("CloudDepth");
-    denoised = builder.CreateTexture2D(
-        half_w, half_h, PixelFormatType::kR16G16B16A16_FLOAT
-    );
-    denoised->SetName("CloudDenoised");
-    denoised_depth = builder.CreateTexture2D(
-        half_w, half_h, PixelFormatType::kR32_FLOAT
-    );
-    denoised_depth->SetName("CloudDenoisedDepth");
     radiance_full = builder.CreateTexture2D(
         view->film_width_, view->film_height_, PixelFormatType::kR16G16B16A16_FLOAT
     );
@@ -289,8 +292,14 @@ static void FillCloudUB(CloudUB & cloud, RendererView *view) {
     uint32_t hs = cloud.RenderScale;
     cloud.HalfFilmDimensions_X = std::max(1u, (uint32_t)((view->film_width_ + hs - 1u) / hs));
     cloud.HalfFilmDimensions_Y = std::max(1u, (uint32_t)((view->film_height_ + hs - 1u) / hs));
-    cloud._pad0 = 0.f; cloud._pad1 = 0.f; cloud._pad2 = 0.f; cloud._pad3 = 0.f;
-    cloud._pad4 = 0.f; cloud._pad5 = 0.f; cloud._pad6 = 0.f; cloud._pad7 = 0.f;
+    // Self-shadowing / multi-scatter light extensions.
+    cloud.LightSteps = (uint32_t)std::max(0, CVar_CloudLightSteps.Get());
+    cloud.LightStepSize = CVar_CloudLightStepSize.Get();
+    cloud.MultiScatter = CVar_CloudMultiScatter.Get();
+    cloud.PowderFactor = CVar_CloudPowderFactor.Get();
+    cloud.LightIntensity = CVar_CloudLightIntensity.Get();
+    cloud.TemporalForceBlend = CVar_CloudTemporalForceBlend.Get();
+    cloud._pad0 = 0.f; cloud._pad1 = 0.f;
 }
 
 // Generate a periodic 2D weather map on the CPU (the "CPU data channel" of the cloud
@@ -459,60 +468,58 @@ void Renderer::Render_CloudTemporal(RendererView *view, RenderGraphBuilder &buil
     uint32_t half_w = view->cloud_lighting_->radiance->GetDesc().dimensions.width;
     uint32_t half_h = view->cloud_lighting_->radiance->GetDesc().dimensions.height;
 
-    // If temporal is disabled, or the history is invalid/missing, skip the pass — the
-    // upscale pass will consume the raw noisy march output directly.
-    bool temporal_enabled = CVar_CloudTemporalEnable.Get();
-    bool reset = CVar_CloudTemporalReset.Get() || !cloud.temporal_valid_
-              || cloud.history_w_ != half_w || cloud.history_h_ != half_h;
-
-    if (!temporal_enabled) {
+    // If temporal is disabled, skip the pass entirely — the upscale pass will consume the
+    // raw noisy march output directly. Invalidate history so a later re-enable seeds cleanly.
+    if (!CVar_CloudTemporalEnable.Get()) {
         cloud.temporal_valid_ = false;
-        // Temporal off: upscale should read the raw march output. denoised won't be written,
-        // so point upscale at the march textures via a flag stored on cloud_lighting_.
         view->cloud_lighting_->use_denoised = false;
         return;
     }
-    view->cloud_lighting_->use_denoised = true;
 
-    // (Re)create the persistent history textures if the resolution changed or they don't
-    // exist yet. Created once with SetExport so the RDG pool keeps the physical texture
-    // alive across frames; the TRef holds it between frames.
-    if (reset || !cloud.history_radiance_ || !cloud.history_depth_) {
-        cloud.history_radiance_ = RDGTexture::Create2D(
-            half_w, half_h, PixelFormatType::kR16G16B16A16_FLOAT,
-            RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kUnorderedAccess
-        );
-        cloud.history_radiance_->SetName("CloudHistoryRadiance");
-        cloud.history_radiance_->SetExport();
-        cloud.history_depth_ = RDGTexture::Create2D(
-            half_w, half_h, PixelFormatType::kR32_FLOAT,
-            RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kUnorderedAccess
-        );
-        cloud.history_depth_->SetName("CloudHistoryDepth");
-        cloud.history_depth_->SetExport();
-        cloud.history_w_ = half_w;
-        cloud.history_h_ = half_h;
-    }
+    // A reset is forced on the first valid frame, on explicit CVar request, or when the
+    // history resolution no longer matches the half-res film.
+    bool reset = CVar_CloudTemporalReset.Get() || !cloud.temporal_valid_
+              || cloud.history_w_ != half_w || cloud.history_h_ != half_h
+              || !cloud.history_radiance_ || !cloud.history_depth_
+              || !cloud.history_radiance_write_ || !cloud.history_depth_write_;
 
-    // (Re)create the persistent history textures if the resolution changed or they don't
-    // exist yet. These are sampled (read) by the temporal pass this frame; the denoised
-    // output is written to separate transient textures (cloud_lighting_->denoised).
-    if (reset || !cloud.history_radiance_ || !cloud.history_depth_) {
-        cloud.history_radiance_ = RDGTexture::Create2D(
+    // Ensure both ping-pong pairs exist at the current half resolution AND the expected
+    // format. Created once with SetExport so the RDG pool keeps the physical textures alive
+    // across frames; the TRefs hold them between frames. Recreated on resolution change, first
+    // run, or format change (e.g. depth history migrated from R32 to R16G16B16A16 to carry
+    // the accumulation count). The depth history is R16G16B16A16 (R=depth, G=accum count)
+    // so the count travels with the depth through reprojection without a third texture.
+    auto ensure_pair = [&](TRef<RDGTexture> & rad, TRef<RDGTexture> & dep, const char * rad_name, const char * dep_name) {
+        auto matches = [&](const TRef<RDGTexture> & t, PixelFormatType fmt) {
+            return t && t->GetDesc().dimensions.width == half_w
+                      && t->GetDesc().dimensions.height == half_h
+                      && t->GetDesc().format == fmt;
+        };
+        if (matches(rad, PixelFormatType::kR16G16B16A16_FLOAT) &&
+            matches(dep, PixelFormatType::kR16G16B16A16_FLOAT)) return;
+        rad = RDGTexture::Create2D(
             half_w, half_h, PixelFormatType::kR16G16B16A16_FLOAT,
-            RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kUnorderedAccess
-        );
-        cloud.history_radiance_->SetName("CloudHistoryRadiance");
-        cloud.history_radiance_->SetExport();
-        cloud.history_depth_ = RDGTexture::Create2D(
-            half_w, half_h, PixelFormatType::kR32_FLOAT,
-            RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kUnorderedAccess
-        );
-        cloud.history_depth_->SetName("CloudHistoryDepth");
-        cloud.history_depth_->SetExport();
-        cloud.history_w_ = half_w;
-        cloud.history_h_ = half_h;
-    }
+            RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kUnorderedAccess | RHITextureUsageFlagBits::kTransfer);
+        rad->SetName(rad_name);
+        rad->SetExport();
+        dep = RDGTexture::Create2D(
+            half_w, half_h, PixelFormatType::kR16G16B16A16_FLOAT,
+            RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kUnorderedAccess | RHITextureUsageFlagBits::kTransfer);
+        dep->SetName(dep_name);
+        dep->SetExport();
+    };
+    ensure_pair(cloud.history_radiance_,       cloud.history_depth_,       "CloudHistoryRadianceA", "CloudHistoryDepthA");
+    ensure_pair(cloud.history_radiance_write_, cloud.history_depth_write_, "CloudHistoryRadianceB", "CloudHistoryDepthB");
+    cloud.history_w_ = half_w;
+    cloud.history_h_ = half_h;
+
+    // Ping-pong swap: this frame we READ what was written last frame (now in the "read"
+    // TRefs after the swap) and WRITE the other pair. After the swap the write targets are
+    // distinct physical textures from the read sources, so the temporal shader samples the
+    // read pair and storage-writes the write pair — each texture is purely read OR purely
+    // write within the pass, avoiding any cross-thread reprojection read/write hazard.
+    std::swap(cloud.history_radiance_, cloud.history_radiance_write_);
+    std::swap(cloud.history_depth_,    cloud.history_depth_write_);
 
     auto & lib = RDGShaderLibrary::Get();
     auto shader = lib.GetShader<CloudTemporalShader>();
@@ -520,33 +527,28 @@ void Renderer::Render_CloudTemporal(RendererView *view, RenderGraphBuilder &buil
     params->View = view->view_common_params_;
     auto ub = builder.Allocate<CloudUB>();
     FillCloudUB(*ub, view);
-    ub->TemporalReset = (!cloud.temporal_valid_ || reset) ? 1u : 0u;
+    ub->TemporalReset = reset ? 1u : 0u;
     params->Cloud = ub;
-    // Sampled reads (different textures — no read+write conflict):
+    // Sampled reads (the noisy march output).
     params->CurrentRadiance = view->cloud_lighting_->radiance.Raw();
-    params->CurrentDepth = view->cloud_lighting_->depth.Raw();
+    params->CurrentDepth    = view->cloud_lighting_->depth.Raw();
     params->HistoryRadiance = cloud.history_radiance_.Raw();
-    params->HistoryDepth = cloud.history_depth_.Raw();
+    params->HistoryDepth    = cloud.history_depth_.Raw();
     params->LinearEdgeSampler = RHI::Get().GetGlobalSamplers().linear_edge;
-    // Storage write (write-only, distinct from all read textures):
-    params->OutputRadiance = view->cloud_lighting_->denoised.Raw();
-    params->OutputDepth = view->cloud_lighting_->denoised_depth.Raw();
+    // Storage write target (the write pair — distinct from the read pair). On reset the
+    // shader writes the current frame verbatim, seeding next frame's history.
+    params->OutputRadiance = cloud.history_radiance_write_.Raw();
+    params->OutputDepth    = cloud.history_depth_write_.Raw();
     constexpr uint32_t kTileSize = 8;
     auto groups_x = DivideAndRoundUp(half_w, kTileSize);
     auto groups_y = DivideAndRoundUp(half_h, kTileSize);
     Helpers::AddComputePass(builder, shader, params, groups_x, groups_y, 1, RDGPassFlagBits::kNeverCull);
 
-    // Update the persistent history with this frame's denoised result for next frame.
-    // denoised is a transient RDG texture that dies at graph teardown, so we can't hold its
-    // pointer across frames. Instead, the persistent history textures are written directly
-    // in a second micro-pass (storage-write-only, denoised is read-only here). For now, to
-    // keep it simple: we write the denoised result into the history textures via a copy
-    // pass. The history_radiance_ TRef points to the persistent physical resource, and
-    // SetExport keeps it alive across frames.
-    // [This is a TODO — for now temporal accumulation re-seeds each frame until a proper
-    //  history feedback copy pass is added. The visual result is still correct (no
-    //  ghosting), just without temporal smoothing.]
+    // The upscale pass reads this frame's denoised result from the write pair.
+    view->cloud_lighting_->use_denoised = true;
 
+    // Consume the one-shot reset CVar. temporal_valid_ becomes true now that the write
+    // pair holds a real denoised frame (next frame it will be the read pair after the swap).
     if (reset && CVar_CloudTemporalReset.Get()) {
         CVar_CloudTemporalReset.Set(false);
     }
@@ -556,8 +558,15 @@ void Renderer::Render_CloudTemporal(RendererView *view, RenderGraphBuilder &buil
 void Renderer::Render_CloudUpscale(RendererView *view, RenderGraphBuilder &builder) {
     if (!view->cloud_lighting_) return;
 
-    // When temporal is disabled, the march output is still at half resolution. We always
-    // run the upscale pass so composition receives a full-resolution texture.
+    // Always run the upscale pass so composition receives a full-resolution texture. When
+    // temporal ran, read the denoised result from the history write pair; otherwise read
+    // the raw march output.
+    auto & cloud = view->persistent_data_->cloud_;
+    RDGTexture * half_radiance = view->cloud_lighting_->use_denoised
+        ? cloud.history_radiance_write_.Raw() : view->cloud_lighting_->radiance.Raw();
+    RDGTexture * half_depth = view->cloud_lighting_->use_denoised
+        ? cloud.history_depth_write_.Raw() : view->cloud_lighting_->depth.Raw();
+
     auto & lib = RDGShaderLibrary::Get();
     auto shader = lib.GetShader<CloudUpscaleShader>();
     auto params = builder.Allocate<CloudUpscaleShader::ShaderParameters>();
@@ -565,12 +574,8 @@ void Renderer::Render_CloudUpscale(RendererView *view, RenderGraphBuilder &build
     auto ub = builder.Allocate<CloudUB>();
     FillCloudUB(*ub, view);
     params->Cloud = ub;
-    params->HalfRadiance = view->cloud_lighting_->use_denoised
-        ? view->cloud_lighting_->denoised.Raw()
-        : view->cloud_lighting_->radiance.Raw();
-    params->HalfDepth = view->cloud_lighting_->use_denoised
-        ? view->cloud_lighting_->denoised_depth.Raw()
-        : view->cloud_lighting_->depth.Raw();
+    params->HalfRadiance = half_radiance;
+    params->HalfDepth = half_depth;
     params->G_Depth = view->g_buffer_->G_depth_.Raw();
     params->LinearEdgeSampler = RHI::Get().GetGlobalSamplers().linear_edge;
     params->FullRadiance = view->cloud_lighting_->radiance_full.Raw();

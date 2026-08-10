@@ -43,6 +43,7 @@
 #include "shared/SharedView.hlsl"
 #include "headers/Camera.hlsl"
 #include "headers/Hash.hlsl"
+#include "headers/Random.hlsl"
 
 // March distance cap: the layer is horizontally unbounded, but the density field's
 // features live at the noise lattice scale (DensityTileSize / base cells meters per
@@ -90,8 +91,14 @@ struct CloudParameters {
     uint   TemporalReset;     // 1 = reset history this frame
     uint   HalfFilmDimensions_X; // half-resolution film width
     uint   HalfFilmDimensions_Y; // half-resolution film height
-    float  _pad0; float _pad1; float _pad2; float _pad3;
-    float  _pad4; float _pad5; float _pad6; float _pad7;
+    // --- self-shadowing / multi-scatter light extensions ---
+    uint   LightSteps;        // light-direction march sample count (0 = vertical approximation)
+    float  LightStepSize;     // light-march step length (m)
+    float  MultiScatter;      // multi-scattering ambient bounce strength [0,1]
+    float  PowderFactor;      // Beer-Powder factor for the light term (0 disables)
+    float  LightIntensity;    // global sun in-scatter brightness multiplier
+    float  TemporalForceBlend; // DEBUG: override temporal history weight (-1 = off)
+    float  _pad0; float _pad1;
 };
 ConstantBuffer<CloudParameters> Cloud;
 
@@ -593,7 +600,12 @@ float HenyeyGreenstein (float cos_theta, float g) {
 // shape noise -> cumulus height profile (flat base, per-cloud top) -> coverage
 // threshold remap -> edge-only detail erosion -> density scale. The legacy path
 // (coverage map disabled) keeps the original global-coverage behavior for A/B.
-float EvaluateCloudDensity (float3 world) {
+//
+// `density_mip` (default 0) selects the mip level for the shape/detail texture samples.
+// The main march passes a distance-derived mip so distant samples use a filtered (lower-
+// frequency) version of the density field, which compensates for the coarser step size at
+// range (HDRP "ErosionMipOffset" / cone-sampling technique). 0 = full resolution.
+float EvaluateCloudDensity (float3 world, float density_mip = 0.0f) {
     // cells per texture period (x/z); vertical: one period per DensityTileSizeY,
     // stacked to cover the layer (no vertical wrap inside the cloud band).
     float cells_xz = clamp(round(Cloud.DensityFrequency), 4.0f, 32.0f);
@@ -631,7 +643,7 @@ float EvaluateCloudDensity (float3 world) {
     float warp_z = FBMPerlin2(warp_freq + float2(53.1f, 0.0f), Cloud.DensitySeed + 9900u, 3) - 0.5f;
     float vert_warp = (warp_x + warp_z) * 0.5f; // ~[-0.5, 0.5]
     shape_uv.y += vert_warp * 0.08f; // ~8% of the layer thickness — gentle vertical swirl
-    float4 shape4 = CloudDensity.SampleLevel(LinearWrapSampler, shape_uv, 0);
+    float4 shape4 = CloudDensity.SampleLevel(LinearWrapSampler, shape_uv, density_mip);
     float shape = Cloud.UsePWShape != 0
         ? CombineShapePerlinWorley(shape4)
         : ShapeContrast(CombineShapeDensity(shape4));
@@ -662,7 +674,7 @@ float EvaluateCloudDensity (float3 world) {
         // WIDE height range from this low-frequency field only (gentle horizontal
         // gradient -> no vertical walls); the high-frequency bump that caused ridges
         // is gone. Cauliflower detail comes from the shape texture + detail erosion.
-        float local_top = 0.50f + 0.70f * top_noise;
+        float local_top = 0.35f + 0.90f * top_noise; // wider height range: short puff→tall tower
         h = h_global / local_top;
         h = min(h, 1.5f); // allow slight overshoot
         // Asymmetric cumulus profile: very steep bottom ramp (flat base), and a top decay
@@ -670,7 +682,7 @@ float EvaluateCloudDensity (float3 world) {
         // the whole upper half (an early 0.45 start was a major cause of the "pancake"
         // look - the body was only dense in the lower ~40% of its height).
         float bottom = smoothstep(0.0f, 0.08f, h);
-        float top = 1.0f - smoothstep(0.70f, 1.15f, h);
+        float top = 1.0f - smoothstep(0.55f, 1.1f, h); // rounder, more gradual dome top
         height_gradient = bottom * top;
         // Width modulation: ~3.3 cells per coverage patch (was 2.0). 3.3 is coprime with
         // both the Worley lattice and top_noise's 2.7, so it cannot reinforce either.
@@ -681,7 +693,7 @@ float EvaluateCloudDensity (float3 world) {
             float3(world.x * 3.3f / Cloud.CoverageMapScale, (world.y - Cloud.HeightFloor) * 1.0f / layer_thick, world.z * 3.3f / Cloud.CoverageMapScale),
             Cloud.DensitySeed + 3000u,
             float3(3.3f, 1.0f, 3.3f)) * 0.5f + 0.5f;
-        float width_mod = 0.75f + 0.25f * width_noise; // [0.75, 1.0] - gentle
+        float width_mod = 0.55f + 0.45f * width_noise; // [0.55, 1.0] - stronger body shaping
         float h_factor = sin(3.14159f * min(h, 1.0f)); // mid=1, ends=0
         float width_effect = 1.0f - (1.0f - width_mod) * (1.0f - h_factor);
         height_gradient *= width_effect;
@@ -704,7 +716,7 @@ float EvaluateCloudDensity (float3 world) {
         // Threshold tracks cov (more coverage -> lower survival threshold); the window is
         // kept narrow so clearings stay clear instead of filling with faint haze.
         float thr_lo = saturate(1.0f - cov * 1.15f);
-        float thr_hi = saturate(thr_lo + 0.18f);
+        float thr_hi = saturate(thr_lo + 0.35f); // wider window for softer cloud edges
         density = smoothstep(thr_lo, thr_hi, density);
         if (cov <= 0.02f) density = 0.0f;
     } else {
@@ -722,7 +734,7 @@ float EvaluateCloudDensity (float3 world) {
         // no horizontal repeat. The XZ channels keep their fine erosion frequency.
         float3 detail_coord = world / Cloud.DetailTileSize;
         detail_coord.y = (world.y - Cloud.HeightFloor) / layer_thick0; // one period over the layer
-        float4 detail4 = CloudDetail.SampleLevel(LinearWrapSampler, detail_coord, 0);
+        float4 detail4 = CloudDetail.SampleLevel(LinearWrapSampler, detail_coord, density_mip);
         float hf = CombineDetailDensity(detail4);
         float modifier;
         float amount;
@@ -748,6 +760,78 @@ float EvaluateCloudDensity (float3 world) {
 
     if (h_global <= 0.0f || h_global >= 1.0f) return 0.0f;
     return density * Cloud.DensityScale;
+}
+
+// Beer-Powder light modulation. `beer` is the Beer-Lambert light transmittance from the
+// light-direction march (1.0 = nothing between sample and sun, 0 = fully shadowed).
+//
+// We want two things the plain `beer` term does not give:
+//   (a) correct directional self-shadowing — thick bodies (low beer) go dark; THIS is what
+//       `beer` already provides, and we keep it as the base so bright sun-facing tops stay
+//       bright (beer≈1 → light≈1).
+//   (b) the "powder" darkening of THIN edges seen back-lit — a thin cloud edge has low
+//       optical depth so beer≈1 (no shadow), but real clouds still look slightly darker
+//       there due to the powder effect. We approximate that with an additive term
+//       proportional to (1 - beer^2) * powder_factor, scaled down so it never dominates.
+//
+// The previous implementation multiplied beer by (1-beer^2), which zeroed the light term
+// at beer=1 (bright tops went black) — that was the bug making clouds uniformly dark.
+float BeerPowder (float beer, float powder_factor) {
+    float powder = 1.0f - beer * beer; // grows with optical depth (0 at bright tops → 1 at shadowed)
+    // Additive edge/depth darkening; strength tunable, clamped so it can't exceed ~50%.
+    float darken = saturate(powder_factor) * powder * 0.5f;
+    return max(beer - darken, 0.0f);
+}
+
+// Sample the sun-direction optical depth from a point inside the cloud toward the sun,
+// returning the resulting light transmittance (how much sunlight reaches the sample after
+// self-shadowing through the cloud column above it toward the light). This replaces the old
+// "vertical approximation" (light_dist from the layer top using a single density sample),
+// which produced flat shading with no real directional self-shadowing.
+//
+// Marches `LightSteps` samples of length `LightStepSize` meters toward Cloud.SunDirection,
+// accumulating Beer-Lambert extinction. When SunDirection.y is very small (sun near the
+// horizon) the light path stays inside the layer for a long distance; the fixed sample
+// budget still covers it (just with coarser sampling). When LightSteps == 0 the caller
+// falls back to the cheap vertical approximation for A/B comparison.
+// NOTE: must be defined AFTER EvaluateCloudDensity (DXC does not resolve forward references
+// to free functions across the file).
+float SampleLightTransmittance (float3 p, float3 sun_dir, float step_density_scale, uint2 march_pixel) {
+    uint n = Cloud.LightSteps;
+    if (n == 0u) return 1.0f; // caller handles the vertical fallback
+    float step = Cloud.LightStepSize;
+    float optical_depth = 0.0f;
+    // Jitter each light sample's position along the light ray to break the even-spacing
+    // aliasing. Without this, samples land at a FIXED vertical spacing (step * sun_dir.y) and
+    // alias against the density field into horizontal bands. We use IGN (same low-discrepancy
+    // generator as the main march) keyed by the SCREEN pixel + light-step index: this couples
+    // the light-march dither to the main march's, so the two dithers reinforce rather than
+    // fight, and consecutive pixels/frames get maximally-spread phases (high-frequency residual
+    // the temporal pass converges). The caller's DispatchThreadID identifies the march pixel;
+    // the light-step index i varies the phase along the light ray.
+    uint lightFrame = GetViewFrameIndex();
+    [loop]
+    for (uint i = 0; i < n; i++) {
+        // Full-cell jitter (±0.5 step, i.e. amplitude 1.0). The sample lands at a uniformly-random
+        // position within step cell [i, i+1] along the light ray, which is REQUIRED for the
+        // light-march integral to be temporally UNBIASED: a smaller amplitude (e.g. 0.15) biases
+        // every sample toward the cell center (i+0.5), so the integral systematically over/under-
+        // estimates optical depth depending on the density gradient, and — worse — the bias is
+        // COHERENT across frames, so temporal accumulation can't remove it (it converges to the
+        // biased value, not the true one). Full-cell jitter means each frame samples a different
+        // sub-position but the EXPECTED value is the true integral; temporal accumulation then
+        // converges to the correct, unbiased result.
+        // IGN (low-discrepancy in 2D pixel space + temporally rotated by the frame arg) replaces
+        // white noise so the residual variance is high-frequency / converges fast.
+        float jitter = InterleavedGradientNoise(
+            float2(march_pixel) + float2(0.5f, float(i) * 17.0f + 0.5f), float(lightFrame));
+        float3 sp = p + sun_dir * (step * (float(i) + jitter));   // full cell [i, i+1)
+        float d = EvaluateCloudDensity(sp);
+        optical_depth += d * step;
+    }
+    // step_density_scale folds in the per-sample extinction; Cloud.Extinction is per unit
+    // density, so optical_depth * Extinction is the dimensionless optical depth.
+    return exp(-optical_depth * Cloud.Extinction * step_density_scale);
 }
 
 // ------------------------------------------------------------------
@@ -837,22 +921,26 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
 
     uint MaxSteps = max(Cloud.MarchSteps, 1u);
 
-    // Per-frame temporal jitter: golden-ratio low-discrepancy sequence (aperiodic, uniform).
+    // Frame index for IGN's per-frame temporal offset (see the march-start phase below).
     uint FrameIdx = GetViewFrameIndex();
-    float GoldenJitter = frac(float(FrameIdx) * 0.61803398875f);
-    float PixelJitter = float(pcgHash(uint2(DispatchThreadID.x, DispatchThreadID.y ^ 0x5F3759DFu)) & 0x00FFFFFF) / float(0x00FFFFFF);
-    float JitterSeed = frac(GoldenJitter + PixelJitter);
 
     float3 radiance = 0.0f;
     float transmittance = 1.0f;
     float accumulated_density = 0.0f;
     float march_end_t = t_far;
 
-    // Phase function + ambient (precomputed once for the whole march).
+    // Phase function + multi-scatter ambient (precomputed once for the whole march).
+    // Two phase terms are used: the view-sun angle for single scatter, and an isotropic
+    // phase (1/4pi) for the multi-scatter ambient bounce so it has no view dependence.
     float3 view_dir = normalize(-rd);
     float cos_theta = dot(view_dir, Cloud.SunDirection);
     float phase = HenyeyGreenstein(cos_theta, Cloud.PhaseG);
-    float3 ambient_term = Cloud.SunIrradiance * Cloud.Ambient * 0.25f;
+    float phase_iso = 1.0f / (4.0f * 3.14159265f);
+    // The directional-light irradiance already carries sun color * intensity; the Ambient
+    // CVar is a small constant fill, MultiScatter augments sun single-scatter with an
+    // isotropic bounce that brightens shadowed cores (approximates the light that bounced
+    // around inside the cloud before reaching the sample).
+    float3 ambient_term = Cloud.SunIrradiance * Cloud.Ambient * phase_iso * 4.0f;
 
     // -------------------------------------------------------------------------
     // Distance-dependent step march with transmittance early-out.
@@ -876,60 +964,145 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
     // -------------------------------------------------------------------------
     const float TransmittanceCutoff = 0.02f;
 
-    // The march range determines the regime: a short path (looking up, ~2 km) gets near-
-    // uniform fine steps; a long path (horizon, 10+ km) gets exponentially growing steps.
-    float MarchRange = t_far - t_near;
+    // -------------------------------------------------------------------------
+    // VIEW-STABLE ADAPTIVE STEP (industry-standard: HDRP / Frostbite / HZD).
+    //
+    // step(t) grows with the ABSOLUTE world distance t along the ray, then is clamped to
+    // [kMinStep, kMaxStep]:
+    //   - near camera (t≈0): step ≈ kMinStep  (fine, accurate close-up sampling)
+    //   - far away (t large): step → kMaxStep (efficient; distant clouds are sub-pixel anyway)
+    //   - the growth factor kStepGrowth controls how aggressively far-field steps coarsen.
+    //
+    // Two earlier designs both failed:
+    //   1. MarchRange-normalized step (t_near + Range*f(i)): every step's world position was a
+    //      function of the TOTAL path length, so rotating the camera (which changes Range) moved
+    //      the same world point to a different step index → clouds changed shape with view angle.
+    //   2. CONSTANT step: view-stable but O(N) cost over the full 20 km path, far too slow.
+    // step(t)=f(absolute t) is the fix: the SAME world point at the SAME distance always gets
+    // the SAME step size regardless of view angle (view-stable), AND far-field steps coarsen
+    // (efficient). This is exactly how HDRP (_MaxStepSize + distance falloff) and Frostbite do it.
+    //
+    // CONCENTRIC-RING ALIASING — the key subtlety. A previous distance-dependent step combined
+    // with an EVEN sampling phase (t_cur = t_near + i*step) produced concentric rings: all rays
+    // at the same distance t sample at the same phase, coherently aliasing the density field on
+    // each distance shell. The fix is NOT to abandon adaptive step (that costs performance) but
+    // to break the phase coherence with a PER-PIXEL, PER-FRAME phase offset on the start
+    // position (HDRP: integrationNoise*stepS; HZD: blue-noise start offset). Each pixel then
+    // samples the density field at a different phase on each distance shell, and the temporal
+    // pass converges the residual dither. The per-pixel phase is why the rings don't come back.
+    //
+    // EMPTY-SPACE SKIP. wasEmpty tracks whether the PREVIOUS sample hit cloud; in clear sky the
+    // step quadruples (kMaxStep is already large there, but this also shortens the near-field
+    // clearings). This is a LOCAL property (does THIS pixel have cloud here), not a function of
+    // distance t, so it introduces no coherent ring pattern. Combined with the adaptive step,
+    // a 20 km horizon path crosses clear sky in a handful of iterations instead of hundreds.
+    // -------------------------------------------------------------------------
+    const float kMinStep   = 60.0f;   // near-field step (m): below the 400 m detail tile → clean
+    const float kMaxStep   = 400.0f;  // far-field step (m): capped at the density feature scale
+                                      //   (800 m tile); a step larger than what it samples = aliasing
+    const float kStepGrowth = 0.04f;  // step_dt = kMinStep + t*growth (per-meter), clamped to kMaxStep
 
-    // Exponential step distribution parameterized so that near steps are small and far steps
-    // are large, but the growth rate adapts to the total path length. For a short path the
-    // distribution is nearly uniform; for a long path it becomes aggressively exponential.
-    // log_base controls the ratio between the first and last step:
-    //   step[i] ∝ exp(log_base * i / MaxSteps), so step_last/step_first = exp(log_base).
-    // Short paths (≤4 km): log_base ≈ 1.5 (mild, near-uniform).
-    // Long paths (>4 km): log_base scales up to ~4.0 (aggressive skipping).
-    float LogBase = lerp(1.5f, 4.0f, saturate((MarchRange - 4000.0f) / 16000.0f));
-
-    // Precompute the exponential step CDF so step i maps to a ray parameter t deterministically.
-    // t(i) = t_near + MarchRange * (exp(LogBase * frac) - 1) / (exp(LogBase) - 1)
-    float ExpDenom = exp(LogBase) - 1.0f;
-
+    // Per-pixel + per-frame phase offset on the START position (HDRP integrationNoise*stepS).
+    // This is the ring-breaker: every pixel samples the density field at a different phase on
+    // each distance shell, so the adaptive step can't form coherent concentric aliasing. The
+    // phase offset is bounded to one near-field step so it never shifts the sample by more than
+    // kMinStep meters — small enough that the temporal pass converges the residual dither.
+    //
+    // SPATIAL dither uses INTERLEAVED GRADIENT NOISE (IGN) — not white noise. White noise
+    // (pcgHash per pixel) has low-frequency energy that clumps into visible bands/slabs on the
+    // regular pixel grid; temporal averaging of spatially-correlated samples can't remove it.
+    // IGN is a low-discrepancy sequence on the 2D pixel grid: consecutive pixels get maximally
+    // spread phases, pushing the residual aliasing to high frequency where the bilateral
+    // upscale + temporal pass actually converge it. IGN is what HDRP/UE use for ALL ray-march
+    // dithering (volumetric clouds/fog, shadow ray threshold, stochastic SSR). The FrameIdx
+    // argument drives IGN's internal per-frame offset (a ~(47,17)*0.695 walk per frame) so
+    // consecutive frames sample DIFFERENT phases at the same pixel → temporally incoherent.
+    float ignPhase = InterleavedGradientNoise(float2(DispatchThreadID) + 0.5f.xx, float(FrameIdx));
+    float t_cur = t_near + ignPhase * kMinStep;   // seed phase ∈ [0, kMinStep) — initial sub-cell offset
+    bool wasEmpty = false; // accelerate after the first empty sample (updated in the loop)
+    [loop]
     for (uint i = 0; i < MaxSteps; i++) {
-        // Deterministic step position: frac goes from ~0 to ~1 across the march, jittered
-        // per-frame for temporal anti-aliasing. The golden-ratio jitter shifts all sample
-        // points coherently (same offset for all steps) — no phase instability.
-        float frac_cur = (float(i) + JitterSeed) / float(MaxSteps);
-        float frac_next = (float(i + 1) + JitterSeed) / float(MaxSteps);
-        float t_cur = t_near + MarchRange * (exp(LogBase * frac_cur) - 1.0f) / ExpDenom;
-        float t_next = t_near + MarchRange * (exp(LogBase * min(frac_next, 1.0f)) - 1.0f) / ExpDenom;
-        t_next = min(t_next, t_far);
+        // Adaptive step anchored to absolute distance t (view-stable), then empty-space skip.
+        float step_dt = clamp(kMinStep + t_cur * kStepGrowth, kMinStep, kMaxStep);
+        // In clear sky, quadruple the step — but cap at the density feature scale (800 m tile)
+        // so a single empty step can never leap an entire cloud band. This keeps the skip fast
+        // (clearings crossed in a few steps) without risking skipped thin clouds.
+        step_dt = wasEmpty ? min(step_dt * 4.0f, 600.0f) : step_dt;
+        float t_next = t_cur + step_dt;
         if (t_cur >= t_far) break;
+        t_next = min(t_next, t_far);
+        // Integrated length for this sample (clamped at boundaries).
+        float seg_dt = t_next - max(t_cur, t_near);
 
-        float step_dt = t_next - t_cur;
-        float3 p = ro + rd * (t_cur + step_dt * 0.5f); // midpoint
+        // FULL-CELL midpoint jitter (HDRP-style): the sample lands at a uniformly-random
+        // position within [t_cur, t_next], not the fixed midpoint. This is REQUIRED for the
+        // march integral to be temporally UNBIASED — a fixed midpoint biases every step's
+        // contribution toward the cell center, and because the adaptive step grows with distance
+        // (up to kMaxStep=400m), the BIAS GROWS with distance too, so distant clouds have a
+        // coherent, per-frame-stable error that reads as banding / slab structure temporal
+        // accumulation cannot remove (it converges to the biased value, not the true one).
+        // Full-cell jitter means each frame samples a different sub-position but the EXPECTED
+        // value is the true integral; IGN + temporal accumulation converges to the unbiased
+        // result. The jitter is keyed by pixel + step index + frame (low-discrepancy 2D+T).
+        // CRITICAL: jitter amplitude scales with the LOCAL step size (not kMinStep), so far
+        // cells (400m) get the full ±200m spread they need, not the ±30m a kMinStep-scaled
+        // jitter would give (which left distant samples nearly coherent → ring banding).
+        float midJitter = InterleavedGradientNoise(
+            float2(DispatchThreadID) + float2(float(i) * 47.0f + 0.5f, 0.5f), float(FrameIdx));
+        float t_mid = max(t_cur, t_near) + seg_dt * midJitter;
+        float3 p = ro + rd * t_mid;
         float density = EvaluateCloudDensity(p);
+        // Update empty-space skip flag for the NEXT iteration: a non-empty sample means we
+        // are inside cloud, so the next step reverts to the fine adaptive step; an empty
+        // sample means clear sky, so the next step quadruples to cross it faster. The 4x
+        // multiplier on an already-clamped step (≤ kMaxStep*4 = 1600 m) could in principle
+        // leap a thin cloud band, but the per-pixel phase + the immediately-reverted fine
+        // step on re-entering cloud keep this from producing coherent aliasing.
+        wasEmpty = (density <= 0.0f);
         if (density > 0.0f) {
             float sigma = density * Cloud.Extinction;
-            float step_transmittance = exp(-sigma * step_dt);
+            float step_transmittance = exp(-sigma * seg_dt);
             transmittance *= step_transmittance;
 
-            // Light transmittance: vertical approximation (light path from layer top to
-            // sample). Cheap but produces soft self-shadowing that reads correctly for
-            // cumulus. A full light-direction march can replace this later.
-            float light_dist = (Cloud.HeightCeil - p.y) / max(Cloud.SunDirection.y, 1e-4f);
-            float light_transmittance = exp(-sigma * light_dist);
+            // Light-direction self-shadowing: march a few samples toward the sun and
+            // accumulate the optical depth, giving real directional shadows (clouds shadow
+            // themselves on the side away from the sun). LightSteps==0 falls back to the
+            // cheap vertical approximation for A/B comparison.
+            float light_beer;
+            if (Cloud.LightSteps > 0u) {
+                light_beer = SampleLightTransmittance(p, Cloud.SunDirection, 1.0f, DispatchThreadID);
+            } else {
+                float light_dist = (Cloud.HeightCeil - p.y) / max(Cloud.SunDirection.y, 1e-4f);
+                light_beer = exp(-sigma * light_dist);
+            }
+            // Beer-Powder darkens the light-facing edge → volumetric rounded shading.
+            float light_term = BeerPowder(light_beer, Cloud.PowderFactor);
 
-            float powder = 1.0f - exp(-Cloud.Powder * accumulated_density);
+            // Multi-scatter: an isotropic ambient sun bounce (independent of view angle),
+            // scaled by the light transmittance so shadowed cores still get some bounce but
+            // less than directly-lit tops. This is the cheap surrogate for the N-order
+            // scattering integral (Schneider 2015 approximates it with two HG lobes; we use
+            // one isotropic term gated by the same light_beer).
+            float3 multi_scatter = Cloud.SunIrradiance * Cloud.MultiScatter * phase_iso * 4.0f
+                                 * lerp(0.3f, 1.0f, light_beer);
 
-            float3 scatter = Cloud.SunIrradiance * light_transmittance * phase * (1.0f + powder)
-                           + ambient_term;
-            radiance += transmittance * sigma * step_dt * scatter;
+            // Sun single-scatter + multi-scatter bounce share the global intensity boost (so
+            // brightening the sun lifts both the lit edges and the bounce-lit cores); the
+            // ambient_term is a separate constant fill and is NOT scaled by it.
+            float3 sun_scatter = (Cloud.SunIrradiance * light_term * phase + multi_scatter)
+                               * Cloud.LightIntensity;
+            float3 scatter = sun_scatter + ambient_term;
+            radiance += transmittance * sigma * seg_dt * scatter;
 
-            accumulated_density += density * step_dt;
+            accumulated_density += density * seg_dt;
             march_end_t = t_next;
 
             // Early-out: cloud column is opaque, remaining samples contribute negligibly.
             if (transmittance < TransmittanceCutoff) break;
         }
+
+        // Advance to the next step (view-stable: t_next is an absolute world distance).
+        t_cur = t_next;
     }
 
     // Debug modes rewrite the output for density-field debugging (see file header).

@@ -21,13 +21,14 @@ MI_NAMESPACE_BEGIN
 // r.composition.use_denoised_direct_lighting).
 struct CloudLightingData : public RefCounted<> {
     // RGB = in-scattered cloud radiance, A = transmittance to the march end (clipped at
-    // the geometry depth). `radiance` / `depth` are the march output (half-res, noisy);
-    // `denoised` / `denoised_depth` are the temporal-pass result (half-res, clean, and also
-    // used as the history source next frame); `radiance_full` is the upscaled full-res result.
+    // the geometry depth). `radiance` / `depth` are the march output (half-res, noisy).
+    // When the temporal pass runs it writes the denoised result directly into the
+    // persistent ping-pong history textures (cloud_.history_*_write_), and the upscale
+    // pass reads those; when temporal is off the upscale reads the raw march textures.
+    // `radiance_full` is the upscaled full-res result consumed by composition.
+    // `use_denoised` selects which half-res pair the upscale pass binds (history write pair vs raw march).
     TRef<RDGTexture> radiance;        // march output: noisy half-res radiance+transmittance
     TRef<RDGTexture> depth;           // march output: half-res cloud depth
-    TRef<RDGTexture> denoised;        // temporal output: denoised half-res radiance+transmittance
-    TRef<RDGTexture> denoised_depth;  // temporal output: denoised half-res cloud depth
     TRef<RDGTexture> radiance_full;   // full film resolution (after upscale), consumed by composition
     bool use_denoised { true };       // upscale reads denoised (temporal on) or radiance (temporal off)
 
@@ -59,7 +60,14 @@ extern CVar<float> CVar_CloudMarchPhaseG;
 extern CVar<float> CVar_CloudMarchAmbient;
 extern CVar<bool> CVar_CloudTemporalEnable;
 extern CVar<float> CVar_CloudTemporalAlpha;
+extern CVar<float> CVar_CloudTemporalForceBlend;
 extern CVar<bool> CVar_CloudTemporalReset;
+// Self-shadowing / multi-scatter light CVars.
+extern CVar<int> CVar_CloudLightSteps;
+extern CVar<float> CVar_CloudLightStepSize;
+extern CVar<float> CVar_CloudMultiScatter;
+extern CVar<float> CVar_CloudPowderFactor;
+extern CVar<float> CVar_CloudLightIntensity;
 
 MI_NAMESPACE_END
 

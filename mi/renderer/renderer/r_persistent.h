@@ -92,15 +92,34 @@ struct RendererViewPersistentData {
         bool params_valid_ { false };       // baked_params_ holds a snapshot of the last bake
         // Density CVar snapshot at the last bake (compared every frame in r_cloud.cpp).
         CloudDensityParams baked_params_ {};
-        // --- temporal accumulation history (half-resolution, persistent) ---
-        // Created once in Init() with SetExport(); never recreated per frame (pool recycling
-        // would corrupt the cross-frame feedback loop). Resized lazily on film / scale change
-        // via the TRef swap pattern (see Render_CloudTemporal).
-        TRef<RDGTexture> history_radiance_;  // half-res R16G16B16A16_FLOAT: denoised radiance + transmittance
-        TRef<RDGTexture> history_depth_;     // half-res R32_FLOAT: cloud march depth (for reprojection disocclusion)
-        bool temporal_valid_ { false };      // history holds valid data (false until first temporal pass completes)
-        uint32_t history_w_ { 0 };           // tracked history width (for resize detection)
-        uint32_t history_h_ { 0 };           // tracked history height
+        // --- temporal accumulation history (half-resolution, persistent, ping-pong) ---
+        // Two persistent history textures per channel, swapped each frame. history_radiance_
+        // is READ this frame (the previous frame's denoised result), history_radiance_write_
+        // is WRITTEN with this frame's denoised result. Keeping read and write on separate
+        // physical textures avoids any cross-thread read/write hazard in the reprojection
+        // bilinear tap (which touches neighboring texels that other threads write) and keeps
+        // each texture purely read OR purely write within the pass. Created once with
+        // SetExport(); recreated only on resolution change.
+        //
+        // The depth history is R16G16B16A16_FLOAT (not R32): R = cloud march depth, G = the
+        // temporal accumulation count (how many frames this pixel has consecutively
+        // accumulated, capped), B/A unused. Packing the count here avoids a third texture
+        // pair. The count is bilinearly filtered along with the depth during reprojection,
+        // which yields a smooth per-pixel "convergence confidence" — this is desirable at
+        // cloud/sky edges (HDRP does the same with its additional-data texture).
+        // TODO(later): the RELAX denoiser (r_denoiser.cpp) keeps ONE history texture per
+        // channel and feeds it back via FinalUpdate TRef aliasing (prev_X = current_X),
+        // letting the RDG pool alias/reclaim the transient current-frame texture between
+        // frames instead of holding two persistent textures live. Switching to that pattern
+        // here would halve the persistent history VRAM; deferred until the cloud denoiser
+        // stabilizes so we don't churn the feedback path mid-iteration.
+        TRef<RDGTexture> history_radiance_;        // half-res R16G16B16A16_FLOAT: denoised radiance + transmittance (read this frame)
+        TRef<RDGTexture> history_depth_;           // half-res R16G16B16A16_FLOAT: R=cloud depth, G=accum count (read this frame)
+        TRef<RDGTexture> history_radiance_write_;  // half-res: this frame's denoised result (write target this frame)
+        TRef<RDGTexture> history_depth_write_;     // half-res: this frame's depth+count (write target this frame)
+        bool temporal_valid_ { false };            // history holds valid data (false until first temporal pass completes)
+        uint32_t history_w_ { 0 };                 // tracked history width (for resize detection)
+        uint32_t history_h_ { 0 };                 // tracked history height
     } cloud_;
 
      // Per view persistent data
