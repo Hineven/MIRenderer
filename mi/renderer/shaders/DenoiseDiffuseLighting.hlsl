@@ -239,18 +239,6 @@ void PreFilterDiffuseLightingAndTemporalAccumulate (uint2 DispatchID : SV_Dispat
 			// (applies to the raw depth test only, see below)
 			float4 DepthThresholds = BaseThresholds / clamp(saturate(dot(ViewDirection, Normal)), .1f, 1.0f);
 			// Disocclusion test = raw depth test OR planar-predicted depth test.
-			// The raw |depth - depth| test alone breaks on grazing-angle surfaces: the
-			// in-plane depth gradient across one pixel exceeds any reasonable threshold,
-			// and with camera jitter the rasterized depth swings every frame, so all four
-			// taps get rejected, history collapses and lighting noise flickers through.
-			// The planar test predicts where the tap's view ray would intersect the
-			// center pixel's tangent plane and compares that against the tap's actual
-			// depth (the tap sits at t = 1 along its own ray). Taps lying on the plane
-			// have zero error regardless of viewing angle, while mismatched geometry
-			// along the ray shows up directly as a relative depth error - unlike a raw
-			// point-to-plane distance, which degenerates at grazing angles (the plane
-			// nearly contains the view ray, so distant geometry gets falsely accepted,
-			// causing ghosting).
 			const float2 TapOffsets[4] = { float2(0, 0), float2(1, 0), float2(0, 1), float2(1, 1) };
 			float4 OcclusionWeights;
 			[unroll]
@@ -333,14 +321,9 @@ void PreFilterDiffuseLightingAndTemporalAccumulate (uint2 DispatchID : SV_Dispat
 	// float3 OutFastRadiance = lerp(OldFastRadiance, NewDiffuseDirectRadianceVariance.rgb, OutFastAlpha);
 
 	// Variance-clip the DIRECT lighting history against the spatial envelope of
-	// the 8 prefilter samples. Direct lighting around shadow boundaries and
-	// convex edges is view-dependent, so under camera motion a fully-trusted
-	// 1/32 EMA drags stale lighting for dozens of frames (visible ghosting).
-	// Where the local neighborhood is noisy (grazing surfaces, penumbra) the
-	// envelope is wide and the clamp is inactive, preserving the anti-flicker
-	// accumulation; where the neighborhood agrees, stale history outside the
-	// envelope is pulled back and converges within a few frames.
-	{
+	// the 8 prefilter samples.
+	// 26.8.10 TODO this cause severe flickering with static geometry (room scene). Disabled.
+	if(false) {
 		float3 MeanDD = NewDiffuseDirectRadianceVariance.rgb;
 		float3 MomentDD = SumDiffuseDirectRadiance2 / max(SumDiffusePreFilterWeight, 1e-5f);
 		float3 SigmaDD = sqrt(max(MomentDD - MeanDD * MeanDD, 0));
