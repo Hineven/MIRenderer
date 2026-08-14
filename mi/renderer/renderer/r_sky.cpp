@@ -171,12 +171,12 @@ static glm::vec3 ExtinctionAtHeight(float h) {
          + OzoneExtinctionAtHeight(h);
 }
 
-glm::vec3 ComputeAtmosphereSunTransmittance(const glm::vec3 & to_sun) {
-    // CPU replica of the shader's transmittance-LUT physics for the ground-level sun ray:
-    // march from the surface along the sun direction to the atmosphere top and accumulate
-    // the optical depth (32 steps, same midpoint rule as the LUT bake).
+glm::vec3 ComputeAtmosphereSunTransmittance(const glm::vec3 & to_sun, float altitude) {
+    // CPU replica of the shader's transmittance-LUT physics for the sun ray: march from the
+    // given altitude (default: ground) along the sun direction to the atmosphere top and
+    // accumulate the optical depth (32 steps, same midpoint rule as the LUT bake).
     const glm::vec3 dir = glm::normalize(to_sun);
-    const glm::vec3 p(0.0f, kPlanetRadius, 0.0f);
+    const glm::vec3 p(0.0f, kPlanetRadius + std::max(altitude, 0.0f), 0.0f);
     const float b = glm::dot(p, dir);
     if (b < 0.0f) return glm::vec3(0.0f); // sun below the local horizon: fully occluded
     const float t_exit = -b + std::sqrt(b * b + kAtmosphereRadius * kAtmosphereRadius - glm::dot(p, p));

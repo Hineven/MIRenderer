@@ -14,6 +14,12 @@
 
 MI_NAMESPACE_BEGIN
 
+// Density field resolution (per axis). Shared by the texture creation
+// (RendererViewPersistentData::Init) and the bake dispatch / UB fill (r_cloud.cpp).
+// 256: ~62 m horizontal texels — removes the visible voxel-lattice blobs that 128
+// (~125 m texels) left on cloud surfaces.
+constexpr uint32_t kCloudDensityRes = 256;
+
 // Cloud lighting channel: screen-space ray-marched radiance of the procedural cloud
 // layer (r_cloud.cpp). Kept as an independent channel (like DiffuseDirectLightingData)
 // so a dedicated cloud denoiser can consume it later (denoised_cloud_radiance + a
@@ -30,6 +36,7 @@ struct CloudLightingData : public RefCounted<> {
     TRef<RDGTexture> radiance;        // march output: noisy half-res radiance+transmittance
     TRef<RDGTexture> depth;           // march output: half-res cloud depth
     TRef<RDGTexture> radiance_full;   // full film resolution (after upscale), consumed by composition
+    TRef<RDGTexture> depth_full;      // full-res cloud march depth (upscale output; aerial perspective in composition)
     bool use_denoised { true };       // upscale reads denoised (temporal on) or radiance (temporal off)
 
     void Allocate (RenderGraphBuilder & builder, RendererView * view);

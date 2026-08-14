@@ -343,7 +343,7 @@ void RendererViewPersistentData::Init() {
     // frame" rule as the LUTs. The optional 2D CPU weather map lives here too - it is
     // uploaded through a dedicated RDG pass (staging + CopyBufferToTexture) on demand.
     cloud_.density_ = RDGTexture::Create3D(
-        128, 128, 128, PixelFormatType::kR8G8B8A8_UNORM,
+        kCloudDensityRes, kCloudDensityRes, kCloudDensityRes, PixelFormatType::kR8G8B8A8_UNORM,
         RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kUnorderedAccess
         | RHITextureUsageFlagBits::kTransferSrc
     );
@@ -362,8 +362,8 @@ void RendererViewPersistentData::Init() {
     cloud_.detail_->SetExport();
 
     cloud_.coverage_ = RDGTexture::Create2D(
-        512, 512, PixelFormatType::kR8G8B8A8_UNORM,
-        RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kTransferDst
+        kCloudCoverageMapRes, kCloudCoverageMapRes, PixelFormatType::kR8G8B8A8_UNORM,
+        RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kUnorderedAccess
     );
     cloud_.coverage_->SetName("CloudCoverageMap");
     cloud_.coverage_->SetExport();

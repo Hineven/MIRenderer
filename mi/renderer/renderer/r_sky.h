@@ -26,10 +26,13 @@ extern CVar<bool> CVar_EnableAerialPerspective;
 // modulate this spectrum.
 inline constexpr glm::vec3 kSolarIrradianceTOA{1.474f, 1.8504f, 1.91198f};
 
-// Clear-sky atmospheric transmittance along the sun ray from ground level (CPU replica of
-// the transmittance-LUT physics in Sky.hlsl). Used to attenuate the directional light's
+// Clear-sky atmospheric transmittance along the sun ray (CPU replica of the
+// transmittance-LUT physics in Sky.hlsl). Used to attenuate the directional light's
 // irradiance so it dims and reddens as the sun sets, consistent with the sky.
-glm::vec3 ComputeAtmosphereSunTransmittance(const glm::vec3 & to_sun);
+// The altitude overload starts the march at `altitude` meters above ground — e.g. the
+// cloud layer's mid height, so cloud lighting matches the sun color at cloud altitude
+// (slightly brighter/less red than ground level).
+glm::vec3 ComputeAtmosphereSunTransmittance(const glm::vec3 & to_sun, float altitude = 0.0f);
 
 RDGTexture *GetSceneEnvironmentMap(Scene *scene, RendererView *view, RenderGraphBuilder &builder);
 

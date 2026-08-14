@@ -34,6 +34,10 @@ Texture2D<float4> VolumeGridDirectLightingTexture;
 // transmittance to the march end (clipped at the geometry depth). Same compositing
 // semantics as the volume terms: radiance * transmittance + in-scatter.
 Texture2D<float4> CloudRadiance;
+// Full-resolution cloud march depth (upscaled, sentinel 1e9 = no cloud). Used to apply
+// aerial perspective to cloud-over-sky pixels: the visible content of such a pixel ends at
+// the cloud, so the camera-to-content distance for the fog is the CLOUD depth, not infinity.
+Texture2D<float>  CloudDepthFull;
 
 Texture2D<float4> G_Albedo;
 Texture2D<float4> G_Emission;
@@ -123,12 +127,32 @@ void LightingComposition(uint2 DispatchID : SV_DispatchThreadID)
     float3 Radiance = (Emission + SurfaceRadiance) * Transmittance * CloudTransmittance + VolumeRadiance + VolumeGridRadiance + CloudRadianceTerm;
 
     // Aerial perspective: atmospheric transmittance and in-scattering between the camera and
-    // the surface, from the per-frame LUTs baked by r_sky. Sky pixels are skipped - their
-    // radiance already integrates the full atmosphere to the boundary. Applied before the
-    // accumulation lerp so the history is never fogged twice.
-    if (UB.EnableAerialPerspective != 0 && !bIsSky) {
-        float LinearDepth = ReversedZDepthToLinearDepth(C, G_Depth.Load(uint3(PixelIndex, 0)));
-        float t = sqrt(saturate((LinearDepth - C.NearPlane) / (C.FarPlane - C.NearPlane)));
+    // the surface, from the per-frame LUTs baked by r_sky.
+    // - Geometry pixels: fog at the geometry depth (unchanged behavior).
+    // - Sky pixels: previously SKIPPED entirely ("their radiance already integrates the full
+    //   atmosphere") — correct for pure sky, but cloud-over-sky pixels end at the CLOUD, not
+    //   at infinity, and got no fog at all: distant clouds looked pasted onto the sky. Now a
+    //   sky pixel covered by cloud (transmittance < 0.999 and a valid cloud depth) is fogged
+    //   at the cloud's march depth — WEIGHTED BY CLOUD OPACITY (1 - transmittance): the
+    //   first version applied the full inscatter to any pixel under 0.999, which double-fogged
+    //   the nearly-pure-sky band around cloud edges (the envmap already integrates the full
+    //   atmosphere) and showed as a bright "shell" halo around every cloud.
+    // Applied before the accumulation lerp so the history is never fogged twice.
+    float AerialLinearDepth = -1.0f; // < 0: skip (pure sky — envmap already integrates atmosphere)
+    float AerialWeight = 1.0f;       // geometry: full strength
+    if (UB.EnableAerialPerspective != 0) {
+        if (!bIsSky) {
+            AerialLinearDepth = ReversedZDepthToLinearDepth(C, G_Depth.Load(uint3(PixelIndex, 0)));
+        } else if (UB.EnableCloud != 0 && CloudTransmittance < 0.999f) {
+            float CloudT = CloudDepthFull.Load(uint3(PixelIndex, 0));
+            if (CloudT < 1e8f) {
+                AerialLinearDepth = CloudT;
+                AerialWeight = 1.0f - CloudTransmittance; // 0 at barely-cloudy edges -> 1 for opaque cloud
+            }
+        }
+    }
+    if (AerialLinearDepth >= 0.0f) {
+        float t = sqrt(saturate((AerialLinearDepth - C.NearPlane) / (C.FarPlane - C.NearPlane)));
         // Slice coordinate: the 3D texture's z axis is normalized [0, 1]. The hardware
         // reconstruction knots sit on the baked slice centers (z + 0.5) / 32, so the raw
         // texel-center coordinate t is used directly - no half-texel offset applies here
@@ -136,8 +160,10 @@ void LightingComposition(uint2 DispatchID : SV_DispatchThreadID)
         float3 LayerUVW = float3(UV, t);
         float3 InScattering = AerialPerspectiveLUT.SampleLevel(LinearEdgeSampler, LayerUVW, 0).rgb;
         float3 AerialTransmittance = AerialPerspectiveTransmittanceLUT.SampleLevel(LinearEdgeSampler, LayerUVW, 0).rgb;
-        VisualizeRadiance = VisualizeRadiance * AerialTransmittance + InScattering;
-        Radiance = Radiance * AerialTransmittance + InScattering;
+        float3 FoggedVisualize = VisualizeRadiance * AerialTransmittance + InScattering;
+        float3 FoggedRadiance = Radiance * AerialTransmittance + InScattering;
+        VisualizeRadiance = lerp(VisualizeRadiance, FoggedVisualize, AerialWeight);
+        Radiance = lerp(Radiance, FoggedRadiance, AerialWeight);
     }
 
     float3 OldVisualizeRadiance = HistoryRadiance.SampleLevel(PointEdgeSampler, UV, 0).rgb;

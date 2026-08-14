@@ -13,6 +13,12 @@
 
 MI_NAMESPACE_BEGIN
 
+// Baked coverage (weather) map: resolution and the world extent it tiles over. The
+// coverage field is evaluated once into this 2D texture by a GPU bake pass and sampled by
+// the march (replacing the old per-sample procedural Worley+Perlin evaluation).
+constexpr uint32_t kCloudCoverageMapRes = 1024;
+constexpr float kCloudCoverageMapExtent = 16000.0f;   // >= 2x the coverage drift scale (8 km)
+
 // TODO move this to a internal header.
 // Snapshot of the *shape* generation CVars at the last bake; compare every frame to
 // detect changes and re-bake (independent of the CVar dirty mechanism). Coverage /
@@ -88,7 +94,7 @@ struct RendererViewPersistentData {
         TRef<RDGTexture> detail_;           // 3D 64^3 RGBA8 high-frequency Worley detail (edge erosion, bake target)
         TRef<RDGTexture> coverage_;         // 2D 512^2 RGBA8 CPU-generated weather map (upload target)
         bool need_bake_ { true };           // density / detail fields need re-baking
-        bool need_coverage_update_ { true }; // coverage map needs CPU regeneration + upload
+        bool need_coverage_update_ { true }; // coverage map needs GPU re-bake (BakeCloudCoverage)
         bool params_valid_ { false };       // baked_params_ holds a snapshot of the last bake
         // Density CVar snapshot at the last bake (compared every frame in r_cloud.cpp).
         CloudDensityParams baked_params_ {};
@@ -120,6 +126,12 @@ struct RendererViewPersistentData {
         bool temporal_valid_ { false };            // history holds valid data (false until first temporal pass completes)
         uint32_t history_w_ { 0 };                 // tracked history width (for resize detection)
         uint32_t history_h_ { 0 };                 // tracked history height
+        // Dense-march warm-up frames remaining after a history reset. Sparse (1/16) sampling
+        // only marches each pixel every 16 frames, so convergence is 16x slower in wall-clock
+        // frames; after a reset the history needs ~20 dense frames (one sample per pixel per
+        // frame) to reach a ~5% residual, then it switches back to sparse for the steady state.
+        // Decremented once per frame by the march pass while > 0.
+        uint32_t warmup_frames_ { 0 };
     } cloud_;
 
      // Per view persistent data

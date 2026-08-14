@@ -102,6 +102,7 @@ public:
         SHADER_RESOURCE_PARAMETER(Texture2D, VolumeIndirectLightingTexture)
         SHADER_RESOURCE_PARAMETER(Texture2D, VolumeGridDirectLightingTexture)
         SHADER_RESOURCE_PARAMETER(Texture2D, CloudRadiance)
+        SHADER_RESOURCE_PARAMETER(Texture2D, CloudDepthFull)
         SHADER_RESOURCE_PARAMETER(TextureCube, EnvironmentMap)
         SHADER_RESOURCE_PARAMETER(Texture2D, G_Albedo)
         SHADER_RESOURCE_PARAMETER(Texture2D, G_Emission)
@@ -167,6 +168,7 @@ void Renderer::Render_LightingComposition(RendererView *view, RenderGraphBuilder
     }
     params->EnvironmentMap = GetSceneEnvironmentMap(view->scene_, view, builder);
     params->CloudRadiance = view->cloud_lighting_ ? view->cloud_lighting_->radiance_full.Raw() : nullptr;
+    params->CloudDepthFull = view->cloud_lighting_ ? view->cloud_lighting_->depth_full.Raw() : nullptr;
     params->G_Albedo = view->g_buffer_->G_albedo_.Raw();
     params->G_Emission = view->g_buffer_->G_emission_.Raw();
     params->G_Transmittance = view->g_buffer_->G_transmittance_.Raw();
