@@ -340,23 +340,27 @@ void RendererViewPersistentData::Init() {
     // Procedural cloud shape field: 128^3 RGBA8 world-tiling Worley noise texture
     // (four octave channels), created once and re-baked only when the shape cvars
     // change (see r_cloud.cpp Render_UpdateCloudDensity). Same "never recreate per
-    // frame" rule as the LUTs. The optional 2D CPU weather map lives here too - it is
-    // uploaded through a dedicated RDG pass (staging + CopyBufferToTexture) on demand.
+    // frame" rule as the LUTs. The optional 2D CPU weather map lives here too - it
+    // is uploaded through a dedicated RDG pass (staging + CopyBufferToTexture) on demand.
+    // Full mip chain: the march/light-march cone LODs sample real filtered mips
+    // (structure-preserving prefilter, see BakeCloudTextureMips + ComputeDensityConeMip).
     cloud_.density_ = RDGTexture::Create3D(
         kCloudDensityRes, kCloudDensityRes, kCloudDensityRes, PixelFormatType::kR8G8B8A8_UNORM,
         RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kUnorderedAccess
-        | RHITextureUsageFlagBits::kTransferSrc
+        | RHITextureUsageFlagBits::kTransferSrc,
+        kCloudDensityMips
     );
     cloud_.density_->SetName("CloudDensity");
     cloud_.density_->SetExport();
-    
+
     // High-frequency detail field for edge erosion (phase 3): 64^3 RGBA8 Worley noise
     // tiled at a much smaller world extent (r.cloud.detail.tile_size), baked alongside
     // the shape field.
     cloud_.detail_ = RDGTexture::Create3D(
-        64, 64, 64, PixelFormatType::kR8G8B8A8_UNORM,
+        kCloudDetailRes, kCloudDetailRes, kCloudDetailRes, PixelFormatType::kR8G8B8A8_UNORM,
         RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kUnorderedAccess
-        | RHITextureUsageFlagBits::kTransferSrc
+        | RHITextureUsageFlagBits::kTransferSrc,
+        kCloudDetailMips
     );
     cloud_.detail_->SetName("CloudDetail");
     cloud_.detail_->SetExport();
@@ -367,6 +371,15 @@ void RendererViewPersistentData::Init() {
     );
     cloud_.coverage_->SetName("CloudCoverageMap");
     cloud_.coverage_->SetExport();
+
+    // Preintegrated cloud lighting LUT (B1): 64x64 RGBA16F, baked by BakeCloudLightingLUT
+    // (see r_cloud.cpp). E(cos_theta, tau) covers single-scatter phase*Beer AND the
+    // multi-scatter octaves in one texture tap.
+    cloud_.lighting_lut_ = RDGTexture::Create2D(
+        64, 64, PixelFormatType::kR16G16B16A16_FLOAT,
+        RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kUnorderedAccess
+    );
+    cloud_.lighting_lut_->SetName("CloudLightingLUT");
 }
 
 void RendererViewPersistentData::FinalUpdate(RendererView *view) {

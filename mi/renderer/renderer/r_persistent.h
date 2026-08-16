@@ -93,8 +93,20 @@ struct RendererViewPersistentData {
         TRef<RDGTexture> density_;          // 3D 128^3 RGBA8 world-tiling Worley shape noise (bake target)
         TRef<RDGTexture> detail_;           // 3D 64^3 RGBA8 high-frequency Worley detail (edge erosion, bake target)
         TRef<RDGTexture> coverage_;         // 2D 512^2 RGBA8 CPU-generated weather map (upload target)
+        // Preintegrated sun in-scatter energy LUT (B1): 64x64, u = cos(scatter angle),
+        // v = light-direction optical depth. E = sum_n a^n * HG(g^n, cos) * exp(-tau*2^-n)
+        // (Nubis multi-scatter octave sum, precomputed). Replaces the per-sample
+        // BeerPowder + ms_octave hand terms in the march. Re-baked when PhaseG /
+        // MultiScatter (the octave parameters) change.
+        TRef<RDGTexture> lighting_lut_;
+        bool need_lighting_lut_bake_ { true };
+        bool lighting_lut_valid_ { false };
         bool need_bake_ { true };           // density / detail fields need re-baking
         bool need_coverage_update_ { true }; // coverage map needs GPU re-bake (BakeCloudCoverage)
+        bool coverage_map_active_ { false }; // authored weather map owns the coverage texture (r.cloud.coverage.map_file)
+        bool shape_file_active_ { false };   // authored 3D shape texture owns density mip 0 (r.cloud.density.shape_file)
+        bool detail_file_active_ { false };  // authored detail texture owns detail mip 0 (r.cloud.detail.file)
+        bool need_shape_mips_ { false };     // regenerate mip chains after an authored shape upload
         bool params_valid_ { false };       // baked_params_ holds a snapshot of the last bake
         // Density CVar snapshot at the last bake (compared every frame in r_cloud.cpp).
         CloudDensityParams baked_params_ {};

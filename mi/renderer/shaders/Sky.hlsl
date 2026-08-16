@@ -153,16 +153,10 @@ float3 GetScattering(float h) {
     return GetRayleighExt(h) + GetMieExt(h);
 }
 
-// Sky radiance for a given BSDF view direction.
-// CONVENTION (must match the rest of the renderer's envmap, see EnvironmentLightResource.hlsl):
-//   `ViewDirection` is the direction TOWARD the camera/eye (the BSDF ViewDirection) - the same
-//   argument other shaders pass to EvaluateEnvironmentMap. The eye ray itself travels INTO the
-//   scene along `RayDir = -ViewDirection` (what CameraForward means elsewhere). So the cubemap
-//   texel for a spatial direction `Dir` stores the radiance seen looking along `-Dir`, i.e.
-//   exactly what EvaluateEnvironmentMap(Dir) returns.
-float3 GetAtmosphereRadiance(float3 ViewDirection, float3 SunDirection) {
-    // Eye ray travels into the scene, away from the camera.
-    float3 RayDir = -ViewDirection;
+// Atmosphere single+multi scattering integral for an EYE RAY that does NOT enter the
+// planet. GetAtmosphereRadiance (below) is the public entry point; it also handles
+// below-horizon eye rays.
+float3 IntegrateAtmosphereRadiance (float3 RayDir, float3 SunDirection) {
     float3 Origin = float3(0.0f, Atmosphere.PlanetRadius, 0.0f);
     float OriginDotRayDir = dot(Origin, RayDir);
     float AtomDiscriminant = OriginDotRayDir * OriginDotRayDir
@@ -171,11 +165,9 @@ float3 GetAtmosphereRadiance(float3 ViewDirection, float3 SunDirection) {
     if (AtomDiscriminant < 0.0f) return 0.0f;
     float T_Atmosphere = -OriginDotRayDir + sqrt(AtomDiscriminant);
 
-    // The ray starts exactly on the planet surface (t = 0). View directions pointing
-    // downward hit the planet immediately: the ground occludes the entire sky, so the
-    // atmosphere contributes nothing. (Clamping to the far planet intersection instead
-    // marches through the planet interior, where exp(-h/H) overflows to +Inf and the
-    // 0 * Inf accumulation yields NaN in the sky cubemap.)
+    // SAFETY: a ray entering the planet would march its interior, where exp(-h/H)
+    // overflows to +Inf and the 0 * Inf accumulation yields NaN. The public wrapper never
+    // passes such a ray; return black if one slips through.
     float t_planet = -2.0f * dot(Origin, RayDir);
     if (t_planet > 0.0f) return 0.0f;
 
@@ -271,6 +263,38 @@ float3 GetAtmosphereRadiance(float3 ViewDirection, float3 SunDirection) {
 //     }
 
     return radiance;
+}
+
+// Sky radiance for a given BSDF view direction.
+// CONVENTION (must match the rest of the renderer's envmap, see EnvironmentLightResource.hlsl):
+//   `ViewDirection` is the direction TOWARD the camera/eye (the BSDF ViewDirection) - the same
+//   argument other shaders pass to EvaluateEnvironmentMap. The eye ray itself travels INTO the
+//   scene along `RayDir = -ViewDirection` (what CameraForward means elsewhere). So the cubemap
+//   texel for a spatial direction `Dir` stores the radiance seen looking along `-Dir`, i.e.
+//   exactly what EvaluateEnvironmentMap(Dir) returns.
+float3 GetAtmosphereRadiance(float3 ViewDirection, float3 SunDirection) {
+    // Eye ray travels into the scene, away from the camera.
+    float3 RayDir = -ViewDirection;
+    if (RayDir.y >= -1e-4f) return IntegrateAtmosphereRadiance(RayDir, SunDirection);
+    // BELOW-HORIZON eye rays: the ground-level bake cannot see these (the ray enters the
+    // planet immediately). Two previous approaches both failed: returning plain black left
+    // a hard void under elevated cameras ("clouds floating over a black floor"), and
+    // re-pointing the ray to a fixed elevation band smeared ONE constant haze color over
+    // the whole lower hemisphere — a visible horizon band plus a radial fan around nadir.
+    // Correct approach: radiance fading smoothly with the depression angle, C0-continuous
+    // with the sky above (factor -> 1 as the depression -> 0), azimuth-correct. The HUE
+    // blends from the horizon color toward the (cooler) zenith sky: the horizon band is
+    // warm/olive at mid sun elevations, and leaving that hue at steep depressions read as
+    // an olive smear ("color-shifted void"); zenith blue-gray reads as haze. exp(-2.2*delta)
+    // luminance falloff: ~0.7 at 15 degrees, ~0.13 at 60 degrees (a steeper 4.0 coefficient
+    // rendered the lower frame a near-black void; there is no ground plane to show, so the
+    // haze IS the background and must stay luminous enough to read as air).
+    float depression = asin(clamp(-RayDir.y, 0.0f, 1.0f));
+    float3 horizon_dir = normalize(float3(RayDir.x, 1e-4f, RayDir.z));
+    float3 horizon_rad = IntegrateAtmosphereRadiance(horizon_dir, SunDirection);
+    float3 zenith_rad  = IntegrateAtmosphereRadiance(float3(0.0f, 1.0f, 0.0f), SunDirection);
+    float hue_mix = saturate(depression * 1.6f);
+    return lerp(horizon_rad, zenith_rad, hue_mix) * exp(-depression * 2.2f);
 }
 
 [numthreads(8, 8, 1)]

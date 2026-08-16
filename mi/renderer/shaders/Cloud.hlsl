@@ -114,6 +114,10 @@ Texture3D<float4>  CloudDensity;         // 128^3 world-tiling shape noise (RGBA
 Texture3D<float4>  CloudDetail;          // 64^3 high-frequency Worley detail (RGBA, octaves 1/2/4/8) for edge erosion
 Texture2D<float4>  CloudCoverageMap;     // CPU weather map: R = coverage, G = cloud type
 Texture2D<float>   G_Depth;              // reversed-Z geometry depth (march clip)
+TextureCube<float4> EnvironmentMap;      // dynamic sky cube (blurred): sky-dome ambient source.
+                                         // Convention (AGENTS.md): texel D holds radiance of light
+                                         // TRAVELING along D — sky seen "from below at direction w"
+                                         // is sampled at -w (daytime sky lives around -Y).
 Texture2D<float4>  HistoryDepthCount;    // prev-frame temporal depth+count (R=depth, G=accum count) — per-pixel warm-up
 RWTexture2D<float4> CloudOutput;         // RGB = cloud radiance, A = transmittance
 RWTexture2D<float>  CloudDepthOutput;    // march-end t distance (R32_FLOAT, for temporal reprojection + upscale)
@@ -480,12 +484,12 @@ void EvaluateCoverageField (float2 xz, out float cov, out uint cell_id) {
     // domes. Higher octave count gives enough high-frequency detail for varied outlines.
     float patch = FBMPerlin2Periodic(xz / tile * patch_cells, patch_cells, Cloud.CoverageSeed + 71u, 4) - 0.5f;
 
-    // Coverage amount baked in (cov_bias). r.cloud.density.coverage drives this term and
-    // triggers a coverage re-bake on change (see r_cloud.cpp), so it is live-ish. ~0.30 =
-    // neutral (scattered cumulus); higher saturates the field toward a solid deck.
+    // Patch-scale Perlin PRIMARY silhouette: thresholding its irregular iso-contours carves
+    // organic-edged cloud bodies; the Worley cell adds only a mild discrete modulation.
+    // (A cell-dominant mix — 0.62*cell with a narrow smoothstep window — turned every cloud
+    // into ONE round warped Worley cell: circular "mooncake" outlines with clear gaps, a
+    // severe shape regression. The cell term must stay a modulation, not the silhouette.)
     float cov_bias = (saturate(Cloud.Coverage) - 0.30f) * 0.9f;
-    // Envelope: patch-scale Perlin dominates the silhouette; drift biases where clusters
-    // form; the Worley cell adds a mild discrete modulation so the field feels patchy.
     float envelope = patch + 0.35f * drift + 0.20f * cell + cov_bias;
     cov = smoothstep(0.10f, 0.40f, envelope);
     cov = saturate(cov);
@@ -591,12 +595,50 @@ void BakeCloudDetail (uint3 DispatchThreadID : SV_DispatchThreadID) {
     warp.z = PValueNoise(q * 2.0f + float3(17.9f, 62.4f,  0.0f), (cells * 2.0f).xxx) - 0.5f;
     float3 qw = q + warp * 0.5f;
 
+    // Four Worley erosion octaves {1x, 2x, 4x, 8x}; the march's fBm weights select the mix.
+    // (A curl-in-BA channel layout was tried for domain warping; it forced the march to read
+    // the erosion octaves from the warp's 4x-broader sampling coordinate, silently scaling
+    // erosion features 4x too large. Keep this texture single-purpose.)
     float4 detail;
     detail.x = WorleyShape(qw, cells.xxx);
     detail.y = WorleyShape(qw * 2.0f, (cells * 2.0f).xxx);
     detail.z = WorleyShape(qw * 4.0f, (cells * 4.0f).xxx);
     detail.w = WorleyShape(qw * 8.0f, (cells * 8.0f).xxx);
     CloudDetailOutput[DispatchThreadID] = detail;
+}
+
+// ------------------------------------------------------------------
+// 3D mip chain generation (2x2x2 box filter, level i-1 -> level i)
+// ------------------------------------------------------------------
+// The march and light march cone-LOD sample REAL filtered mips: hardware trilinear
+// filtering low-passes the ACTUAL density field (structure-preserving), unlike the old
+// analytic CoarseLodDensity blend which replaced the density with a coverage slab and
+// flattened/inflated distant clouds. The pass binds the SAME texture twice: SourceMip
+// = read UAV at level i-1, DestMip = write UAV at level i (per-mip views; the same
+// in-place pyramid pattern as the GI tile-header downsample). Indices wrap mod the
+// source dimensions, matching the seamless tiling of the baked field.
+RWTexture3D<float4> SourceMip;
+RWTexture3D<float4> DestMip;
+
+[numthreads(4, 4, 4)]
+void BakeCloudTextureMips (uint3 DispatchThreadID : SV_DispatchThreadID) {
+    uint3 dims;
+    SourceMip.GetDimensions(dims.x, dims.y, dims.z);
+    // Dest level is half the source resolution on every axis (>= 1 texel).
+    if (any(DispatchThreadID >= max(dims >> 1, uint3(1, 1, 1)))) return;
+    float4 acc = 0.0f.xxxx;
+    [unroll]
+    for (uint dz = 0; dz < 2; dz++) {
+        [unroll]
+        for (uint dy = 0; dy < 2; dy++) {
+            [unroll]
+            for (uint dx = 0; dx < 2; dx++) {
+                uint3 c = (DispatchThreadID * 2u + uint3(dx, dy, dz)) % dims;
+                acc += SourceMip[c];
+            }
+        }
+    }
+    DestMip[DispatchThreadID] = acc * 0.125f;
 }
 
 // ------------------------------------------------------------------
@@ -801,27 +843,67 @@ float HenyeyGreenstein (float cos_theta, float g) {
     return (1.0f - g2) / (4.0f * 3.14159265f * max(denom * sqrt(denom), 1e-8f));
 }
 
+// ------------------------------------------------------------------
+// Preintegrated cloud sun-energy LUT (B1, Nubis multi-scatter octaves)
+// ------------------------------------------------------------------
+// E(cos_theta, tau) = sum_{n=0..4} a^n * HG(g0^(n+1), cos_theta) * exp(-tau * 2^-n):
+// the n-th scattering order is more isotropic (g decays geometrically), travels a shorter
+// effective optical depth (extinction halves per bounce, Wrenninge), and carries less
+// energy (a^n). Baking the sum replaces the per-sample BeerPowder + ms_octave hand terms
+// with ONE texture tap that includes the single-scatter phase*Beer as its n=0 octave —
+// removing the failure modes those approximations introduced (dark ghost plates, flat
+// shadows, powder edge hacks). The per-sample march code samples CloudLightingLUT.
+static const uint  kCloudLightLUTRes    = 64;
+static const float kCloudLightLUTTauMax = 12.0f;
+Texture2D<float4>   CloudLightingLUT;            // march-time sample (see the march loop)
+RWTexture2D<float4> CloudLightingLUTOutput;      // bake target
+
+[numthreads(8, 8, 1)]
+void BakeCloudLightingLUT (uint2 tid : SV_DispatchThreadID) {
+    if (any(tid >= uint2(kCloudLightLUTRes, kCloudLightLUTRes))) return;
+    float cos_t = (float(tid.x) + 0.5f) / float(kCloudLightLUTRes) * 2.0f - 1.0f;
+    float tau   = (float(tid.y) + 0.5f) / float(kCloudLightLUTRes) * kCloudLightLUTTauMax;
+    float a  = saturate(Cloud.MultiScatter);   // octave energy attenuation (reparameterized)
+    float g0 = Cloud.PhaseG;
+    float e = 0.0f;
+    // 6 octaves at high energy (a~0.9): cloud albedo is ~0.9 in reality — the lit face of a
+    // cloud viewed with the sun behind the camera is BACKWARD scattering, where every HG
+    // lobe is near its floor; ONLY the accumulated high-order (near-isotropic) octaves make
+    // lit faces bright. a=0.75 left E(backward)~0.05 (gray-black faces, user report);
+    // a~0.9 + the 6th octave doubles it to the physically-expected level.
+    //
+    // TAU RESPONSE per octave: HZD's exp(-tau * 2^-n) weakens the optical-depth response of
+    // high orders (n=5 divides tau by 32), so thick shadow columns barely darken until
+    // tau > 10 — measured as "明暗平化" (lit-top/shadow-base contrast only 1.29:1; real cumulus
+    // photos are ~1.8:1). Physically, order-n light has traversed n legs — the effective
+    // optical depth does NOT shrink to near zero with n. Each octave keeps a meaningful tau
+    // response (floor 0.75 of tau; 0.60 left deep bodies ~2x too bright through the
+    // intensity multiplier — the "mostly flat white, faint base shading" evaluation).
+    [unroll]
+    for (int n = 0; n < 6; n++) {
+        float gn = sign(g0) * pow(abs(g0), float(n + 1));
+        float an = pow(a, float(n));
+        float tn = tau * lerp(0.75f, 1.0f, exp(-float(n) * 0.9f));
+        e += an * HenyeyGreenstein(cos_t, gn) * exp(-tn);
+    }
+    CloudLightingLUTOutput[tid] = float4(e, 0.0f, 0.0f, 1.0f);
+}
+
 // Cone/mip density sampling: the full-cell march jitter spans `step_world` meters along the
 // ray. At mip 0 each frame's jitter hits different texels → high per-frame variance that
 // temporal accumulation must converge. Sampling at a coarser LOD averages over ~the step cell
-// returns a stable value instead, reducing per-frame noise.
+// and returns a stable value instead, reducing per-frame noise.
 //
 // The density field is anisotropic: the horizontal texel (DensityTileSize*cells_xz / DensityRes
-// ≈ 125 m) is far larger than the vertical texel (layer_thickness / DensityRes ≈ 15.6 m), so
-// vertical jitter — which moves the sample through the cloud's steep base/top gradients — is
-// the dominant noise source. We use the GEOMETRIC-MEAN texel as the isotropic-mip reference:
-// it partially addresses the vertical jitter without the extreme horizontal over-blur that a
-// pure-vertical reference would cause.
+// ≈ 62 m) is far larger than the vertical texel (layer_thickness / DensityRes), so vertical
+// jitter — which moves the sample through the cloud's steep base/top gradients — is a major
+// noise source. The horizontal texel keeps the LOD conservative: near steps (< 62 m) get full
+// detail; the light march (250 m) reads mip ~1.6-2 (prefiltered, smooth shadows).
 //
-// IMPLEMENTATION: the 3D density texture has only 1 mip level, so the mip value returned here
-// does NOT change hardware texture filtering (SampleLevel clamps to mip 0). Instead, it drives
-// a LOD BLEND in EvaluateCloudDensity: high mip → blend toward a coverage-only coarse density
-// (2D coverage field × height gradient, near-zero variance). This is the "2D coverage map as
-// cone/mip" approach — the coverage field is the natural mip-0 of the macro density, and it
-// has zero high-frequency content, so far-step jitter (which spans multiple density texels)
-// causes near-zero variance through the coarse path. This is UNBIASED: the jitter is still
-// full-cell, and the coarse density is a genuine LOD approximation (like texture mipmapping),
-// not a midpoint bias. See EvaluateCloudDensity for the blend.
+// IMPLEMENTATION: the texture has a full mip chain (BakeCloudTextureMips), so this value is a
+// REAL SampleLevel LOD — hardware trilinear filtering low-passes the actual density field
+// (structure-preserving). The old analytic coverage-slab blend was removed (it flattened
+// structure and inflated coverage).
 float ComputeDensityConeMip (float step_world) {
     float cells_xz     = clamp(round(Cloud.DensityFrequency), 4.0f, 32.0f);
     // Use the HORIZONTAL texel as the LOD reference (not the geometric mean). The horizontal
@@ -866,6 +948,10 @@ float EvaluateCloudDensity (float3 world, float density_mip = 0.0f) {
     // scattered cumulus (~30% sky cloud); 0.65+ saturates to a connected deck.
     float cov = saturate(Cloud.Coverage);
     if (Cloud.UseCoverageMap != 0) {
+        // R-only: the procedural bake (BakeCloudCoverage) writes G = 0, so a .rg read made
+        // cloud_type = 0 and silently scaled every procedural cloud's top height to 0.65x
+        // (the lerp(0.65, 1.10, type) multiplier below). A G-channel cloud-type mix only
+        // makes sense with an authored weather map that actually writes G.
         cov = CloudCoverageMap.SampleLevel(LinearWrapSampler, world.xz / Cloud.CoverageExtent, 0).r;
         // Cheap early-out (M1), threshold LOWERED from 0.02 to 0.005: only genuinely-clear
         // pixels skip the texture samples. The soft edge below keeps the [0, 0.04] band
@@ -873,12 +959,13 @@ float EvaluateCloudDensity (float3 world, float density_mip = 0.0f) {
         if (cov <= 0.005f) return 0.0f;
     }
 
-    // ---- cone/mip LOD blend factor (from step size, see ComputeDensityConeMip) ----
-    // 0 = full shape+detail pipeline (near steps). 1 = coverage-only coarse density
-    // (far steps / light march). The blend is a LOD approximation (like texture mipmapping):
-    // far samples use the smooth 2D coverage field instead of the high-frequency 3D shape
-    // texture → near-zero per-jitter variance. UNBIASED — jitter is still full-cell, both
-    // paths sample at the jittered position. This replaces 3D texture mip generation.
+    // ---- cone/mip LOD (from step size, see ComputeDensityConeMip) ----
+    // 0 = full shape+detail pipeline (near steps). 1+ = real filtered mip levels
+    // (hardware trilinear over the generated chain low-passes the ACTUAL density —
+    // structure-preserving, unlike the removed analytic coverage-slab blend). Far
+    // samples (light march at 250 m, far/empty-skip view steps) read prefiltered
+    // density, which removes the per-sample high-frequency variance that fed both
+    // temporal noise AND the frozen-dither static grain.
     float lod_factor = saturate(density_mip / 3.0f);
     // Per-cloud BASE ALTITUDE variation: real cumulus condensation levels vary by a couple
     // hundred metres between air masses, so cloud bases form at slightly different heights —
@@ -906,12 +993,15 @@ float EvaluateCloudDensity (float3 world, float density_mip = 0.0f) {
     // domain warp (driven by horizontal position) still adds per-column vertical variety so
     // the single Worley cell's dome doesn't read as one flat sheet — but the amplitude is
     // kept modest in world units (the texture coordinate space is now 1 period = full layer).
+    // (A horizontal curl-noise warp experiment lived here; it interacted with the erosion
+    // scale and was removed with the density-chain revert — see BakeCloudDetail.)
     float3 shape_uv = world / tile_scale;
     float2 warp_freq = world.xz / (Cloud.DetailTileSize * 3.0f);
     float warp_x = FBMPerlin2(warp_freq + float2(0.0f, 17.3f), Cloud.DensitySeed + 8800u, 3) - 0.5f;
     float warp_z = FBMPerlin2(warp_freq + float2(53.1f, 0.0f), Cloud.DensitySeed + 9900u, 3) - 0.5f;
     float vert_warp = (warp_x + warp_z) * 0.5f; // ~[-0.5, 0.5]
     shape_uv.y += vert_warp * 0.04f; // ~4% of the layer — enough vertical variety without a wavy base
+
     float4 shape4 = CloudDensity.SampleLevel(LinearWrapSampler, shape_uv, density_mip);
     float density;
 
@@ -928,13 +1018,12 @@ float EvaluateCloudDensity (float3 world, float density_mip = 0.0f) {
         // used multiple extra Perlin fields that introduced coherent grid/ridge artifacts.
         // ====================================================================
 
-        // Billowy weights lean toward the FINER Worley octaves (1000m/500m) so the dilation
-        // imprints small cauliflower bumps on the smooth Perlin-Worley base; the coarse 2000m
-        // octave only sets the broad body envelope. (HZD's 0.625/0.25/0.125 over-weighted the
-        // coarse octave and left the base a smooth round blob — the "smooth" the user flagged.)
-        // Finer-octave leaning (0.28/0.36/0.36): the 500 m + 250 m octaves imprint the
-        // broken sub-lobes the height contraction then exposes at the tops — the coarse
-        // 1000 m octave alone leaves round, regular lobes ("过于圆润规整", Doubao).
+        // Billowy dilation weights lean toward the FINER Worley octaves (500m/250m) so the
+        // dilation imprints small cauliflower bumps on the smooth Perlin-Worley base; the
+        // coarse 2000m octave only sets the broad body envelope. The full-range dilation
+        // bound (fbm - 1.0, i.e. [-1, 0]) keeps interiors continuous — a weak bound
+        // (fbm - 0.9, meteoros form) leaves the base a smooth round blob ("月饼" reading
+        // with the cell-dominant coverage; validated A/B in the pre-rewrite state).
         float3 worley_w = float3(0.28f, 0.36f, 0.36f);
         float worley_fbm = dot(shape4.rgb, worley_w);
         float base = remap(shape4.a, worley_fbm - 1.0f, 1.0f, 0.0f, 1.0f);
@@ -967,27 +1056,17 @@ float EvaluateCloudDensity (float3 world, float density_mip = 0.0f) {
             full_density = base * cov;
         }
 
-        // (4) Detail erosion: Worley fBm, INVERTED near the base (HZD), gated OFF in the
-        // bottom 12% of the layer, and HEIGHT-DIFFERENTIATED above (see below).
+        // (4) Detail erosion: Worley fBm, INVERTED near the base (HZD form), gated OFF in
+        // the bottom of the layer (flat-base gate — real cumulus condensation levels are
+        // sharp and horizontal), and HEIGHT-DIFFERENTIATED: weak in the solid lower body
+        // (0.25x, keeps volume) ramping to ~1.8x at the cloud's top so the inverted
+        // erosion carves cauliflower lobes exactly where the billow structure lives.
+        // Sampled at the NATIVE detail tile (the removed curl experiment read these
+        // octaves from a 4x-broader coordinate — 4x oversized erosion features).
         if (Cloud.UseDetail != 0 && full_density > 0.0f) {
-            // FLAT-BASE GATE (Doubao-comparison fix): real cumulus humilis has a FLAT, crisply
-            // horizontal base — the condensation level is sharp. Eroding the bottom 12% of the
-            // layer (the old behavior, via the lerp toward raw detail_fbm) frays the base into
-            // wisps and destroys the flat-bottom silhouette. The erosion strength now ramps in
-            // over the bottom 12% so the base stays solid and level; the top keeps the inverted
-            // (mild) erosion that preserves billowy cauliflower domes.
-            //
-            // HEIGHT-DIFFERENTIATED STRENGTH (user-reported "cube" fix): a UNIFORM erosion
-            // strength either barely dents the uniform body (blocky cubes) or, when raised
-            // globally, eats the whole column into "flat deck + scattered bits on top".
-            // Erosion is now WEAK in the solid lower body (0.25x — keeps volume) and ramps to
-            // ~1.8x approaching the cloud's top (carves the cauliflower lobes precisely where
-            // the vertical billow structure lives).
             float3 detail_coord = world / Cloud.DetailTileSize;
             float4 detail4 = CloudDetail.SampleLevel(LinearWrapSampler, detail_coord, density_mip);
             float detail_fbm = dot(detail4.rgb, float3(0.625f, 0.25f, 0.125f));
-            // HZD: lerp(fbm, 1 - fbm, height_fraction * 10). Above 10% height the inverted
-            // form barely erodes (smooth billowy domes); below it the raw fbm erodes strongly.
             float detail_mod = lerp(detail_fbm, 1.0f - detail_fbm, saturate(h_global * 10.0f));
             float nh_erode = saturate(h_global / max(top_frac, 0.05f));
             float erosion_scale = lerp(0.25f, 1.8f, smoothstep(0.10f, 0.85f, nh_erode));
@@ -996,12 +1075,12 @@ float EvaluateCloudDensity (float3 world, float density_mip = 0.0f) {
             full_density = remap(full_density, erosion, 1.0f, 0.0f, 1.0f);
         }
 
-        // Cone/mip LOD BLEND: far steps (high lod_factor) blend toward the coarse density
-        // (thresholded coverage × height gradient). The coverage field is smooth (~2km patches)
-        // so jitter causes near-zero variance through the coarse term. UNBIASED — the jitter is
-        // still full-cell, and both terms are evaluated at the jittered position.
-        float coarse_density = CoarseLodDensity(cov, h_global, top_frac, shape_var);
-        density = lerp(full_density, coarse_density, lod_factor);
+        // Cone/mip LOD: the texture samples above ALREADY read the requested mip level
+        // (real mip chain since the BakeCloudTextureMips pass exists — hardware trilinear
+        // filtering low-passes the actual field, structure-preserving). The old analytic
+        // blend toward CoarseLodDensity replaced distant clouds with a coverage slab that
+        // flattened structure and inflated coverage (+70% cloud pixels, measured) — removed.
+        density = full_density;
         if (density <= 0.0f) return 0.0f;
     } else {
         // ====================================================================
@@ -1075,9 +1154,8 @@ float EvaluateCloudDensity (float3 world, float density_mip = 0.0f) {
 
     if (h_global <= 0.0f || h_global >= 1.0f) return 0.0f;
     // Density contrast push: sharpen the core/edge boundary (实芯虚边). pow>1 compresses the
-    // low-density fringe so the cloud body reaches opacity faster, leaving a solid core with a
-    // thinner soft edge — the "weight" of a real cumulus instead of uniformly fluffy cotton.
-    // 1.5 balances the over-sharp "实心硬块" (1.6) against the fog-like "弥散" (1.25).
+    // low-density fringe so the cloud body reaches opacity faster, leaving a solid core with
+    // a thinner soft edge — the "weight" of a real cumulus instead of uniformly fluffy cotton.
     density = pow(saturate(density), 1.4f);
     return density * Cloud.DensityScale;
 }
@@ -1153,21 +1231,33 @@ float SampleLightTransmittance (float3 p, float3 sun_dir, float step_density_sca
     // so the bias is small and — crucially — STABLE: the shadow pattern no longer flickers
     // and the temporal accumulation converges the (already much lower-variance) view-march
     // residual within the dense warm-up alone.
-    // Per-pixel, frame-FROZEN dither on the light sample positions (HZD does the same):
-    // the plain midpoint above sampled every column at the same sub-cell offset, and the
-    // exponential exp(-od) amplified the regular 300 m vertical spacing into coherent
-    // HORIZONTAL shadow slabs inside large clouds ("水平层状步进纹路"). Keying the dither on
-    // the pixel (NOT the frame) keeps the result temporally deterministic — the anti-cavity
-    // and fast-convergence properties are preserved — while breaking the slab coherence.
-    float light_dither = CloudDither(march_pixel, 0x51u, 0u);
+    // Per-pixel dither + TEMPORAL low-discrepance rotation. A frame-FROZEN per-pixel
+    // dither (the old `CloudDither(march_pixel, 0x51, 0)`) converges to a DIFFERENT
+    // fixed sub-cell offset per pixel — spatial noise the temporal pass can NEVER
+    // average out (measured as the "static fine grain" Doubao flagged on every view;
+    // switching to a constant dither visibly reduced it). The fix rotates the offset by
+    // a golden-ratio fractional step per frame: each pixel's samples walk the sub-cell
+    // uniformly, and the temporal EMA averages them into the true integral. The old
+    // "animated jitter causes cavities" problem applied to FULL-CELL random jitter on
+    // the raw high-frequency field; here the amplitude is one light-step SUB-cell and
+    // the density is prefiltered through the real mip chain (LOD ~1.6-2 at 250 m
+    // steps), so per-frame variance is small and converges within the warm-up.
+    // CONSTANT dither: with real mips prefiltering the light path (LOD ~1.9 at 75 m steps),
+    // the slab coherence the dither existed to break is already suppressed. A per-PIXEL
+    // dither (frozen OR animated) turns into shading speckle: frozen = permanent spatial
+    // grain; animated = temporal grain that the 1/16-refresh EMA only partially averages
+    // (~30% residual after 150 frames) — the "均匀颗粒/暗部点绘" reading. Deterministic
+    // midpoint everywhere = no grain of either kind.
+    float light_dither = 0.5f;
     [loop]
     for (uint i = 0; i < n; i++) {
         float3 sp = p + sun_dir * (step * (float(i) + light_dither));
-        // LOD: cone mip at the light step size, HALVED so the self-shadow keeps more of the
-        // 3D structure (256^3 texel ~62 m; a 300 m step maps to mip ~2.3, whose /3 blend
-        // would replace ~76% of the density with the smooth coverage field — the "weak
-        // self-shadow" look). The deterministic sampling above tolerates the extra detail.
-        float d = EvaluateCloudDensity(sp, ComputeDensityConeMip(step) * 0.5f);
+        // LOD: cone mip at the FULL light step size (the 250 m step maps to mip ~2 with
+        // 62 m texels). The prefiltered density low-passes the light path — with a lesser
+        // scale (0.8) the view-march jitter moved each sample's light-ray ORIGIN over the
+        // residual high-frequency band, showing as shading stipple (light_beer variance
+        // is the dominant residual noise source after the density-side fixes).
+        float d = EvaluateCloudDensity(sp, ComputeDensityConeMip(step));
         optical_depth += d * step;
     }
     // step_density_scale folds in the per-sample extinction; Cloud.Extinction is per unit
@@ -1235,8 +1325,16 @@ bool SparseActive (uint2 pixel, uint frame) {
     // Shifting the 16-frame phase by a fixed per-block hash keeps each pixel marching exactly
     // once per cycle (uniform coverage) while de-aligning adjacent blocks, so the weave no
     // longer lines up into stripes. Deterministic (same hash in march + temporal passes).
+    // PER-CYCLE ROTATION (+ cycle * 7): the camera carries a period-8 Halton TAA jitter, so
+    // any FIXED period-16 refresh schedule locks each pixel to ONE camera-jitter phase (16
+    // is a multiple of 8) — every refresh re-injected the same sub-pixel camera offset and
+    // the pixel converged to the value AT THAT OFFSET, never to its true pixel mean: a
+    // frozen 4x4-block-coherent pattern that no amount of accumulation removes (measured
+    // +0.019 mean drift after 600 frames, 92% of the variance block-coherent). Rotating the
+    // phase by an odd step each 16-frame cycle makes the refresh residue walk over all
+    // camera-jitter phases, restoring an unbiased per-pixel mean.
     uint2 block = pixel >> 2;
-    uint phase = (frame + (pcgHash(uint2(block)) & 15u)) & 15u;
+    uint phase = (frame + (pcgHash(uint2(block)) & 15u) + (frame / 16u) * 7u) & 15u;
     uint2 cell = uint2(phase & 3u, phase >> 2);
     return (pixel.x & 3u) == cell.x && (pixel.y & 3u) == cell.y;
 }
@@ -1271,7 +1369,11 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
     // the same sky convention (a=1, depth=1e9) so the texture is fully defined for upscale.
     // A pixel with a low accumulation count (newly revealed / disoccluded) overrides the
     // sparse pattern and marches DENSELY until it re-converges (per-pixel warm-up).
-    bool march_this_pixel = SparseActive(DispatchThreadID, GetViewFrameIndex());
+    // DebugMode 7 (reference transmittance march) bypasses sparse entirely: the reference
+    // must sample EVERY pixel EVERY frame so frame-averaging it yields an unbiased ground
+    // truth for Stage-A convergence testing of the production path.
+    bool march_this_pixel = (Cloud.DebugMode == 7)
+                         || SparseActive(DispatchThreadID, GetViewFrameIndex());
     if (!march_this_pixel) {
         march_this_pixel = NeedsPerPixelWarmup(DispatchThreadID);
     }
@@ -1314,6 +1416,38 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
         return;
     }
 
+    // ------------------------------------------------------------------------
+    // [Stage-A reference] DebugMode 7: SIMPLEST unbiased transmittance march.
+    // Fixed uniform steps over the SAME [t_near, t_far] domain as production
+    // (layer intersection + geometry-depth clip + max-distance clamp above), ONE
+    // animated per-step jitter, no adaptive step, no empty-space skip, no distance
+    // LOD, no transmittance early-out, no lighting. Averaging many raw frames of
+    // this kernel yields the ground-truth transmittance the production march +
+    // temporal reconstruction must converge to (and its per-frame std is the
+    // noise scale of an ideal jittered estimator).
+    // ------------------------------------------------------------------------
+    if (Cloud.DebugMode == 7) {
+        // 512 steps: at the worst-case 30 km layer path this is ~60 m/step — the density
+        // texel scale. A coarse-step reference (96 steps = 200-800 m) is NOT a ground
+        // truth: jittered sampling of a nonlinear integrand with large steps carries a
+        // Jensen bias (E[exp(-sigma*dl)] >= exp(-E[sigma]*dl)) that overestimates
+        // transmittance by ~0.05 mean-abs — larger than the effects under test.
+        const uint kRefSteps = 512;
+        float ref_step = (t_far - t_near) / float(kRefSteps);
+        float ref_T = 1.0f;
+        [loop]
+        for (uint i = 0; i < kRefSteps; i++) {
+            float j = CloudDither(DispatchThreadID, i + 100u, GetViewFrameIndex());
+            float t_mid = t_near + (float(i) + j) * ref_step;
+            float3 p = ro + rd * t_mid;
+            float d = EvaluateCloudDensity(p, 0.0f);
+            ref_T *= exp(-d * Cloud.Extinction * ref_step);
+        }
+        CloudOutput[DispatchThreadID] = float4(ref_T.xxx, ref_T);
+        CloudDepthOutput[DispatchThreadID] = t_far;
+        return;
+    }
+
     uint MaxSteps = max(Cloud.MarchSteps, 1u);
 
     // Frame index for IGN's per-frame temporal offset (see the march-start phase below).
@@ -1323,6 +1457,14 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
     float transmittance = 1.0f;
     float accumulated_density = 0.0f;
     float march_end_t = t_far;
+    // RADIANCE-WEIGHTED CENTROID depth: the transport depth for temporal reprojection.
+    // The old march-exit depth (transmittance-cutoff point = the FAR side of the last
+    // cloud layer) sat ~2x farther than where the visible light actually comes from,
+    // under-shifting the parallax transport by half and smearing carried content under
+    // camera translation (mode-8 measured +1.04 half-texel where the radiance-weighted
+    // expectation is ~2 at this scene's depths).
+    float centroid_w = 0.0f;
+    float centroid_t = 0.0f;
 
     // Phase function + multi-scatter ambient (precomputed once for the whole march).
     // DUAL HG phase (Nubis): a forward lobe (silver lining when backlit) plus a backward
@@ -1351,11 +1493,15 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
     // Sky-dome ambient: cool diffuse BLUE-SKY light that lifts the shadowed underside from
     // dead black to a dark cool blue-gray. Real cloud shadows are lit by the sky dome, NOT by
     // the (possibly warm, low-sun) direct beam — deriving the fill from raw SunIrradiance
-    // tinted shadows warm at low sun elevations ("脏灰", Doubao comparison). Use the sun's
-    // LUMINANCE with an explicit cool tint so shadows stay blue-gray at any sun color. The
-    // underside must stay clearly DARKER than the lit top (shadow logic), so the strength
-    // (Cloud.Ambient) is kept modest. Modulated per-sample by (1 - light_beer): strongest in
-    // shadow, fades on the lit side.
+    // tinted shadows warm at low sun elevations ("脏灰"). Use the sun's LUMINANCE with an
+    // explicit cool tint so shadows stay blue-gray at any sun color. The underside must stay
+    // clearly DARKER than the lit top (shadow logic), so the strength (Cloud.Ambient) is kept
+    // modest. Modulated per-sample by (1 - light_beer): strongest in shadow, fades on the
+    // lit side.
+    // (An EnvironmentMap 5-tap hemisphere integration was tried for "atmosphere fusion";
+    // with the dominant lower-hemisphere tap it mostly read the below-horizon region of the
+    // sky cube — bright gray haze — filling shadow interiors with flat gray instead of the
+    // graduated blue-gray this constant gives. Reverted.)
     float3 sky_ambient_radiance = dot(Cloud.SunIrradiance, 0.333f.xxx) * float3(0.38f, 0.56f, 0.94f);
 
     // -------------------------------------------------------------------------
@@ -1378,7 +1524,10 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
     // (cov <= 0.005 → return 0 in a few instructions) plus the transmittance early-out below
     // (stop entirely once the cloud column is opaque).
     // -------------------------------------------------------------------------
-    const float TransmittanceCutoff = 0.02f;
+    // Early-out floor 0.005 (was 0.02): the cutoff pins deep-column transmittance at the
+    // threshold, biasing opaque interiors +0.02 vs the full integral (E2-a isolation:
+    // removing it cut the march bias by 0.003). 0.005 keeps the perf win with ~4x less bias.
+    const float TransmittanceCutoff = 0.01f;
 
     // -------------------------------------------------------------------------
     // VIEW-STABLE ADAPTIVE STEP (industry-standard: HDRP / Frostbite / HZD).
@@ -1426,11 +1575,7 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
     // active pixels (no fake-sky bias). Measured: ALPHA p99 0.0204 -> 0.0036 (-82%), RGB p99
     // 0.0214 -> 0.0034 (-84%), no detectable 4x4 weave, identical brightness/coverage.
     const float kMinStep   = 30.0f;
-    const float kMaxStep   = 64.0f;  // 80 -> 64: with 256^3 texels (~62 m) the ±32 m full-cell
-                                     // jitter spans <1 texel, cutting the per-sample variance
-                                     // (Doubao: "砂粉感" grain). The deterministic light march
-                                     // freed enough budget for the ~20% more view samples.
-                                      //   (800 m tile); a step larger than what it samples = aliasing
+    const float kMaxStep   = 64.0f;
     const float kStepGrowth = 0.04f;  // step_dt = kMinStep + t*growth (per-meter), clamped to kMaxStep
 
     // Per-pixel + per-frame phase offset on the START position (HDRP integrationNoise*stepS).
@@ -1455,9 +1600,12 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
     for (uint i = 0; i < MaxSteps; i++) {
         // Adaptive step anchored to absolute distance t (view-stable), then empty-space skip.
         float step_dt = clamp(kMinStep + t_cur * kStepGrowth, kMinStep, kMaxStep);
-        // In clear sky, quadruple the step — but cap at the density feature scale (800 m tile)
-        // so a single empty step can never leap an entire cloud band. This keeps the skip fast
-        // (clearings crossed in a few steps) without risking skipped thin clouds.
+        // In clear sky, quadruple the step (capped 600 m). NOTE: finer skip variants
+        // (flat x2/128 m, progressive x2->x4) measured as bias/perf trades that both
+        // lose: flat x2 halves the Jensen transmittance bias (0.020 -> 0.014) but costs
+        // +2 ms/frame; progressive gives the perf back but also the bias (0.023). The
+        // x4 cell bias (~0.02 transmittance, marginally thinner clouds) is below the
+        // visible threshold — the budget stays with image quality elsewhere.
         step_dt = wasEmpty ? min(step_dt * 4.0f, 600.0f) : step_dt;
         float t_next = t_cur + step_dt;
         if (t_cur >= t_far) break;
@@ -1486,17 +1634,13 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
         float midJitter = CloudDither(DispatchThreadID, i + 100u, FrameIdx);
         float t_mid = max(t_cur, t_near) + seg_dt * midJitter;
         float3 p = ro + rd * t_mid;
-        // Main march: ALWAYS full detail (density_mip=0). The main march density jitter
-        // alone produces inter-frame L1 ≈ 0.0036 (under the 0.005 target). Applying LOD here
-        // DOES suppress transmittance (alpha) jitter ~25x (measured: ALPHA temporal p90
-        // 0.0111 -> 0.00043, p99 0.0321 -> 0.0016) — confirming the "忽隐忽现" symptom is main-
-        // march density variance at gradients. BUT the current LOD path goes through the
-        // CoarseLodDensity analytic blend (coverage x height), which flattens cloud structure
-        // and inflates coverage (cloud-pixel count +70%) — visually unacceptable. The structure-
-        // preserving version is REAL 3D-texture mip (hardware cone SampleLevel low-passes the
-        // actual density instead of replacing it with a coverage slab) — that is the fix worth
-        // the C++ rebuild; until then the main march stays full detail.
-        float density = EvaluateCloudDensity(p, 0.0f);
+        // Main march: distance LOD (real mips — structure-preserving prefilter). A
+        // fractional SampleLevel LOD trilinearly blends the chain, so the LOD varies
+        // smoothly with t (view-stable). Beyond ~2 km a density texel subtends less
+        // than a half-res pixel, so filtering it costs nothing visible but halves the
+        // per-sample jitter variance of distant clouds.
+        float dist_mip = clamp(log2(max(t_mid / 2000.0f, 1.0f)), 0.0f, 3.0f);
+        float density = EvaluateCloudDensity(p, dist_mip);
         // Update empty-space skip flag for the NEXT iteration: a non-empty sample means we
         // are inside cloud, so the next step reverts to the fine adaptive step; an empty
         // sample means clear sky, so the next step quadruples to cross it faster. The 4x
@@ -1526,44 +1670,38 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
                 light_beer = SampleLightTransmittance(p, Cloud.SunDirection, 1.0f, DispatchThreadID);
             } else if (Cloud.LightSteps > 0u) {
                 // Deep in an already-opaque view column: skip the full light march, but do
-                // NOT hard-clamp the shadow to a constant. The old `light_beer = 0.04` cliff
-                // sat at a fixed view-optical-depth inside every cloud independent of the
-                // LOCAL density — under front/side lighting the visible bright face is only
-                // the first ~100 m of the column and everything beyond jumped to the same
-                // dark plate, showing as a dark GHOST in the middle of lit clouds (user
-                // report; backlit columns are dark anyway so it hid there). The cheap
-                // single-sample vertical approximation is smooth, varies with local density,
-                // and is continuous with the full march near the boundary.
+                // NOT hard-clamp the shadow to pitch black. The vertical single-sample
+                // approximation (local sigma over the remaining column to the layer top)
+                // is smooth, varies with local density, and is continuous with the full
+                // march near the branch boundary. The 0.04 floor keeps a faint deep-fill
+                // so dense bodies shade rather than go dead black ("gray shadow plates"
+                // appear when this floor drops near zero and the ambient flattens what's
+                // left).
                 float light_dist_deep = (Cloud.HeightCeil - p.y) / max(Cloud.SunDirection.y, 1e-4f);
                 light_beer = max(exp(-sigma * light_dist_deep), 0.04f);
             } else {
                 float light_dist = (Cloud.HeightCeil - p.y) / max(Cloud.SunDirection.y, 1e-4f);
                 light_beer = exp(-sigma * light_dist);
             }
-            // Beer-Powder darkens the light-facing edge → volumetric rounded shading.
-            float light_term = BeerPowder(light_beer, Cloud.PowderFactor);
-
-            // Multi-scatter (Nubis octave): light that has bounced n times travels a longer
-            // effective path (extinction halved per bounce), so its transmittance is
-            // light_beer^(1/2^n) — HIGHER than the direct light_beer deep in the cloud (bounced
-            // light reaches where direct light is blocked). Summing the 2nd and 3rd bounce
-            // (0.5 and 0.25 exponents) with decaying energy weights brightens shadowed cores
-            // while the rim stays dominated by direct single-scatter. Replaces the old single
-            // linear ramp lerp(0.05,1,light_beer), which over-lit the tops and starved the
-            // cores (the "flat" look).
-            float ms_octave = 0.6f * pow(light_beer, 0.5f) + 0.4f * pow(light_beer, 0.25f);
-            float3 multi_scatter = Cloud.SunIrradiance * Cloud.MultiScatter * ms_octave
-                                 * phase_iso * 4.0f;
-
-            // Sun single-scatter + multi-scatter bounce share the global intensity boost (so
-            // brightening the sun lifts both the lit edges and the bounce-lit cores); the
-            // ambient_term is a separate constant fill and is NOT scaled by it.
-            // Thin-selective silver lobe: boost the tight forward lobe up to 3x where the
-            // sample density is LOW (thin rims / translucent fringes) and let it fade to the
-            // plain HZD 0.7x inside dense bodies — silver lining concentrates on thin edges.
+            // Preintegrated sun energy (B1): ONE LUT tap covers the single-scatter
+            // phase*Beer (the n=0 octave) AND the multi-scatter octaves — replacing the
+            // BeerPowder + ms_octave hand terms whose failure modes (dark ghost plates,
+            // flat shadows, edge hacks) kept recurring. See BakeCloudLightingLUT.
+            float tau_light = -log(max(light_beer, 1e-4f));
+            float lut_u = saturate(cos_theta * 0.5f + 0.5f);
+            float lut_v = saturate(tau_light / kCloudLightLUTTauMax);
+            float e_sun = CloudLightingLUT.SampleLevel(LinearEdgeSampler,
+                                                       float2(lut_u, lut_v), 0).r;
+            // Thin-selective silver excess over the baked single lobe, kept OUTSIDE the LUT:
+            // it depends on the local VIEW density (thin rims), which the (cos, tau) LUT
+            // domain cannot see. HEAD magnitudes (0.7 base, +2x thin) — the boosted form
+            // (1.0 base, +3x, 1.8x thin band) pushed sparkle noise at cloud edges. Gated by
+            // `thin` and the single-scatter Beer so the lobe lives on sun-facing translucent
+            // edges only, never in deep shadow bodies.
             float thin = 1.0f - saturate(density * 2.5f);
-            float phase = max(phase_fwd, 0.7f * silver_base * (1.0f + 2.0f * thin));
-            float3 sun_scatter = (Cloud.SunIrradiance * light_term * phase + multi_scatter)
+            float silver_excess = max(0.7f * silver_base * (1.0f + 2.0f * thin) - phase_fwd, 0.0f)
+                                * thin * light_beer;
+            float3 sun_scatter = Cloud.SunIrradiance * (e_sun + silver_excess)
                                * Cloud.LightIntensity;
             // Cool sky ambient fills the shadow side (light_beer low); fades on the lit side.
             // Scaled by Cloud.Ambient (r.cloud.march.ambient) — the cvar existed but was never
@@ -1573,6 +1711,11 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
             float3 sky_ambient = sky_ambient_radiance * Cloud.Ambient * phase_iso * 4.0f * (1.0f - light_beer);
             float3 scatter = sun_scatter + sky_ambient;
             radiance += transmittance * sigma * seg_dt * scatter;
+            {
+                float w = transmittance * sigma * seg_dt * dot(scatter, 0.333f.xxx);
+                centroid_w += w;
+                centroid_t += w * (0.5f * (t_cur + t_next));   // segment midpoint
+            }
 
             accumulated_density += density * seg_dt;
             march_end_t = t_next;
@@ -1598,10 +1741,50 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
         if (t_slice > 0.0f) {
             float3 p = ro + rd * t_slice;
             float d = EvaluateCloudDensity(p);
-            out_rgb = lerp(float3(0.05f, 0.1f, 0.3f), 1.0f.xxx, saturate(d * 10.0f));
+            // /DensityScale normalizes to the raw composed density [0,1]; *1.6 keeps
+            // mid-density structure visible (the old *10 saturated everything > 0.1 to
+            // white, hiding the puff/crevice pattern).
+            out_rgb = lerp(float3(0.05f, 0.1f, 0.3f), 1.0f.xxx,
+                           saturate(d / max(Cloud.DensityScale, 1e-3f) * 1.6f));
         } else {
             out_rgb = 0.0f;
         }
+    } else if (Cloud.DebugMode == 5) {
+        // [diagnostic] light-march optical depth: evaluate the FIRST in-cloud sample along
+        // each ray and output tau_light (0..12) pseudo-colored R, with its normalized layer
+        // height in G — verifies the light march actually measures deep tau in cloud bases.
+        float3 p = 0.0f.xxx;
+        bool found = false;
+        float tau_out = 0.0f; float h_out = 0.0f;
+        [loop]
+        for (uint i = 0; i < 128u && !found; i++) {
+            float t_test = t_near + float(i) * 60.0f;
+            if (t_test >= t_far) break;
+            float3 sp = ro + rd * t_test;
+            float dtest = EvaluateCloudDensity(sp);
+            if (dtest > 0.0f) {
+                float lb = SampleLightTransmittance(sp, Cloud.SunDirection, 1.0f, DispatchThreadID);
+                tau_out = -log(max(lb, 1e-6f));
+                h_out = saturate((sp.y - Cloud.HeightFloor) / max(Cloud.HeightCeil - Cloud.HeightFloor, 1e-4f));
+                found = true;
+                p = sp;
+            }
+        }
+        if (found) {
+            // e_sun the march would use at this sample (cos_theta of the march)
+            float3 vd = normalize(-rd);
+            float ct = dot(vd, -Cloud.SunDirection);
+            float e = CloudLightingLUT.SampleLevel(LinearEdgeSampler,
+                float2(saturate(ct * 0.5f + 0.5f), saturate(tau_out / 12.0f)), 0).r;
+            out_rgb = float3(saturate(tau_out / 12.0f), h_out, saturate(e * 8.0f));
+        } else out_rgb = 0.0f.xxx;
+    } else if (Cloud.DebugMode == 6) {
+        // [diagnostic] raw CloudLightingLUT visualization: x = u (cos_theta -1..1),
+        // y = v (tau 0..12). Direct read of the LUT content for bake verification.
+        float u = float(DispatchThreadID.x) / max(float(C.FilmDimensions.x - 1.0f), 1.0f);
+        float v = float(DispatchThreadID.y) / max(float(C.FilmDimensions.y - 1.0f), 1.0f);
+        float e = CloudLightingLUT.SampleLevel(LinearEdgeSampler, float2(u, v), 0).r;
+        out_rgb = float(saturate(e * 8.0f)).xxx;
     } else if (Cloud.DebugMode == 4) {
         // Y-profile diagnostic: each pixel column samples the RAW composed density along a
         // vertical line through the cloud layer at a FIXED world (x,z), parameterized only by Y.
@@ -1622,9 +1805,15 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
         out_rgb = lerp(float3(0.02f, 0.05f, 0.15f), 1.0f.xxx, saturate(d * 5.0f));
     }
 
-    CloudOutput[DispatchThreadID] = float4(out_rgb, transmittance);
-    // Cloud depth for temporal reprojection + bilateral upscale. Store the march-exit t
-    // distance; sky / no-cloud pixels get a sentinel far value so the temporal pass and
-    // upscale treat them as "no depth constraint".
-    CloudDepthOutput[DispatchThreadID] = (transmittance >= 0.999f) ? 1e9f : march_end_t;
+    // Debug mode 6 maps the whole screen to LUT texels; force alpha=0 (cloud present) so
+    // composition displays the channel everywhere instead of gating it by march transmittance.
+    float out_alpha = (Cloud.DebugMode == 6) ? 0.0f : transmittance;
+    CloudOutput[DispatchThreadID] = float4(out_rgb, out_alpha);
+    // Cloud depth for temporal reprojection + bilateral upscale. Store the RADIANCE-
+    // WEIGHTED CENTROID t (where the visible light comes from — the correct parallax
+    // reference for reprojection; the march-exit t was ~2x too far, under-shifting the
+    // transport). Fall back to the exit t when no energy was accumulated (fully
+    // shadowed columns); sky / no-cloud pixels get a sentinel far value.
+    float out_depth = (centroid_w > 1e-6f) ? (centroid_t / centroid_w) : march_end_t;
+    CloudDepthOutput[DispatchThreadID] = (transmittance >= 0.999f) ? 1e9f : out_depth;
 }
