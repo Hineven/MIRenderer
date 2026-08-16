@@ -11,8 +11,74 @@
 #include <rdg/rdg_fwd.h>
 #include <renderer/mi_cvar.h>
 #include <renderer/mi_renderer_fwd.h>
+#include <glm/glm.hpp>
 
 MI_NAMESPACE_BEGIN
+
+// Must stay in sync with the shader-side CloudParameters in headers/CloudAppearance.hlsl
+// (16-byte register packing, cbuffer size 224: 2 vec3 + 30 scalars in 14 x 16B registers).
+// Shared by the cloud bake / march passes AND the reference path tracer (which integrates
+// the same medium unbiasedly — the lighting ground truth).
+struct CloudUB {
+    glm::vec3 SunDirection;      // toward the sun (light falls from the layer top down)
+    float  DensityTileSize;      // world extent tiled by the density texture (x / z)
+    glm::vec3 SunIrradiance;     // sun radiance (TOA spectrum * color * intensity)
+    float  DensityFrequency;     // base Worley cells across the texture (octaves scale it)
+    float  DensityTileSizeY;     // vertical world extent tiled by the density texture (y)
+    float  DensityScale;         // global density multiplier
+    uint32_t   DensitySeed;          // noise seed offset
+    float  HeightFloor;          // cloud layer base height (world Y)
+    float  HeightCeil;           // cloud layer top height
+    float  Coverage;             // global coverage multiplier [0, 1]
+    float  CoverageMapScale;     // world extent tiled by the CPU coverage map
+    uint32_t   UseCoverageMap;        // sample the CPU coverage map
+    uint32_t   DensityOctaves;       // Worley octaves combined at march time (1..3)
+    uint32_t   MarchSteps;           // max ray march steps
+    uint32_t   DebugMode;            // 0 normal, 1 density, 2 transmittance, 3 density slice
+    float  Extinction;           // extinction coefficient per unit density (1/m)
+    float  Powder;               // powder effect strength (0 = off)
+    float  DebugSliceHeight;     // density slice debug height (world Y)
+    uint32_t   DensityRes;           // density texture resolution (per axis)
+    float  DetailTileSize;       // world extent tiled by the 64^3 detail texture (all axes)
+    float  DetailErosion;        // detail erosion amount subtracted from shape density
+    uint32_t   UseDetail;            // sample the detail erosion texture
+    uint32_t   DetailRes;            // detail texture resolution (per axis)
+    float  CoverageDriftScale;   // coverage drift (density modulation) world scale (m)
+    uint32_t   UsePerCloudTop;       // derive the cloud top height per coverage patch
+    uint32_t   UsePWShape;           // channel A holds Perlin-Worley (M-4) instead of clustering
+    uint32_t   UseCumulusProfile;    // prototype asymmetric profile + per-cloud top (M-2)
+    uint32_t   CoverageSeed;         // march-time coverage field seed (drift seed = seed + 31)
+    // --- lighting / temporal extensions (register block 9-12) ---
+    float  PhaseG;               // HG phase function anisotropy g
+    float  Ambient;              // ambient/sky scattering term [0,1]
+    uint32_t   RenderScale;          // downsample factor (1/2/4)
+    uint32_t   TemporalEnable;       // 1 = run temporal accumulation pass
+    float  TemporalAlpha;        // current-frame blend weight for temporal accumulation
+    uint32_t   TemporalReset;        // 1 = reset history this frame
+    uint32_t   HalfFilmDimensions_X; // half-resolution film width (for the march dispatch / shaders)
+    uint32_t   HalfFilmDimensions_Y; // half-resolution film height
+    // --- self-shadowing / multi-scatter light extensions ---
+    uint32_t   LightSteps;           // light-direction march sample count (0 = vertical approximation)
+    float  LightStepSize;        // light-march step length (m)
+    float  MultiScatter;         // multi-scattering ambient bounce strength [0,1]
+    float  PowderFactor;         // Beer-Powder factor for the light term (0 disables)
+    float  LightIntensity;       // global sun in-scatter brightness multiplier
+    float  TemporalForceBlend;   // DEBUG: override temporal history weight (-1 = off)
+    float  ConeMipScale;         // cone/mip density sampling scale (0 = off)
+    float  ConeMipMax;           // max density mip level for cone sampling
+    // --- sparse sampling / wind advection (Nubis 1/16 temporal reconstruction) ---
+    glm::vec3 WindVelocityWorld; // global cloud advection velocity (m/s); 0 = static clouds
+    float     WindDeltaTime;     // frame delta time (s) for reprojection / advection
+    float     CoverageExtent;    // world extent (m) tiled by the baked coverage map
+    uint32_t      CoverageRes;       // baked coverage map resolution (per axis)
+    uint32_t      AuthoredCoverageMap; // 1 = an authored map owns coverage mip 0 (bake writes aux only)
+    uint32_t      _pad3;               // explicit tail pad: HLSL rounds the cbuffer to 16B registers
+};
+// Guard the UB layout: 14 x 16B registers = 224 bytes, matching the shader-side cbuffer.
+static_assert(sizeof(CloudUB) == 224, "CloudUB must match the CloudParameters cbuffer layout");
+
+// Fill the per-frame cloud parameters shared by the bake / march / path-tracing passes.
+void FillCloudUB (CloudUB & cloud, RendererView * view);
 
 // Density field resolution (per axis). Shared by the texture creation
 // (RendererViewPersistentData::Init) and the bake dispatch / UB fill (r_cloud.cpp).

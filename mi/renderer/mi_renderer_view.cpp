@@ -365,21 +365,37 @@ void RendererViewPersistentData::Init() {
     cloud_.detail_->SetName("CloudDetail");
     cloud_.detail_->SetExport();
 
-    cloud_.coverage_ = RDGTexture::Create2D(
-        kCloudCoverageMapRes, kCloudCoverageMapRes, PixelFormatType::kR8G8B8A8_UNORM,
+    cloud_.coverage_ = RDGTexture::Create(RHITextureDesc{
+        RHITextureType::k2D,
+        {kCloudCoverageMapRes, kCloudCoverageMapRes, 1},
+        kCloudCoverageMips, 1, PixelFormatType::kR8G8B8A8_UNORM,
         RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kUnorderedAccess
-    );
+        | RHITextureUsageFlagBits::kTransferSrc
+    });
     cloud_.coverage_->SetName("CloudCoverageMap");
     cloud_.coverage_->SetExport();
 
-    // Preintegrated cloud lighting LUT (B1): 64x64 RGBA16F, baked by BakeCloudLightingLUT
-    // (see r_cloud.cpp). E(cos_theta, tau) covers single-scatter phase*Beer AND the
-    // multi-scatter octaves in one texture tap.
-    cloud_.lighting_lut_ = RDGTexture::Create2D(
-        64, 64, PixelFormatType::kR16G16B16A16_FLOAT,
+    // Per-position 2D fields baked alongside the coverage map (one tap replaces the
+    // ~14 analytic Perlin octaves EvaluateCloudDensity used to run per sample).
+    cloud_.aux_field_ = RDGTexture::Create2D(
+        kCloudCoverageMapRes, kCloudCoverageMapRes, PixelFormatType::kR8G8B8A8_UNORM,
         RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kUnorderedAccess
+        | RHITextureUsageFlagBits::kTransferSrc
+    );
+    cloud_.aux_field_->SetName("CloudAuxField");
+    cloud_.aux_field_->SetExport();
+
+    // Preintegrated cloud lighting LUT (B1): 64x16x16 RGBA16F 3D texture, baked by
+    // BakeCloudLightingLUT (see r_cloud.cpp). E(cos_theta, tau_far, density): the sun
+    // energy in one tap — the density axis separates dense-pocket diffusion from wisp
+    // edges (2D (cos,tau) basis-fit floors at ~0.153 cloud-L1 vs the 512spp reference).
+    cloud_.lighting_lut_ = RDGTexture::Create3D(
+        64, 16, 16, PixelFormatType::kR16G16B16A16_FLOAT,
+        RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kUnorderedAccess
+        | RHITextureUsageFlagBits::kTransferSrc
     );
     cloud_.lighting_lut_->SetName("CloudLightingLUT");
+    cloud_.lighting_lut_->SetExport();
 }
 
 void RendererViewPersistentData::FinalUpdate(RendererView *view) {

@@ -732,7 +732,9 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
         Render_DrawToOutput(view, builder, view->diffuse_indirect_lighting_->radiance.Raw(), {}, flags);
     else if (type == 8) {
         Render_PathTracing(view, builder);
-        Render_DrawToOutput(view, builder, view->debug_output_.Raw(), {}, flags);
+        // Same tone mapping as the composed output (type 0): the reference and the
+        // real-time result must be compared in one space (raw linear clipped at display).
+        Render_DrawToOutput(view, builder, view->debug_output_.Raw(), DrawToOutputMappingType::eRadianceToSRGB, flags);
     } else if (type == 9) {
         Render_DrawToOutput(view, builder,
             view->diffuse_indirect_lighting_->screen_probe_radiance_depth.Raw(), {}, flags);

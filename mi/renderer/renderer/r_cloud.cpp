@@ -87,8 +87,6 @@ CVar<float> CVar_CloudConeMipMax("r.cloud.march.cone_mip_max", "Maximum density 
 // loosened alpha k (2..4 vs dense 1..3 — the carried history is spatially smooth so its
 // local sigma is small; dense k fattened clouds via edge diffusion). Verified: no periodic
 // sawtooth, edge smoothness ~8/10 (zoomed Doubao), sky coverage matches dense (0.56 vs 0.55).
-CVar<int> CVar_CloudSparsePattern("r.cloud.sparse.pattern", "Sparse sampling: 16 = 1/16 stochastic (default; one pixel per 4x4 block per frame, history-neighborhood-clipped reconstruction), 0 = dense (2x march cost, marginally smoother edges).", 16);
-CVar<int> CVar_CloudWarmupFrames("r.cloud.warmup.frames", "Number of DENSE march frames after a temporal reset before switching back to sparse sampling. Sparse only samples each pixel every 16 frames, so without a dense warm-up a reset takes ~250 frames to converge; ~28 dense frames reaches a ~3.5% residual (one fresh sample per pixel per frame), after which sparse steady-state maintains it. 40: post-reset stipple settles visibly sooner than 28 with the raised extinction (denser gradients converge slower per sample).", 40);
 CVar<float> CVar_CloudWindVelX("r.cloud.wind.velocity_x", "Cloud advection wind velocity X (m/s). History reprojection offsets by this to keep long history aligned with drifting clouds (anti-ghost). 0 = static.", 0.0f);
 CVar<float> CVar_CloudWindVelY("r.cloud.wind.velocity_y", "Cloud advection wind velocity Y (m/s, usually 0 for horizontal cumulus advection).", 0.0f);
 CVar<float> CVar_CloudWindVelZ("r.cloud.wind.velocity_z", "Cloud advection wind velocity Z (m/s).", 0.0f);
@@ -110,65 +108,6 @@ CVar<std::string> CVar_CloudShapeFile("r.cloud.density.shape_file", "RAW RGBA8 2
 // by the offline generator, see tmp/make_detail_texture.py).
 CVar<std::string> CVar_CloudDetailFile("r.cloud.detail.file", "RAW RGBA8 64x64x64 detail texture file (RG erosion octaves, BA curl). Replaces the procedural detail bake when set; mips regenerate after upload.", "");
 
-// Must stay in sync with the shader-side CloudParameters in Cloud.hlsl (16-byte
-// register packing, cbuffer size 192: 2 vec3 + 30 scalars in 12 x 16B registers).
-struct CloudUB {
-    glm::vec3 SunDirection;      // toward the sun (light falls from the layer top down)
-    float  DensityTileSize;      // world extent tiled by the density texture (x / z)
-    glm::vec3 SunIrradiance;     // sun radiance (TOA spectrum * color * intensity)
-    float  DensityFrequency;     // base Worley cells across the texture (octaves scale it)
-    float  DensityTileSizeY;     // vertical world extent tiled by the density texture (y)
-    float  DensityScale;         // global density multiplier
-    uint   DensitySeed;          // noise seed offset
-    float  HeightFloor;          // cloud layer base height (world Y)
-    float  HeightCeil;           // cloud layer top height
-    float  Coverage;             // global coverage multiplier [0, 1]
-    float  CoverageMapScale;     // world extent tiled by the CPU coverage map
-    uint   UseCoverageMap;       // sample the CPU coverage map
-    uint   DensityOctaves;       // Worley octaves combined at march time (1..3)
-    uint   MarchSteps;           // max ray march steps
-    uint   DebugMode;            // 0 normal, 1 density, 2 transmittance, 3 density slice
-    float  Extinction;           // extinction coefficient per unit density (1/m)
-    float  Powder;               // powder effect strength (0 = off)
-    float  DebugSliceHeight;     // density slice debug height (world Y)
-    uint   DensityRes;           // density texture resolution (per axis)
-    float  DetailTileSize;       // world extent tiled by the 64^3 detail texture (all axes)
-    float  DetailErosion;        // detail erosion amount subtracted from shape density
-    uint   UseDetail;            // sample the detail erosion texture
-    uint   DetailRes;            // detail texture resolution (per axis)
-    float  CoverageDriftScale;   // coverage drift (density modulation) world scale (m)
-    uint   UsePerCloudTop;       // derive the cloud top height per coverage patch
-    uint   UsePWShape;           // channel A holds Perlin-Worley (M-4) instead of clustering
-    uint   UseCumulusProfile;    // prototype asymmetric profile + per-cloud top (M-2)
-    uint   CoverageSeed;         // march-time coverage field seed (drift seed = seed + 31)
-    // --- lighting / temporal extensions (register block 9-12) ---
-    float  PhaseG;               // HG phase function anisotropy g
-    float  Ambient;              // ambient/sky scattering term [0,1]
-    uint   RenderScale;          // downsample factor (1/2/4)
-    uint   TemporalEnable;       // 1 = run temporal accumulation pass
-    float  TemporalAlpha;        // current-frame blend weight for temporal accumulation
-    uint   TemporalReset;        // 1 = reset history this frame
-    uint   HalfFilmDimensions_X; // half-resolution film width (for the march dispatch / shaders)
-    uint   HalfFilmDimensions_Y; // half-resolution film height
-    // --- self-shadowing / multi-scatter light extensions ---
-    uint   LightSteps;           // light-direction march sample count (0 = vertical approximation)
-    float  LightStepSize;        // light-march step length (m)
-    float  MultiScatter;         // multi-scattering ambient bounce strength [0,1]
-    float  PowderFactor;         // Beer-Powder factor for the light term (0 disables)
-    float  LightIntensity;       // global sun in-scatter brightness multiplier
-    float  TemporalForceBlend;   // DEBUG: override temporal history weight (-1 = off)
-    float  ConeMipScale;         // cone/mip density sampling scale (0 = off)
-    float  ConeMipMax;           // max density mip level for cone sampling
-    // --- sparse sampling / wind advection (Nubis 1/16 temporal reconstruction) ---
-    glm::vec3 WindVelocityWorld; // global cloud advection velocity (m/s); 0 = static clouds
-    float     WindDeltaTime;     // frame delta time (s) for reprojection / advection
-    uint      SparsePattern;     // 0 = dense (every pixel every frame), 16 = 1/16 stochastic
-    float     CoverageExtent;    // world extent (m) tiled by the baked coverage map
-    uint      CoverageRes;       // baked coverage map resolution (per axis)
-    uint      _pad2;
-};
-// Guard the UB layout: 14 x 16B registers = 224 bytes, matching the shader-side cbuffer.
-static_assert(sizeof(CloudUB) == 224, "CloudUB must match the CloudParameters cbuffer layout");
 
 // Density field resolution (must match the texture created in
 // RendererViewPersistentData::Init and the shader's period assumptions).
@@ -221,7 +160,7 @@ public:
     DECLARE_SHADER()
     BEGIN_SHADER_PARAMETERS(Parameters)
         SHADER_UNIFORM_BUFFER(CloudUB, Cloud)
-        SHADER_RESOURCE_PARAMETER(RWTexture2D, CloudLightingLUTOutput)
+        SHADER_RESOURCE_PARAMETER(RWTexture3D, CloudLightingLUTOutput)
     END_SHADER_PARAMETERS()
     RDG_SHADER_USE_PARAMETERS(Parameters)
 };
@@ -234,11 +173,26 @@ public:
     BEGIN_SHADER_PARAMETERS(Parameters)
         SHADER_UNIFORM_BUFFER(CloudUB, Cloud)
         SHADER_RESOURCE_PARAMETER(RWTexture2D, CloudCoverageOutput)
+        SHADER_RESOURCE_PARAMETER(RWTexture2D, CloudAuxFieldOutput)
     END_SHADER_PARAMETERS()
     RDG_SHADER_USE_PARAMETERS(Parameters)
 };
 
 IMPLEMENT_RDG_COMPUTE_SHADER(CloudCoverageBakeShader, "mi/renderer/shaders/Cloud.hlsl", "BakeCloudCoverage")
+
+// Coverage MAX-mip chain: 2x2 MAX reduction per level (conservative upper bound of the
+// coverage field). Consumed by the reference path tracer's empty-space skip.
+class CloudCoverageMaxMipShader : public RDGShader {
+public:
+    DECLARE_SHADER()
+    BEGIN_SHADER_PARAMETERS(Parameters)
+        SHADER_RESOURCE_PARAMETER(RWTexture2D, CoverageSourceMip)
+        SHADER_RESOURCE_PARAMETER(RWTexture2D, CoverageDestMip)
+    END_SHADER_PARAMETERS()
+    RDG_SHADER_USE_PARAMETERS(Parameters)
+};
+
+IMPLEMENT_RDG_COMPUTE_SHADER(CloudCoverageMaxMipShader, "mi/renderer/shaders/Cloud.hlsl", "BakeCloudCoverageMaxMips")
 
 class CloudRayMarchShader : public RDGShader {
 public:
@@ -249,10 +203,10 @@ public:
         SHADER_RESOURCE_PARAMETER(Texture3D, CloudDensity)
         SHADER_RESOURCE_PARAMETER(Texture3D, CloudDetail)
         SHADER_RESOURCE_PARAMETER(Texture2D, CloudCoverageMap)
+        SHADER_RESOURCE_PARAMETER(Texture2D, CloudAuxField)
         SHADER_RESOURCE_PARAMETER(Texture2D, G_Depth)
-        SHADER_RESOURCE_PARAMETER(Texture2D, HistoryDepthCount)  // prev-frame depth+count (per-pixel warm-up)
         SHADER_RESOURCE_PARAMETER(TextureCube, EnvironmentMap)    // dynamic sky cube: sky-dome ambient
-        SHADER_RESOURCE_PARAMETER(Texture2D, CloudLightingLUT)     // preintegrated sun energy E(cos, tau)
+        SHADER_RESOURCE_PARAMETER(Texture3D, CloudLightingLUT)      // preintegrated sun energy E(cos, tau, density)
         SHADER_RESOURCE_PARAMETER(SamplerState, LinearWrapSampler)
         SHADER_RESOURCE_PARAMETER(SamplerState, PointEdgeSampler)
         SHADER_RESOURCE_PARAMETER(SamplerState, LinearEdgeSampler)   // CloudLightingLUT tap
@@ -319,7 +273,9 @@ void CloudLightingData::Allocate(RenderGraphBuilder &builder, RendererView *view
     );
     depth->SetName("CloudDepth");
     radiance_full = builder.CreateTexture2D(
-        view->film_width_, view->film_height_, PixelFormatType::kR16G16B16A16_FLOAT
+        view->film_width_, view->film_height_, PixelFormatType::kR16G16B16A16_FLOAT,
+        RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kUnorderedAccess
+        | RHITextureUsageFlagBits::kTransferSrc
     );
     radiance_full->SetName("CloudRadianceTransmittanceFull");
     depth_full = builder.CreateTexture2D(
@@ -328,8 +284,9 @@ void CloudLightingData::Allocate(RenderGraphBuilder &builder, RendererView *view
     depth_full->SetName("CloudDepthFull");
 }
 
-// Fill the per-frame cloud parameters shared by the bake / march passes.
-static void FillCloudUB(CloudUB & cloud, RendererView *view) {
+// Fill the per-frame cloud parameters shared by the bake / march / path-tracing passes
+// (declaration in r_cloud.h; the reference path tracer binds the same medium definition).
+void FillCloudUB(CloudUB & cloud, RendererView *view) {
     // Direction TOWARD the sun (same convention as the atmosphere, see r_sky.cpp
     // FillAtmosphereUB: the directional light's direction is the light's *travel*
     // direction, so the sun lives in the opposite direction). The cloud light path goes
@@ -337,10 +294,12 @@ static void FillCloudUB(CloudUB & cloud, RendererView *view) {
     glm::vec3 to_sun = glm::vec3(0.0f, 1.0f, 0.0f);
     glm::vec3 sun_color = glm::vec3(1.0f);
     float sun_intensity = 1.0f;
+    bool sun_enabled = true;
     if (view->scene_) {
         to_sun = -view->scene_->directional_light_.direction;
         sun_color = view->scene_->directional_light_.color;
         sun_intensity = view->scene_->directional_light_.intensity;
+        sun_enabled = view->scene_->directional_light_.enabled;
     }
     if (glm::length(to_sun) < 1e-6f) to_sun = glm::vec3(0.0f, 1.0f, 0.0f);
 
@@ -348,12 +307,13 @@ static void FillCloudUB(CloudUB & cloud, RendererView *view) {
     // Atmosphere-coupled sun irradiance: attenuate the TOA spectrum by the clear-sky
     // transmittance along the sun ray AT THE CLOUD LAYER'S MID ALTITUDE (matching the
     // direct-light path, which uses the ground-level variant — see r_directional_light.h).
-    // Without this, clouds stayed at full TOA brightness at every sun elevation while the
-    // sky and terrain dimmed/reddened — an inconsistent, pasted-on look compensated only
-    // by the r.cloud.light.intensity global multiplier.
+    // Zeroed when the light is disabled — the march must respect the switch like the
+    // reference path tracer's NEE does (caught by the sun-off decomposition experiment).
     const float cloud_alt = 0.5f * (CVar_CloudDensityHeightFloor.Get() + CVar_CloudDensityHeightCeil.Get());
-    cloud.SunIrradiance = kSolarIrradianceTOA * ComputeAtmosphereSunTransmittance(to_sun, cloud_alt)
-                        * sun_color * sun_intensity;
+    cloud.SunIrradiance = sun_enabled
+        ? kSolarIrradianceTOA * ComputeAtmosphereSunTransmittance(to_sun, cloud_alt)
+              * sun_color * sun_intensity
+        : glm::vec3(0.0f);
     cloud.DensityTileSize = CVar_CloudDensityTileSize.Get();
     cloud.DensityFrequency = CVar_CloudDensityFrequency.Get();
     cloud.DensityTileSizeY = CVar_CloudDensityTileSizeY.Get();
@@ -406,7 +366,6 @@ static void FillCloudUB(CloudUB & cloud, RendererView *view) {
     cloud.ConeMipScale = CVar_CloudConeMipScale.Get();
     cloud.ConeMipMax = CVar_CloudConeMipMax.Get();
     // Sparse sampling / wind advection (Nubis 1/16 temporal).
-    cloud.SparsePattern = (uint32_t)std::max(0, CVar_CloudSparsePattern.Get());
     cloud.WindVelocityWorld = glm::vec3(CVar_CloudWindVelX.Get(),
                                         CVar_CloudWindVelY.Get(),
                                         CVar_CloudWindVelZ.Get());
@@ -416,10 +375,11 @@ static void FillCloudUB(CloudUB & cloud, RendererView *view) {
     cloud.WindDeltaTime = 1.0f / 60.0f;
     cloud.CoverageExtent = kCloudCoverageMapExtent;
     cloud.CoverageRes = kCloudCoverageMapRes;
-    cloud._pad2 = 0u;
+    cloud.AuthoredCoverageMap = 0u; // the coverage bake pass overrides this from the active state
 }
 
 static void GenerateCloudTextureMips (RenderGraphBuilder &builder, RDGTexture *density, RDGTexture *detail);
+static void GenerateCloudCoverageMaxMips (RenderGraphBuilder &builder, RDGTexture *coverage);
 
 void Renderer::Render_UpdateCloudDensity(RendererView *view, RenderGraphBuilder &builder) {
     auto & cloud = view->persistent_data_->cloud_;
@@ -456,8 +416,9 @@ void Renderer::Render_UpdateCloudDensity(RendererView *view, RenderGraphBuilder 
         FillCloudUB(*lut_ub, view);
         lut_params->Cloud = lut_ub;
         lut_params->CloudLightingLUTOutput = cloud.lighting_lut_.Raw();
+        // 3D bake: 64 cos x 16 tau x 16 density texels, 8x8x8 workgroups.
         Helpers::AddComputePass(builder, lut_shader, lut_params,
-            64 / 8, 64 / 8, 1, RDGPassFlagBits::kNeverCull);
+            64 / 8, 16 / 8, 16 / 8, RDGPassFlagBits::kNeverCull);
         cloud.need_lighting_lut_bake_ = false;
     }
 
@@ -468,9 +429,12 @@ void Renderer::Render_UpdateCloudDensity(RendererView *view, RenderGraphBuilder 
     // EvaluateCoverageField, so it only takes effect on a re-bake. Treating it like the seed
     // (dirty-check -> re-bake) makes it live-ish (one-frame delay) WITHOUT a per-pixel
     // march-time remap (which was a performance regression).
-    if (CVar_CloudCoverageSeed.IsDirty() || CVar_CloudDensityCoverage.IsDirty()) {
+    if (CVar_CloudCoverageSeed.IsDirty() || CVar_CloudDensityCoverage.IsDirty()
+        || CVar_CloudDensitySeed.IsDirty() || CVar_CloudDetailTileSize.IsDirty()) {
         CVar_CloudCoverageSeed.ClearDirty();
         CVar_CloudDensityCoverage.ClearDirty();
+        CVar_CloudDensitySeed.ClearDirty();
+        CVar_CloudDetailTileSize.ClearDirty();
         cloud.need_coverage_update_ = true;
     }
 
@@ -493,6 +457,7 @@ void Renderer::Render_UpdateCloudDensity(RendererView *view, RenderGraphBuilder 
                 Helpers::Upload_Async(RHI::Get().GetGraphicsCommandQueue(), coverage_texture,
                     data.data(), data.size(), RHITextureLayoutType::kGeneral, RHIGPUAccessFlagBits::kShaderRW);
                 cloud.coverage_map_active_ = true;
+                cloud.need_coverage_mips_ = true;
                 MI_LOG(MIInfraLogType::kInfo, "Cloud coverage map uploaded from {}", path);
             } else {
                 MI_LOG(MIInfraLogType::kWarning, "Cloud coverage map file rejected (size {}, expected {}): {}",
@@ -573,11 +538,20 @@ void Renderer::Render_UpdateCloudDensity(RendererView *view, RenderGraphBuilder 
         auto cov_ub = builder.Allocate<CloudUB>();
         FillCloudUB(*cov_ub, view);
         cov_params->Cloud = cov_ub;
+        cov_ub->AuthoredCoverageMap = cloud.coverage_map_active_ ? 1u : 0u;
         cov_params->CloudCoverageOutput = cloud.coverage_.Raw();
+        cov_params->CloudAuxFieldOutput = cloud.aux_field_.Raw();
         Helpers::AddComputePass(builder, cov_shader, cov_params,
             kCloudCoverageMapRes / 8, kCloudCoverageMapRes / 8, 1,
             RDGPassFlagBits::kNeverCull);
         cloud.need_coverage_update_ = false;
+        cloud.need_coverage_mips_ = true;
+    }
+    // The MAX-mip chain must track every writer of coverage mip 0 (procedural bake above,
+    // authored-map upload in the CVar block earlier in this function).
+    if (cloud.need_coverage_mips_) {
+        GenerateCloudCoverageMaxMips(builder, cloud.coverage_.Raw());
+        cloud.need_coverage_mips_ = false;
     }
 
     if (!cloud.need_bake_ && !cloud.need_shape_mips_) return;
@@ -657,6 +631,27 @@ static void GenerateCloudTextureMips (RenderGraphBuilder &builder, RDGTexture *d
     }
 }
 
+// Coverage MAX-mip chain (one dispatch per level, the same in-place read i-1 / write i
+// pattern as GenerateCloudTextureMips): each texel is the MAX over its 2x2 children, an
+// upper bound of the bilinear coverage read anywhere inside its footprint. The reference
+// path tracer's empty-space skip probes this chain (see CloudAppearance.hlsl).
+static void GenerateCloudCoverageMaxMips (RenderGraphBuilder &builder, RDGTexture * coverage) {
+    auto & lib = RDGShaderLibrary::Get();
+    auto shader = lib.GetShader<CloudCoverageMaxMipShader>();
+    if (!shader) return;
+    for (uint32_t mip = 1; mip < kCloudCoverageMips; mip++) {
+        uint32_t src = kCloudCoverageMapRes >> (mip - 1);
+        auto p = builder.Allocate<CloudCoverageMaxMipShader::ShaderParameters>();
+        p->CoverageSourceMip = coverage;
+        p->CoverageSourceMip.mip_level = mip - 1;
+        p->CoverageDestMip = coverage;
+        p->CoverageDestMip.mip_level = mip;
+        Helpers::AddComputePass(builder, shader, p,
+            DivideAndRoundUp(src, 8u), DivideAndRoundUp(src, 8u), 1,
+            RDGPassFlagBits::kNeverCull);
+    }
+}
+
 void Renderer::Render_CloudRayMarch(RendererView *view, RenderGraphBuilder &builder) {
     if (!CVar_EnableCloud.Get()) {
         // No cloud resources: downstream passes (composition) bind them as nullptr,
@@ -673,33 +668,12 @@ void Renderer::Render_CloudRayMarch(RendererView *view, RenderGraphBuilder &buil
     params->View = view->view_common_params_;
     auto ub = builder.Allocate<CloudUB>();
     FillCloudUB(*ub, view);
-    // Dense warm-up: on the first valid frame (history not yet seeded), an explicit temporal
-    // reset, or while the warm-up counter is running, march EVERY pixel so the temporal pass
-    // seeds/blends history with real samples instead of the sparse sky sentinel. Seeding
-    // sentinel would leave 15/16 pixels starting at "sky" and taking hundreds of frames
-    // (0.02/16 convergence rate) to shed it — the static 4x4 weave. The warm-up counter
-    // extends this over N dense frames (one sample per pixel per frame) so a reset converges
-    // to a ~5% residual in ~15-20 frames instead of ~250; the count-based EMA ramp then
-    // converges the remaining dense dither noise. Sparse reconstruction is only meaningful
-    // once a valid history exists, so this also correctly forces dense when temporal
-    // accumulation is disabled (temporal_valid_ never becomes true and the raw march is
-    // consumed directly by the upscale).
-    bool warming_up = CVar_CloudTemporalReset.Get() || !view->persistent_data_->cloud_.temporal_valid_
-                   || view->persistent_data_->cloud_.warmup_frames_ > 0;
-    if (warming_up) {
-        ub->SparsePattern = 0u;
-    }
     params->Cloud = ub;
     params->CloudDensity = view->persistent_data_->cloud_.density_.Raw();
     params->CloudDetail = view->persistent_data_->cloud_.detail_.Raw();
     params->CloudCoverageMap = view->persistent_data_->cloud_.coverage_.Raw();
+    params->CloudAuxField = view->persistent_data_->cloud_.aux_field_.Raw();
     params->G_Depth = view->g_buffer_->G_depth_.Raw();
-    // The per-pixel warm-up reads the accumulation count from the LATEST history depth. At
-    // this point in the frame the temporal pass has NOT yet swapped the ping-pong pairs, so
-    // the "write" TRef still holds last frame's output (the latest history). On the very first
-    // frame it is null → RDG binds a black texture (count 0), but the global warm-up forces
-    // dense anyway so the count is never read.
-    params->HistoryDepthCount = view->persistent_data_->cloud_.history_depth_write_.Raw();
     // Dynamic sky cubemap (or scene env): the cloud ambient integrates the ACTUAL sky, so
     // cloud shadows follow the sky's real colors (sunset warms the undersides automatically)
     // instead of the old hand-tinted constant. See the ambient section in Cloud.hlsl.
@@ -751,16 +725,6 @@ void Renderer::Render_CloudTemporal(RendererView *view, RenderGraphBuilder &buil
               || !cloud.history_radiance_ || !cloud.history_depth_
               || !cloud.history_radiance_write_ || !cloud.history_depth_write_;
 
-    // On reset, arm the dense-march warm-up so the fresh history converges in ~15-20 frames
-    // instead of the ~250 frames sparse sampling would need (see the march pass).
-    if (reset) {
-        cloud.warmup_frames_ = (uint32_t)std::max(0, CVar_CloudWarmupFrames.Get());
-    }
-    // The temporal pass must mirror the march's dense decision: during the warm-up the march
-    // overrides SparsePattern=0 (all pixels marched), so the temporal pass must also treat
-    // every pixel as active — otherwise it would "carry" history for 15/16 pixels even though
-    // they were freshly marched, throwing away the warm-up samples.
-    bool warming_up = reset || cloud.warmup_frames_ > 0;
 
     // Ensure both ping-pong pairs exist at the current half resolution AND the expected
     // format. Created once with SetExport so the RDG pool keeps the physical textures alive
@@ -774,10 +738,15 @@ void Renderer::Render_CloudTemporal(RendererView *view, RenderGraphBuilder &buil
                       && t->GetDesc().dimensions.height == half_h
                       && t->GetDesc().format == fmt;
         };
-        if (matches(rad, PixelFormatType::kR16G16B16A16_FLOAT) &&
+        // Radiance history is R32F: under deep accumulation the per-frame update
+        // (alpha * |fresh - hist| ~ 5e-5) is far below fp16 ulp (~5e-4) — the fp16
+        // store rounded to a random neighbor code every frame (measured rest L1
+        // floor 0.0007). Depth stays fp16 (depth/count/variance need no sub-ulp
+        // updates; count is integer-exact to 2048).
+        if (matches(rad, PixelFormatType::kR32G32B32A32_FLOAT) &&
             matches(dep, PixelFormatType::kR16G16B16A16_FLOAT)) return;
         rad = RDGTexture::Create2D(
-            half_w, half_h, PixelFormatType::kR16G16B16A16_FLOAT,
+            half_w, half_h, PixelFormatType::kR32G32B32A32_FLOAT,
             RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kUnorderedAccess | RHITextureUsageFlagBits::kTransfer);
         rad->SetName(rad_name);
         rad->SetExport();
@@ -806,12 +775,6 @@ void Renderer::Render_CloudTemporal(RendererView *view, RenderGraphBuilder &buil
     params->View = view->view_common_params_;
     auto ub = builder.Allocate<CloudUB>();
     FillCloudUB(*ub, view);
-    ub->TemporalReset = reset ? 1u : 0u;
-    if (warming_up) {
-        ub->SparsePattern = 0u;  // mirror the march's dense warm-up (see warming_up above):
-        // during a reset warm-up every pixel marched densely, so the temporal pass must
-        // BLEND those fresh samples instead of carrying history for 15/16 of them.
-    }
     params->Cloud = ub;
     // Sampled reads (the noisy march output).
     params->CurrentRadiance = view->cloud_lighting_->radiance.Raw();
@@ -837,12 +800,6 @@ void Renderer::Render_CloudTemporal(RendererView *view, RenderGraphBuilder &buil
         CVar_CloudTemporalReset.Set(false);
     }
     cloud.temporal_valid_ = true;
-    // Count down the dense warm-up after this frame's (dense) temporal blend has been issued.
-    // On the reset frame reset==true so the counter is left at kWarmupFrames (it was just
-    // armed); each subsequent warm-up frame decrements it once.
-    if (!reset && cloud.warmup_frames_ > 0) {
-        cloud.warmup_frames_--;
-    }
 }
 
 void Renderer::Render_CloudUpscale(RendererView *view, RenderGraphBuilder &builder) {

@@ -18,6 +18,9 @@ MI_NAMESPACE_BEGIN
 // the march (replacing the old per-sample procedural Worley+Perlin evaluation).
 constexpr uint32_t kCloudCoverageMapRes = 1024;
 constexpr float kCloudCoverageMapExtent = 16000.0f;   // >= 2x the coverage drift scale (8 km)
+// Full mip chain of the coverage map (MAX reduction — BakeCloudCoverageMaxMips): the
+// reference path tracer probes it to hop provably-empty cells while delta tracking.
+constexpr uint32_t kCloudCoverageMips = 11;  // 1024 -> 1
 
 // TODO move this to a internal header.
 // Snapshot of the *shape* generation CVars at the last bake; compare every frame to
@@ -93,6 +96,7 @@ struct RendererViewPersistentData {
         TRef<RDGTexture> density_;          // 3D 128^3 RGBA8 world-tiling Worley shape noise (bake target)
         TRef<RDGTexture> detail_;           // 3D 64^3 RGBA8 high-frequency Worley detail (edge erosion, bake target)
         TRef<RDGTexture> coverage_;         // 2D 512^2 RGBA8 CPU-generated weather map (upload target)
+        TRef<RDGTexture> aux_field_;        // 2D per-position fields baked with the coverage (base offset / top modulator / shape / warp)
         // Preintegrated sun in-scatter energy LUT (B1): 64x64, u = cos(scatter angle),
         // v = light-direction optical depth. E = sum_n a^n * HG(g^n, cos) * exp(-tau*2^-n)
         // (Nubis multi-scatter octave sum, precomputed). Replaces the per-sample
@@ -103,6 +107,7 @@ struct RendererViewPersistentData {
         bool lighting_lut_valid_ { false };
         bool need_bake_ { true };           // density / detail fields need re-baking
         bool need_coverage_update_ { true }; // coverage map needs GPU re-bake (BakeCloudCoverage)
+        bool need_coverage_mips_ { false };  // regenerate the coverage MAX-mip chain (path tracer skip)
         bool coverage_map_active_ { false }; // authored weather map owns the coverage texture (r.cloud.coverage.map_file)
         bool shape_file_active_ { false };   // authored 3D shape texture owns density mip 0 (r.cloud.density.shape_file)
         bool detail_file_active_ { false };  // authored detail texture owns detail mip 0 (r.cloud.detail.file)
@@ -143,7 +148,6 @@ struct RendererViewPersistentData {
         // frames; after a reset the history needs ~20 dense frames (one sample per pixel per
         // frame) to reach a ~5% residual, then it switches back to sparse for the steady state.
         // Decremented once per frame by the march pass while > 0.
-        uint32_t warmup_frames_ { 0 };
     } cloud_;
 
      // Per view persistent data

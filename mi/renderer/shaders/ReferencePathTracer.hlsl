@@ -22,6 +22,7 @@
 #include "resources/EnvironmentLightResource.hlsl"
 #include "resources/DirectionalLightResource.hlsl"
 #include "shared/SharedLightClusterHierarchy.hlsl"
+#include "headers/CloudAppearance.hlsl"
 
 // LCH buffers for NEE light evaluation
 StructuredBuffer<MeshLightInstanceTriangle> LCH_MeshLightInstanceTriangleBuffer;
@@ -244,6 +245,82 @@ float ResampleVolumeGrids(
 }
 
 // ============================================================================
+// Volumetric clouds (unbiased volume path tracing)
+// Medium from CloudAppearance.hlsl: sigma_t(p) = EvaluateCloudDensity(p) * Cloud.Extinction,
+// pure scattering (sigma_s = sigma_t). Density is saturated [0,1] before DensityScale, so
+// sigma_m = DensityScale * Extinction is a valid majorant for delta tracking.
+// ============================================================================
+
+static const uint kCloudMaxTrackSteps = 4096; // GPU-hang guard; statistically unreachable
+
+float CloudMajorantExtinction () {
+    return max(Cloud.DensityScale, 0.0f) * max(Cloud.Extinction, 0.0f);
+}
+
+// Free-path sampling by delta tracking (Woodcock): distance to the next scattering event
+// within the layer slab, or Infinity when the ray escapes it.
+// Free-path sampling by delta tracking (Woodcock): distance to the next scattering event
+// within the layer slab, or Infinity when the ray escapes it.
+// NOTE: an exact empty-cell skip over the coverage MAX-mip (CloudSkip* helpers in
+// CloudAppearance.hlsl + BakeCloudCoverageMaxMips) was implemented and REVERTED here:
+// enabling the LOD-5 chain probe doubled the walk cost (612 -> ~1250 ms/frame at the
+// sky camera; a LOD-0 probe with the same structure ran at 569) — the slowdown tracks
+// the max-mip fetch itself, not the walk structure. Next attempt: Load() at the LOD-4
+// parent texel instead of SampleLevel. The bake infra + helpers are kept for that.
+float SampleCloudFreePath (float3 ro, float3 rd, float t_min, inout Random rng) {
+    float t0, t1;
+    if (!IntersectCloudLayer(ro, rd, t0, t1)) return Infinity;
+    t0 = max(t0, t_min);
+    t1 = min(t1, t0 + kCloudMaxMarchDistance); // slab is horizontally unbounded
+    if (t1 <= t0) return Infinity;
+    float sigma_m = CloudMajorantExtinction();
+    if (sigma_m <= 1e-9f) return Infinity;
+    float t = t0;
+    [loop]
+    for (uint i = 0; i < kCloudMaxTrackSteps; i++) {
+        t += -log(max(rng.rand(), 1e-6f)) / sigma_m;
+        if (t >= t1) return Infinity;
+        float sigma_t = EvaluateCloudDensity(ro + rd * t) * Cloud.Extinction;
+        if (rng.rand() < sigma_t / sigma_m) return t;
+    }
+    return Infinity;
+}
+
+// Transmittance estimate along a direction (ratio tracking, same majorant). Terminates
+// once the running product drops below epsilon: the remaining factors are <= 1, so the
+// result overestimates by < epsilon — bounded and invisible next to sun energy, and it
+// prunes deep-in-cloud NEE walks.
+static const float kCloudTransmittanceEpsilon = 1e-3f;
+
+float EstimateCloudTransmittance (float3 p, float3 dir, inout Random rng) {
+    float t0, t1;
+    if (!IntersectCloudLayer(p, dir, t0, t1)) return 1.0f;
+    t0 = max(t0, 0.0f);
+    t1 = min(t1, t0 + kCloudMaxMarchDistance);
+    if (t1 <= t0) return 1.0f;
+    float sigma_m = CloudMajorantExtinction();
+    if (sigma_m <= 1e-9f) return 1.0f;
+    float T = 1.0f;
+    float t = t0;
+    [loop]
+    for (uint i = 0; i < kCloudMaxTrackSteps && T > kCloudTransmittanceEpsilon; i++) {
+        t += -log(max(rng.rand(), 1e-6f)) / sigma_m;
+        if (t >= t1) break;
+        T *= 1.0f - saturate(EvaluateCloudDensity(p + dir * t) * Cloud.Extinction / sigma_m);
+    }
+    return T;
+}
+
+float3 NEESampleCloudSunLighting (float3 p, float3 view_dir, inout Random rng) {
+    if (!DirectionalLightEnabled()) return 0;
+    float3 to_sun = normalize(Cloud.SunDirection);
+    if (!TraceDirectionalLightVisibility(p, to_sun, to_sun)) return 0;
+    float T_cloud = EstimateCloudTransmittance(p, to_sun, rng);
+    float Phase = HenyeyGreensteinPhaseFunction(dot(-to_sun, view_dir), Cloud.PhaseG);
+    return Cloud.SunIrradiance * (Phase * T_cloud);
+}
+
+// ============================================================================
 // NEE (Next Event Estimation) - Per-MLI Uniform Mesh Light Sampling
 // ============================================================================
 
@@ -279,6 +356,8 @@ float3 NEESampleDirectLighting(
         if (!TraceDirectionalLightVisibility(Position, ShadingNormal, LightDirection)) return 0;
 
         float3 Irradiance = GetDirectionalLightIrradiance();
+        // Cloud-shadow the sun (ratio-tracked, unbiased) so surfaces under the layer match.
+        Irradiance *= EstimateCloudTransmittance(Position, LightDirection, rng);
         float Pdf = DirProb; // delta light: solid angle PDF = 1
 
         if (bIsSurface)
@@ -453,11 +532,15 @@ void ReferencePathTracerRaygen() {
         }
 #endif
 
+        // Cloud free-path (delta tracking over the procedural layer slab).
+        float T_CloudScatter = SampleCloudFreePath(Ray.Origin, Ray.Direction, Ray.TMin, rng);
+        float T_Scatter = min(T_VolumeScatter, T_CloudScatter);
+
         // --------------------------
         // Step 2: Geometry Trace
         // --------------------------
         // We want to know which happens first: Reach static mesh, or oveerlapping volume primitives
-        Ray.TMax = T_VolumeScatter;
+        Ray.TMax = T_Scatter;
 
         RayPayload Payload = (RayPayload) 0;
         Payload.TCurrent = Ray.TMax;
@@ -484,7 +567,7 @@ void ReferencePathTracerRaygen() {
         // ----------------------------------------------
 
         // Case A: Hit Surface
-        if (Payload.TCurrent < T_VolumeScatter && bIsSurfaceHit)
+        if (Payload.TCurrent < T_Scatter && bIsSurfaceHit)
         {
             IntersectionMaterial Intersection = (IntersectionMaterial)0;
             if(Payload.HitType == HIT_TYPE_STATIC_MESH) {
@@ -577,7 +660,7 @@ void ReferencePathTracerRaygen() {
             }
         }
         // Case B: Volume Grid Boundary Crossing (bIsSurfaceHit == false)
-        else if (Payload.TCurrent < T_VolumeScatter && !bIsSurfaceHit)
+        else if (Payload.TCurrent < T_Scatter && !bIsSurfaceHit)
         {
 #ifndef ENABLE_DLSS_RR
             // Now we hit a proxy box. Update processing volume list and forward.
@@ -616,6 +699,25 @@ void ReferencePathTracerRaygen() {
 #endif
             // Forward a bit.
             Ray.TMin = Payload.TCurrent + 1e-6f;
+        }
+        // Case B2: cloud scattering event - the delta-tracked free path ended first.
+        // Pure scattering medium sampled from its own phase: throughput unchanged
+        // (sigma_s / sigma_t = 1 and f / pdf = 1).
+        else if (T_CloudScatter < Infinity && T_CloudScatter <= Payload.TCurrent)
+        {
+            float3 ScatterPos = Ray.Origin + Ray.Direction * T_CloudScatter;
+            Radiance += Throughput * NEESampleCloudSunLighting(ScatterPos, -Ray.Direction, rng);
+            float PhasePdf;
+            float3 LocalDir = SampleHenyeyGreenstein(Cloud.PhaseG, rng.rand2(), PhasePdf);
+            // ONB around the propagation axis: the HG forward lobe continues along it.
+            float3 UpRef = abs(Ray.Direction.z) < 0.999f ? float3(0, 0, 1) : float3(1, 0, 0);
+            float3 TangentX = normalize(cross(UpRef, Ray.Direction));
+            float3 TangentY = cross(Ray.Direction, TangentX);
+            Ray.Origin = ScatterPos;
+            Ray.Direction = normalize(LocalDir.x * TangentX + LocalDir.y * TangentY
+                                    + LocalDir.z * Ray.Direction);
+            Ray.TMin = 0.0f;
+            BounceIndex++;
         }
         // Case C: Miss (Environment)
         else

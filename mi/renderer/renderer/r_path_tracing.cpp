@@ -15,6 +15,7 @@
 #include "renderer/mi_volume_grid.h"
 #include "r_view_common.h"
 #include "r_persistent.h"
+#include "r_cloud.h"
 #include "r_diffuse_direct_lighting.h"
 #include "r_light_structure.h"
 #include "r_directional_light.h"
@@ -89,6 +90,11 @@ public:
         SHADER_RESOURCE_PARAMETER(RWTexture2D, RWRoughness)
         SHADER_RESOURCE_PARAMETER(RWTexture2D, RWAlpha)
         SHADER_RESOURCE_PARAMETER(TextureCube, EnvironmentMap)
+        SHADER_UNIFORM_BUFFER(CloudUB, Cloud)
+        SHADER_RESOURCE_PARAMETER(Texture3D, CloudDensity)
+        SHADER_RESOURCE_PARAMETER(Texture3D, CloudDetail)
+        SHADER_RESOURCE_PARAMETER(Texture2D, CloudCoverageMap)
+        SHADER_RESOURCE_PARAMETER(Texture2D, CloudAuxField)
         SHADER_RESOURCE_PARAMETER(SamplerState, LinearWrapSampler)
         SHADER_RESOURCE_PARAMETER(SamplerState, PointWrapSampler)
     END_SHADER_PARAMETERS()
@@ -134,6 +140,23 @@ void Renderer::FillPathTracerCommonParams(
     params->LCH_MeshLightInstanceBuffer = builder.Import(device_allocator_->GetMeshLightInstanceUberBuffer()->GetRHI());
     params->LCH_MeshLightBuffer = builder.Import(device_allocator_->GetMeshLightUberBuffer()->GetRHI());
     params->EnvironmentMap = GetSceneEnvironmentMap(view->scene_, view, builder);
+    // Volumetric clouds: bind the march's appearance field (baked density / detail /
+    // coverage textures + parameters) so the path tracer integrates the SAME medium
+    // unbiasedly — the ground truth for the march's lighting approximations. When clouds
+    // are disabled, zeroing the density scale kills the majorant: no interaction.
+    {
+        auto cloud_ub = builder.Allocate<CloudUB>();
+        FillCloudUB(*cloud_ub, view);
+        if (!CVar_EnableCloud.Get()) {
+            cloud_ub->DensityScale = 0.0f;
+            cloud_ub->Coverage = 0.0f;
+        }
+        params->Cloud = cloud_ub;
+        params->CloudDensity = view->persistent_data_->cloud_.density_.Raw();
+        params->CloudDetail = view->persistent_data_->cloud_.detail_.Raw();
+        params->CloudCoverageMap = view->persistent_data_->cloud_.coverage_.Raw();
+        params->CloudAuxField = view->persistent_data_->cloud_.aux_field_.Raw();
+    }
     params->LinearWrapSampler = RHI::Get().GetGlobalSamplers().linear_wrap;
     params->PointWrapSampler = RHI::Get().GetGlobalSamplers().point_wrap;
 }
@@ -159,6 +182,7 @@ void Renderer::Render_PathTracingAccumulation (RendererView *view, RenderGraphBu
     if (!view->persistent_data_->path_tracing_film_) {
         view->persistent_data_->path_tracing_film_ = builder.CreateTexture2D(view->film_width_, view->film_height_, PixelFormatType::kR32G32B32A32_FLOAT,
             RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kUnorderedAccess | RHITextureUsageFlagBits::kTransferSrc);
+        view->persistent_data_->path_tracing_film_->SetName("PathTracingFilm");
         view->persistent_data_->path_tracing_film_->SetExport();
     }
     auto params = builder.Allocate<ReferencePathTracerShader::ShaderParameters>();
