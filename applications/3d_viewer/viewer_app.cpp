@@ -1214,6 +1214,11 @@ void ViewerApp::Run(std::unique_ptr<MIInfraInterface>&& infra, const MainLoopSta
     float cpu_duration = 0.0f;
     std::vector<RDGTimePeriod> rdg_time_periods;
     RDGProfilingContextRef pending_profiling_context;
+    // Whether the pending profiling context belongs to a frame that rendered the scene.
+    // Suspended idle ticks render an ImGui-only graph; their (empty) periods must NOT
+    // overwrite the published snapshot, or get_profiling can never observe a stepped
+    // scene frame (the snapshot would be clobbered one display tick later).
+    bool pending_profiling_scene = false;
 
     std::future<void> previous_frame_future;
     TRef<RHISyncPoint> previous_frame_sync_point = rhi.CreateSyncPoint();
@@ -1306,10 +1311,12 @@ void ViewerApp::Run(std::unique_ptr<MIInfraInterface>&& infra, const MainLoopSta
         // RDG Execution!
         auto & io = ImGui::GetIO();
         RDGProfilingContextRef current_profiling_context;
+        bool current_frame_rendered_scene = false;
         TRef<RendererExports> exports;
         {
             RenderGraphBuilder builder;
             bool should_render_scene = !suspended_ || one_frame_rendering_requested_;
+            current_frame_rendered_scene = should_render_scene;
             exports = RenderFrame(builder, view_.get(), should_render_scene);
             // Clear flag
             one_frame_rendering_requested_ = false;
@@ -1501,12 +1508,14 @@ void ViewerApp::Run(std::unique_ptr<MIInfraInterface>&& infra, const MainLoopSta
             std::vector<RDGTimePeriod> resolved;
             if (pending_profiling_context->ResolveTimestampPeriods(resolved, rhi, RHI::RHITimestampQueryMode::kNonBlocking)) {
                 rdg_time_periods = std::move(resolved);
-                latest_rdg_time_periods_ = rdg_time_periods;
+                if (pending_profiling_scene)
+                    latest_rdg_time_periods_ = rdg_time_periods;
             }
             pending_profiling_context.SafeRelease();
         }
         // Set current profiling context as pending for next frame.
         pending_profiling_context = current_profiling_context;
+        pending_profiling_scene = current_frame_rendered_scene;
 
         previous_frame_future = rhi.AdvanceFrame(previous_frame_sync_point.Raw());
         fflush(stdout);

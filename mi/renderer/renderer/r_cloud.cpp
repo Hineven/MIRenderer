@@ -377,10 +377,11 @@ void Renderer::Render_UpdateCloudDensity(RendererView *view, RenderGraphBuilder 
     // dirty check kills the sweep scripts' multi_scatter toggle dance (and the stale-LUT
     // footgun when switching probes).
     if (!cloud.lighting_lut_valid_ || CVar_CloudMarchPhaseG.IsDirty() || CVar_CloudMultiScatter.IsDirty()
-        || CVar_CloudDebugMode.IsDirty()) {
+        || CVar_CloudDebugMode.IsDirty() || CVar_CloudLightStepGrowth.IsDirty()) {
         CVar_CloudMarchPhaseG.ClearDirty();
         CVar_CloudMultiScatter.ClearDirty();
         CVar_CloudDebugMode.ClearDirty();
+        CVar_CloudLightStepGrowth.ClearDirty();
         cloud.lighting_lut_valid_ = true;
         cloud.need_lighting_lut_bake_ = true;
     }

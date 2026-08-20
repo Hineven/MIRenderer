@@ -199,6 +199,13 @@ static const float kFitDensW = 0.4f;      // 1.6 / 4
 // Both are 6-knot PWL tables, knots {0, .5, 1, 2, 3.5, 5.5} clamped outward;
 // emit_split.py rewrites them (identity defaults = uncorrected chain).
 static const float3 kDirectTauCorr[6] = { float3(0.9672f, 1.0675f, 1.0650f), float3(0.9672f, 1.0675f, 1.0650f), float3(0.9672f, 1.0675f, 1.0650f), float3(0.9672f, 1.0675f, 1.0650f), float3(0.9672f, 1.0675f, 1.0650f), float3(0.9672f, 1.0675f, 1.0650f) };
+// B tables: refit for the GEOMETRIC light march (r.cloud.light.step_growth > 1, fitted
+// at 6x125 g1.6 by fit11_geo.py, emitted by emit_geo.py). Selected per use site by the
+// growth cvar. Values identical to the A tables = uncorrected geo chain.
+static const float3 kDirectTauCorrB[6] = {
+    float3(1.2649f, 1.3260f, 1.3300f), float3(1.3380f, 1.4025f, 1.4075f),
+    float3(1.3087f, 1.3784f, 1.3808f), float3(1.1952f, 1.2648f, 1.2625f),
+    float3(2.1723f, 2.0882f, 2.0465f), float3(3.1603f, 2.9247f, 2.8445f) };
 static const float3 kAmbientTauCorr[4][6] = {
     // sunset row (6.3 deg): boosts the ambient fill with sun-veil tau where the measured
     // PT core deficit lives (fit11 stage-A q x (0.15/0.888), 2026-08-20).
@@ -206,6 +213,12 @@ static const float3 kAmbientTauCorr[4][6] = {
     { float3(1.0000f, 1.0000f, 1.0000f), float3(1.0000f, 1.0000f, 1.0000f), float3(1.0000f, 1.0000f, 1.0000f), float3(1.0000f, 1.0000f, 1.0000f), float3(1.0000f, 1.0000f, 1.0000f), float3(1.0000f, 1.0000f, 1.0000f) },
     { float3(1.0000f, 1.0000f, 1.0000f), float3(1.0000f, 1.0000f, 1.0000f), float3(1.0000f, 1.0000f, 1.0000f), float3(1.0000f, 1.0000f, 1.0000f), float3(1.0000f, 1.0000f, 1.0000f), float3(1.0000f, 1.0000f, 1.0000f) },
     { float3(1.0000f, 1.0000f, 1.0000f), float3(1.0000f, 1.0000f, 1.0000f), float3(1.0000f, 1.0000f, 1.0000f), float3(1.0000f, 1.0000f, 1.0000f), float3(1.0000f, 1.0000f, 1.0000f), float3(1.0000f, 1.0000f, 1.0000f) } };
+// Geo light-march (B) ambient rows — same layout/semantics as kAmbientTauCorr.
+static const float3 kAmbientTauCorrB[4][6] = {
+    { float3(0.8262f, 0.7459f, 0.7427f), float3(0.8021f, 0.7567f, 0.8007f), float3(0.9710f, 0.9210f, 1.0011f), float3(1.5091f, 1.3358f, 1.3996f), float3(2.4050f, 2.0589f, 2.2032f), float3(3.3784f, 3.3784f, 3.3784f) },
+    { float3(0.0000f, 0.0000f, 0.0000f), float3(0.0000f, 0.0000f, 0.0000f), float3(0.3644f, 0.4391f, 0.6262f), float3(0.4752f, 0.5858f, 0.7932f), float3(0.8729f, 0.9362f, 1.1203f), float3(2.0918f, 2.0287f, 2.3294f) },
+    { float3(0.7083f, 0.6848f, 0.6851f), float3(0.7461f, 0.7149f, 0.7198f), float3(0.8725f, 0.8235f, 0.8333f), float3(1.1248f, 1.0475f, 1.0507f), float3(1.4967f, 1.3934f, 1.3922f), float3(2.1425f, 2.0001f, 2.0027f) },
+    { float3(0.0000f, 0.0000f, 0.0000f), float3(0.0000f, 0.0000f, 0.1007f), float3(0.7702f, 0.7558f, 0.7832f), float3(0.9987f, 0.9642f, 0.9879f), float3(1.7027f, 1.5477f, 1.5084f), float3(2.3120f, 2.3220f, 2.3601f) } };
 
 // [T-CHANNEL SKIP/STEP BIAS CORRECTION] the production march (42 steps + x4 empty-skip)
 // under-integrates view optical depth (skip-roulette / step-count Jensen bias on T; both
@@ -247,17 +260,21 @@ float3 EvalTauCorr6 (const float3 knots[6], float tau) {
 // Ambient correction row for the current sun elevation (PWL over the three rows).
 // Ambient response-law correction on the SUN-VEIL tau axis, 4 elevation rows keyed by
 // sun_dir_y (toward-sun y): sunset 6.3 deg / lowsun 14.5 deg / midsun 45 deg / highsun 60 deg.
-float3 EvalAmbientTauCorr (float tau, float sun_dir_y) {
+// geo selects the geometric-light-march (B) table set.
+float3 EvalAmbientTauCorr (float tau, float sun_dir_y, bool geo) {
     static const float kElev[4] = { 0.1094f, 0.2503f, 0.7071f, 0.8660f };
-    if (sun_dir_y <= kElev[0]) return EvalTauCorr6(kAmbientTauCorr[0], tau);
+    if (sun_dir_y <= kElev[0])
+        return geo ? EvalTauCorr6(kAmbientTauCorrB[0], tau) : EvalTauCorr6(kAmbientTauCorr[0], tau);
     [unroll]
     for (int r = 1; r < 4; r++) {
         if (sun_dir_y < kElev[r]) {
             float t = (sun_dir_y - kElev[r - 1]) / (kElev[r] - kElev[r - 1]);
-            return lerp(EvalTauCorr6(kAmbientTauCorr[r - 1], tau), EvalTauCorr6(kAmbientTauCorr[r], tau), t);
+            float3 a = geo ? EvalTauCorr6(kAmbientTauCorrB[r - 1], tau) : EvalTauCorr6(kAmbientTauCorr[r - 1], tau);
+            float3 b = geo ? EvalTauCorr6(kAmbientTauCorrB[r], tau) : EvalTauCorr6(kAmbientTauCorr[r], tau);
+            return lerp(a, b, t);
         }
     }
-    return EvalTauCorr6(kAmbientTauCorr[3], tau);
+    return geo ? EvalTauCorr6(kAmbientTauCorrB[3], tau) : EvalTauCorr6(kAmbientTauCorr[3], tau);
 }
 
 float FitBump (float x, float center, float width) {
@@ -374,6 +391,67 @@ void BakeCloudLightingLUT (uint3 tid : SV_DispatchThreadID) {
         { float3(0.00000, 0.03582, 0.04584), float3(0.03143, 0.05269, 0.05094), float3(0.09004, 0.08778, 0.08597), float3(0.10299, 0.09902, 0.09836) },
         { float3(0.00114, 0.00269, 0.00124), float3(0.00079, 0.00779, 0.00895), float3(0.00000, 0.00000, 0.00000), float3(0.05887, 0.05420, 0.05502) }
     };
+    // Geo light-march (B) bump table — same layout as kFitted3D, refit under
+    // r.cloud.light.step_growth > 1 by fit11_geo_full.py (emit_geo_full.py rewrites).
+    // Selected at LUT bake time by the growth cvar (bake dirty-checks growth).
+    static const float3 kFitted3DB[8][6][4] = {
+        // cos cell 0 (-0.875)
+        { float3(0.01746, 0.01726, 0.01765), float3(0.09950, 0.09771, 0.09746), float3(0.11604, 0.10946, 0.10599), float3(0.11255, 0.10694, 0.10308) },
+        { float3(0.00905, 0.00992, 0.00885), float3(0.04350, 0.03945, 0.04131), float3(0.10780, 0.10113, 0.09569), float3(0.10791, 0.10232, 0.09785) },
+        { float3(0.00875, 0.00926, 0.00781), float3(0.04176, 0.04656, 0.04745), float3(0.10257, 0.09721, 0.09123), float3(0.09898, 0.09422, 0.08985) },
+        { float3(0.00235, 0.00455, 0.00534), float3(0.00822, 0.00747, 0.00892), float3(0.08635, 0.07920, 0.07647), float3(0.08376, 0.07947, 0.07704) },
+        { float3(0.00686, 0.01001, 0.01051), float3(0.02389, 0.02551, 0.02403), float3(0.07905, 0.07107, 0.07127), float3(0.07347, 0.07030, 0.06858) },
+        { float3(0.00475, 0.00700, 0.00626), float3(0.00000, 0.00407, 0.00545), float3(0.05950, 0.06172, 0.06050), float3(0.06311, 0.06293, 0.06087) },
+        // cos cell 1 (-0.625)
+        { float3(0.01538, 0.01437, 0.01445), float3(0.11531, 0.10647, 0.10360), float3(0.12063, 0.11253, 0.10896), float3(0.11684, 0.11090, 0.10723) },
+        { float3(0.00655, 0.00758, 0.00914), float3(0.00106, 0.01990, 0.02594), float3(0.10927, 0.10373, 0.09976), float3(0.11232, 0.10699, 0.10279) },
+        { float3(0.00000, 0.00430, 0.00307), float3(0.00000, 0.00000, 0.00000), float3(0.09878, 0.09472, 0.08922), float3(0.10141, 0.09769, 0.09323) },
+        { float3(0.00305, 0.00315, 0.00130), float3(0.00000, 0.00000, 0.01118), float3(0.08059, 0.07656, 0.07501), float3(0.08432, 0.08204, 0.07896) },
+        { float3(0.00275, 0.00311, 0.00000), float3(0.01420, 0.03321, 0.03484), float3(0.06257, 0.06254, 0.06119), float3(0.06797, 0.06773, 0.06513) },
+        { float3(0.00184, 0.00438, 0.00571), float3(0.02681, 0.02183, 0.01907), float3(0.04780, 0.04775, 0.04448), float3(0.05502, 0.05670, 0.05350) },
+        // cos cell 2 (-0.375)
+        { float3(0.02844, 0.02540, 0.02460), float3(0.10074, 0.09955, 0.10236), float3(0.13152, 0.12275, 0.12026), float3(0.12594, 0.11976, 0.11640) },
+        { float3(0.00833, 0.01173, 0.01253), float3(0.10354, 0.10654, 0.10247), float3(0.14915, 0.13906, 0.13325), float3(0.12619, 0.12031, 0.11589) },
+        { float3(0.00000, 0.00547, 0.00373), float3(0.00000, 0.00544, 0.01806), float3(0.13064, 0.13286, 0.12417), float3(0.11255, 0.11041, 0.10521) },
+        { float3(0.01526, 0.01217, 0.00965), float3(0.00000, 0.00000, 0.00000), float3(0.09039, 0.09403, 0.08818), float3(0.08900, 0.08931, 0.08505) },
+        { float3(0.00868, 0.01472, 0.01789), float3(0.04307, 0.03056, 0.03336), float3(0.05779, 0.05869, 0.05504), float3(0.06449, 0.06708, 0.06340) },
+        { float3(0.00521, 0.00860, 0.00960), float3(0.00000, 0.00000, 0.00000), float3(0.01577, 0.02445, 0.01354), float3(0.04065, 0.04837, 0.04350) },
+        // cos cell 3 (-0.125)
+        { float3(0.03145, 0.02822, 0.02820), float3(0.11853, 0.11934, 0.12031), float3(0.13632, 0.13125, 0.12942), float3(0.13581, 0.12996, 0.12724) },
+        { float3(0.01231, 0.01327, 0.01363), float3(0.13074, 0.13045, 0.12907), float3(0.13449, 0.12894, 0.12524), float3(0.13098, 0.12534, 0.12182) },
+        { float3(0.01830, 0.02138, 0.01803), float3(0.03011, 0.02805, 0.02958), float3(0.10468, 0.10154, 0.09637), float3(0.11529, 0.11170, 0.10754) },
+        { float3(0.01435, 0.01237, 0.00684), float3(0.01548, 0.01577, 0.02033), float3(0.07718, 0.07659, 0.07253), float3(0.09362, 0.09346, 0.08980) },
+        { float3(0.01428, 0.02817, 0.03453), float3(0.03435, 0.02643, 0.02508), float3(0.05465, 0.05477, 0.05240), float3(0.06702, 0.07130, 0.06831) },
+        { float3(0.00291, 0.00281, 0.00093), float3(0.00000, 0.00385, 0.00435), float3(0.00249, 0.00912, 0.00977), float3(0.02732, 0.04525, 0.04343) },
+        // cos cell 4 (+0.125)
+        { float3(0.04088, 0.03723, 0.03821), float3(0.18823, 0.18707, 0.18542), float3(0.15974, 0.15366, 0.15181), float3(0.15052, 0.14358, 0.14145) },
+        { float3(0.00022, 0.00587, 0.00490), float3(0.12836, 0.12042, 0.12165), float3(0.14392, 0.13484, 0.13229), float3(0.14312, 0.13579, 0.13317) },
+        { float3(0.00826, 0.01387, 0.01184), float3(0.03143, 0.04028, 0.04125), float3(0.13555, 0.12314, 0.11935), float3(0.13459, 0.12774, 0.12451) },
+        { float3(0.00008, 0.00362, 0.00411), float3(0.02046, 0.02790, 0.02804), float3(0.12996, 0.12087, 0.11796), float3(0.12208, 0.11841, 0.11502) },
+        { float3(0.02239, 0.02616, 0.02350), float3(0.05761, 0.03406, 0.03442), float3(0.10220, 0.09763, 0.09464), float3(0.09502, 0.09591, 0.09250) },
+        { float3(0.00216, 0.00231, 0.00091), float3(0.00013, 0.00723, 0.00786), float3(0.00202, 0.00791, 0.00941), float3(0.04887, 0.05535, 0.05343) },
+        // cos cell 5 (+0.375)
+        { float3(0.05802, 0.05415, 0.05457), float3(0.24318, 0.23336, 0.23295), float3(0.18005, 0.17161, 0.17044), float3(0.16369, 0.15522, 0.15377) },
+        { float3(0.00533, 0.01132, 0.01099), float3(0.09726, 0.09659, 0.09661), float3(0.15230, 0.14445, 0.14274), float3(0.15559, 0.14744, 0.14579) },
+        { float3(0.01748, 0.01982, 0.02048), float3(0.09583, 0.08980, 0.08920), float3(0.17185, 0.16246, 0.15950), float3(0.15687, 0.14959, 0.14742) },
+        { float3(0.00631, 0.01202, 0.01144), float3(0.02572, 0.03303, 0.03203), float3(0.21611, 0.21440, 0.20625), float3(0.15775, 0.15441, 0.15067) },
+        { float3(0.01034, 0.01335, 0.01332), float3(0.05159, 0.03143, 0.03808), float3(0.22879, 0.23310, 0.21762), float3(0.13494, 0.13684, 0.13113) },
+        { float3(0.00000, 0.00195, 0.00076), float3(0.01174, 0.01549, 0.01564), float3(0.01802, 0.03685, 0.02686), float3(0.06689, 0.07428, 0.07026) },
+        // cos cell 6 (+0.625)
+        { float3(0.11605, 0.10581, 0.10674), float3(0.22860, 0.22308, 0.22098), float3(0.18132, 0.17160, 0.17063), float3(0.16856, 0.15834, 0.15753) },
+        { float3(0.00671, 0.02208, 0.02439), float3(0.08046, 0.07400, 0.07407), float3(0.16001, 0.15030, 0.15050), float3(0.16196, 0.15217, 0.15185) },
+        { float3(0.02196, 0.02377, 0.02543), float3(0.11107, 0.10550, 0.10080), float3(0.19246, 0.18113, 0.18628), float3(0.16460, 0.15584, 0.15662) },
+        { float3(0.00325, 0.01576, 0.01463), float3(0.06728, 0.05216, 0.06312), float3(0.20858, 0.20093, 0.20741), float3(0.15879, 0.15301, 0.15343) },
+        { float3(0.02223, 0.01805, 0.01704), float3(0.04217, 0.01136, 0.00627), float3(0.17066, 0.17583, 0.17023), float3(0.12625, 0.12652, 0.12457) },
+        { float3(0.00000, 0.00122, 0.00087), float3(0.01204, 0.01733, 0.01793), float3(0.00000, 0.01636, 0.02899), float3(0.06387, 0.06788, 0.06973) },
+        // cos cell 7 (+0.875)
+        { float3(0.20063, 0.17542, 0.17574), float3(0.18024, 0.15416, 0.15258), float3(0.17257, 0.15641, 0.15556), float3(0.16738, 0.15456, 0.15395) },
+        { float3(0.00000, 0.00000, 0.00440), float3(0.16876, 0.13387, 0.13065), float3(0.16188, 0.14574, 0.14538), float3(0.16103, 0.14894, 0.14882) },
+        { float3(0.00000, 0.03077, 0.03007), float3(0.11032, 0.12020, 0.12391), float3(0.14919, 0.14084, 0.14311), float3(0.15291, 0.14330, 0.14411) },
+        { float3(0.00000, 0.01550, 0.01706), float3(0.06822, 0.02675, 0.02071), float3(0.13008, 0.11499, 0.11563), float3(0.13680, 0.12757, 0.12787) },
+        { float3(0.00000, 0.03582, 0.04584), float3(0.03143, 0.05269, 0.05094), float3(0.09004, 0.08778, 0.08597), float3(0.10299, 0.09902, 0.09836) },
+        { float3(0.00114, 0.00269, 0.00124), float3(0.00079, 0.00779, 0.00895), float3(0.00000, 0.00000, 0.00000), float3(0.05887, 0.05420, 0.05502) }
+    };
 
 
     float3 e = 0.0f.xxx;
@@ -386,7 +464,9 @@ void BakeCloudLightingLUT (uint3 tid : SV_DispatchThreadID) {
             [unroll]
             for (int kd = 0; kd < 4; kd++) {
                 float bd = FitBump(dens, (float(kd) + 0.5f) * kFitDensW, kFitDensW);
-                e += kFitted3D[kr][kt][kd] * (bc * bt * bd);
+                // B bumps for the geometric light march (growth > 1), A bumps otherwise;
+                // the bake dirty-checks the growth cvar, so switching re-bakes.
+                e += (Cloud.LightStepGrowth > 1.0f ? kFitted3DB[kr][kt][kd] : kFitted3D[kr][kt][kd]) * (bc * bt * bd);
             }
         }
     }
@@ -765,7 +845,7 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
             // fit11: fitted sun-veil-tau response law on the ambient (per sun-elevation
             // row); identity rows reproduce the uncorrected chain.
             float3 sky_ambient = sky_ambient_radiance * Cloud.Ambient * phase_iso * 4.0f * ambient_occlusion
-                               * EvalAmbientTauCorr(light_tau, Cloud.SunDirection.y);
+                               * EvalAmbientTauCorr(light_tau, Cloud.SunDirection.y, Cloud.LightStepGrowth > 1.0f);
             float3 scatter = sun_scatter + sky_ambient;
             radiance += seg_w * scatter;
             {
@@ -791,8 +871,10 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
     // chain the fit subtracts.
     if (!((Cloud.DebugMode >= 100u && Cloud.DebugMode < 164u) || Cloud.DebugMode == 301u)) {
         bool flat_direct = (Cloud.DebugMode == 300u || Cloud.DebugMode == 302u);
+        float tv = -log(max(transmittance, 1e-6f));
         float3 corr = flat_direct ? 1.0f.xxx
-                    : EvalTauCorr6(kDirectTauCorr, -log(max(transmittance, 1e-6f)));
+                    : (Cloud.LightStepGrowth > 1.0f ? EvalTauCorr6(kDirectTauCorrB, tv)
+                                                    : EvalTauCorr6(kDirectTauCorr, tv));
         radiance += direct_radiance * corr;
     }
 
