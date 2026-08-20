@@ -592,6 +592,12 @@ float EvaluateCloudDensity (float3 world, float density_mip = 0.0f) {
             float erosion_scale = lerp(0.25f, 2.5f, smoothstep(0.10f, 0.85f, nh_erode));
             float erosion = detail_mod * Cloud.DetailErosion * erosion_scale
                           * smoothstep(0.0f, 0.12f, h_global); // flat-base gate
+            // Fringe-fade gate (2026-08-20): where the pre-erosion density is thin,
+            // subtractive erosion (remap) carves THROUGH and shatters the region into
+            // detached popcorn shreds hovering around cloud crowns. Scaling erosion down
+            // at low density turns those fringes into continuous wispy veils instead;
+            // thick cores keep the full carve.
+            erosion *= lerp(0.15f, 1.0f, smoothstep(0.04f, 0.40f, full_density));
             full_density = remap(full_density, erosion, 1.0f, 0.0f, 1.0f);
         }
 

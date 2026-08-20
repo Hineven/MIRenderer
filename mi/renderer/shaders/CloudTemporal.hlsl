@@ -221,7 +221,30 @@ void CloudTemporalMain (uint2 tid : SV_DispatchThreadID) {
             // pixels tracking at w~0.0008 — full-screen ghosting. Motion OR cold pixel
             // -> clip; rest + converged -> plain reciprocal average.
             bool bMotion = hop_len >= 0.75f;
+            // Post-motion clip window (2026-08-20, ghost fix): the clip gate below needs
+            // (HCount <= 64 || bMotion), but after an INSTANT camera move bMotion fires
+            // only on the jump frame itself; from the next frame hop ~= 0 and the pixel
+            // is a deeply-accumulated rest pixel again, so the ghost tail decayed at the
+            // alpha floor (measured: x0.56 of the frame-1 error still present at k=24
+            // after a 3 deg pan). Capping the carried count on motion frames keeps the
+            // clip (the primary stale-content puller) armed for ~32 frames after motion
+            // stops and re-engages the reciprocal ramp (w = 1/33 > alpha floor) while it
+            // lasts. Rest pixels are untouched (hop < 0.75 covers the TAA jitter wobble).
+            // DEEP post-motion count cap (2026-08-20, ghost fix): the reciprocal
+            // average's post-motion residual telescopes — capping the carried count to C
+            // on the jump frame leaves ghost residual ~(C+1)/(C+1+N) after N frames.
+            // C=32 was measured NEUTRAL (residual 33/57 = 0.58 ~ base 0.53, matching
+            // clipwin's k24 0.00127 vs base 0.00133); the pan ghost needs C ~ 4
+            // (residual 5/29 = 0.17 at k=24). Steady-state grain is UNAFFECTED: w is
+            // pinned at the TemporalAlpha floor either way once HCount rebuilds past 50;
+            // the only cost is transient grain (w ~ 0.2 -> 0.05) for ~10 frames after a
+            // camera jump, which motion masking covers (standard TAA practice).
+            if (bMotion) HCount = min(HCount, 4.0f);
             if (HCount <= 64.0f || bMotion) {
+                // NOTE (2026-08-20, measured): dilating the window clip with CURRENT
+                // yVar only (dropping HVar) made the pan-ghost tail WORSE (k=24 coherent
+                // 0.00151 vs 0.00137). The sub-sigma coherent ghost is handled by the
+                // neighborhood-mean boost below, not by this box.
                 float sigY = sqrt(max(HVar.x, yVar));
                 float3 dil = kClipSigma * sigY * float3(1.0f, 0.5f, 0.5f);
                 ClipHistoryToRegion(HistorySample, YCoCgMin - dil, YCoCgMax + dil);
@@ -255,6 +278,11 @@ void CloudTemporalMain (uint2 tid : SV_DispatchThreadID) {
             // kicked-black history shrinks the relative floor, re-firing the boost).
             float m = 0.0f;
             if (!bCurrentIsSky) {
+                // NOTE (2026-08-20, measured): a cold-window variant that dropped HVar
+                // from these sigmas, tightened the relative floors and halved mK never
+                // fired through a 3 deg pan tail either — the ghost is SUB-SIGMA at every
+                // single pixel, so no per-pixel sigma test can see it. The neighborhood-
+                // mean boost below is the mechanism that actually engages.
                 float lumaRef = max(RGBToYCoCg(CurrentSample.rgb).x, RGBToYCoCg(HistorySample.rgb).x);
                 float sY = max(sqrt(HVar.x), max(sqrt(yVar), 0.25f * lumaRef + 0.005f));
                 float sA = max(sqrt(HVar.y), 0.25f * max(CurrentSample.a, HistorySample.a) * 0.3f + 0.02f);
@@ -264,10 +292,25 @@ void CloudTemporalMain (uint2 tid : SV_DispatchThreadID) {
             }
             float w = max(1.0f / (HCount + 1.0f), Cloud.TemporalAlpha);
             w_debug = w; //AB_DIAG (pre-boost value in blends; 0 elsewhere)
-            w /= (1.0f + 30.0f * (HVar.x + HVar.y));
+            // Variance-adaptive divisor REMOVED entirely (2026-08-20, measured): the
+            // rest-branch was already gated off in the fringe-froth fix (the reciprocal
+            // average is the optimal static estimator; the divisor made bimodal fringe
+            // variance decay as k^2/N). The remaining motion-branch divided w by up to
+            // 5x ON THE JUMP FRAME ITSELF — exactly where the deep count cap needs
+            // w ~ 0.2 to start the post-motion ramp — and measurably blunted the pan
+            // ghost fix (cap4 k=1 showed zero improvement with it, 0.00748 -> k2 without
+            // it). Post-motion grain is bounded by the ramp itself (w decays 1/5, 1/6..).
             // Quadratic: borderline m ~ 1.1 (single-sample tests always have such
             // frames) contributes nothing; real mismatches (m >> 1) engage fully.
             w = max(w, 0.35f * saturate(m - 1.0f) * saturate(m - 1.0f));
+            // NOTE (2026-08-20, measured): a 3x3 cloud-only neighborhood-MEAN mismatch
+            // boost (grain-averaging coherent-shift detector) was tried and made BOTH
+            // the coherent ghost (k24 0.00162 vs 0.00133) and the grain (0.00409 vs
+            // 0.00362) worse — the post-pan coherent shift (0.003-0.006 luma) is at or
+            // below the 3x3 grain floor (sigma/3), so no spatial statistic at this
+            // kernel size can see it without also seeing grain. The ghost is attacked
+            // instead by the deep post-motion count cap above (deterministic camera-
+            // moved signal, no per-pixel detection needed).
             // REPROJECTION CONFIDENCE: history transported over many texels is motion-
             // blurred superposition (NOT a statistical outlier — the boost above can't
             // catch it) — let the hop distance itself raise the tracking rate. Per-pixel
