@@ -36,7 +36,7 @@ void CloudUpscaleMain (uint2 tid : SV_DispatchThreadID) {
     float GeoLinearDepth = (ReversedZDepth <= 0.0f) ? 1e9f
                         : ReversedZDepthToLinearDepth(C, ReversedZDepth);
 
-    // Bilateral footprint: the 4x4 half-res block around the bilinear position (= up to
+    // Bilateral footprint: the 4x4 half-res block around the bilinear position.
     float2 SamplePos = FullUV * float2(HalfDims) - 0.5f;
     int2 BaseTexel = int2(floor(SamplePos));
     float2 FracOffset = SamplePos - float2(BaseTexel);
@@ -63,7 +63,7 @@ void CloudUpscaleMain (uint2 tid : SV_DispatchThreadID) {
             float4 HalfSample = HalfRadiance.Load(uint3(HalfPixel, 0));
             float  CloudDepth = HalfDepth.Load(uint3(HalfPixel, 0));
 
-            // Spatial Gaussian around the sub-texel position. sigma 0.65 (was 0.9): with
+            // Spatial Gaussian around the sub-texel position (sigma 0.65).
             float2 TexelDist = float2(Offset) - FracOffset;
             float dist2 = dot(TexelDist, TexelDist);
             float SpatialWeight = exp(-dist2 / (2.0f * 0.65f * 0.65f));
@@ -75,14 +75,18 @@ void CloudUpscaleMain (uint2 tid : SV_DispatchThreadID) {
             float LumaDiff = Luma - NearestLuma;
             float ColorWeight = exp(-(LumaDiff * LumaDiff) / (2.0f * ColorSigma * ColorSigma));
 
-            // Depth weight: ONE-SIDED occlusion rejection — suppress ONLY neighbors whose cloud
+            // Geometry-depth weight: ONE-SIDED occlusion rejection — suppress ONLY
+            // neighbors whose cloud sits BEHIND the geometry at this pixel (occluded
+            // cloud must not bleed over silhouettes).
             float DepthWeight = 1.0f - saturate((CloudDepth - GeoLinearDepth) / 100.0f);
 
-            // Alpha-similarity weight (soft anti-bleed): suppress neighbors whose transmittance
+            // Alpha-similarity weight (soft anti-bleed): suppress neighbors whose
+            // transmittance differs strongly from the nearest texel.
             float AlphaDiff = abs(HalfSample.a - NearestSample.a);
             float AlphaWeight = exp(-AlphaDiff * AlphaDiff / (5.0f * 0.25f * 0.25f));
 
-            // CLOUD-depth similarity weight: the depth term above only rejects cloud texels
+            // Cloud-depth similarity weight: the term above only rejects cloud texels
+            // behind geometry; this one suppresses cloud-to-cloud depth mixing.
             float CloudDepthDiff = CloudDepth - NearestCloudDepth;
             float CloudDepthWeight = exp(-(CloudDepthDiff * CloudDepthDiff) / (2.0f * 2000.0f * 2000.0f));
 

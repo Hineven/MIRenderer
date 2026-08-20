@@ -266,14 +266,12 @@ float CloudMajorantExtinction () {
 
 // Free-path sampling by delta tracking (Woodcock): distance to the next scattering event
 // within the layer slab, or Infinity when the ray escapes it.
-// Free-path sampling by delta tracking (Woodcock): distance to the next scattering event
-// within the layer slab, or Infinity when the ray escapes it.
-// NOTE: an exact empty-cell skip over the coverage MAX-mip (CloudSkip* helpers in
-// CloudAppearance.hlsl + BakeCloudCoverageMaxMips) was implemented and REVERTED here:
-// enabling the LOD-5 chain probe doubled the walk cost (612 -> ~1250 ms/frame at the
-// sky camera; a LOD-0 probe with the same structure ran at 569) — the slowdown tracks
-// the max-mip fetch itself, not the walk structure. Next attempt: Load() at the LOD-4
-// parent texel instead of SampleLevel. The bake infra + helpers are kept for that.
+// NOTE: an exact empty-cell skip over a coverage MAX-mip chain was implemented and
+// REVERTED (the chain, the CloudSkip* helpers and the bake pass are deleted): enabling
+// the LOD-5 chain probe doubled the walk cost (612 -> ~1250 ms/frame at the sky camera;
+// a LOD-0 probe with the same structure ran at 569) — the slowdown tracks the max-mip
+// fetch itself, not the walk structure. Next attempt: Load() at the LOD-4 parent texel
+// instead of SampleLevel (restore the infra from git history if revived).
 float SampleCloudFreePath (float3 ro, float3 rd, float t_min, inout Random rng) {
     float t0, t1;
     if (!IntersectCloudLayer(ro, rd, t0, t1)) return Infinity;

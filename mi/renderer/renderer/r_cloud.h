@@ -61,7 +61,7 @@ struct CloudUB {
     uint32_t   LightSteps;           // light-direction march sample count (0 = vertical approximation)
     float  LightStepSize;        // light-march step length (m)
     float  MultiScatter;         // multi-scattering ambient bounce strength [0,1]
-    float  PowderFactor;         // Beer-Powder factor for the light term (0 disables)
+    float  PowderFactor;         // reserved (was Beer-Powder factor; always 0, unread)
     float  LightIntensity;       // global sun in-scatter brightness multiplier
     float  TemporalForceBlend;   // DEBUG: override temporal history weight (-1 = off)
     float  ConeMipScale;         // cone/mip density sampling scale (0 = off)
@@ -149,7 +149,6 @@ extern CVar<bool> CVar_CloudTemporalReset;
 extern CVar<int> CVar_CloudLightSteps;
 extern CVar<float> CVar_CloudLightStepSize;
 extern CVar<float> CVar_CloudMultiScatter;
-extern CVar<float> CVar_CloudPowderFactor;
 extern CVar<float> CVar_CloudLightIntensity;
 
 MI_NAMESPACE_END

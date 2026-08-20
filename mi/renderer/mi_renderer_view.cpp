@@ -368,7 +368,7 @@ void RendererViewPersistentData::Init() {
     cloud_.coverage_ = RDGTexture::Create(RHITextureDesc{
         RHITextureType::k2D,
         {kCloudCoverageMapRes, kCloudCoverageMapRes, 1},
-        kCloudCoverageMips, 1, PixelFormatType::kR8G8B8A8_UNORM,
+        1, 1, PixelFormatType::kR8G8B8A8_UNORM,
         RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kUnorderedAccess
         | RHITextureUsageFlagBits::kTransferSrc
     });

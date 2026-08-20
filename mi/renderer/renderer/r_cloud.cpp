@@ -27,9 +27,7 @@
 MI_NAMESPACE_BEGIN
 
 CVar<bool> CVar_EnableCloud("r.cloud.enable", "Enable procedural volumetric cloud rendering", false);
-// Cumulus recipe defaults follow the validated Python prototype (cloud_prototype/,
-// see MIGRATION.md): tile sizes are the noise *feature* scale, coverage is a threshold
-// bias for the low-frequency coverage field, erosion only bites edges (<= 0.2).
+// Cumulus recipe defaults follow the validated Python prototype (cloud_prototype/).
 CVar<float> CVar_CloudDensityTileSize("r.cloud.density.tile_size", "Horizontal Worley cell size (m): one shape feature spans this extent. Nubis cumulus recipe: 2000m = cumulus-scale discrete clouds; tile period = tile_size * frequency = 16km", 2000.0f);
 CVar<float> CVar_CloudDensityFrequency("r.cloud.density.frequency", "Shape feature cells per texture period (x / z, clamped [4, 32]); controls the tiling period (tile_size * frequency), not the feature size. 6.0 (2026-08-18 appearance pass): fewer, larger cumulus masses read far better than 8.", 6.0f);
 CVar<float> CVar_CloudDensityTileSizeY("r.cloud.density.tile_size_y", "Vertical noise feature scale (m); v8 anisotropic: cells_y *= 0.67 for vertical cumulus tower stretch", 4800.0f);
@@ -53,45 +51,28 @@ CVar<float> CVar_CloudDetailErosion("r.cloud.detail.erosion", "Detail erosion am
 CVar<bool> CVar_CloudDensityCumulusProfile("r.cloud.density.use_cumulus_profile", "Prototype cumulus recipe: asymmetric flat-base profile, per-cloud tops, prototype erosion ordering", true);
 CVar<bool> CVar_CloudDensityPerCloudTop("r.cloud.density.per_cloud_top", "Derive the cloud top height per coverage patch (cell hash)", true);
 CVar<bool> CVar_CloudDensityPWShape("r.cloud.density.use_pw_shape", "Perlin-Worley shape channel (GPU Pro 7 style, needs re-bake of the A channel)", true);
-CVar<int> CVar_CloudDebugMode("r.cloud.debug.mode", "Debug output mode (0 normal, 1 density, 2 transmittance, 3 density slice)", 0);
+CVar<int> CVar_CloudDebugMode("r.cloud.debug.mode", "Debug output mode (0 normal; 1 density, 2 transmittance, 3 density slice; 11/12/14 fit diagnostics; 100-163 LUT basis probes; 300/301/302 direct-basis probes)", 0);
 CVar<float> CVar_CloudDebugSliceHeight("r.cloud.debug.slice_height", "Density slice debug height (m)", 1800.0f);
 // Lighting / temporal pipeline CVars.
 CVar<int> CVar_CloudRenderScale("r.cloud.render.scale", "Render downsample factor (1 = full res, 2 = half res, 4 = quarter res)", 2);
 CVar<float> CVar_CloudMarchPhaseG("r.cloud.march.phase_g", "Henyey-Greenstein phase function anisotropy g (-1 back, 0 isotropic, +1 forward). 0.6 matches HZD; the shader uses a dual-lobe max(HG(g), 0.7*HG(0.89)) for the silver lining.", 0.6f);
-CVar<float> CVar_CloudMarchAmbient("r.cloud.march.ambient", "Ambient/sky scattering scale inside the cloud. Default 2.2 (2026-08-18 appearance pass): the env-cube ambient at 0.15 left bodies pitch-gray and flat; 2.2 restores directional shading contrast. NOTE: the eval harness pins its own fitted value (fit3d_report, currently 3.4625) — this default is the interactive look only, pending the grid-v3 refit.", 2.2f);
+CVar<float> CVar_CloudMarchAmbient("r.cloud.march.ambient", "Ambient/sky scattering scale inside the cloud. Default 2.2 (2026-08-18 appearance pass): the env-cube ambient at 0.15 left bodies pitch-gray and flat; 2.2 restores directional shading contrast. NOTE: the eval harness pins its own per-condition fitted values — this default is the interactive look only.", 2.2f);
 // Lighting-condition generalization: the ambient source must track the sky state (sun
 // direction, atmosphere parameters) instead of a baked constant fitted on one condition.
 CVar<bool> CVar_CloudAmbientUseEnv("r.cloud.march.ambient_use_env", "Sky-dome ambient integrates the DYNAMIC sky cubemap (8 stratified upper-hemisphere taps) instead of the legacy hard-fitted tint mean(SunIrradiance)*(0.388,0.572,0.802). The cube re-integrates every frame from the atmosphere state, so ANY sun-direction / atmosphere-parameter change flows into the cloud ambient automatically (lighting-condition generalization). Keep ON; OFF is only for A/B against the legacy tint.", true);
 CVar<int> CVar_CloudAmbientShape("r.cloud.march.ambient_shape", "Ambient occlusion shape: 0 = full sun-march transmittance (legacy; collapses at low sun elevations), 1 = diffusion-form exp(-1.2*sqrt(tau)) sky-light occlusion (default; measured ambient-term L1 -19% vs Beer and direction-robust). The eval harness pins 1.", 1);
 CVar<bool> CVar_CloudTemporalEnable("r.cloud.temporal.enable", "Enable temporal accumulation (depth reprojection denoiser) at half resolution", true);
-CVar<float> CVar_CloudTemporalAlpha("r.cloud.temporal.alpha", "Floor on the per-frame current-frame blend weight for temporal accumulation. The actual current weight is max(this, 1/(count+1)) so the history grows toward (1 - this) as a pixel accumulates. Lower = stronger denoising but more lag. 0.02 under SPARSE sampling: a pixel only takes a fresh (jittered) sample every 16 frames, the other 15 are pure history carry, so a 2% floor converges ~2.5x faster in wall-clock frames than 0.008 while measured temporal std stays ~10x below the dense-mode baseline. 0.02: with the sparse-divergence bugs fixed (inactive-carry ratchet + asymmetric fast-rejection), the steady-state noise floor scales with this floor — 0.035 left visible frozen grain, 0.02 halves it at the cost of ~2x slower settling after resets/motion.", 0.02f);
-CVar<float> CVar_CloudTemporalForceBlend("r.cloud.temporal.force_blend", "DEBUG: override the temporal history blend weight (-1 = off, 0..1 = force this value regardless of dynamic/confidence terms). Use to test convergence: set high (e.g. 0.97) and check if noise converges.", -1.0f);
+CVar<float> CVar_CloudTemporalAlpha("r.cloud.temporal.alpha", "Floor on the per-frame current-frame blend weight for temporal accumulation. The actual current weight is max(this, 1/(count+1)) so the history grows toward (1 - this) as a pixel accumulates. Lower = stronger denoising but more lag. 0.02: the steady-state noise floor scales with this floor — 0.035 left visible frozen grain, 0.02 halves it at the cost of ~2x slower settling after resets/motion.", 0.02f);
+CVar<float> CVar_CloudTemporalForceBlend("r.cloud.temporal.force_blend", "DEBUG: override the temporal history blend weight (-1 = off, 0..1 = force this value regardless of dynamic/confidence terms; -2 = pure running mean without clip).", -1.0f);
 CVar<bool> CVar_CloudTemporalReset("r.cloud.temporal.reset", "Trigger a temporal history reset next frame (one-shot)", false);
-// Camera-motion ghost kill: while the camera translates/rotates, arm a short DENSE
-// refresh (every pixel takes a fresh sample; the clip against the fully-populated current
-// neighborhood rejects stale history within ~1 frame). Without it the sparse carry blends
-// 16-frame-old reprojected content through a 96.5% history weight — ghosts decay over
-// hundreds of frames (user-reported severe motion ghosting). 0 disables.
-// (removed r.cloud.temporal.motion_warmup: rotation-triggered dense refresh + history-weight
-//  clamp — replaced by the unified count-driven pipeline; see Render_CloudTemporal)
 // Self-shadowing / multi-scatter light CVars.
 CVar<int> CVar_CloudLightSteps("r.cloud.light.steps", "Number of samples along the light direction for per-sample self-shadowing (0 = cheap vertical approximation). 6 steps = ~11% shading error vs a fine 24x64m reference (slightly over-bright shadows); 7-8 narrow it but cost 0.4-0.9 ms/frame — over the 6 ms budget on the cloud-filling view.", 6);
 CVar<float> CVar_CloudLightStepSize("r.cloud.light.step_size", "Light-march step length (m); the light march covers steps * step_size meters toward the sun", 250.0f);
 CVar<float> CVar_CloudMultiScatter("r.cloud.light.multi_scatter", "Multi-scatter octave energy ATTENUATION per scattering order (0..1, was 'overall strength' before the preintegrated LUT). 0.5 = each higher-order bounce carries half the energy; drives the CloudLightingLUT bake (re-bakes on change).", 0.5f);
-CVar<float> CVar_CloudPowderFactor("r.cloud.march.powder_factor", "DEAD (kept only to preserve the CloudUB layout): the Beer-Powder term was subsumed by the preintegrated CloudLightingLUT (B1). The UB field is always 0 and read by no shader. Setting this cvar has NO effect.", 0.0f);
 CVar<float> CVar_CloudLightIntensity("r.cloud.light.intensity", "Global multiplier on the sun in-scatter term. 1.0 = physical: the fitted CloudLightingLUT carries the sun energy (the legacy 8.0 was a pre-LUT eyeball calibration and 8x overdrives the fitted response — it also 8x-amplifies the tau-dither noise).", 1.0f);
 // Cone / mip sampling.
 CVar<float> CVar_CloudConeMipScale("r.cloud.march.cone_mip_scale", "Cone/mip density sampling scale (0 = off / point sampling). The density mip is log2(step / geometric_mean_texel) * this, capped at cone_mip_max. Averages the density over the march step cell to reduce per-frame jitter variance at the cost of blur. The density field is anisotropic (horizontal texel ~250m, vertical ~15.6m); the geometric-mean reference (~62m) partially addresses vertical jitter (the dominant noise source) without destroying cloud features (8000m). 0.6-1.0 is a good range; measure with inter-frame L1.", 0.0f);
 CVar<float> CVar_CloudConeMipMax("r.cloud.march.cone_mip_max", "Maximum density mip level for cone sampling (caps blur). The 128^3 texture has 7 mips; 3-4 keeps cloud structure readable.", 3.0f);
-// Sparse sampling / wind advection (Nubis 1/16 temporal reconstruction).
-// DEFAULT = 16 (sparse on). Halves the march cost (7.1 vs 14.2 ms measured) and suppresses
-// temporal jitter. The original reconstruction (active pixels blend WITHOUT a neighborhood
-// clip — the current-frame 3x3 is 15/16 sky-sentinels) accumulated stable per-4x4-block
-// offsets that read as 8px blocky staircase edges after deep accumulation. FIXED: active
-// pixels now clip against the HISTORY neighborhood (fully populated, no sentinels) with a
-// loosened alpha k (2..4 vs dense 1..3 — the carried history is spatially smooth so its
-// local sigma is small; dense k fattened clouds via edge diffusion). Verified: no periodic
-// sawtooth, edge smoothness ~8/10 (zoomed Doubao), sky coverage matches dense (0.56 vs 0.55).
 CVar<float> CVar_CloudWindVelX("r.cloud.wind.velocity_x", "Cloud advection wind velocity X (m/s). History reprojection offsets by this to keep long history aligned with drifting clouds (anti-ghost). 0 = static.", 0.0f);
 CVar<float> CVar_CloudWindVelY("r.cloud.wind.velocity_y", "Cloud advection wind velocity Y (m/s, usually 0 for horizontal cumulus advection).", 0.0f);
 CVar<float> CVar_CloudWindVelZ("r.cloud.wind.velocity_z", "Cloud advection wind velocity Z (m/s).", 0.0f);
@@ -113,12 +94,6 @@ CVar<std::string> CVar_CloudShapeFile("r.cloud.density.shape_file", "RAW RGBA8 2
 // by the offline generator, see tmp/make_detail_texture.py).
 CVar<std::string> CVar_CloudDetailFile("r.cloud.detail.file", "RAW RGBA8 64x64x64 detail texture file (RG erosion octaves, BA curl). Replaces the procedural detail bake when set; mips regenerate after upload.", "");
 
-
-// Density field resolution (must match the texture created in
-// RendererViewPersistentData::Init and the shader's period assumptions).
-
-// Detail field resolution (must match the texture created in
-// RendererViewPersistentData::Init).
 
 class CloudDensityBakeShader : public RDGShader {
 public:
@@ -184,20 +159,6 @@ public:
 };
 
 IMPLEMENT_RDG_COMPUTE_SHADER(CloudCoverageBakeShader, "mi/renderer/shaders/Cloud.hlsl", "BakeCloudCoverage")
-
-// Coverage MAX-mip chain: 2x2 MAX reduction per level (conservative upper bound of the
-// coverage field). Consumed by the reference path tracer's empty-space skip.
-class CloudCoverageMaxMipShader : public RDGShader {
-public:
-    DECLARE_SHADER()
-    BEGIN_SHADER_PARAMETERS(Parameters)
-        SHADER_RESOURCE_PARAMETER(RWTexture2D, CoverageSourceMip)
-        SHADER_RESOURCE_PARAMETER(RWTexture2D, CoverageDestMip)
-    END_SHADER_PARAMETERS()
-    RDG_SHADER_USE_PARAMETERS(Parameters)
-};
-
-IMPLEMENT_RDG_COMPUTE_SHADER(CloudCoverageMaxMipShader, "mi/renderer/shaders/Cloud.hlsl", "BakeCloudCoverageMaxMips")
 
 class CloudRayMarchShader : public RDGShader {
 public:
@@ -360,23 +321,19 @@ void FillCloudUB(CloudUB & cloud, RendererView *view) {
     cloud.LightSteps = (uint32_t)std::max(0, CVar_CloudLightSteps.Get());
     cloud.LightStepSize = CVar_CloudLightStepSize.Get();
     cloud.MultiScatter = CVar_CloudMultiScatter.Get();
-    // PowderFactor: FULLY DEAD field (Beer-Powder subsumed by the lighting LUT; the
-    // temporal warm-up flag borrow was removed with the rotation-triggered clamp).
-    // Always 0, never read by any shader. HISTORY: when it was still filled from the
-    // cvar (default 2.0 > the shader's 0.5 threshold) it kept a history-weight cap
-    // permanently engaged — a 19x temporal-noise floor that never converged.
+    // PowderFactor: reserved UB field (the Beer-Powder term was subsumed by the
+    // preintegrated lighting LUT; always 0, read by no shader).
     cloud.PowderFactor = 0.0f;
     cloud.LightIntensity = CVar_CloudLightIntensity.Get();
     cloud.TemporalForceBlend = CVar_CloudTemporalForceBlend.Get();
     cloud.ConeMipScale = CVar_CloudConeMipScale.Get();
     cloud.ConeMipMax = CVar_CloudConeMipMax.Get();
-    // Sparse sampling / wind advection (Nubis 1/16 temporal).
+    // Wind advection (reprojection offset in the temporal pass).
     cloud.WindVelocityWorld = glm::vec3(CVar_CloudWindVelX.Get(),
                                         CVar_CloudWindVelY.Get(),
                                         CVar_CloudWindVelZ.Get());
     // TODO: pull real frame delta time from the view (HZD uses actual dt for advection).
-    // 1/60 placeholder — wind velocity is calibrated for 60 fps; inactive-pixel history
-    // reprojection offsets by WindVelocityWorld * WindDeltaTime to stay aligned with drift.
+    // 1/60 placeholder — wind velocity is calibrated for 60 fps.
     cloud.WindDeltaTime = 1.0f / 60.0f;
     cloud.CoverageExtent = kCloudCoverageMapExtent;
     cloud.CoverageRes = kCloudCoverageMapRes;
@@ -388,7 +345,6 @@ void FillCloudUB(CloudUB & cloud, RendererView *view) {
 }
 
 static void GenerateCloudTextureMips (RenderGraphBuilder &builder, RDGTexture *density, RDGTexture *detail);
-static void GenerateCloudCoverageMaxMips (RenderGraphBuilder &builder, RDGTexture *coverage);
 
 void Renderer::Render_UpdateCloudDensity(RendererView *view, RenderGraphBuilder &builder) {
     auto & cloud = view->persistent_data_->cloud_;
@@ -474,7 +430,6 @@ void Renderer::Render_UpdateCloudDensity(RendererView *view, RenderGraphBuilder 
                 Helpers::Upload_Async(RHI::Get().GetGraphicsCommandQueue(), coverage_texture,
                     data.data(), data.size(), RHITextureLayoutType::kGeneral, RHIGPUAccessFlagBits::kShaderRW);
                 cloud.coverage_map_active_ = true;
-                cloud.need_coverage_mips_ = true;
                 MI_LOG(MIInfraLogType::kInfo, "Cloud coverage map uploaded from {}", path);
             } else {
                 MI_LOG(MIInfraLogType::kWarning, "Cloud coverage map file rejected (size {}, expected {}): {}",
@@ -562,13 +517,6 @@ void Renderer::Render_UpdateCloudDensity(RendererView *view, RenderGraphBuilder 
             kCloudCoverageMapRes / 8, kCloudCoverageMapRes / 8, 1,
             RDGPassFlagBits::kNeverCull);
         cloud.need_coverage_update_ = false;
-        cloud.need_coverage_mips_ = true;
-    }
-    // The MAX-mip chain must track every writer of coverage mip 0 (procedural bake above,
-    // authored-map upload in the CVar block earlier in this function).
-    if (cloud.need_coverage_mips_) {
-        GenerateCloudCoverageMaxMips(builder, cloud.coverage_.Raw());
-        cloud.need_coverage_mips_ = false;
     }
 
     if (!cloud.need_bake_ && !cloud.need_shape_mips_) return;
@@ -648,27 +596,6 @@ static void GenerateCloudTextureMips (RenderGraphBuilder &builder, RDGTexture *d
     }
 }
 
-// Coverage MAX-mip chain (one dispatch per level, the same in-place read i-1 / write i
-// pattern as GenerateCloudTextureMips): each texel is the MAX over its 2x2 children, an
-// upper bound of the bilinear coverage read anywhere inside its footprint. The reference
-// path tracer's empty-space skip probes this chain (see CloudAppearance.hlsl).
-static void GenerateCloudCoverageMaxMips (RenderGraphBuilder &builder, RDGTexture * coverage) {
-    auto & lib = RDGShaderLibrary::Get();
-    auto shader = lib.GetShader<CloudCoverageMaxMipShader>();
-    if (!shader) return;
-    for (uint32_t mip = 1; mip < kCloudCoverageMips; mip++) {
-        uint32_t src = kCloudCoverageMapRes >> (mip - 1);
-        auto p = builder.Allocate<CloudCoverageMaxMipShader::ShaderParameters>();
-        p->CoverageSourceMip = coverage;
-        p->CoverageSourceMip.mip_level = mip - 1;
-        p->CoverageDestMip = coverage;
-        p->CoverageDestMip.mip_level = mip;
-        Helpers::AddComputePass(builder, shader, p,
-            DivideAndRoundUp(src, 8u), DivideAndRoundUp(src, 8u), 1,
-            RDGPassFlagBits::kNeverCull);
-    }
-}
-
 void Renderer::Render_CloudRayMarch(RendererView *view, RenderGraphBuilder &builder) {
     if (!CVar_EnableCloud.Get()) {
         // No cloud resources: downstream passes (composition) bind them as nullptr,
@@ -728,12 +655,9 @@ void Renderer::Render_CloudTemporal(RendererView *view, RenderGraphBuilder &buil
     }
 
     // NO camera-motion trigger: the temporal pipeline is count-driven end to end
-    // (off-screen reseed -> count=2, per-pixel warm-up -> dense march + blend while
-    // count<16, neighborhood clips for stale in-box values). A speed-thresholded
-    // motion warm-up (dense refresh + history-weight clamp above ~0.57 deg/frame) was
-    // tried and removed: it binary-armed a 40% fresh-sample blend across the whole
-    // screen during fast rotation (a full-screen grain burst against the converged
-    // baseline) while equivalent slow rotation never engaged it.
+    // (off-screen reseed, per-pixel accumulation count, neighborhood clip for stale
+    // history). A speed-thresholded motion warm-up was tried and removed (binary-armed
+    // a full-screen grain burst during fast rotation while slow rotation never engaged).
 
     // A reset is forced on the first valid frame, on explicit CVar request, or when the
     // history resolution no longer matches the half-res film.
