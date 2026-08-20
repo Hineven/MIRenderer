@@ -69,6 +69,8 @@ struct CloudParameters {
     uint   AmbientFlags;       // bit0: ambient integrates the sky cube; bit1: veil occlusion shape
     float  CoverageBias;       // additive coverage-envelope offset (extends r.cloud.density.coverage:
                                // ~-0.6 = empty sky, ~+0.5 = full overcast; 0 = no change)
+    float  LightStepGrowth;    // light-march geometric step growth (1 = uniform steps)
+    float  LightMipClamp;      // max density mip sampled by the light march (large = off)
 };
 ConstantBuffer<CloudParameters> Cloud;
 
@@ -451,7 +453,7 @@ float CombineDetailDensity (float4 detail) {
 // Compose the cloud density at a world position. Pipeline (Nubis, Schneider SIGGRAPH
 // 2015): coverage early-out -> baked aux fields -> shape noise x height gradient ->
 // coverage threshold with height contraction -> detail erosion.
-float EvaluateCloudDensity (float3 world, float density_mip = 0.0f) {
+float EvaluateCloudDensity (float3 world, float density_mip = 0.0f, bool skip_detail = false) {
     // cells per texture period (x/z); vertical: one period per DensityTileSizeY,
     // stacked to cover the layer (no vertical wrap inside the cloud band).
     float cells_xz = clamp(round(Cloud.DensityFrequency), 4.0f, 32.0f);
@@ -525,8 +527,9 @@ float EvaluateCloudDensity (float3 world, float density_mip = 0.0f) {
         }
 
         // (4) Detail erosion: Worley fBm, INVERTED near the base (HZD form), scaled up
-        // with height and gated off at the flat base.
-        if (Cloud.UseDetail != 0 && full_density > 0.0f) {
+        // with height and gated off at the flat base. skip_detail: light-march samples
+        // integrate over cells >> the detail wavelength — erosion averages out there.
+        if (Cloud.UseDetail != 0 && !skip_detail && full_density > 0.0f) {
             float3 detail_coord = world / Cloud.DetailTileSize;
             float4 detail4 = CloudDetail.SampleLevel(LinearWrapSampler, detail_coord, density_mip);
             float detail_fbm = dot(detail4.rgb, float3(0.625f, 0.25f, 0.125f));

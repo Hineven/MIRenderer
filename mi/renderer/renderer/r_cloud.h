@@ -75,10 +75,12 @@ struct CloudUB {
     uint32_t      AmbientFlags;      // bit0: ambient integrates the sky cube (generalizes lighting conditions); bit1: veil occlusion shape
     float     CoverageBias;      // additive coverage-envelope offset (r.cloud.coverage.bias): extends
                                  // coverage range to empty-sky <-> full overcast; 0 = no change
+    float     LightStepGrowth;   // light-march geometric step growth (1 = uniform steps)
+    float     LightMipClamp;     // max density mip sampled by the light march (large = off)
 };
-// Guard the UB layout: 228 bytes (DXC reports the trailing float without 16B tail rounding),
+// Guard the UB layout: 236 bytes (DXC reports the trailing float without 16B tail rounding),
 // matching the shader-side cbuffer.
-static_assert(sizeof(CloudUB) == 228, "CloudUB must match the CloudParameters cbuffer layout");
+static_assert(sizeof(CloudUB) == 236, "CloudUB must match the CloudParameters cbuffer layout");
 
 // Fill the per-frame cloud parameters shared by the bake / march / path-tracing passes.
 void FillCloudUB (CloudUB & cloud, RendererView * view);
@@ -148,6 +150,8 @@ extern CVar<bool> CVar_CloudTemporalReset;
 // Self-shadowing / multi-scatter light CVars.
 extern CVar<int> CVar_CloudLightSteps;
 extern CVar<float> CVar_CloudLightStepSize;
+extern CVar<float> CVar_CloudLightStepGrowth;
+extern CVar<float> CVar_CloudLightMipClamp;
 extern CVar<float> CVar_CloudMultiScatter;
 extern CVar<float> CVar_CloudLightIntensity;
 

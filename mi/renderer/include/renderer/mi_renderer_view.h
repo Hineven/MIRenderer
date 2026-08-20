@@ -138,11 +138,22 @@ struct RendererView {
 
     constexpr static uint32_t kDynamicSkyResolution = 2048;
     constexpr static uint32_t kDynamicSkyMips       = 12;
-    // Dynamic sky cubemaps. Recreated per frame in InitFrame - safe because both are fully
-    // rewritten every frame (integrate / blur) and carry no cross-frame state.
+    // Dynamic sky cubemaps. Persistent (created lazily once, imported into the graph every
+    // frame): the integrate / blur passes are camera-independent, so they only re-run when
+    // the atmosphere fingerprint below changes (+ a warmup window for the multi-scatter
+    // fixed-point iteration to converge).
     struct {
         TRef<RDGTexture> raw_skycube_;
         TRef<RDGTexture> out_skycube_;
+        // Atmosphere fingerprint of the last integrate (see Renderer::Render_UpdateDynamicSky).
+        glm::vec3 last_to_sun_ = glm::vec3(0.0f, -1.0f, 0.0f); // impossible default: dirty
+        glm::vec3 last_sun_color_ = glm::vec3(0.0f);
+        float last_sun_intensity_ = -1.0f;
+        float last_aerosol_scale_ = -1.0f;
+        uint32_t last_lut_flags_ = 0xFFFFFFFFu;
+        // Frames remaining in which the integrate is forced after a fingerprint change
+        // (the multi-scatter LUT ping-pong iteration converges over a few frames).
+        uint32_t warmup_frames_left_ = 0;
     } dynamic_sky_;
 
     // NOTE: the sky / atmosphere persistent LUTs (transmittance_lut_, multi_scatter_,

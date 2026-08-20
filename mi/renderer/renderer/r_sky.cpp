@@ -262,8 +262,43 @@ uint32_t GetSceneEnvironmentMapMipLevels(Scene *scene, RendererView *view) {
 }
 
 void Renderer::Render_UpdateDynamicSky(RendererView *view, RenderGraphBuilder &builder) {
-    if (!CVar_EnableDynamicSky.Get()) return;
+    // Multi-scatter fixed-point convergence window: frames the integrate is forced after
+    // any atmosphere fingerprint change (the cross-frame ping-pong iteration converges
+    // over a few frames).
+    constexpr uint32_t kWarmupFrames = 8;
+    if (!CVar_EnableDynamicSky.Get()) {
+        // Force a re-integrate on re-enable; the cubemaps may be stale (or never written).
+        if (view) view->dynamic_sky_.warmup_frames_left_ = kWarmupFrames;
+        return;
+    }
     if (!view->dynamic_sky_.raw_skycube_ || !view->dynamic_sky_.out_skycube_) return;
+
+    // Integrate/blur caching: both passes are camera-independent functions of the
+    // atmosphere state only. Skip them when the fingerprint is unchanged AND the
+    // multi-scatter cross-frame iteration has had its warmup window to converge.
+    auto & sky = view->dynamic_sky_;
+    glm::vec3 to_sun(0.0f, 1.0f, 0.0f), sun_color(1.0f);
+    float sun_intensity = 1.0f;
+    if (view->scene_) {
+        to_sun = -view->scene_->directional_light_.direction;
+        sun_color = view->scene_->directional_light_.color;
+        sun_intensity = view->scene_->directional_light_.intensity;
+    }
+    const float aerosol = CVar_AtmosphereAerosolScale.Get();
+    const uint32_t lut_flags =
+        (CVar_EnableTransmittanceLUT.Get() ? 1u : 0u) | (CVar_EnableMultiScatterLUT.Get() ? 2u : 0u);
+    if (to_sun != sky.last_to_sun_ || sun_color != sky.last_sun_color_ ||
+        sun_intensity != sky.last_sun_intensity_ || aerosol != sky.last_aerosol_scale_ ||
+        lut_flags != sky.last_lut_flags_) {
+        sky.last_to_sun_ = to_sun;
+        sky.last_sun_color_ = sun_color;
+        sky.last_sun_intensity_ = sun_intensity;
+        sky.last_aerosol_scale_ = aerosol;
+        sky.last_lut_flags_ = lut_flags;
+        sky.warmup_frames_left_ = kWarmupFrames;
+    }
+    if (sky.warmup_frames_left_ == 0) return; // sky cubemaps already hold this state
+    sky.warmup_frames_left_--;
 
     auto &lib = RDGShaderLibrary::Get();
     auto integrate_shader = lib.GetShader<DynamicSkyIntegrateShader>();

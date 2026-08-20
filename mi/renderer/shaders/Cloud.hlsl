@@ -194,7 +194,7 @@ static const float kFitDensW = 0.4f;      // 1.6 / 4
 // clamps the HG forward peak to the cos-texel-63 value, 1.7-1.8x cos/tau-edge residuals).
 // kDirectTauCorr: per-channel direct scale vs the pixel's TOTAL view tau -ln(T_final)
 //   (skip-roulette thin-segment miss; replaces the former scalar kDirectSplitS).
-// kAmbientTauCorr: sky-ambient scale vs the segment's SUN-VEIL tau (dual_tau.y), rows
+// kAmbientTauCorr: sky-ambient scale vs the segment's SUN-VEIL tau (light_tau), rows
 //   keyed by sun elevation sin {0.1094, 0.2503, 0.7071, 0.8660} (6.3/14.5/45/60 deg).
 // Both are 6-knot PWL tables, knots {0, .5, 1, 2, 3.5, 5.5} clamped outward;
 // emit_split.py rewrites them (identity defaults = uncorrected chain).
@@ -291,7 +291,7 @@ void BakeCloudLightingLUT (uint3 tid : SV_DispatchThreadID) {
         return;
     }
     // [DIRECT-BASIS probe] DebugMode 300/302: the LUT carries ZERO and the march adds the
-    // analytic direct HG(cos)*exp(-dual_tau.y) at march time (flat 1.0 correction) — the
+    // analytic direct HG(cos)*exp(-light_tau) at march time (flat 1.0 correction) — the
     // response render measures the deployed direct channel EXACTLY (no LUT texel clamps),
     // so the offline fit can subtract it and solve the LUT for the INDIRECT residual only.
     // 302 skips the 64 internal march reps (unusable with fine light-march overrides).
@@ -456,32 +456,28 @@ float3 SkyDomeAmbient () {
     return acc * (0.25f * 2.0f * 3.14159265f);
 }
 
-// dual_tau.x = optical depth of the FIRST HALF of the light steps (the local veil above
-// the sample), dual_tau.y = the full light column — the (near, far) pair discriminates
-// locally-lit pockets (small near, large far) from uniformly deep shadow (both large),
-// which a single tau cannot (3D LUT descriptor, see BakeCloudLightingLUT3D).
+// light_tau = optical depth of the full light column above the sample (sun veil); it
+// keys the 3D lighting LUT (see BakeCloudLightingLUT3D).
 
 // [LIGHT-MARCH GROUND TRUTH] debug-only (DebugMode 14): mip-0 density, 1000 x 10 m =
 // 10 km coverage (production 6 x 250 clips the veil tail at low sun). Feeds the
 // calibration tool (tmp/eval_cloud/lightmarch_calib.py) against mode 11.
-float SampleLightTransmittanceGT (float3 p, float3 sun_dir, float step_density_scale, out float2 dual_tau) {
-    dual_tau = 0.0f.xx;
+// Returns the sun-veil optical depth (tau) of the full light column.
+float SampleLightTransmittanceGT (float3 p, float3 sun_dir, float step_density_scale, out float tau) {
     const uint n = 1000u;   // near-perfect: 1000 x 10 m (sub-texel; vertical texel ~15.6 m)
     const float step = 10.0f;
     float od = 0.0f;
-    const uint n_near = n / 2u;
     [loop]
     for (uint i = 0; i < n; i++) {
         float3 sp = p + sun_dir * (step * (float(i) + 0.5f));
         float d = EvaluateCloudDensity(sp, 0.0f);   // mip 0: the medium's ground truth
         od += d * step;
-        if (i + 1u == n_near) dual_tau.x = od * Cloud.Extinction * step_density_scale;
     }
-    dual_tau.y = od * Cloud.Extinction * step_density_scale;
-    return exp(-dual_tau.y);
+    tau = od * Cloud.Extinction * step_density_scale;
+    return exp(-tau);
 }
 
-float SampleLightTransmittance (float3 p, float3 sun_dir, float step_density_scale, uint2 march_pixel, out float2 dual_tau) {
+float SampleLightTransmittance (float3 p, float3 sun_dir, float step_density_scale, uint2 march_pixel, out float tau) {
     // Accelerations on the fixed midpoint march (a dynamic while-loop with per-cell
     // hopping measured SLOWER: warp divergence + an extra max-mip tap per step):
     //  1) ANALYTIC SLAB CLIP: the density field is identically zero outside
@@ -489,39 +485,49 @@ float SampleLightTransmittance (float3 p, float3 sun_dir, float step_density_sca
     //     march only the in-band segment (two divides, zero per-step cost).
     //  2) TAU SATURATION: beyond kCloudLightLUTTauMax the LUT clamps and
     //     exp(-tau) < 2e-4 is dead — break. Saves the deep-core tail.
-    dual_tau = 0.0f.xx;
+    //  3) GEOMETRIC STEP GROWTH: near-field fine (Beer error is dominated by the near
+    //     veil), far-field coarse. Wider far steps sample coarser mips — acceptable
+    //     there because a saturated far column reads dark either way (|dT| metric).
+    //  4) NO DETAIL EROSION: light steps span cells much larger than the detail
+    //     wavelength, so erosion averages out; skipping it halves the 3D taps.
+    tau = 0.0f;
     uint n = Cloud.LightSteps;
     if (n == 0u) return 1.0f; // caller handles the vertical fallback
-    float step = Cloud.LightStepSize;
-    float coverage = step * float(n);
+    float step0 = Cloud.LightStepSize;
+    const float kGrowth = Cloud.LightStepGrowth;
+    float coverage = (kGrowth <= 1.0f) ? step0 * float(n)
+                     : step0 * (pow(kGrowth, float(n)) - 1.0f) / (kGrowth - 1.0f);
     const float band_lo = Cloud.HeightFloor - 400.0f;
     const float band_hi = Cloud.HeightCeil + 400.0f;
-    // slab entry: the sample sits inside the band, so the exit is the only far bound
+    // slab exit: the sample sits inside the band, so the exit is the only far bound
     float t_exit = coverage;
     if (sun_dir.y > 1e-4f) t_exit = min(t_exit, (band_hi - p.y) / sun_dir.y);
     else if (sun_dir.y < -1e-4f) t_exit = min(t_exit, max(band_lo - p.y, 0.0f) / sun_dir.y);
-    uint n_eff = uint(clamp(t_exit / step + 0.5f, 1.0f, float(n)));
     const float tau_sat = kCloudLightLUTTauMax + 0.5f;
+    // EXPERIMENT (tmp): a NEGATIVE mip clamp also skips detail erosion in the light march.
+    const bool skip_detail = Cloud.LightMipClamp < 0.0f;
+    const float mip_clamp = abs(Cloud.LightMipClamp);
     const float ext_scale = Cloud.Extinction * step_density_scale;
     const float inv_ext_scale = 1.0f / max(ext_scale, 1e-6f);
     float optical_depth = 0.0f;
-    uint n_near = max(n_eff / 2u, 1u);
-    bool done = false;
+    float t = 0.0f;
+    float dt = step0;
     [loop]
-    for (uint i = 0; i < n_eff; i++) {
-        float3 sp = p + sun_dir * (step * (float(i) + 0.5f));
-        float d = EvaluateCloudDensity(sp, ComputeDensityConeMip(step));
-        optical_depth += d * step;
-        if (i + 1u == n_near) dual_tau.x = optical_depth * ext_scale;
+    for (uint i = 0; i < n; i++) {
+        if (t >= t_exit) break;
+        dt = min(dt, t_exit - t);
+        float3 sp = p + sun_dir * (t + 0.5f * dt);
+        float d = EvaluateCloudDensity(sp, min(ComputeDensityConeMip(dt), mip_clamp), skip_detail);
+        optical_depth += d * dt;
         if (optical_depth * ext_scale > tau_sat) { // tau saturated — deeper is dead
             optical_depth = tau_sat * inv_ext_scale;
             break;
         }
-        done = true;
+        t += dt;
+        dt *= kGrowth;
     }
-    if (n_near >= n_eff) dual_tau.x = optical_depth * ext_scale;
-    dual_tau.y = optical_depth * ext_scale;
-    return exp(-dual_tau.y);
+    tau = optical_depth * ext_scale;
+    return exp(-tau);
 }
 
 [numthreads(8, 8, 1)]
@@ -630,6 +636,11 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
     float t_cur = t_near + ignPhase * kMinStep;   // seed phase ∈ [0, kMinStep) — initial sub-cell offset
     bool wasEmpty = false; // accelerate after the first empty sample (updated in the loop)
     float last_density = 0.0f; // guides the optical-depth step refinement below
+    // Light-veil reuse state (see the march loop): previous dense sample's light march
+    // result, reused for negligible-weight samples.
+    float prev_light_beer = 1.0f;
+    float prev_light_tau = 0.0f;
+    bool have_prev_light = false;
     [loop]
     for (uint i = 0; i < MaxSteps; i++) {
         // Adaptive step anchored to absolute distance t (view-stable), then empty-space skip.
@@ -674,19 +685,29 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
             float seg_w = transmittance * (1.0f - step_transmittance);
             transmittance *= step_transmittance;
 
-            // Light-direction self-shadowing: always the real light march (6 x 250 m;
-            // ~0.4-0.9 ms on the cloud-filling view, within the 6 ms cloud budget).
+            // Light-direction self-shadowing: sun-direction march (see
+            // SampleLightTransmittance; tau accuracy tracked by lightmarch_calib.py).
+            // LIGHT-VEIL REUSE: a sample whose scatter weight is negligible (< 0.002)
+            // moves the pixel by at most seg_w x scatter — reuse the previous dense
+            // sample's light tau instead of paying a full light march. Production only:
+            // the fit diagnostics (11/12/14) and probe modes must see exact taus.
             float light_beer;
-            float2 dual_tau;
-            if (Cloud.DebugMode == 14) {
-                light_beer = SampleLightTransmittanceGT(p, Cloud.SunDirection, 1.0f, dual_tau);
+            float light_tau;
+            if (Cloud.DebugMode == 0u && have_prev_light && seg_w < 0.006f) {
+                light_beer = prev_light_beer;
+                light_tau = prev_light_tau;
+            } else if (Cloud.DebugMode == 14) {
+                light_beer = SampleLightTransmittanceGT(p, Cloud.SunDirection, 1.0f, light_tau);
             } else if (Cloud.LightSteps > 0u) {
-                light_beer = SampleLightTransmittance(p, Cloud.SunDirection, 1.0f, DispatchThreadID, dual_tau);
+                light_beer = SampleLightTransmittance(p, Cloud.SunDirection, 1.0f, DispatchThreadID, light_tau);
             } else {
                 float light_dist = (Cloud.HeightCeil - p.y) / max(Cloud.SunDirection.y, 1e-4f);
                 light_beer = exp(-sigma * light_dist);
-                dual_tau = sigma * light_dist.xx;
+                light_tau = sigma * light_dist;
             }
+            prev_light_beer = light_beer;
+            prev_light_tau = light_tau;
+            have_prev_light = true;
             // Preintegrated sun energy (B1): ONE 3D LUT tap covers the single-scatter
             // AND multi-scatter energy. Axes: (cos_theta, sun-veil tau, segment density).
             float lut_u = saturate(cos_theta * 0.5f + 0.5f);
@@ -696,7 +717,7 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
             // the wiggle into noise the temporal accumulation averages away.
             float lut_tau_jitter = (CloudDither(DispatchThreadID, 977u, RepSeed) - 0.5f)
                                  * (2.0f / float(kCloudLightLUTResT));
-            float3 lut_uvw = float3(lut_u, saturate(dual_tau.y / kCloudLightLUTTauMax + lut_tau_jitter),
+            float3 lut_uvw = float3(lut_u, saturate(light_tau / kCloudLightLUTTauMax + lut_tau_jitter),
                                     saturate(seg_density / kCloudLightLUTDensMax));
             float3 e_sun = CloudLightingLUT.SampleLevel(LinearEdgeSampler, lut_uvw, 0).rgb;
             // [MARCH-TIME ANALYTIC DIRECT] the direct term is added here, NOT through the
@@ -709,7 +730,7 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
             // misfires on deep columns). Accumulate UNCORRECTED into direct_radiance.
             float3 e_direct = 0.0f.xxx;
             if (!((Cloud.DebugMode >= 100u && Cloud.DebugMode < 164u) || Cloud.DebugMode == 301u)) {
-                e_direct = HenyeyGreenstein(cos_theta, Cloud.PhaseG).xxx * exp(-dual_tau.y);
+                e_direct = HenyeyGreenstein(cos_theta, Cloud.PhaseG).xxx * exp(-light_tau);
             }
             // [WRENNINGE 2ND-ORDER EXPERIMENT] analytic multi-scatter octave on top of the
             // fitted LUT (half optical depth, isotropized phase). HIJACKED dead UB fields
@@ -717,12 +738,12 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
             // falloff a in exp(-tau * a); g attenuation fixed at the canonical 0.5.
             if (Cloud.ConeMipScale > 0.0f) {
                 float phase2 = HenyeyGreenstein(cos_theta, Cloud.PhaseG * 0.5f);
-                e_sun += Cloud.ConeMipScale * phase2 * exp(-dual_tau.y * Cloud.Powder);
+                e_sun += Cloud.ConeMipScale * phase2 * exp(-light_tau * Cloud.Powder);
             }
             // FITCAMPAIGN diagnostics
             float sw = seg_w;
             sun_w += sw;
-            sun_wtau += sw * dual_tau.y;
+            sun_wtau += sw * light_tau;
             sun_wd += sw * seg_density;
             // Sun scatter: the 3D LUT is fitted PER CHANNEL — chroma is inside the table
             // (a separate hand tint fought the fitted chroma and caused a green cast).
@@ -734,12 +755,12 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
             // even under open sky); 1 = diffusion form exp(-C*sqrt(tau)) — the sky light
             // entering thick cores decays diffusively, far slower than Beer.
             float ambient_occlusion = ((Cloud.AmbientFlags & 2u) != 0u)
-                ? exp(-0.85f * sqrt(max(dual_tau.y, 0.0f) + 0.15f))
+                ? exp(-0.85f * sqrt(max(light_tau, 0.0f) + 0.15f))
                 : light_beer;
             // fit11: fitted sun-veil-tau response law on the ambient (per sun-elevation
             // row); identity rows reproduce the uncorrected chain.
             float3 sky_ambient = sky_ambient_radiance * Cloud.Ambient * phase_iso * 4.0f * ambient_occlusion
-                               * EvalAmbientTauCorr(dual_tau.y, Cloud.SunDirection.y);
+                               * EvalAmbientTauCorr(light_tau, Cloud.SunDirection.y);
             float3 scatter = sun_scatter + sky_ambient;
             radiance += seg_w * scatter;
             {

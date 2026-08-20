@@ -67,7 +67,9 @@ CVar<float> CVar_CloudTemporalForceBlend("r.cloud.temporal.force_blend", "DEBUG:
 CVar<bool> CVar_CloudTemporalReset("r.cloud.temporal.reset", "Trigger a temporal history reset next frame (one-shot)", false);
 // Self-shadowing / multi-scatter light CVars.
 CVar<int> CVar_CloudLightSteps("r.cloud.light.steps", "Number of samples along the light direction for per-sample self-shadowing (0 = cheap vertical approximation). 6 steps = ~11% shading error vs a fine 24x64m reference (slightly over-bright shadows); 7-8 narrow it but cost 0.4-0.9 ms/frame — over the 6 ms budget on the cloud-filling view.", 6);
-CVar<float> CVar_CloudLightStepSize("r.cloud.light.step_size", "Light-march step length (m); the light march covers steps * step_size meters toward the sun", 250.0f);
+CVar<float> CVar_CloudLightStepSize("r.cloud.light.step_size", "Light-march step length (m); with step_growth = 1 the light march covers steps * step_size meters toward the sun", 250.0f);
+CVar<float> CVar_CloudLightStepGrowth("r.cloud.light.step_growth", "Light-march geometric step growth ratio (1 = uniform steps). >1 concentrates samples in the near veil and reaches a longer tail (march 4.5 -> 1.4-2.3 ms on cloud-filling views), BUT shifts the sun-veil tau descriptor the fitted corrections (kDirectTauCorr/kAmbientTauCorr) were calibrated under uniform 6x250 — eval8 regresses 0.0018 -> 0.0032 at sunset. Keep 1.0 until the corrections are refit.", 1.0f);
+CVar<float> CVar_CloudLightMipClamp("r.cloud.light.mip_clamp", "Max density mip sampled by the light march (large = off). Coarse mips OVERESTIMATE tau (mean-prefiltered shape feeds the convex coverage remap); clamping trades that bias for undersampling.", 99.0f);
 CVar<float> CVar_CloudMultiScatter("r.cloud.light.multi_scatter", "Multi-scatter octave energy ATTENUATION per scattering order (0..1, was 'overall strength' before the preintegrated LUT). 0.5 = each higher-order bounce carries half the energy; drives the CloudLightingLUT bake (re-bakes on change).", 0.5f);
 CVar<float> CVar_CloudLightIntensity("r.cloud.light.intensity", "Global multiplier on the sun in-scatter term. 1.0 = physical: the fitted CloudLightingLUT carries the sun energy (the legacy 8.0 was a pre-LUT eyeball calibration and 8x overdrives the fitted response — it also 8x-amplifies the tau-dither noise).", 1.0f);
 // Cone / mip sampling.
@@ -320,6 +322,8 @@ void FillCloudUB(CloudUB & cloud, RendererView *view) {
     // Self-shadowing / multi-scatter light extensions.
     cloud.LightSteps = (uint32_t)std::max(0, CVar_CloudLightSteps.Get());
     cloud.LightStepSize = CVar_CloudLightStepSize.Get();
+    cloud.LightStepGrowth = std::max(1.0f, CVar_CloudLightStepGrowth.Get());
+    cloud.LightMipClamp = CVar_CloudLightMipClamp.Get();
     cloud.MultiScatter = CVar_CloudMultiScatter.Get();
     // PowderFactor: reserved UB field (the Beer-Powder term was subsumed by the
     // preintegrated lighting LUT; always 0, read by no shader).
