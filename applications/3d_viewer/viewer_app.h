@@ -167,6 +167,10 @@ public:
     };
     const std::vector<RDGNamedResourceMeta> & GetRDGNamedResourceCache () const { return rdg_named_resource_cache_; }
 
+    // Latest resolved RDG pass GPU time periods (previous frame). Written by the main
+    // loop, read by the get_profiling RPC without locking (benign race, like GetStatus).
+    const std::vector<RDGTimePeriod> & GetLatestRDGTimePeriods () const { return latest_rdg_time_periods_; }
+
     bool LoadGLTFAbsolute(const std::filesystem::path& path, std::vector<uint32_t>* out_renderable_indices = nullptr);
     bool LoadEnvironmentMapAbsolute(const std::filesystem::path& path);
     bool RemoveRenderableNodeByIndex(uint32_t renderable_node_index);
@@ -233,6 +237,9 @@ public:
     // Names (+ metadata) of all RDG resources referenced by the last rendered frame's
     // graph. Updated once per rendered frame, before Compile().
     std::vector<RDGNamedResourceMeta> rdg_named_resource_cache_;
+
+    // Latest resolved RDG pass GPU time periods (see GetLatestRDGTimePeriods).
+    std::vector<RDGTimePeriod> latest_rdg_time_periods_;
 
     // ZMQ server for Python integration
     std::unique_ptr<ViewerZmqServer> zmq_server_;

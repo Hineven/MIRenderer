@@ -356,13 +356,10 @@ void RenderGraph::Execute (RDGResourcePool * pool, RHISyncPoint * sync_point) {
     };
 
     auto sync_active_period = [&] ([[maybe_unused]] RDGPass * pass, [[maybe_unused]] RHICommandQueueGraphics & queue) {
-        insert_timestamp();
 #if MI_ENABLE_TIMESTAMP
         auto curr_class_path = pass ? pass->class_path_ : std::vector<std::string>{};
         auto curr_pass_name = pass ? pass->GetName() : "";
-        if (curr_class_path == active_period.class_names && curr_pass_name == active_period.pass_name) {
-            return ;
-        }
+        if (curr_class_path != active_period.class_names || curr_pass_name != active_period.pass_name) {
         size_t common_length = 0;
         while (common_length < std::min(active_period.class_names.size(), curr_class_path.size())) {
             if (active_period.class_names[common_length] != curr_class_path[common_length]) {
@@ -381,6 +378,11 @@ void RenderGraph::Execute (RDGResourcePool * pool, RHISyncPoint * sync_point) {
 
         active_period.class_names = curr_class_path;
         active_period.pass_name = curr_pass_name;
+        }
+        // Insert the boundary timestamp AFTER updating active_period, so the period
+        // starting here is labeled with the pass that is about to execute (not the
+        // previous one).
+        insert_timestamp();
 #else
         (void)pass;
         (void)queue;

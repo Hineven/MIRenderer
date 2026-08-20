@@ -209,6 +209,27 @@ std::vector<ViewerZmqServer::RpcHandler> ViewerZmqServer::BuildRpcTable() {
     });
 
     table.push_back({
+        "get_profiling",
+        "Latest resolved RDG pass GPU time periods (previous rendered frame): {passes: [{pass_name, class_names, duration_ms}], total_ms}. Requires MI_ENABLE_TIMESTAMP. Durations are GPU wall time per pass.",
+        "no params",
+        [this, no_viewer](const json&) -> RpcOutcome {
+            if (!viewer_) return no_viewer();
+            json passes = json::array();
+            double total_ms = 0.0;
+            for (const auto& p : viewer_->GetLatestRDGTimePeriods()) {
+                const double ms = static_cast<double>(p.duration) * 1000.0;
+                total_ms += ms;
+                passes.push_back({
+                    {"pass_name", p.pass_name},
+                    {"class_names", p.class_names},
+                    {"duration_ms", ms}
+                });
+            }
+            return RpcOutcome::Ok({{"passes", std::move(passes)}, {"total_ms", total_ms}});
+        }
+    });
+
+    table.push_back({
         "console_execute",
         "Execute a renderer console command line (same commands as the in-app console). Prefer typed RPCs where one exists; use list_commands to discover both kinds.",
         "line: string — e.g. \"s r.direct_lighting.ssrt_disabled 1\"",

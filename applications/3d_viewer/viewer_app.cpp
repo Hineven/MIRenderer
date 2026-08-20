@@ -1501,6 +1501,7 @@ void ViewerApp::Run(std::unique_ptr<MIInfraInterface>&& infra, const MainLoopSta
             std::vector<RDGTimePeriod> resolved;
             if (pending_profiling_context->ResolveTimestampPeriods(resolved, rhi, RHI::RHITimestampQueryMode::kNonBlocking)) {
                 rdg_time_periods = std::move(resolved);
+                latest_rdg_time_periods_ = rdg_time_periods;
             }
             pending_profiling_context.SafeRelease();
         }
