@@ -512,11 +512,16 @@ float SampleLightTransmittance (float3 p, float3 sun_dir, float step_density_sca
     float optical_depth = 0.0f;
     float t = 0.0f;
     float dt = step0;
+    const uint frame_idx = GetViewFrameIndex();
     [loop]
     for (uint i = 0; i < n; i++) {
         if (t >= t_exit) break;
         dt = min(dt, t_exit - t);
-        float3 sp = p + sun_dir * (t + 0.5f * dt);
+        // FULL-CELL midpoint jitter (same form as the primary march): a fixed midpoint
+        // makes the coarse-step sampling error a STATIC per-pixel alias against the GT;
+        // jittering turns it into zero-mean temporal noise the accumulation averages out.
+        float jitter = CloudDither(march_pixel, 7919u + i, frame_idx);
+        float3 sp = p + sun_dir * (t + dt * jitter);
         float d = EvaluateCloudDensity(sp, min(ComputeDensityConeMip(dt), mip_clamp), skip_detail);
         optical_depth += d * dt;
         if (optical_depth * ext_scale > tau_sat) { // tau saturated — deeper is dead
