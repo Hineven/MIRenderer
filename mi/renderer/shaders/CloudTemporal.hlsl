@@ -141,6 +141,21 @@ void CloudTemporalMain (uint2 tid : SV_DispatchThreadID) {
     // ---- Reprojection (wind-compensated; one fixed-point depth refinement) ----
     float2 CurrentUV = (float2(tid) + 0.5f) / float2(HalfDims);
     float2 CurrentNDC = UVToNDC2(CurrentUV);
+    // Jitter-free motion hop (2026-08-20, translation-ghost fix): the raw reprojection
+    // hop of the world-position path includes the TAA jitter difference
+    // (PrevJitter - Jitter, up to ~0.5 half-res texels at rest — RecoverWorldPositionNDC2
+    // un-jitters the current NDC while the previous WorldToNDC carries PrevJitter).
+    // That wobble forced every motion gate behind a 0.75-texel deadzone, so a SUSTAINED
+    // sub-deadzone camera drift (e.g. 30 m/s descent ~ 0.09 texel/frame at 3 km) fell
+    // into all blind spots at once: identity taps (no spatial transport), clip disarmed,
+    // alpha-floor blending — the screen-anchored history averaged a sliding window of
+    // world positions, and the motion-blur ghost built up over the EMA time constant
+    // (measured: L1_cloud 0.0068 -> 0.0090 saturating over 2-3 s of descent vs the
+    // 0.0034 static floor). Subtracting the known jitters leaves the true camera/content
+    // motion: ~0 at rest, persistent under drift. The SKY path needs no correction:
+    // ReprojectToPreviousNDC applies the UN-jittered reprojection to the jittered-frame
+    // NDC, so its rest hop is already exactly 0.
+    float2 JitterHop = (NDC2ToUV(GetPreviousCamera().Jitter) - NDC2ToUV(C.Jitter)) * float2(HalfDims);
     float2 PreviousUV;
     if (CurrentCloudDepth > 1e8f) {
         float3 prevNDC = ReprojectToPreviousNDCFromNDC(C, float3(CurrentNDC, 1.0f));
@@ -152,10 +167,10 @@ void CloudTemporalMain (uint2 tid : SV_DispatchThreadID) {
         float2 uv0 = NDC2ToUV(prevNDC.xy);
         // The fixed-point refinement reads the history depth at a JITTERED tap — at
         // rest its |d1 - depth| > 1 wobble moved PreviousUV across the identity/bilinear
-        // tap-policy boundary every frame (mid-transmittance band flicker). Refine only
-        // under real motion (the unrefined hop already exceeds the sub-texel band).
-        float2 hop0_off = (uv0 - CurrentUV) * float2(HalfDims);
-        if (dot(hop0_off, hop0_off) >= 0.75f * 0.75f &&
+        // tap-policy boundary every frame (mid-transmittance band flicker). Refine under
+        // any real (jitter-free) motion; the identity rest case never enters here.
+        float2 hop0_off = (uv0 - CurrentUV) * float2(HalfDims) - JitterHop;
+        if (dot(hop0_off, hop0_off) >= 0.05f * 0.05f &&
             all(uv0 >= 0.0f) && all(uv0 <= 1.0f)) {
             uint2 hp0 = clamp(uint2(round(uv0 * float2(HalfDims) - 0.5f)), uint2(0, 0), HalfDims - 1);
             float d1 = HistoryDepth.Load(uint3(hp0, 0)).r;
@@ -180,17 +195,20 @@ void CloudTemporalMain (uint2 tid : SV_DispatchThreadID) {
 
     bool bOnScreen = all(PreviousUV >= 0.0f) && all(PreviousUV <= 1.0f);
     if (bOnScreen) {
-        // Tap policy by motion state: AT REST (hop < 0.75 texel, covers the TAA jitter
-        // wobble) read the IDENTITY texel for everything — the jittered bilinear read
-        // mixes different neighbors each frame and that mixing alone moved the output
-        // (the L1 floor under deep accumulation). In motion, color transports bilinear
-        // (smooth) while depth/count/variance point-read (bilinear would mix the 1e9
-        // sky sentinel into cloud depth).
+        // Tap policy by motion state: AT REST (jitter-free hop ~ 0; the camera is
+        // literally static and the raw hop is pure jitter wobble) read the IDENTITY
+        // texel for everything — the jittered bilinear read mixes different neighbors
+        // each frame and that mixing alone moved the output (the L1 floor under deep
+        // accumulation). In ANY real motion (jump or sustained drift), color transports
+        // bilinear (smooth) while depth/count/variance point-read (bilinear would mix
+        // the 1e9 sky sentinel into cloud depth).
         float2 hop_off = (PreviousUV - CurrentUV) * float2(HalfDims);
         float hop_len = length(hop_off);
+        float2 hop_dj_off = (CurrentCloudDepth > 1e8f) ? hop_off : (hop_off - JitterHop);
+        float hop_len_dj = length(hop_dj_off);
         float4 HistorySample;
         float4 HD;
-        if (hop_len < 0.75f) {
+        if (hop_len_dj < 0.05f) {
             HistorySample = HistoryRadiance.Load(uint3(tid, 0));
             HD = HistoryDepth.Load(uint3(tid, 0));
         } else {
@@ -221,6 +239,12 @@ void CloudTemporalMain (uint2 tid : SV_DispatchThreadID) {
             // pixels tracking at w~0.0008 — full-screen ghosting. Motion OR cold pixel
             // -> clip; rest + converged -> plain reciprocal average.
             bool bMotion = hop_len >= 0.75f;
+            // Sustained sub-deadzone drift (jitter-free hop above float noise but below
+            // the jump threshold): arm the clip so the lagging history is pulled toward
+            // the CURRENT neighborhood every frame — this is the primary smear killer
+            // under slow translation, where the blend-weight floor alone still lets the
+            // (spatially transported but value-lagged) history ride ~0.5 texel behind.
+            bool bDrift = hop_len_dj >= 0.05f;
             // Post-motion clip window (2026-08-20, ghost fix): the clip gate below needs
             // (HCount <= 64 || bMotion), but after an INSTANT camera move bMotion fires
             // only on the jump frame itself; from the next frame hop ~= 0 and the pixel
@@ -240,7 +264,7 @@ void CloudTemporalMain (uint2 tid : SV_DispatchThreadID) {
             // the only cost is transient grain (w ~ 0.2 -> 0.05) for ~10 frames after a
             // camera jump, which motion masking covers (standard TAA practice).
             if (bMotion) HCount = min(HCount, 4.0f);
-            if (HCount <= 64.0f || bMotion) {
+            if (HCount <= 64.0f || bMotion || bDrift) {
                 // NOTE (2026-08-20, measured): dilating the window clip with CURRENT
                 // yVar only (dropping HVar) made the pan-ghost tail WORSE (k=24 coherent
                 // 0.00151 vs 0.00137). The sub-sigma coherent ghost is handled by the
@@ -292,6 +316,12 @@ void CloudTemporalMain (uint2 tid : SV_DispatchThreadID) {
             }
             float w = max(1.0f / (HCount + 1.0f), Cloud.TemporalAlpha);
             w_debug = w; //AB_DIAG (pre-boost value in blends; 0 elsewhere)
+            // Drift tracking floor (translation-ghost fix): scale the blend weight with
+            // the jitter-free hop so the EMA lag ((1-w)/w * hop per frame) stays
+            // sub-texel during sustained sub-deadzone camera motion (w = 2*hop -> lag
+            // ~0.5 texel). At rest hop_dj ~ 1e-4 -> no contribution: the deep
+            // accumulation, eval and jitter baselines are bitwise unaffected.
+            w = max(w, min(2.0f * hop_len_dj, 0.25f));
             // Variance-adaptive divisor REMOVED entirely (2026-08-20, measured): the
             // rest-branch was already gated off in the fringe-froth fix (the reciprocal
             // average is the optimal static estimator; the divisor made bimodal fringe
