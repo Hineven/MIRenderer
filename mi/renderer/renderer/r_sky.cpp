@@ -19,10 +19,18 @@
 
 MI_NAMESPACE_BEGIN
 
-CVar<bool> CVar_EnableDynamicSky("r.sky.enable_dynamic_sky", "Enable dynamic sky rendering", true); 
+CVar<bool> CVar_EnableDynamicSky("r.sky.enable_dynamic_sky", "Enable dynamic sky rendering", true);
 CVar<bool> CVar_EnableTransmittanceLUT("r.sky.transmittance_lut", "Use the precomputed transmittance LUT for sun transmittance instead of marching", true);
 CVar<bool> CVar_EnableMultiScatterLUT("r.sky.multiscatter", "Add the precomputed multi-scattering approximation to the dynamic sky", true);
 CVar<bool> CVar_EnableAerialPerspective("r.sky.aerial_perspective", "Apply atmospheric transmittance and in-scattering (aerial perspective) to meshes in lighting composition", true);
+// Aerosol (turbidity / humidity) scale: multiplies BOTH the Mie scattering and the Mie
+// absorption, on the GPU (AtmosphereUB drives the sky cube, transmittance LUT, multi-
+// scatter LUT, aerial perspective) and on the CPU replica (ComputeAtmosphereSunTrans-
+// mittance -> the clouds' atmosphere-coupled SunIrradiance). 1.0 = the calibrated clear
+// (dry) baseline; ~3 = hazy humid air (dimmer + warmer sun, brighter + whiter sky dome).
+// Cloud-lighting generalization: everything downstream (SkyDomeAmbient dome integral,
+// SunIrradiance) re-integrates per frame, so no baked constant may depend on this.
+CVar<float> CVar_AtmosphereAerosolScale("r.atmosphere.aerosol_scale", "Aerosol/turbidity scale: multiplies Mie scattering + absorption everywhere (sky cube, transmittance, aerial perspective, cloud SunIrradiance CPU replica). 1.0 = dry clear baseline, ~3 = humid hazy.", 1.0f);
 
 struct AtmosphereUB {
     glm::vec3 RayleighScattering; // β_R at sea level
@@ -165,9 +173,11 @@ static glm::vec3 OzoneExtinctionAtHeight(float h) {
 
 static glm::vec3 ExtinctionAtHeight(float h) {
     // Replica of Sky.hlsl GetExtinction: Rayleigh + Mie scattering + Mie absorption + ozone.
+    // The Mie terms carry the aerosol (humidity/turbidity) scale, matching the UB fill.
+    const float aerosol = CVar_AtmosphereAerosolScale.Get();
     return kRayleighScattering * std::exp(-h / kRayleighHeight)
-         + kMieScattering * std::exp(-h / kMieHeight)
-         + glm::vec3(kMieAbsorption * std::exp(-h / kMieHeight))
+         + kMieScattering * aerosol * std::exp(-h / kMieHeight)
+         + glm::vec3(kMieAbsorption * aerosol * std::exp(-h / kMieHeight))
          + OzoneExtinctionAtHeight(h);
 }
 
@@ -210,9 +220,9 @@ static void FillAtmosphereUB(AtmosphereUB & atmosphere, RendererView *view) {
 
     atmosphere.RayleighScattering = kRayleighScattering;
     atmosphere.RayleighHeight = kRayleighHeight;
-    atmosphere.MieScattering = kMieScattering;
+    atmosphere.MieScattering = kMieScattering * CVar_AtmosphereAerosolScale.Get();
     atmosphere.MieHeight = kMieHeight;
-    atmosphere.MieAbsorption = kMieAbsorption;
+    atmosphere.MieAbsorption = kMieAbsorption * CVar_AtmosphereAerosolScale.Get();
     atmosphere.MiePhaseG = kMiePhaseG;
     atmosphere.OzoneHeightRange = kOzoneHeightRange;
     atmosphere.OzoneAbsorption = kOzoneAbsorption;

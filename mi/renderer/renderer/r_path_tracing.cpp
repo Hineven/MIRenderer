@@ -41,6 +41,16 @@ static CVar<bool> CVar_EnableDLSSRR(
     "Enable DLSS Ray Reconstruction for path tracing (requires RTX GPU + NGX).",
     true
 );
+static CVar<int> CVar_PTDebugMode(
+    "r.pathtracing.debug_mode",
+    "PT diagnostic output mode (0=off, 1=first-scatter sun-T pair dump, 2=event depth dump).",
+    0
+);
+static CVar<bool> CVar_PTAerialPerspective(
+    "r.pathtracing.aerial_perspective",
+    "Apply aerial perspective (camera->first-interaction fog from the per-frame atmospheric LUTs) to path-traced references, matching the production compositor (LightingComposition). Only affects the reference output.",
+    true
+);
 
 struct ReferencePathTracerUB {
     uint FrameIndex;
@@ -95,8 +105,11 @@ public:
         SHADER_RESOURCE_PARAMETER(Texture3D, CloudDetail)
         SHADER_RESOURCE_PARAMETER(Texture2D, CloudCoverageMap)
         SHADER_RESOURCE_PARAMETER(Texture2D, CloudAuxField)
+        SHADER_RESOURCE_PARAMETER(Texture3D, AerialPerspectiveLUT)
+        SHADER_RESOURCE_PARAMETER(Texture3D, AerialPerspectiveTransmittanceLUT)
         SHADER_RESOURCE_PARAMETER(SamplerState, LinearWrapSampler)
         SHADER_RESOURCE_PARAMETER(SamplerState, PointWrapSampler)
+        SHADER_RESOURCE_PARAMETER(SamplerState, LinearEdgeSampler)
     END_SHADER_PARAMETERS()
     RDG_SHADER_USE_PARAMETERS(Params)
     DECLARE_SHADER()
@@ -159,6 +172,12 @@ void Renderer::FillPathTracerCommonParams(
     }
     params->LinearWrapSampler = RHI::Get().GetGlobalSamplers().linear_wrap;
     params->PointWrapSampler = RHI::Get().GetGlobalSamplers().point_wrap;
+    // Aerial perspective LUTs (per-frame bakes, persistent): bound unconditionally like the
+    // compositor does; the UB flag gates the application. Baked every frame the dynamic sky
+    // is on, so the content is never stale.
+    params->AerialPerspectiveLUT = view->persistent_data_->aerial_perspective_lut_.Raw();
+    params->AerialPerspectiveTransmittanceLUT = view->persistent_data_->aerial_perspective_transmittance_lut_.Raw();
+    params->LinearEdgeSampler = RHI::Get().GetGlobalSamplers().linear_edge;
 }
 
 void Renderer::Render_PathTracing (RendererView *view, RenderGraphBuilder &builder) {
@@ -195,11 +214,15 @@ void Renderer::Render_PathTracingAccumulation (RendererView *view, RenderGraphBu
         UB->EnvironmentMapLOD = CVar_EnvironmentLightEvaluateLOD.Get();
         UB->EnvironmentMapMultiplier = CVar_EnvironmentLightMultiplier.Get();
         UB->NumMeshLightInstances = (uint)(device_allocator_->GetMeshLightInstanceUberBuffer()->GetAllocationLimitByteOffset() / sizeof(MeshLightInstance));
-        UB->Padding = {0, 0, 0};
+        UB->Padding = {(uint)glm::clamp(CVar_PTDebugMode.Get(), 0, 4),
+                       (CVar_PTAerialPerspective.Get() && CVar_EnableAerialPerspective.Get()
+                        && view->persistent_data_->aerial_perspective_lut_) ? 1u : 0u, 0};
         bool camera_dirty = view->camera_ != view->persistent_data_->prev_camera;
-        if (CVar_MaxNumBounces.IsDirty() || camera_dirty) {
+        if (CVar_MaxNumBounces.IsDirty() || CVar_PTDebugMode.IsDirty() || CVar_PTAerialPerspective.IsDirty() || camera_dirty) {
             UB->EnableAccumulation = 0;
             CVar_MaxNumBounces.ClearDirty();
+            CVar_PTDebugMode.ClearDirty();
+            CVar_PTAerialPerspective.ClearDirty();
         }
     }
 
@@ -253,7 +276,9 @@ void Renderer::Render_PathTracingDLSS (RendererView *view, RenderGraphBuilder &b
         UB->EnvironmentMapLOD = CVar_EnvironmentLightEvaluateLOD.Get();
         UB->EnvironmentMapMultiplier = CVar_EnvironmentLightMultiplier.Get();
         UB->NumMeshLightInstances = (uint)(device_allocator_->GetMeshLightInstanceUberBuffer()->GetAllocationLimitByteOffset() / sizeof(MeshLightInstance));
-        UB->Padding = {0, 0, 0};
+        UB->Padding = {(uint)glm::clamp(CVar_PTDebugMode.Get(), 0, 4),
+                       (CVar_PTAerialPerspective.Get() && CVar_EnableAerialPerspective.Get()
+                        && view->persistent_data_->aerial_perspective_lut_) ? 1u : 0u, 0};
         CVar_MaxNumBounces.ClearDirty();
     }
 

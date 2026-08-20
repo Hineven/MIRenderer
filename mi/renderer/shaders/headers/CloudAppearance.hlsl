@@ -66,7 +66,9 @@ struct CloudParameters {
     float  CoverageExtent;     // world extent (m) tiled by the baked coverage map
     uint   CoverageRes;        // baked coverage map resolution (per axis)
     uint   AuthoredCoverageMap; // 1 = an authored map owns coverage mip 0 (bake writes aux only)
-    uint   _pad3;
+    uint   AmbientFlags;       // bit0: ambient integrates the sky cube; bit1: veil occlusion shape
+    float  CoverageBias;       // additive coverage-envelope offset (extends r.cloud.density.coverage:
+                               // ~-0.6 = empty sky, ~+0.5 = full overcast; 0 = no change)
 };
 ConstantBuffer<CloudParameters> Cloud;
 
@@ -390,7 +392,7 @@ void EvaluateCoverageField (float2 xz, out float cov, out uint cell_id) {
     float patch = FBMPerlin2Periodic(xz / tile * patch_cells, patch_cells, Cloud.CoverageSeed + 71u, 4) - 0.5f;
 
     // Patch-scale Perlin PRIMARY silhouette: thresholding its irregular iso-contours carves
-    float cov_bias = (saturate(Cloud.Coverage) - 0.30f) * 0.9f;
+    float cov_bias = (saturate(Cloud.Coverage) - 0.30f) * 0.9f + Cloud.CoverageBias;
     float envelope = patch + 0.35f * drift + 0.20f * cell + cov_bias;
     cov = smoothstep(0.10f, 0.40f, envelope);
     cov = saturate(cov);
@@ -537,7 +539,7 @@ float EvaluateCloudDensity (float3 world, float density_mip = 0.0f) {
     float4 aux = CloudAuxField.SampleLevel(LinearWrapSampler, world.xz / Cloud.CoverageExtent, 0);
     float base_offset = (aux.r - 0.5f) * 600.0f;   // +-300 m condensation-level variation
     float h_global = (world.y - Cloud.HeightFloor - base_offset) / layer_thick0;
-    float top_frac  = lerp(0.14f, 0.38f, smoothstep(0.30f, 0.75f, cov)) * (0.85f + 0.30f * aux.g);
+    float top_frac  = lerp(0.10f, 0.55f, smoothstep(0.25f, 0.85f, cov)) * (0.85f + 0.30f * aux.g);
     float shape_var = aux.b;
 
     // Pure coarse early-out: skip ALL 3D texture sampling for far samples.
@@ -556,8 +558,9 @@ float EvaluateCloudDensity (float3 world, float density_mip = 0.0f) {
         // ====================================================================
         // NUBIS DENSITY PIPELINE (Schneider, SIGGRAPH 2015).
 
-        // Billowy dilation weights lean toward the FINER Worley octaves (500m/250m) so the
-        float3 worley_w = float3(0.28f, 0.36f, 0.36f);
+        // Billowy dilation weights lean on the BASE Worley octave for rounder, larger
+        // billows (the old fine-leaning 0.28/0.36/0.36 made every cloud equally lumpy).
+        float3 worley_w = float3(0.50f, 0.30f, 0.20f);
         float worley_fbm = dot(shape4.rgb, worley_w);
         float base = remap(shape4.a, worley_fbm - 1.0f, 1.0f, 0.0f, 1.0f);
 
@@ -586,7 +589,7 @@ float EvaluateCloudDensity (float3 world, float density_mip = 0.0f) {
             float detail_fbm = dot(detail4.rgb, float3(0.625f, 0.25f, 0.125f));
             float detail_mod = lerp(detail_fbm, 1.0f - detail_fbm, saturate(h_global * 10.0f));
             float nh_erode = saturate(h_global / max(top_frac, 0.05f));
-            float erosion_scale = lerp(0.25f, 1.8f, smoothstep(0.10f, 0.85f, nh_erode));
+            float erosion_scale = lerp(0.25f, 2.5f, smoothstep(0.10f, 0.85f, nh_erode));
             float erosion = detail_mod * Cloud.DetailErosion * erosion_scale
                           * smoothstep(0.0f, 0.12f, h_global); // flat-base gate
             full_density = remap(full_density, erosion, 1.0f, 0.0f, 1.0f);
@@ -665,6 +668,49 @@ float EvaluateCloudDensity (float3 world, float density_mip = 0.0f) {
     // a thinner soft edge — the "weight" of a real cumulus instead of uniformly fluffy cotton.
     density = pow(saturate(density), 1.4f);
     return density * Cloud.DensityScale;
+}
+
+// LIGHT-MARCH density: the detail erosion octave is high-frequency noise whose net
+// optical-depth contribution over >=100 m light-march steps averages to ~zero — skipping
+// it removes one texture tap + remaps per light step (~30% step cost). Any residual
+// systematic bias is measured against the mode-14 GT (detail ON) by the calibration tool
+// and absorbed by the LUT re-fit.
+float EvaluateCloudDensityLight (float3 world, float density_mip = 0.0f) {
+    float cells_xz = clamp(round(Cloud.DensityFrequency), 4.0f, 32.0f);
+    float layer_thick0 = max(Cloud.HeightCeil - Cloud.HeightFloor, 1e-4f);
+    float3 tile_scale = float3(Cloud.DensityTileSize * cells_xz, layer_thick0,
+                               Cloud.DensityTileSize * cells_xz);
+    float cov = saturate(Cloud.Coverage);
+    if (Cloud.UseCoverageMap != 0) {
+        cov = CloudCoverageMap.SampleLevel(LinearWrapSampler, world.xz / Cloud.CoverageExtent, 0).r;
+        if (cov <= 0.005f) return 0.0f;
+    }
+    float lod_factor = saturate(density_mip / 3.0f);
+    float4 aux = CloudAuxField.SampleLevel(LinearWrapSampler, world.xz / Cloud.CoverageExtent, 0);
+    float base_offset = (aux.r - 0.5f) * 600.0f;
+    float h_global = (world.y - Cloud.HeightFloor - base_offset) / layer_thick0;
+    float top_frac  = lerp(0.10f, 0.55f, smoothstep(0.25f, 0.85f, cov)) * (0.85f + 0.30f * aux.g);
+    if (Cloud.UsePWShape != 0 && Cloud.UseCumulusProfile != 0 && lod_factor >= 0.99f) {
+        return CoarseLodDensity(cov, h_global, top_frac, aux.b) * Cloud.DensityScale;
+    }
+    float3 shape_uv = world / tile_scale;
+    shape_uv.y += (aux.a - 0.5f) * 0.04f;
+    float4 shape4 = CloudDensity.SampleLevel(LinearWrapSampler, shape_uv, density_mip);
+    float base = remap(shape4.a, dot(shape4.rgb, float3(0.28f, 0.36f, 0.36f)) - 1.0f, 1.0f, 0.0f, 1.0f);
+    float hg = CumulusHeightGradientVarying(h_global, top_frac, aux.b);
+    base *= hg;
+    float nh_cloud = saturate(h_global / max(top_frac, 0.05f));
+    float cov_eff = cov * lerp(1.0f, 0.35f, nh_cloud * nh_cloud);
+    float full_density;
+    if (Cloud.UseCoverageMap != 0) {
+        full_density = remap(base, 1.0f - cov_eff, 1.0f, 0.0f, 1.0f);
+        full_density *= smoothstep(0.0f, 0.04f, cov);
+    } else {
+        full_density = base * cov;
+    }
+    // detail erosion SKIPPED (the entire point); still gate the outer band
+    if (h_global <= 0.0f || h_global >= 1.0f) return 0.0f;
+    return pow(saturate(full_density), 1.4f) * Cloud.DensityScale;
 }
 
 // ------------------------------------------------------------------

@@ -16,7 +16,7 @@
 MI_NAMESPACE_BEGIN
 
 // Must stay in sync with the shader-side CloudParameters in headers/CloudAppearance.hlsl
-// (16-byte register packing, cbuffer size 224: 2 vec3 + 30 scalars in 14 x 16B registers).
+// (16-byte register packing, reflected cbuffer size 228 = 3 vec3 + 31 scalars).
 // Shared by the cloud bake / march passes AND the reference path tracer (which integrates
 // the same medium unbiasedly — the lighting ground truth).
 struct CloudUB {
@@ -72,10 +72,13 @@ struct CloudUB {
     float     CoverageExtent;    // world extent (m) tiled by the baked coverage map
     uint32_t      CoverageRes;       // baked coverage map resolution (per axis)
     uint32_t      AuthoredCoverageMap; // 1 = an authored map owns coverage mip 0 (bake writes aux only)
-    uint32_t      _pad3;               // explicit tail pad: HLSL rounds the cbuffer to 16B registers
+    uint32_t      AmbientFlags;      // bit0: ambient integrates the sky cube (generalizes lighting conditions); bit1: veil occlusion shape
+    float     CoverageBias;      // additive coverage-envelope offset (r.cloud.coverage.bias): extends
+                                 // coverage range to empty-sky <-> full overcast; 0 = no change
 };
-// Guard the UB layout: 14 x 16B registers = 224 bytes, matching the shader-side cbuffer.
-static_assert(sizeof(CloudUB) == 224, "CloudUB must match the CloudParameters cbuffer layout");
+// Guard the UB layout: 228 bytes (DXC reports the trailing float without 16B tail rounding),
+// matching the shader-side cbuffer.
+static_assert(sizeof(CloudUB) == 228, "CloudUB must match the CloudParameters cbuffer layout");
 
 // Fill the per-frame cloud parameters shared by the bake / march / path-tracing passes.
 void FillCloudUB (CloudUB & cloud, RendererView * view);

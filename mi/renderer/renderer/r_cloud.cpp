@@ -31,24 +31,25 @@ CVar<bool> CVar_EnableCloud("r.cloud.enable", "Enable procedural volumetric clou
 // see MIGRATION.md): tile sizes are the noise *feature* scale, coverage is a threshold
 // bias for the low-frequency coverage field, erosion only bites edges (<= 0.2).
 CVar<float> CVar_CloudDensityTileSize("r.cloud.density.tile_size", "Horizontal Worley cell size (m): one shape feature spans this extent. Nubis cumulus recipe: 2000m = cumulus-scale discrete clouds; tile period = tile_size * frequency = 16km", 2000.0f);
-CVar<float> CVar_CloudDensityFrequency("r.cloud.density.frequency", "Shape feature cells per texture period (x / z, clamped [4, 32]); controls the tiling period (tile_size * frequency), not the feature size", 8.0f);
+CVar<float> CVar_CloudDensityFrequency("r.cloud.density.frequency", "Shape feature cells per texture period (x / z, clamped [4, 32]); controls the tiling period (tile_size * frequency), not the feature size. 6.0 (2026-08-18 appearance pass): fewer, larger cumulus masses read far better than 8.", 6.0f);
 CVar<float> CVar_CloudDensityTileSizeY("r.cloud.density.tile_size_y", "Vertical noise feature scale (m); v8 anisotropic: cells_y *= 0.67 for vertical cumulus tower stretch", 4800.0f);
 CVar<int> CVar_CloudDensitySeed("r.cloud.density.seed", "Noise seed. Changing this triggers a re-bake of the 128^3 density texture next frame.", 0);
 CVar<int> CVar_CloudDensityOctaves("r.cloud.density.octaves", "Worley octaves combined at march time (1..3); applies live, no re-bake", 3);
 CVar<float> CVar_CloudDensityScale("r.cloud.density.scale", "Global density multiplier. Rebalanced 0.9 -> 1.15 with the preintegrated CloudLightingLUT lighting (the old BeerPowder+ms_octave hand terms had a different energy balance; 0.9 under the LUT rendered thin milky bodies).", 1.15f);
 CVar<float> CVar_CloudDensityHeightFloor("r.cloud.density.height_floor", "Cloud layer base height (m)", 1000.0f);
 CVar<float> CVar_CloudDensityHeightCeil("r.cloud.density.height_ceil", "Cloud layer top height (m)", 3000.0f);
-CVar<float> CVar_CloudDensityCoverage("r.cloud.density.coverage", "Coverage amount [0,1]: baked into the coverage map via cov_bias (re-bakes on change, like coverage.seed — one-frame delay, no march-time cost). ~0.30 = neutral scattered cumulus; 0.5 = many clouds; 0.65+ saturates to a connected deck. Default 0.42 (rebalanced with the LUT lighting for solid cumulus bodies).", 0.42f);
+CVar<float> CVar_CloudDensityCoverage("r.cloud.density.coverage", "Coverage amount [0,1]: baked into the coverage map via cov_bias (re-bakes on change, like coverage.seed — one-frame delay, no march-time cost). ~0.30 = neutral scattered cumulus; 0.5 = many clouds; 0.65+ saturates to a connected deck. Default 0.34 (2026-08-18 appearance pass: broken field with sky gaps between masses).", 0.34f);
 CVar<bool> CVar_CloudCoverageMap("r.cloud.coverage.enable_map", "Use the low-frequency coverage field (2km Worley patches + 8km Perlin drift) with threshold remap", true);
 CVar<float> CVar_CloudCoverageMapScale("r.cloud.coverage.map_scale", "Coverage patch (Worley cell) scale (m)", 2000.0f);
 CVar<float> CVar_CloudCoverageDriftScale("r.cloud.coverage.drift_scale", "Coverage drift (Perlin density modulation) scale (m)", 8000.0f);
 CVar<int> CVar_CloudCoverageSeed("r.cloud.coverage.seed", "Coverage field noise seed (march-time procedural field; the drift seed derives as seed + 31; default 7 reproduces the validated look)", 7);
+CVar<float> CVar_CloudCoverageBias("r.cloud.coverage.bias", "Additive coverage-envelope offset extending r.cloud.density.coverage beyond [0,1]: ~-0.6 = empty sky, ~+0.5 = full overcast, 0 = no change. Re-bakes the coverage map on change (one-frame delay, no march-time cost).", 0.0f);
 CVar<int> CVar_CloudMarchSteps("r.cloud.march.steps", "Max ray march steps. The march now uses a view-stable ADAPTIVE step (step_dt = kMinStep + t*growth, clamped to kMaxStep, see Cloud.hlsl), so a step here is NOT a fixed world distance. Rough budget: ~32 (performance), ~42 (high quality, default; 44 measured 6.19 ms wall-clock on the cloud-filling view), ~64 (ultra). Empty-space skipping + temporal accumulation fill in below the Nyquist rate, so fewer steps than the worst-case horizon path is fine. The loop exits early at t_far / transmittance cutoff regardless.", 42);
 CVar<float> CVar_CloudMarchExtinction("r.cloud.march.extinction", "Extinction coefficient per unit density (1/m); lower lets light penetrate deeper into cloud bodies (less pancake / flat look). 0.020: with the preintegrated LUT lighting, 0.012 left clouds translucent and flat (weak top-lit / base-shadow separation)", 0.020f);
 CVar<float> CVar_CloudMarchPowder("r.cloud.march.powder", "Powder effect strength (0 = off)", 0.0f);
 CVar<bool> CVar_CloudDetailEnable("r.cloud.detail.enable", "Enable detail erosion (wispy base / billowy top, core protected)", true);
-CVar<float> CVar_CloudDetailTileSize("r.cloud.detail.tile_size", "Detail erosion feature scale (m); v8 larger scale for broader billowy erosion on cumulus surfaces", 400.0f);
-CVar<float> CVar_CloudDetailErosion("r.cloud.detail.erosion", "Detail erosion amount; 0.25 with the Perlin-Worley base gives natural fluffy edges without shrinking the body", 0.25f);
+CVar<float> CVar_CloudDetailTileSize("r.cloud.detail.tile_size", "Detail erosion feature scale (m); 300 (2026-08-18 appearance pass) gives the larger default clouds enough surface texture", 300.0f);
+CVar<float> CVar_CloudDetailErosion("r.cloud.detail.erosion", "Detail erosion amount; 1.0 = full-strength Worley erosion (user request 2026-08-18; the old 0.25 left bodies too smooth/cottony)", 1.0f);
 CVar<bool> CVar_CloudDensityCumulusProfile("r.cloud.density.use_cumulus_profile", "Prototype cumulus recipe: asymmetric flat-base profile, per-cloud tops, prototype erosion ordering", true);
 CVar<bool> CVar_CloudDensityPerCloudTop("r.cloud.density.per_cloud_top", "Derive the cloud top height per coverage patch (cell hash)", true);
 CVar<bool> CVar_CloudDensityPWShape("r.cloud.density.use_pw_shape", "Perlin-Worley shape channel (GPU Pro 7 style, needs re-bake of the A channel)", true);
@@ -57,7 +58,11 @@ CVar<float> CVar_CloudDebugSliceHeight("r.cloud.debug.slice_height", "Density sl
 // Lighting / temporal pipeline CVars.
 CVar<int> CVar_CloudRenderScale("r.cloud.render.scale", "Render downsample factor (1 = full res, 2 = half res, 4 = quarter res)", 2);
 CVar<float> CVar_CloudMarchPhaseG("r.cloud.march.phase_g", "Henyey-Greenstein phase function anisotropy g (-1 back, 0 isotropic, +1 forward). 0.6 matches HZD; the shader uses a dual-lobe max(HG(g), 0.7*HG(0.89)) for the silver lining.", 0.6f);
-CVar<float> CVar_CloudMarchAmbient("r.cloud.march.ambient", "Ambient/sky scattering term added inside the cloud to avoid pitch-black cores [0,1]. 0.15: the LUT keeps more energy in shadow columns than the old hand terms, so the ambient fill backs off to preserve base shadows.", 0.15f);
+CVar<float> CVar_CloudMarchAmbient("r.cloud.march.ambient", "Ambient/sky scattering scale inside the cloud. Default 2.2 (2026-08-18 appearance pass): the env-cube ambient at 0.15 left bodies pitch-gray and flat; 2.2 restores directional shading contrast. NOTE: the eval harness pins its own fitted value (fit3d_report, currently 3.4625) — this default is the interactive look only, pending the grid-v3 refit.", 2.2f);
+// Lighting-condition generalization: the ambient source must track the sky state (sun
+// direction, atmosphere parameters) instead of a baked constant fitted on one condition.
+CVar<bool> CVar_CloudAmbientUseEnv("r.cloud.march.ambient_use_env", "Sky-dome ambient integrates the DYNAMIC sky cubemap (8 stratified upper-hemisphere taps) instead of the legacy hard-fitted tint mean(SunIrradiance)*(0.388,0.572,0.802). The cube re-integrates every frame from the atmosphere state, so ANY sun-direction / atmosphere-parameter change flows into the cloud ambient automatically (lighting-condition generalization). Keep ON; OFF is only for A/B against the legacy tint.", true);
+CVar<int> CVar_CloudAmbientShape("r.cloud.march.ambient_shape", "Ambient occlusion shape: 0 = full sun-march transmittance (legacy; collapses at low sun elevations), 1 = diffusion-form exp(-1.2*sqrt(tau)) sky-light occlusion (default; measured ambient-term L1 -19% vs Beer and direction-robust). The eval harness pins 1.", 1);
 CVar<bool> CVar_CloudTemporalEnable("r.cloud.temporal.enable", "Enable temporal accumulation (depth reprojection denoiser) at half resolution", true);
 CVar<float> CVar_CloudTemporalAlpha("r.cloud.temporal.alpha", "Floor on the per-frame current-frame blend weight for temporal accumulation. The actual current weight is max(this, 1/(count+1)) so the history grows toward (1 - this) as a pixel accumulates. Lower = stronger denoising but more lag. 0.02 under SPARSE sampling: a pixel only takes a fresh (jittered) sample every 16 frames, the other 15 are pure history carry, so a 2% floor converges ~2.5x faster in wall-clock frames than 0.008 while measured temporal std stays ~10x below the dense-mode baseline. 0.02: with the sparse-divergence bugs fixed (inactive-carry ratchet + asymmetric fast-rejection), the steady-state noise floor scales with this floor — 0.035 left visible frozen grain, 0.02 halves it at the cost of ~2x slower settling after resets/motion.", 0.02f);
 CVar<float> CVar_CloudTemporalForceBlend("r.cloud.temporal.force_blend", "DEBUG: override the temporal history blend weight (-1 = off, 0..1 = force this value regardless of dynamic/confidence terms). Use to test convergence: set high (e.g. 0.97) and check if noise converges.", -1.0f);
@@ -74,7 +79,7 @@ CVar<int> CVar_CloudLightSteps("r.cloud.light.steps", "Number of samples along t
 CVar<float> CVar_CloudLightStepSize("r.cloud.light.step_size", "Light-march step length (m); the light march covers steps * step_size meters toward the sun", 250.0f);
 CVar<float> CVar_CloudMultiScatter("r.cloud.light.multi_scatter", "Multi-scatter octave energy ATTENUATION per scattering order (0..1, was 'overall strength' before the preintegrated LUT). 0.5 = each higher-order bounce carries half the energy; drives the CloudLightingLUT bake (re-bakes on change).", 0.5f);
 CVar<float> CVar_CloudPowderFactor("r.cloud.march.powder_factor", "DEAD (kept only to preserve the CloudUB layout): the Beer-Powder term was subsumed by the preintegrated CloudLightingLUT (B1). The UB field is always 0 and read by no shader. Setting this cvar has NO effect.", 0.0f);
-CVar<float> CVar_CloudLightIntensity("r.cloud.light.intensity", "Global multiplier on the sun in-scatter term; calibrates overall cloud brightness against the renderer's tonemapper (the physically-normalized HG phase + TOA irradiance render clouds far too dark by default)", 8.0f);
+CVar<float> CVar_CloudLightIntensity("r.cloud.light.intensity", "Global multiplier on the sun in-scatter term. 1.0 = physical: the fitted CloudLightingLUT carries the sun energy (the legacy 8.0 was a pre-LUT eyeball calibration and 8x overdrives the fitted response — it also 8x-amplifies the tau-dither noise).", 1.0f);
 // Cone / mip sampling.
 CVar<float> CVar_CloudConeMipScale("r.cloud.march.cone_mip_scale", "Cone/mip density sampling scale (0 = off / point sampling). The density mip is log2(step / geometric_mean_texel) * this, capped at cone_mip_max. Averages the density over the march step cell to reduce per-frame jitter variance at the cost of blur. The density field is anisotropic (horizontal texel ~250m, vertical ~15.6m); the geometric-mean reference (~62m) partially addresses vertical jitter (the dominant noise source) without destroying cloud features (8000m). 0.6-1.0 is a good range; measure with inter-frame L1.", 0.0f);
 CVar<float> CVar_CloudConeMipMax("r.cloud.march.cone_mip_max", "Maximum density mip level for cone sampling (caps blur). The 128^3 texture has 7 mips; 3-4 keeps cloud structure readable.", 3.0f);
@@ -376,6 +381,10 @@ void FillCloudUB(CloudUB & cloud, RendererView *view) {
     cloud.CoverageExtent = kCloudCoverageMapExtent;
     cloud.CoverageRes = kCloudCoverageMapRes;
     cloud.AuthoredCoverageMap = 0u; // the coverage bake pass overrides this from the active state
+    // Ambient generalization flags (see the CVars above).
+    cloud.AmbientFlags = (CVar_CloudAmbientUseEnv.Get() ? 1u : 0u)
+                       | (CVar_CloudAmbientShape.Get() != 0 ? 2u : 0u);
+    cloud.CoverageBias = CVar_CloudCoverageBias.Get();
 }
 
 static void GenerateCloudTextureMips (RenderGraphBuilder &builder, RDGTexture *density, RDGTexture *detail);
@@ -403,9 +412,15 @@ void Renderer::Render_UpdateCloudDensity(RendererView *view, RenderGraphBuilder 
     // Lighting LUT (B1): baked once, and re-baked when the octave parameters change
     // (PhaseG drives the per-octave eccentricity progression; MultiScatter is the octave
     // energy attenuation). The sum itself is parameter-free otherwise (E(cos, tau)).
-    if (!cloud.lighting_lut_valid_ || CVar_CloudMarchPhaseG.IsDirty() || CVar_CloudMultiScatter.IsDirty()) {
+    // DebugMode is also a bake input: the probe/basis modes (100+, 300/301) bake basis
+    // bumps / the analytic direct term instead of the fitted table. Including it in the
+    // dirty check kills the sweep scripts' multi_scatter toggle dance (and the stale-LUT
+    // footgun when switching probes).
+    if (!cloud.lighting_lut_valid_ || CVar_CloudMarchPhaseG.IsDirty() || CVar_CloudMultiScatter.IsDirty()
+        || CVar_CloudDebugMode.IsDirty()) {
         CVar_CloudMarchPhaseG.ClearDirty();
         CVar_CloudMultiScatter.ClearDirty();
+        CVar_CloudDebugMode.ClearDirty();
         cloud.lighting_lut_valid_ = true;
         cloud.need_lighting_lut_bake_ = true;
     }
@@ -430,11 +445,13 @@ void Renderer::Render_UpdateCloudDensity(RendererView *view, RenderGraphBuilder 
     // (dirty-check -> re-bake) makes it live-ish (one-frame delay) WITHOUT a per-pixel
     // march-time remap (which was a performance regression).
     if (CVar_CloudCoverageSeed.IsDirty() || CVar_CloudDensityCoverage.IsDirty()
-        || CVar_CloudDensitySeed.IsDirty() || CVar_CloudDetailTileSize.IsDirty()) {
+        || CVar_CloudDensitySeed.IsDirty() || CVar_CloudDetailTileSize.IsDirty()
+        || CVar_CloudCoverageBias.IsDirty()) {
         CVar_CloudCoverageSeed.ClearDirty();
         CVar_CloudDensityCoverage.ClearDirty();
         CVar_CloudDensitySeed.ClearDirty();
         CVar_CloudDetailTileSize.ClearDirty();
+        CVar_CloudCoverageBias.ClearDirty();
         cloud.need_coverage_update_ = true;
     }
 

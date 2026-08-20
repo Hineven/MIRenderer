@@ -66,6 +66,13 @@ struct [raypayload] RayPayload {
 [[vk::image_format("rgba32f")]]
 RWTexture2D<float4> RWRadiance; // Output radiance (1spp)
 
+// Per-frame aerial perspective LUTs (baked by Sky.hlsl BakeAerialPerspective): RGB =
+// camera->slice in-scatter / transmittance, z = sqrt-normalized depth. The reference-side
+// counterpart of the production compositor's fog (LightingComposition.hlsl) — without
+// them the reference systematically lacks the camera->cloud atmosphere term.
+Texture3D<float4> AerialPerspectiveLUT;
+Texture3D<float4> AerialPerspectiveTransmittanceLUT;
+
 // DLSS Ray Reconstruction auxiliary outputs (enabled when ENABLE_DLSS_RR is defined)
 #ifdef ENABLE_DLSS_RR
 [[vk::image_format("r32f")]]
@@ -311,12 +318,38 @@ float EstimateCloudTransmittance (float3 p, float3 dir, inout Random rng) {
     return T;
 }
 
+// [TSUN-PAIR diagnostic] deterministic midpoint march toward the sun — the SAME chain as
+// the cloud march's ground-truth light march (SampleLightTransmittanceGT: mip-0 density,
+// x Cloud.Extinction, 10 km coverage). Evaluated at the identical world point as the
+// stochastic ratio-tracked estimate above (r.pathtracing.debug_mode 1): a systematic
+// factor between the two convicts the transmittance chain itself; agreement exonerates
+// it and localizes any march-vs-PT direct mismatch to weighting/measurement.
+float EstimateCloudTransmittanceDeterministic (float3 p, float3 dir) {
+    const uint n = 400u;      // 400 x 25 m = 10 km — same coverage as the GT light march
+    const float step = 25.0f;
+    float od = 0.0f;
+    [loop]
+    for (uint i = 0; i < n; i++) {
+        float3 sp = p + dir * (step * (float(i) + 0.5f));
+        od += EvaluateCloudDensity(sp, 0.0f) * step;
+    }
+    return exp(-od * Cloud.Extinction);
+}
+
 float3 NEESampleCloudSunLighting (float3 p, float3 view_dir, inout Random rng) {
     if (!DirectionalLightEnabled()) return 0;
     float3 to_sun = normalize(Cloud.SunDirection);
     if (!TraceDirectionalLightVisibility(p, to_sun, to_sun)) return 0;
     float T_cloud = EstimateCloudTransmittance(p, to_sun, rng);
-    float Phase = HenyeyGreensteinPhaseFunction(dot(-to_sun, view_dir), Cloud.PhaseG);
+    // Phase at the physical scattering cosine dot(-to_sun, view_dir). HenyeyGreensteinPhaseFunction
+    // is the +2g-convention form (= standard HG of the NEGATED argument), so the argument must be
+    // NEGATED once to land on the standard forward-peaked HG — matching NEESampleDirectLighting's
+    // volume branch (dot(LightDirection, ViewDirection) with ToLightDirection) and the march's
+    // HenyeyGreenstein(dot(view_dir, -SunDirection)). The historical dot(-to_sun, view_dir) here
+    // evaluated the BACKWARD lobe: every path-traced reference's sun term was backward-peaked
+    // while the medium's own sampling stayed forward — caught by the paired T_sun dump (march
+    // no-exp weights vs PT no-exp weights correlated -0.155; the 6.6x "analytic overprediction").
+    float Phase = HenyeyGreensteinPhaseFunction(dot(to_sun, view_dir), Cloud.PhaseG);
     return Cloud.SunIrradiance * (Phase * T_cloud);
 }
 
@@ -484,6 +517,10 @@ void ReferencePathTracerRaygen() {
     float3 Radiance = 0;
     float3 Throughput = 1;
     uint BounceIndex = 0;
+    // Camera-ray distance to the first interaction (surface or cloud scatter); drives the
+    // aerial perspective application after the bounce loop. -1 = envmap miss (no fog: the
+    // sky already integrates the full atmosphere).
+    float FirstInteractionT = -1.0f;
 
 #ifdef ENABLE_DLSS_RR
     // Track primary ray hit info for DLSS auxiliary buffers
@@ -569,6 +606,7 @@ void ReferencePathTracerRaygen() {
         // Case A: Hit Surface
         if (Payload.TCurrent < T_Scatter && bIsSurfaceHit)
         {
+            if (BounceIndex == 0u) FirstInteractionT = Payload.TCurrent;
             IntersectionMaterial Intersection = (IntersectionMaterial)0;
             if(Payload.HitType == HIT_TYPE_STATIC_MESH) {
                 uint InstanceIndex = Payload.HitInstanceCustomIndex;
@@ -617,7 +655,13 @@ void ReferencePathTracerRaygen() {
                 // 1. Add emission radiance (only on camera ray to avoid double-counting with NEE)
                 if (BounceIndex == 0 && Payload.bIsFrontFace)
                 {
-                    Radiance += Intersection.Emission * Throughput;
+                    // [TSUN-PAIR] debug modes accumulate ONLY the first-scatter dump — any
+                    // other radiance add (emission, surface NEE, environment) would land in
+                    // the dump's ratio channels and swamp thin-cloud pixels (caught as the
+                    // "impossible identity" artifact: sky R/G ~1 polluted a channel pair
+                    // whose per-sample ratio is mathematically constant).
+                    if (UB.Padding.x == 0u)
+                        Radiance += Intersection.Emission * Throughput;
                 }
                 // 2. Sample outgoing ray direction (if pass alpha test)
                 ShadingMaterial M = GetShadingMaterial(Intersection);
@@ -628,6 +672,7 @@ void ReferencePathTracerRaygen() {
                 }
 
                 // 3. NEE: Direct lighting from directional light + area lights
+                if (UB.Padding.x == 0u)
                 {
                     float3 NEERadiance = NEESampleDirectLighting(
                         Intersection.WorldPosition, M.Normal, -Ray.Direction, M, true, float3(0,0,0), 0.f, rng
@@ -705,8 +750,52 @@ void ReferencePathTracerRaygen() {
         // (sigma_s / sigma_t = 1 and f / pdf = 1).
         else if (T_CloudScatter < Infinity && T_CloudScatter <= Payload.TCurrent)
         {
+            if (BounceIndex == 0u) FirstInteractionT = T_CloudScatter;
             float3 ScatterPos = Ray.Origin + Ray.Direction * T_CloudScatter;
-            Radiance += Throughput * NEESampleCloudSunLighting(ScatterPos, -Ray.Direction, rng);
+            if (UB.Padding.x != 0u && BounceIndex == 0u) {
+                // [TSUN-PAIR] first-scatter diagnostic dump (r.pathtracing.debug_mode).
+                // mode 1: (R,G,B) += W*(T_ratio, T_det, 1) — stochastic ratio-tracked vs
+                //   deterministic GT-chain sun transmittance at the SAME event point;
+                //   eff_ratio = R/B, eff_det = G/B (accumulation mean makes them W-weighted).
+                // mode 2: (R,G) += W*(t_event, 1) — W-weighted event depth along the primary
+                //   ray, for matching against the march's scatter-weighted sample positions.
+                // mode 3: R += Cloud.SunIrradiance — direct readback of the GPU-side value
+                //   (one frame suffices; cross-checks the CPU atmosphere replica).
+                // mode 4: (R,G,B) += (NEE_result.r, W, W*T_ratio) — the REAL NEE estimator
+                //   paired with the analytic weight; R/B = the runtime effective SunIrr.
+                // mode 5: (R,G,B) += (SunIrr.r*W*T_inline, NEE_result.r, W*T_inline) —
+                //   inline reconstruction vs the real call in ONE render: R/B must equal
+                //   SunIrr.r and G must statistically equal R; isolates any hidden state
+                //   difference inside NEESampleCloudSunLighting.
+                // W = Throughput * HG phase, exactly the NEESampleCloudSunLighting estimator
+                // weight (SunIrr is a per-frame constant and cancels in the ratios).
+                // Terrain-shadowed events are skipped entirely: the march's light march has
+                // no terrain occlusion, and folding it in would drag both means identically.
+                float3 to_sun = normalize(Cloud.SunDirection);
+                // same phase-sign fix as NEESampleCloudSunLighting (see the note there)
+                float W = dot(Throughput, 0.333f.xxx) * HenyeyGreensteinPhaseFunction(dot(to_sun, -Ray.Direction), Cloud.PhaseG);
+                if (UB.Padding.x == 3u) {
+                    Radiance += Cloud.SunIrradiance;
+                } else if (TraceDirectionalLightVisibility(ScatterPos, to_sun, to_sun)) {
+                    if (UB.Padding.x == 5u) {
+                        float T_inline = EstimateCloudTransmittance(ScatterPos, to_sun, rng);
+                        float3 nee = NEESampleCloudSunLighting(ScatterPos, -Ray.Direction, rng);
+                        Radiance += float3(Cloud.SunIrradiance.r * W * T_inline, nee.r, W * T_inline);
+                    } else if (UB.Padding.x == 4u) {
+                        float3 nee = NEESampleCloudSunLighting(ScatterPos, -Ray.Direction, rng);
+                        float T_ratio = EstimateCloudTransmittance(ScatterPos, to_sun, rng);
+                        Radiance += float3(nee.r, W, W * T_ratio);
+                    } else if (UB.Padding.x == 1u) {
+                        float T_ratio = EstimateCloudTransmittance(ScatterPos, to_sun, rng);
+                        float T_det = EstimateCloudTransmittanceDeterministic(ScatterPos, to_sun);
+                        Radiance += float3(W * T_ratio, W * T_det, W);
+                    } else {
+                        Radiance += float3(W * T_CloudScatter, W, 0.0f);
+                    }
+                }
+            } else {
+                Radiance += Throughput * NEESampleCloudSunLighting(ScatterPos, -Ray.Direction, rng);
+            }
             float PhasePdf;
             float3 LocalDir = SampleHenyeyGreenstein(Cloud.PhaseG, rng.rand2(), PhasePdf);
             // ONB around the propagation axis: the HG forward lobe continues along it.
@@ -723,10 +812,26 @@ void ReferencePathTracerRaygen() {
         else
         {
             float3 EnvironmentColor = EvaluateEnvironmentMap_Raw(-Ray.Direction, UB.EnvironmentMapLOD, UB.EnvironmentMapMultiplier);
-            Radiance += Throughput * EnvironmentColor;
+            if (UB.Padding.x == 0u)
+                Radiance += Throughput * EnvironmentColor;   // [TSUN-PAIR] suppressed in debug modes (see Case A note)
             // Terminate directly
             break;
         }
+    }
+
+    // Aerial perspective on the camera -> first-interaction segment: the reference
+    // counterpart of the production compositor's fog (LightingComposition.hlsl). Per-path
+    // binary application (an interacting path is fogged at its first interaction distance;
+    // an envmap miss stays unfogged since the sky integrates the full atmosphere) matches
+    // the compositor's (1 - T)-weighted lerp in expectation. Applied per-frame before the
+    // accumulation so the film is never fogged twice; suppressed in debug dump modes.
+    if (UB.Padding.y != 0u && UB.Padding.x == 0u && FirstInteractionT > 0.0f) {
+        float2 FilmUV = ((float2)RayIndex + 0.5f) / (float2)DispatchSize;
+        float FogT = sqrt(saturate((FirstInteractionT - C.NearPlane) / (C.FarPlane - C.NearPlane)));
+        float3 FogUVW = float3(FilmUV, FogT);
+        float3 InScatter = AerialPerspectiveLUT.SampleLevel(LinearEdgeSampler, FogUVW, 0).rgb;
+        float3 AerialT = AerialPerspectiveTransmittanceLUT.SampleLevel(LinearEdgeSampler, FogUVW, 0).rgb;
+        Radiance = Radiance * AerialT + InScatter;
     }
 
     if(UB.EnableAccumulation != 0) {

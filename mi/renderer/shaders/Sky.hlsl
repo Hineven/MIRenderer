@@ -276,25 +276,33 @@ float3 GetAtmosphereRadiance(float3 ViewDirection, float3 SunDirection) {
     // Eye ray travels into the scene, away from the camera.
     float3 RayDir = -ViewDirection;
     if (RayDir.y >= -1e-4f) return IntegrateAtmosphereRadiance(RayDir, SunDirection);
-    // BELOW-HORIZON eye rays: the ground-level bake cannot see these (the ray enters the
-    // planet immediately). Two previous approaches both failed: returning plain black left
-    // a hard void under elevated cameras ("clouds floating over a black floor"), and
-    // re-pointing the ray to a fixed elevation band smeared ONE constant haze color over
-    // the whole lower hemisphere — a visible horizon band plus a radial fan around nadir.
-    // Correct approach: radiance fading smoothly with the depression angle, C0-continuous
-    // with the sky above (factor -> 1 as the depression -> 0), azimuth-correct. The HUE
-    // blends from the horizon color toward the (cooler) zenith sky: the horizon band is
-    // warm/olive at mid sun elevations, and leaving that hue at steep depressions read as
-    // an olive smear ("color-shifted void"); zenith blue-gray reads as haze. exp(-2.2*delta)
-    // luminance falloff: ~0.7 at 15 degrees, ~0.13 at 60 degrees (a steeper 4.0 coefficient
-    // rendered the lower frame a near-black void; there is no ground plane to show, so the
-    // haze IS the background and must stay luminous enough to read as air).
+    // BELOW-HORIZON eye rays: the planet surface. The old branch (horizon/zenith hue blend
+    // * exp(-2.2*depression)) rendered the lower hemisphere as LUMINOUS fake haze — at low
+    // sun that painted an orange glow under the clouds, and the reference path tracer
+    // (which lights the cloud medium from this cube via path continuation) then gave cloud
+    // bases a warm bounce from "underground" that does not physically exist (user-caught:
+    // the PT reference is not ground truth while the lower hemisphere is fake). Physical
+    // replacement: a Lambertian ground — albedo * (direct sun irradiance through the
+    // transmittance LUT + hemispherical diffuse sky) / pi, hazed into the horizon color
+    // over the first few degrees of depression (C0 at the horizon; distant ground IS
+    // aerial-hazed). A plain black floor was tried before and read as a void — the lit
+    // ground is not black, it is the terrain-shaded average under the clouds.
     float depression = asin(clamp(-RayDir.y, 0.0f, 1.0f));
     float3 horizon_dir = normalize(float3(RayDir.x, 1e-4f, RayDir.z));
     float3 horizon_rad = IntegrateAtmosphereRadiance(horizon_dir, SunDirection);
     float3 zenith_rad  = IntegrateAtmosphereRadiance(float3(0.0f, 1.0f, 0.0f), SunDirection);
-    float hue_mix = saturate(depression * 1.6f);
-    return lerp(horizon_rad, zenith_rad, hue_mix) * exp(-depression * 2.2f);
+    float mu_sun = saturate(SunDirection.y);
+    float mu_prime = sign(mu_sun) * sqrt(abs(mu_sun));
+    float2 tlut_uv = float2(0.0f, (mu_prime + 1.0f) * 0.5f);
+    float3 T_sun_ground = (Atmosphere.UseTransmittanceLUT != 0)
+        ? TransmittanceLUT.SampleLevel(LinearEdgeSampler, tlut_uv, 0).rgb
+        : 1.0f.xxx;
+    static const float kGroundAlbedo = 0.25f;
+    float3 E_direct = Atmosphere.SolarIrradiance * T_sun_ground * mu_sun;
+    float3 E_sky = 3.14159265f * 0.5f * (horizon_rad + zenith_rad); // hemispherical diffuse
+    float3 L_ground = kGroundAlbedo * (E_direct + E_sky) / 3.14159265f;
+    float haze = smoothstep(0.0f, 0.10f, depression); // ~5.7 deg aerial blend into the horizon
+    return lerp(horizon_rad, L_ground, haze);
 }
 
 [numthreads(8, 8, 1)]

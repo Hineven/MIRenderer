@@ -230,7 +230,7 @@ void CloudTemporalMain (uint2 tid : SV_DispatchThreadID) {
                 // all-sky 3x3 leaves aMean = 0, which would crush a thin-cloud history's
                 // alpha toward 0 (mislabeling sky as opaque cloud -> black specks).
                 if (NbCloudW >= 1.0f) {
-                    float aBand = kClipSigma * max(sigA, 0.02f);
+                    float aBand = kClipSigma * max(sigA, 0.f);
                     HistorySample.a = clamp(HistorySample.a, aMean - aBand, aMean + aBand);
                 }
             }
