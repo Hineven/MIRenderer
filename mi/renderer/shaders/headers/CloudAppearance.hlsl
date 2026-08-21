@@ -83,6 +83,12 @@ struct CloudParameters {
     float  HighBandCiAmount;   // cirrus amount [0,1] (0 = off)
     float  HighBandMinStep;    // in-band march min step (m): the 2D field is smooth
     uint   HighBandSeed;       // high-band bake noise seed
+    // --- multi-scatter source mode (Schneider octave series vs fitted LUT) ---
+    uint   MsMode;           // 0 = fitted CloudLightingLUT tap (default), 1 = analytic octave series
+    uint   MsOctaves;        // series mode: scattering orders k = 1..N summed (1..4)
+    float  MsAttenuation;    // series mode: per-order extinction falloff a (order k sees exp(-tau * a^k))
+    float  MsContribution;   // series mode: per-order energy weight c (order k carries c^k)
+    float  MsEccentricity;   // series mode: per-order phase falloff (order k phase g * e^k)
 };
 ConstantBuffer<CloudParameters> Cloud;
 

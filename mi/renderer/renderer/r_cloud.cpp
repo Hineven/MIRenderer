@@ -82,6 +82,14 @@ CVar<float> CVar_CloudHighBandDetailStrength("r.cloud.highband.detail_strength",
 CVar<float> CVar_CloudHighBandMinStep("r.cloud.highband.min_step", "March min step inside the high band (m): the 2D field is smooth, so far/grazing crossings can take big steps.", 200.0f);
 CVar<float> CVar_CloudMultiScatter("r.cloud.light.multi_scatter", "Multi-scatter octave energy ATTENUATION per scattering order (0..1, was 'overall strength' before the preintegrated LUT). 0.5 = each higher-order bounce carries half the energy; drives the CloudLightingLUT bake (re-bakes on change).", 0.5f);
 CVar<float> CVar_CloudLightIntensity("r.cloud.light.intensity", "Global multiplier on the sun in-scatter term. 1.0 = physical: the fitted CloudLightingLUT carries the sun energy (the legacy 8.0 was a pre-LUT eyeball calibration and 8x overdrives the fitted response — it also 8x-amplifies the tau-dither noise).", 1.0f);
+// Multi-scatter source mode: the analytic Schneider octave series (production-industry
+// standard, HZD/Nubis/UE5) as an alternative to the fitted CloudLightingLUT tap.
+// March-time parameters only — no rebake on change (the series never reads the LUT).
+CVar<int> CVar_CloudMsMode("r.cloud.light.ms_mode", "Multi-scatter energy source: 0 = fitted CloudLightingLUT tap (default), 1 = analytic Schneider octave series (orders k=1..N over attenuation/contribution/eccentricity). Single scattering is NOT part of either — it lives in the analytic direct term.", 0);
+CVar<int> CVar_CloudMsOctaves("r.cloud.light.ms_octaves", "Series mode: scattering orders k=1..N summed (1..4). 2 is the production standard (HZD/Nubis).", 2);
+CVar<float> CVar_CloudMsAttenuation("r.cloud.light.ms_attenuation", "Series mode: per-order extinction falloff a — order k transmittance is exp(-tau * a^k) (higher orders see a thinner veil).", 0.5f);
+CVar<float> CVar_CloudMsContribution("r.cloud.light.ms_contribution", "Series mode: per-order energy weight c — order k carries c^k of the sun energy.", 0.5f);
+CVar<float> CVar_CloudMsEccentricity("r.cloud.light.ms_eccentricity", "Series mode: per-order phase falloff — order k phase g * e^k (higher orders isotropize).", 0.5f);
 // Cone / mip sampling.
 CVar<float> CVar_CloudConeMipScale("r.cloud.march.cone_mip_scale", "Cone/mip density sampling scale (0 = off / point sampling). The density mip is log2(step / geometric_mean_texel) * this, capped at cone_mip_max. Averages the density over the march step cell to reduce per-frame jitter variance at the cost of blur. The density field is anisotropic (horizontal texel ~250m, vertical ~15.6m); the geometric-mean reference (~62m) partially addresses vertical jitter (the dominant noise source) without destroying cloud features (8000m). 0.6-1.0 is a good range; measure with inter-frame L1.", 0.0f);
 CVar<float> CVar_CloudConeMipMax("r.cloud.march.cone_mip_max", "Maximum density mip level for cone sampling (caps blur). The 128^3 texture has 7 mips; 3-4 keeps cloud structure readable.", 3.0f);
@@ -402,6 +410,12 @@ void FillCloudUB(CloudUB & cloud, RendererView *view) {
     cloud.HighBandCiAmount = CVar_CloudHighBandCiAmount.Get();
     cloud.HighBandMinStep = CVar_CloudHighBandMinStep.Get();
     cloud.HighBandSeed = (uint32_t)CVar_CloudHighBandSeed.Get();
+    // Multi-scatter source mode (march-time only; the LUT bake is unaffected).
+    cloud.MsMode = (uint32_t)std::max(0, std::min(1, CVar_CloudMsMode.Get()));
+    cloud.MsOctaves = (uint32_t)std::max(1, std::min(4, CVar_CloudMsOctaves.Get()));
+    cloud.MsAttenuation = CVar_CloudMsAttenuation.Get();
+    cloud.MsContribution = CVar_CloudMsContribution.Get();
+    cloud.MsEccentricity = CVar_CloudMsEccentricity.Get();
 }
 
 static void GenerateCloudTextureMips (RenderGraphBuilder &builder, RDGTexture *density, RDGTexture *detail);

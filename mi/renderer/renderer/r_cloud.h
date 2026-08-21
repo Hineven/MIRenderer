@@ -89,10 +89,16 @@ struct CloudUB {
     float     HighBandCiAmount;  // cirrus amount [0,1] (0 = off)
     float     HighBandMinStep;   // in-band march min step (m): the 2D field is smooth
     uint32_t  HighBandSeed;      // high-band bake noise seed
+    // --- multi-scatter source mode (Schneider octave series vs fitted LUT) ---
+    uint32_t  MsMode;            // 0 = fitted CloudLightingLUT tap (default), 1 = analytic octave series
+    uint32_t  MsOctaves;         // series mode: scattering orders k = 1..N summed (clamped 1..4)
+    float     MsAttenuation;     // series mode: per-order extinction falloff a (order k sees exp(-tau * a^k))
+    float     MsContribution;    // series mode: per-order energy weight c (order k carries c^k)
+    float     MsEccentricity;    // series mode: per-order phase falloff (order k phase g * e^k)
 };
-// Guard the UB layout: 288 bytes (DXC reports the trailing scalar without 16B tail
-// rounding; the float3 above forces one 4B alignment pad at HighBandPad0_).
-static_assert(sizeof(CloudUB) == 288, "CloudUB must match the CloudParameters cbuffer layout");
+// Guard the UB layout: 308 bytes (DXC reports the trailing scalar without 16B tail
+// rounding; glm::vec3 is 4-aligned in this build, so the C++ size matches exactly).
+static_assert(sizeof(CloudUB) == 308, "CloudUB must match the CloudParameters cbuffer layout");
 
 // Fill the per-frame cloud parameters shared by the bake / march / path-tracing passes.
 void FillCloudUB (CloudUB & cloud, RendererView * view);
@@ -170,6 +176,12 @@ extern CVar<float> CVar_CloudLightStepGrowth;
 extern CVar<float> CVar_CloudLightMipClamp;
 extern CVar<float> CVar_CloudMultiScatter;
 extern CVar<float> CVar_CloudLightIntensity;
+// Multi-scatter source mode CVars (Schneider octave series vs fitted LUT).
+extern CVar<int> CVar_CloudMsMode;
+extern CVar<int> CVar_CloudMsOctaves;
+extern CVar<float> CVar_CloudMsAttenuation;
+extern CVar<float> CVar_CloudMsContribution;
+extern CVar<float> CVar_CloudMsEccentricity;
 // High band (cirrus family) CVars.
 extern CVar<float> CVar_CloudHighBandFloor;
 extern CVar<float> CVar_CloudHighBandCeil;

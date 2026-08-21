@@ -869,8 +869,27 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
             prev_light_beer = light_beer;
             prev_light_tau = light_tau;
             have_prev_light = true;
-            // Preintegrated sun energy (B1): ONE 3D LUT tap covers the single-scatter
-            // AND multi-scatter energy. Axes: (cos_theta, sun-veil tau, segment density).
+            // Preintegrated sun energy (B1): ONE 3D LUT tap covers the multi-scatter
+            // energy. Axes: (cos_theta, sun-veil tau, segment density).
+            float3 e_sun;
+            if (Cloud.MsMode == 1u) {
+                // [MS SERIES MODE] analytic Schneider octave series (the production-
+                // industry standard, HZD/Nubis/UE5) instead of the fitted LUT: order k
+                // carries contribution^k of the energy through a veil thinned by
+                // attenuation^k with a phase isotropized by eccentricity^k. Orders
+                // k=1..N only — order 0 (single scattering) is the analytic direct
+                // term below, shared with the LUT mode.
+                float tau_k = light_tau * Cloud.MsAttenuation;
+                float g_k = Cloud.PhaseG * Cloud.MsEccentricity;
+                float w_k = Cloud.MsContribution;
+                e_sun = 0.0f.xxx;
+                for (uint ms_k = 0u; ms_k < Cloud.MsOctaves; ms_k++) {
+                    e_sun += w_k * HenyeyGreenstein(cos_theta, g_k).xxx * exp(-tau_k);
+                    tau_k *= Cloud.MsAttenuation;
+                    g_k *= Cloud.MsEccentricity;
+                    w_k *= Cloud.MsContribution;
+                }
+            } else {
             float lut_u = saturate(cos_theta * 0.5f + 0.5f);
             // TAU DITHER (banding fix): the fitted response's tau-axis wiggle (a real
             // feature of the 6-bump fit) paints coherent iso-tau shells onto cloud bodies;
@@ -880,7 +899,8 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
                                  * (2.0f / float(kCloudLightLUTResT));
             float3 lut_uvw = float3(lut_u, saturate(light_tau / kCloudLightLUTTauMax + lut_tau_jitter),
                                     saturate(seg_density / kCloudLightLUTDensMax));
-            float3 e_sun = CloudLightingLUT.SampleLevel(LinearEdgeSampler, lut_uvw, 0).rgb;
+            e_sun = CloudLightingLUT.SampleLevel(LinearEdgeSampler, lut_uvw, 0).rgb;
+            }
             // [MARCH-TIME ANALYTIC DIRECT] the direct term is added here, NOT through the
             // LUT (exact in cos and tau; the LUT would clamp the HG forward peak). Probe
             // batches (DebugMode 100..163) and mode 301 must NOT see it; the 300/302
