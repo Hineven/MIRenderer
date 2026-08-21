@@ -71,6 +71,18 @@ struct CloudParameters {
                                // ~-0.6 = empty sky, ~+0.5 = full overcast; 0 = no change)
     float  LightStepGrowth;    // light-march geometric step growth (1 = uniform steps)
     float  LightMipClamp;      // max density mip sampled by the light march (large = off)
+    // --- high band (cirrus family): thin 2D slab at ~9-11 km, baked 2D field ---
+    float  HighBandPad0;     // cbuffer alignment: float3 below must not straddle a 16B slot
+    float3 SunIrradianceHigh;  // sun irradiance at the high-band mid altitude (less haze)
+    float  HighBandExtent;     // world extent (m) tiled by the baked high-band map
+    float  HighBandFloor;      // high band base height (world Y)
+    float  HighBandCeil;       // high band top height
+    float  HighBandDensityScale; // high-band density multiplier (cirrus tau << cumulus)
+    float  HighBandDetailStrength; // cirrocumulus detail erosion strength
+    float  HighBandCcAmount;   // cirrocumulus amount [0,1] (0 = off; march-time, no rebake)
+    float  HighBandCiAmount;   // cirrus amount [0,1] (0 = off)
+    float  HighBandMinStep;    // in-band march min step (m): the 2D field is smooth
+    uint   HighBandSeed;       // high-band bake noise seed
 };
 ConstantBuffer<CloudParameters> Cloud;
 
@@ -81,6 +93,9 @@ Texture2D<float4>  CloudAuxField;        // baked per-position 2D fields (BakeCl
                                          // R = base altitude offset (+-300 m), G = cloud-top
                                          // modulator n (0.85 + 0.30 n), B = shape variation,
                                          // A = vertical shape warp (+-0.5)
+Texture2D<float4>  CloudHighBand;        // baked cirrus-family 2D slab field (BakeCloudHighBand):
+                                         // R = cirrocumulus cell base, G = cirrus streak base,
+                                         // B = coverage patches, A = cc detail erosion
 
 // ------------------------------------------------------------------
 // Periodic Worley (cellular) noise
@@ -311,6 +326,22 @@ float FBMPerlin2Periodic (float2 p, float cells, uint seed, int octaves) {
     return sum / norm * 0.5f + 0.5f;
 }
 
+// saturate((x - a) / (b - a)) — the linear_step of the shader-pack recipes.
+float LinearStep (float a, float b, float x) { return saturate((x - a) / max(b - a, 1e-6f)); }
+
+// 2D curl of a periodic gradient-Perlin potential (central differences, bake-time only):
+// a divergence-free warp field — the cirrus / cirrocumulus fibrous-streak signature
+// (Photon: curl2D of iq gradient noise). p and the return value are in lattice units.
+float2 Curl2D (float2 p, float cells, uint seed) {
+    const float e = 0.35f; // finite-difference offset (lattice units)
+    float3 per = float3(cells, cells, cells);
+    float nx1 = ProtoPerlin3Periodic(float3(p + float2(e, 0.0f), 0.0f), seed, per);
+    float nx0 = ProtoPerlin3Periodic(float3(p - float2(e, 0.0f), 0.0f), seed, per);
+    float nz1 = ProtoPerlin3Periodic(float3(p + float2(0.0f, e), 0.0f), seed, per);
+    float nz0 = ProtoPerlin3Periodic(float3(p - float2(0.0f, e), 0.0f), seed, per);
+    return float2(nz1 - nz0, -(nx1 - nx0)) / (2.0f * e);
+}
+
 // Periodic 2D Worley F1 (tiles with integer `cells` per axis). Returns the F1 distance
 // and the hash id of the nearest cell.
 void Worley2DF1Periodic (float2 p, float2 cells, uint seed, out float f1, out uint cell_id) {
@@ -450,10 +481,49 @@ float CombineDetailDensity (float4 detail) {
     return saturate(dot(detail, w));
 }
 
+// ------------------------------------------------------------------
+// HIGH BAND (cirrus family): thin 2D slab sampled from the baked CloudHighBand map
+// (Photon planar-layer recipe, translated to a shared density field so the reference
+// path tracer sees the same medium). Amounts/thresholds live at march time — changing
+// weather amounts does NOT rebake the map.
+float EvaluateHighBandDensity (float3 world, float density_mip) {
+    if (world.y >= Cloud.HighBandCeil) return 0.0f;
+    float cc_amt = Cloud.HighBandCcAmount, ci_amt = Cloud.HighBandCiAmount;
+    if (cc_amt + ci_amt <= 1e-3f) return 0.0f;
+    float4 hb = CloudHighBand.SampleLevel(LinearWrapSampler, world.xz / Cloud.HighBandExtent, density_mip);
+    float h = (world.y - Cloud.HighBandFloor) / max(Cloud.HighBandCeil - Cloud.HighBandFloor, 1.0f);
+    float hwin = 1.0f - abs(1.0f - 2.0f * h); // triangle window across the slab
+    float d = 0.0f;
+    if (cc_amt > 1e-3f) {
+        // Cirrocumulus: patch gate -> coverage threshold -> sqr detail erosion (honeycomb
+        // holes) -> pow4 grain contrast (only cell cores survive: "mackerel sky").
+        float cov = 5.0f * LinearStep(0.25f, 0.9f, cc_amt * hb.b);
+        float cc = LinearStep(1.0f - cov, 1.0f, hb.r);
+        cc -= hb.a * Cloud.HighBandDetailStrength;
+        float g = saturate(cc); g *= g; g *= g; // pow4
+        d += 0.25f * g * hwin;
+    }
+    if (ci_amt > 1e-3f) {
+        // Cirrus: soft threshold + cubic contrast + squared window (thin fibrous veils).
+        // The 0.15 weight keeps the veil's column tau ~0.1-0.3 (cirrus is a wide thin
+        // haze; cirrocumulus cells carry the peak tau instead).
+        float ci = max(LinearStep(0.7f - ci_amt, 1.0f, hb.g), 0.0f);
+        d += 0.15f * ci * ci * ci * hwin * hwin;
+    }
+    return d * Cloud.HighBandDensityScale;
+}
+
 // Compose the cloud density at a world position. Pipeline (Nubis, Schneider SIGGRAPH
 // 2015): coverage early-out -> baked aux fields -> shape noise x height gradient ->
 // coverage threshold with height contraction -> detail erosion.
 float EvaluateCloudDensity (float3 world, float density_mip = 0.0f, bool skip_detail = false) {
+    // Band dispatch by altitude BEFORE any texture fetch: the low-band coverage
+    // early-out below must not suppress high-band clouds overhead, and the empty gap
+    // between the bands must not pay for the 3D fetches. (Bit-identical to the single-band
+    // path: CumulusHeightGradientVarying is exactly 0 beyond h in [0, 1], and the baked
+    // aux base_offset reaches at most +-300 m.)
+    if (world.y >= Cloud.HighBandFloor) return EvaluateHighBandDensity(world, density_mip);
+    if (world.y > Cloud.HeightCeil + 300.0f) return 0.0f; // the gap between the bands
     // cells per texture period (x/z); vertical: one period per DensityTileSizeY,
     // stacked to cover the layer (no vertical wrap inside the cloud band).
     float cells_xz = clamp(round(Cloud.DensityFrequency), 4.0f, 32.0f);
@@ -623,8 +693,9 @@ float EvaluateCloudDensity (float3 world, float density_mip = 0.0f, bool skip_de
 
 // ------------------------------------------------------------------
 // Screen-space ray march
-bool IntersectCloudLayer (float3 ro, float3 rd, out float t_near, out float t_far) {
-    bool inside = ro.y >= Cloud.HeightFloor && ro.y <= Cloud.HeightCeil;
+bool IntersectCloudLayer (float3 ro, float3 rd, float floor_y, float ceil_y,
+                          out float t_near, out float t_far) {
+    bool inside = ro.y >= floor_y && ro.y <= ceil_y;
     t_near = t_far = 0.0f;
     if (inside) {
         // Camera inside the layer: march from the camera to the layer boundary.
@@ -633,8 +704,8 @@ bool IntersectCloudLayer (float3 ro, float3 rd, out float t_near, out float t_fa
             t_far = kCloudMaxMarchDistance; // horizontal ray
         } else {
             float t_boundary = rd.y > 0.0f
-                ? (Cloud.HeightCeil - ro.y) / rd.y
-                : (Cloud.HeightFloor - ro.y) / rd.y;
+                ? (ceil_y - ro.y) / rd.y
+                : (floor_y - ro.y) / rd.y;
             t_far = min(t_boundary, kCloudMaxMarchDistance);
         }
         return true;
@@ -642,8 +713,8 @@ bool IntersectCloudLayer (float3 ro, float3 rd, out float t_near, out float t_fa
     if (abs(rd.y) < 1e-6f) {
         return false; // horizontal ray below or above the layer
     }
-    float t_floor = (Cloud.HeightFloor - ro.y) / rd.y;
-    float t_ceil = (Cloud.HeightCeil - ro.y) / rd.y;
+    float t_floor = (floor_y - ro.y) / rd.y;
+    float t_ceil = (ceil_y - ro.y) / rd.y;
     t_near = min(t_floor, t_ceil);
     t_far = max(t_floor, t_ceil);
     if (t_far < 0.0f) {
@@ -651,6 +722,30 @@ bool IntersectCloudLayer (float3 ro, float3 rd, out float t_near, out float t_fa
     }
     t_near = max(t_near, 0.0f);
     return t_far > t_near;
+}
+
+// Union-of-slabs intersection: band 0 = the cumulus slab [HeightFloor, HeightCeil],
+// band 1 = the cirrus-family high band [HighBandFloor, HighBandCeil] (skipped when both
+// amounts are ~0 — the single-band path then stays bit-identical). Fills up to two
+// disjoint ascending [t0, t1) intervals and returns their count. Shared by the screen
+// march AND the reference path tracer (both must see the same medium).
+uint IntersectCloudBands (float3 ro, float3 rd, out float2 seg0, out float2 seg1) {
+    seg0 = seg1 = float2(0.0f, 0.0f);
+    uint n = 0;
+    float tn, tf;
+    if (IntersectCloudLayer(ro, rd, Cloud.HeightFloor, Cloud.HeightCeil, tn, tf)) {
+        seg0 = float2(tn, tf); n = 1u;
+    }
+    if (Cloud.HighBandCcAmount + Cloud.HighBandCiAmount > 1e-3f
+        && IntersectCloudLayer(ro, rd, Cloud.HighBandFloor, Cloud.HighBandCeil, tn, tf)) {
+        // The low band sits below the high band, but rays from above (rare) reverse the
+        // order; the callers march intervals in ascending t, so sort by entry.
+        float2 hb = float2(tn, tf);
+        if (n == 0u) { seg0 = hb; n = 1u; }
+        else if (hb.x < seg0.x) { seg1 = seg0; seg0 = hb; n = 2u; }
+        else { seg1 = hb; n = 2u; }
+    }
+    return n;
 }
 
 #endif // CLOUD_APPEARANCE_HLSL

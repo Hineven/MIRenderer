@@ -21,6 +21,7 @@ RWTexture3D<float4> CloudDensityOutput;  // shape bake target
 RWTexture3D<float4> CloudDetailOutput;   // detail bake target
 RWTexture2D<float4> CloudCoverageOutput; // coverage bake target (R = coverage)
 RWTexture2D<float4> CloudAuxFieldOutput; // aux per-position fields target (decode: EvaluateCloudDensity)
+RWTexture2D<float4> CloudHighBandOutput; // high-band (cirrus family) slab bake target
 
 // ------------------------------------------------------------------
 // Density field bake — Nubis layout (Schneider, SIGGRAPH 2015)
@@ -107,6 +108,8 @@ void BakeCloudDetail (uint3 DispatchThreadID : SV_DispatchThreadID) {
 // 3D mip chain generation (2x2x2 box filter, level i-1 -> level i)
 RWTexture3D<float4> SourceMip;
 RWTexture3D<float4> DestMip;
+RWTexture2D<float4> SourceMip2D; // 2D variant (high-band map mip chain)
+RWTexture2D<float4> DestMip2D;
 
 [numthreads(4, 4, 4)]
 void BakeCloudTextureMips (uint3 DispatchThreadID : SV_DispatchThreadID) {
@@ -127,6 +130,24 @@ void BakeCloudTextureMips (uint3 DispatchThreadID : SV_DispatchThreadID) {
         }
     }
     DestMip[DispatchThreadID] = acc * 0.125f;
+}
+
+// 2D variant (high-band map): 2x2 box with toroidal wrap (the field tiles).
+[numthreads(8, 8, 1)]
+void BakeCloudTextureMips2D (uint2 DispatchThreadID : SV_DispatchThreadID) {
+    uint2 dims;
+    SourceMip2D.GetDimensions(dims.x, dims.y);
+    if (any(DispatchThreadID >= max(dims >> 1, uint2(1, 1)))) return;
+    float4 acc = 0.0f.xxxx;
+    [unroll]
+    for (uint dy = 0; dy < 2; dy++) {
+        [unroll]
+        for (uint dx = 0; dx < 2; dx++) {
+            uint2 c = (DispatchThreadID * 2u + uint2(dx, dy)) % dims;
+            acc += SourceMip2D[c];
+        }
+    }
+    DestMip2D[DispatchThreadID] = acc * 0.25f;
 }
 
 // ------------------------------------------------------------------
@@ -156,6 +177,34 @@ void BakeCloudCoverage (uint2 tid : SV_DispatchThreadID) {
                                       saturate(top_n),
                                       saturate(shape_var),
                                       saturate((warp_x + warp_z) * 0.5f + 0.5f));
+}
+
+// ------------------------------------------------------------------
+// High-band bake — the cirrus-family 2D slab field (decode: EvaluateHighBandDensity).
+// One tile spans HighBandExtent (32 km). All cell counts are integers so every channel
+// wraps seamlessly. Amounts/thresholds are applied at march time: this bake depends only
+// on seed/extent (the CVar dirty check in r_cloud.cpp).
+//   R = cirrocumulus cell base (curl-warped mid-frequency FBM)
+//   G = cirrus streak base (low-frequency FBM, heavily curl-warped: fibrous shear)
+//   B = large coverage patches (the cc patch gate / ci amount driver)
+//   A = cc honeycomb detail erosion (2-octave squared FBM, subtractive)
+[numthreads(8, 8, 1)]
+void BakeCloudHighBand (uint2 tid : SV_DispatchThreadID) {
+    uint2 res;
+    CloudHighBandOutput.GetDimensions(res.x, res.y);
+    if (any(tid >= res)) return;
+    float2 uv01 = (float2(tid) + 0.5f) / float2(res);
+    uint seed = Cloud.HighBandSeed;
+    // Curl warp (divergence-free): two octaves of a periodic Perlin potential's curl.
+    float2 curl = 0.5f  * Curl2D(uv01 * 8.0f,  8.0f,  seed + 100u)
+                + 0.25f * Curl2D(uv01 * 16.0f, 16.0f, seed + 200u);
+    float cc_base = FBMPerlin2Periodic(uv01 * 64.0f + curl * 0.35f, 64.0f, seed + 2u, 2);
+    float ci_base = FBMPerlin2Periodic(uv01 * 6.0f  + curl * 1.2f, 6.0f,  seed + 3u, 3);
+    float patches = FBMPerlin2Periodic(uv01 * 2.0f, 2.0f, seed + 1u, 2);
+    float d1 = FBMPerlin2Periodic(uv01 * 128.0f, 128.0f, seed + 4u, 1);
+    float d2 = FBMPerlin2Periodic(uv01 * 256.0f, 256.0f, seed + 5u, 1);
+    CloudHighBandOutput[tid] = float4(cc_base, ci_base, patches,
+                                      d1 * d1 * 0.65f + d2 * d2 * 0.35f);
 }
 
 // Henyey-Greenstein phase function: probability of scattering from direction `wi` into
@@ -577,8 +626,13 @@ float SampleLightTransmittance (float3 p, float3 sun_dir, float step_density_sca
     const float kGrowth = Cloud.LightStepGrowth;
     float coverage = (kGrowth <= 1.0f) ? step0 * float(n)
                      : step0 * (pow(kGrowth, float(n)) - 1.0f) / (kGrowth - 1.0f);
-    const float band_lo = Cloud.HeightFloor - 400.0f;
-    const float band_hi = Cloud.HeightCeil + 400.0f;
+    // Band-aware slab clip: a high-band sample's upward light path leaves through the
+    // slab top and (except at grazing sun) never re-enters the low band, so clip to the
+    // high slab there; low-band samples keep the original +-400 m clip and pick up the
+    // cirrus veil analytically below.
+    const bool in_high = p.y >= Cloud.HighBandFloor;
+    const float band_lo = in_high ? Cloud.HighBandFloor : Cloud.HeightFloor - 400.0f;
+    const float band_hi = in_high ? Cloud.HighBandCeil : Cloud.HeightCeil + 400.0f;
     // slab exit: the sample sits inside the band, so the exit is the only far bound
     float t_exit = coverage;
     if (sun_dir.y > 1e-4f) t_exit = min(t_exit, (band_hi - p.y) / sun_dir.y);
@@ -611,6 +665,18 @@ float SampleLightTransmittance (float3 p, float3 sun_dir, float step_density_sca
         t += dt;
         dt *= kGrowth;
     }
+    // HIGH-BAND VEIL: a low-band sample's sun path crosses the cirrus slab overhead —
+    // add its bulk tau analytically (one coarse-mip midpoint sample; the 2D field is
+    // smooth, so a single tap carries the veil). Captures "cirrus shades the cumulus".
+    if (!in_high && Cloud.HighBandCcAmount + Cloud.HighBandCiAmount > 1e-3f) {
+        float vb0, vb1;
+        if (IntersectCloudLayer(p, sun_dir, Cloud.HighBandFloor, Cloud.HighBandCeil, vb0, vb1)) {
+            float span = min(vb1 - vb0, 8000.0f); // 2 km slab; grazing sun up to ~7.7 km
+            float3 mp = p + sun_dir * (vb0 + 0.5f * span);
+            optical_depth += EvaluateCloudDensity(mp, 2.0f) * span;
+            optical_depth = min(optical_depth, tau_sat * inv_ext_scale);
+        }
+    }
     tau = optical_depth * ext_scale;
     return exp(-tau);
 }
@@ -631,8 +697,12 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
     float3 ro = NDC2ToCameraOrigin(C, NDC2);
     float3 rd = NDC2ToCameraDirectionUnnormalized(C, NDC2); // t in meters
 
-    float t_near, t_far;
-    if (!IntersectCloudLayer(ro, rd, t_near, t_far)) {
+    // Union-of-slabs intersection (up to 2 bands; the empty 3-9 km gap is NOT marched).
+    // With the high band off (amounts ~ 0) exactly one interval comes back and the path
+    // below stays bit-identical to the old single-slab march.
+    float2 cloud_segs[2];
+    uint num_segs = IntersectCloudBands(ro, rd, cloud_segs[0], cloud_segs[1]);
+    if (num_segs == 0u) {
         CloudOutput[DispatchThreadID] = float4(0.0f, 0.0f, 0.0f, 1.0f);
         CloudDepthOutput[DispatchThreadID] = 1e9f;
         return;
@@ -644,14 +714,6 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
     float ReversedZDepth = G_Depth.Load(uint3(uint2(full_pixel), 0));
     // Empty pixels (ReversedZDepth = 0) are treated as infinitely far away (not far plane).
     float linear_depth = ReversedZDepth == 0 ? 1e9f : ReversedZDepthToLinearDepth(C, ReversedZDepth);
-    t_far = min(t_far, linear_depth);
-    // Safety cap on the marched distance: extremely shallow rays can still produce a
-    t_far = min(t_far, t_near + kCloudMaxMarchDistance);
-    if (t_far <= t_near) {
-        CloudOutput[DispatchThreadID] = float4(0.0f, 0.0f, 0.0f, 1.0f);
-        CloudDepthOutput[DispatchThreadID] = 1e9f;
-        return;
-    }
 
     uint MaxSteps = max(Cloud.MarchSteps, 1u);
 
@@ -679,7 +741,7 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
     float3 direct_radiance = 0.0f;
     float transmittance = 1.0f;
     float accumulated_density = 0.0f;
-    float march_end_t = t_far;
+    float march_end_t = 0.0f; // set per segment below (dense samples refine it)
     // RADIANCE-WEIGHTED CENTROID depth (temporal transport / aerial reference): the
     // march-exit depth sits ~2x farther than where the visible light comes from.
     float centroid_w = 0.0f;
@@ -718,6 +780,18 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
 
     // Per-pixel + per-frame phase offset on the START position (HDRP integrationNoise*stepS).
     float ignPhase = CloudDither(DispatchThreadID, 0u, RepSeed);
+    uint step_i = 0u; // shared step budget across band segments
+    [loop]
+    for (uint seg = 0u; seg < num_segs; seg++) {
+    float t_near = cloud_segs[seg].x;
+    float t_far = min(cloud_segs[seg].y, linear_depth);
+    // Safety cap on the marched distance: extremely shallow rays can still produce a
+    // very long in-band segment.
+    t_far = min(t_far, t_near + kCloudMaxMarchDistance);
+    if (t_far <= t_near) continue;
+    march_end_t = t_far;
+    // The high band's 2D slab field is smooth: enforce a larger in-band floor step.
+    bool seg_high = (ro.y + rd.y * (0.5f * (t_near + t_far))) >= Cloud.HighBandFloor;
     float t_cur = t_near + ignPhase * kMinStep;   // seed phase ∈ [0, kMinStep) — initial sub-cell offset
     bool wasEmpty = false; // accelerate after the first empty sample (updated in the loop)
     float last_density = 0.0f; // guides the optical-depth step refinement below
@@ -727,7 +801,7 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
     float prev_light_tau = 0.0f;
     bool have_prev_light = false;
     [loop]
-    for (uint i = 0; i < MaxSteps; i++) {
+    for (; step_i < MaxSteps; step_i++) {
         // Adaptive step anchored to absolute distance t (view-stable), then empty-space skip.
         float step_dt = clamp(kMinStep + t_cur * kStepGrowth, kMinStep, kMaxStep);
         // OPTICAL-DEPTH REFINEMENT: cap the per-step tau at ~0.3 (previous sample's density
@@ -740,6 +814,7 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
         // boundary-straddling skip step is a fair roulette estimator — resampling or
         // rewinding the hit segment measured WORSE vs the noskip reference (REPORT.md).
         step_dt = wasEmpty ? min(step_dt * 4.0f, 600.0f) : step_dt;
+        if (seg_high) step_dt = max(step_dt, Cloud.HighBandMinStep);
         float t_next = t_cur + step_dt;
         if (t_cur >= t_far) break;
         t_next = min(t_next, t_far);
@@ -747,7 +822,7 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
         float seg_dt = t_next - max(t_cur, t_near);
 
         // FULL-CELL midpoint jitter (HDRP-style): the sample lands at a uniformly-random
-        float midJitter = CloudDither(DispatchThreadID, i + 100u, RepSeed);
+        float midJitter = CloudDither(DispatchThreadID, step_i + 100u, RepSeed);
         float t_mid = max(t_cur, t_near) + seg_dt * midJitter;
         float3 p = ro + rd * t_mid;
         // Main march: distance LOD (real mips — structure-preserving prefilter).
@@ -786,7 +861,8 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
             } else if (Cloud.LightSteps > 0u) {
                 light_beer = SampleLightTransmittance(p, Cloud.SunDirection, 1.0f, DispatchThreadID, light_tau);
             } else {
-                float light_dist = (Cloud.HeightCeil - p.y) / max(Cloud.SunDirection.y, 1e-4f);
+                float top_ceil = (p.y >= Cloud.HighBandFloor) ? Cloud.HighBandCeil : Cloud.HeightCeil;
+                float light_dist = (top_ceil - p.y) / max(Cloud.SunDirection.y, 1e-4f);
                 light_beer = exp(-sigma * light_dist);
                 light_tau = sigma * light_dist;
             }
@@ -832,8 +908,11 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
             sun_wd += sw * seg_density;
             // Sun scatter: the 3D LUT is fitted PER CHANNEL — chroma is inside the table
             // (a separate hand tint fought the fitted chroma and caused a green cast).
-            float3 sun_scatter = Cloud.SunIrradiance * e_sun * Cloud.LightIntensity;
-            direct_radiance += seg_w * Cloud.SunIrradiance * e_direct * Cloud.LightIntensity;
+            // SunIrradianceHigh: the high band sits above most of the atmosphere's
+            // extinction, so its sun energy is computed at band altitude (r_cloud.cpp).
+            float3 sun_irr = (p.y >= Cloud.HighBandFloor) ? Cloud.SunIrradianceHigh : Cloud.SunIrradiance;
+            float3 sun_scatter = sun_irr * e_sun * Cloud.LightIntensity;
+            direct_radiance += seg_w * sun_irr * e_direct * Cloud.LightIntensity;
             // Sky-dome ambient scales with UPWARD visibility (sky light lives on tops).
             // Occlusion shape (AmbientFlags bit1): 0 = legacy sun-march Beer term
             // (collapses at low sun: a long grazing light path reads as thick occlusion
@@ -864,6 +943,8 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
         // Advance to the next step (view-stable: t_next is an absolute world distance).
         t_cur = t_next;
     }
+    if (transmittance < TransmittanceCutoff) break; // opaque column: skip farther segments
+    } // band segment loop
 
     // [fit11 PIXEL-LEVEL DIRECT APPLICATION] the accumulated analytic direct is scaled
     // ONCE by c(-ln T_final) — the per-pixel law the correction was measured against.

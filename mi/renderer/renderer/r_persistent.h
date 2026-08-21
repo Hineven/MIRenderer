@@ -94,6 +94,7 @@ struct RendererViewPersistentData {
         TRef<RDGTexture> detail_;           // 3D 128^3 RGBA8 high-frequency Worley detail (edge erosion, bake target)
         TRef<RDGTexture> coverage_;         // 2D 1024^2 RGBA8 weather map (bake target / authored upload target)
         TRef<RDGTexture> aux_field_;        // 2D per-position fields baked with the coverage (base offset / top modulator / shape / warp)
+        TRef<RDGTexture> high_band_;        // 2D 2048^2 RGBA16F cirrus-family slab field (BakeCloudHighBand), full mip chain
         // Preintegrated sun in-scatter energy LUT: 64x16x16 (cos, tau, density), fitted
         // bump-basis coefficients baked by BakeCloudLightingLUT (r_cloud.cpp). Re-baked
         // when PhaseG / MultiScatter / DebugMode change.
@@ -102,6 +103,7 @@ struct RendererViewPersistentData {
         bool lighting_lut_valid_ { false };
         bool need_bake_ { true };           // density / detail fields need re-baking
         bool need_coverage_update_ { true }; // coverage map needs GPU re-bake (BakeCloudCoverage)
+        bool need_high_band_update_ { true }; // high-band slab field needs GPU re-bake (BakeCloudHighBand)
         bool coverage_map_active_ { false }; // authored weather map owns the coverage texture (r.cloud.coverage.map_file)
         bool shape_file_active_ { false };   // authored 3D shape texture owns density mip 0 (r.cloud.density.shape_file)
         bool detail_file_active_ { false };  // authored detail texture owns detail mip 0 (r.cloud.detail.file)

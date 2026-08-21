@@ -105,6 +105,7 @@ public:
         SHADER_RESOURCE_PARAMETER(Texture3D, CloudDetail)
         SHADER_RESOURCE_PARAMETER(Texture2D, CloudCoverageMap)
         SHADER_RESOURCE_PARAMETER(Texture2D, CloudAuxField)
+        SHADER_RESOURCE_PARAMETER(Texture2D, CloudHighBand)
         SHADER_RESOURCE_PARAMETER(Texture3D, AerialPerspectiveLUT)
         SHADER_RESOURCE_PARAMETER(Texture3D, AerialPerspectiveTransmittanceLUT)
         SHADER_RESOURCE_PARAMETER(SamplerState, LinearWrapSampler)
@@ -169,6 +170,7 @@ void Renderer::FillPathTracerCommonParams(
         params->CloudDetail = view->persistent_data_->cloud_.detail_.Raw();
         params->CloudCoverageMap = view->persistent_data_->cloud_.coverage_.Raw();
         params->CloudAuxField = view->persistent_data_->cloud_.aux_field_.Raw();
+        params->CloudHighBand = view->persistent_data_->cloud_.high_band_.Raw();
     }
     params->LinearWrapSampler = RHI::Get().GetGlobalSamplers().linear_wrap;
     params->PointWrapSampler = RHI::Get().GetGlobalSamplers().point_wrap;

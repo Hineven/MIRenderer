@@ -261,6 +261,9 @@ float ResampleVolumeGrids(
 static const uint kCloudMaxTrackSteps = 4096; // GPU-hang guard; statistically unreachable
 
 float CloudMajorantExtinction () {
+    // The low-band scale dominates by design: HighBandDensityScale x max high-band
+    // composed density (~0.5) must stay below DensityScale, or the high band's sigma_t
+    // would exceed the majorant and delta tracking would go wrong THERE (bias, not crash).
     return max(Cloud.DensityScale, 0.0f) * max(Cloud.Extinction, 0.0f);
 }
 
@@ -273,20 +276,27 @@ float CloudMajorantExtinction () {
 // fetch itself, not the walk structure. Next attempt: Load() at the LOD-4 parent texel
 // instead of SampleLevel (restore the infra from git history if revived).
 float SampleCloudFreePath (float3 ro, float3 rd, float t_min, inout Random rng) {
-    float t0, t1;
-    if (!IntersectCloudLayer(ro, rd, t0, t1)) return Infinity;
-    t0 = max(t0, t_min);
-    t1 = min(t1, t0 + kCloudMaxMarchDistance); // slab is horizontally unbounded
-    if (t1 <= t0) return Infinity;
+    // Union-of-slabs: walk each band interval in ascending t (the gap contributes nothing;
+    // with the high band off a single interval comes back, bit-identical RNG stream).
+    float2 cloud_segs[2];
+    uint num_segs = IntersectCloudBands(ro, rd, cloud_segs[0], cloud_segs[1]);
+    if (num_segs == 0u) return Infinity;
     float sigma_m = CloudMajorantExtinction();
     if (sigma_m <= 1e-9f) return Infinity;
-    float t = t0;
     [loop]
-    for (uint i = 0; i < kCloudMaxTrackSteps; i++) {
-        t += -log(max(rng.rand(), 1e-6f)) / sigma_m;
-        if (t >= t1) return Infinity;
-        float sigma_t = EvaluateCloudDensity(ro + rd * t) * Cloud.Extinction;
-        if (rng.rand() < sigma_t / sigma_m) return t;
+    for (uint seg = 0u; seg < num_segs; seg++) {
+        float2 segi = cloud_segs[seg];
+        float t0 = max(segi.x, t_min);
+        float t1 = min(segi.y, t0 + kCloudMaxMarchDistance); // slab is horizontally unbounded
+        if (t1 <= t0) continue;
+        float t = t0;
+        [loop]
+        for (uint i = 0; i < kCloudMaxTrackSteps; i++) {
+            t += -log(max(rng.rand(), 1e-6f)) / sigma_m;
+            if (t >= t1) break;
+            float sigma_t = EvaluateCloudDensity(ro + rd * t) * Cloud.Extinction;
+            if (rng.rand() < sigma_t / sigma_m) return t;
+        }
     }
     return Infinity;
 }
@@ -298,20 +308,27 @@ float SampleCloudFreePath (float3 ro, float3 rd, float t_min, inout Random rng) 
 static const float kCloudTransmittanceEpsilon = 1e-3f;
 
 float EstimateCloudTransmittance (float3 p, float3 dir, inout Random rng) {
-    float t0, t1;
-    if (!IntersectCloudLayer(p, dir, t0, t1)) return 1.0f;
-    t0 = max(t0, 0.0f);
-    t1 = min(t1, t0 + kCloudMaxMarchDistance);
-    if (t1 <= t0) return 1.0f;
+    // Union-of-slabs: ratio-track each band interval in ascending t; the running product
+    // carries across the empty gap (single interval when the high band is off).
+    float2 cloud_segs[2];
+    uint num_segs = IntersectCloudBands(p, dir, cloud_segs[0], cloud_segs[1]);
+    if (num_segs == 0u) return 1.0f;
     float sigma_m = CloudMajorantExtinction();
     if (sigma_m <= 1e-9f) return 1.0f;
     float T = 1.0f;
-    float t = t0;
     [loop]
-    for (uint i = 0; i < kCloudMaxTrackSteps && T > kCloudTransmittanceEpsilon; i++) {
-        t += -log(max(rng.rand(), 1e-6f)) / sigma_m;
-        if (t >= t1) break;
-        T *= 1.0f - saturate(EvaluateCloudDensity(p + dir * t) * Cloud.Extinction / sigma_m);
+    for (uint seg = 0u; seg < num_segs && T > kCloudTransmittanceEpsilon; seg++) {
+        float2 segi = cloud_segs[seg];
+        float t0 = max(segi.x, 0.0f);
+        float t1 = min(segi.y, t0 + kCloudMaxMarchDistance);
+        if (t1 <= t0) continue;
+        float t = t0;
+        [loop]
+        for (uint i = 0; i < kCloudMaxTrackSteps && T > kCloudTransmittanceEpsilon; i++) {
+            t += -log(max(rng.rand(), 1e-6f)) / sigma_m;
+            if (t >= t1) break;
+            T *= 1.0f - saturate(EvaluateCloudDensity(p + dir * t) * Cloud.Extinction / sigma_m);
+        }
     }
     return T;
 }
@@ -348,7 +365,10 @@ float3 NEESampleCloudSunLighting (float3 p, float3 view_dir, inout Random rng) {
     // while the medium's own sampling stayed forward — caught by the paired T_sun dump (march
     // no-exp weights vs PT no-exp weights correlated -0.155; the 6.6x "analytic overprediction").
     float Phase = HenyeyGreensteinPhaseFunction(dot(to_sun, view_dir), Cloud.PhaseG);
-    return Cloud.SunIrradiance * (Phase * T_cloud);
+    // Band-aware sun energy: the high band sits above most of the atmosphere's extinction
+    // (matches the march's band split; unreachable with high-band amounts ~ 0).
+    float3 sun_irr = (p.y >= Cloud.HighBandFloor) ? Cloud.SunIrradianceHigh : Cloud.SunIrradiance;
+    return sun_irr * (Phase * T_cloud);
 }
 
 // ============================================================================

@@ -70,6 +70,16 @@ CVar<int> CVar_CloudLightSteps("r.cloud.light.steps", "Number of samples along t
 CVar<float> CVar_CloudLightStepSize("r.cloud.light.step_size", "Light-march step length (m); with step_growth = 1 the light march covers steps * step_size meters toward the sun. 125 (B default) pairs with step_growth 1.6 (6 steps, ~3.2 km reach); the A reference regime is 24x125 uniform.", 125.0f);
 CVar<float> CVar_CloudLightStepGrowth("r.cloud.light.step_growth", "Light-march geometric step growth ratio (1 = uniform steps). Default 1.6 (B route): concentrates samples in the near veil and reaches a longer tail — march 3.5 -> 1.2 ms on cloud-filling views, headroom required for the multi-cloud-type bands. The B correction tables (kDirectTauCorrB/kAmbientTauCorrB/kFitted3DB) are refit for exactly 6x125 g1.6 mip_clamp=99 (eval8 sunset 0.00237 vs A 0.00183 — the residual is an 8-frame accumulation variance wall, not refittable bias). The shader selects B tables whenever growth > 1; 1.0 + steps 24 + step_size 125 reproduces the A reference regime.", 1.6f);
 CVar<float> CVar_CloudLightMipClamp("r.cloud.light.mip_clamp", "Max density mip sampled by the light march (large = off). Coarse mips OVERESTIMATE tau (mean-prefiltered shape feeds the convex coverage remap); clamping trades that bias for undersampling.", 99.0f);
+// --- High band (cirrus family): thin baked 2D slab, Photon-style recipes ---
+CVar<float> CVar_CloudHighBandFloor("r.cloud.highband.floor", "High band (cirrus family) base height (m)", 9000.0f);
+CVar<float> CVar_CloudHighBandCeil("r.cloud.highband.ceil", "High band top height (m)", 11000.0f);
+CVar<float> CVar_CloudHighBandExtent("r.cloud.highband.extent", "World extent tiled by the baked high-band map (m). 32 km: cirrus is seen from below at grazing angles, covering far more ground than the 16 km low-band map. Re-bakes on change.", 32000.0f);
+CVar<int> CVar_CloudHighBandSeed("r.cloud.highband.seed", "High-band bake noise seed (re-bakes on change)", 11);
+CVar<float> CVar_CloudHighBandCcAmount("r.cloud.highband.cirrocumulus", "Cirrocumulus amount [0,1] (march-time threshold — no rebake). 0 = off.", 0.0f);
+CVar<float> CVar_CloudHighBandCiAmount("r.cloud.highband.cirrus", "Cirrus streak amount [0,1] (march-time threshold — no rebake). 0 = off.", 0.0f);
+CVar<float> CVar_CloudHighBandDensityScale("r.cloud.highband.density_scale", "High-band density multiplier. Validated look (S2): 1.2 — cirrus column tau ~0.1-0.3 / cc cell cores tau ~0.3-1. Must stay well below the low band's DensityScale (the PT delta-tracking majorant is the low band's).", 1.2f);
+CVar<float> CVar_CloudHighBandDetailStrength("r.cloud.highband.detail_strength", "Cirrocumulus honeycomb detail erosion strength (subtractive, baked 2-octave sqr field)", 0.6f);
+CVar<float> CVar_CloudHighBandMinStep("r.cloud.highband.min_step", "March min step inside the high band (m): the 2D field is smooth, so far/grazing crossings can take big steps.", 200.0f);
 CVar<float> CVar_CloudMultiScatter("r.cloud.light.multi_scatter", "Multi-scatter octave energy ATTENUATION per scattering order (0..1, was 'overall strength' before the preintegrated LUT). 0.5 = each higher-order bounce carries half the energy; drives the CloudLightingLUT bake (re-bakes on change).", 0.5f);
 CVar<float> CVar_CloudLightIntensity("r.cloud.light.intensity", "Global multiplier on the sun in-scatter term. 1.0 = physical: the fitted CloudLightingLUT carries the sun energy (the legacy 8.0 was a pre-LUT eyeball calibration and 8x overdrives the fitted response — it also 8x-amplifies the tau-dither noise).", 1.0f);
 // Cone / mip sampling.
@@ -162,6 +172,34 @@ public:
 
 IMPLEMENT_RDG_COMPUTE_SHADER(CloudCoverageBakeShader, "mi/renderer/shaders/Cloud.hlsl", "BakeCloudCoverage")
 
+// High band (cirrus family): bakes the 2D slab field (R = cirrocumulus cell base,
+// G = cirrus streak base, B = coverage patches, A = cc detail erosion). Re-baked on
+// seed/extent changes only — the weather amounts are march-time thresholds.
+class CloudHighBandBakeShader : public RDGShader {
+public:
+    DECLARE_SHADER()
+    BEGIN_SHADER_PARAMETERS(Parameters)
+        SHADER_UNIFORM_BUFFER(CloudUB, Cloud)
+        SHADER_RESOURCE_PARAMETER(RWTexture2D, CloudHighBandOutput)
+    END_SHADER_PARAMETERS()
+    RDG_SHADER_USE_PARAMETERS(Parameters)
+};
+
+IMPLEMENT_RDG_COMPUTE_SHADER(CloudHighBandBakeShader, "mi/renderer/shaders/Cloud.hlsl", "BakeCloudHighBand")
+
+// 2D variant of the in-place mip chain downsample (for the high-band map).
+class CloudTextureMipGen2DShader : public RDGShader {
+public:
+    DECLARE_SHADER()
+    BEGIN_SHADER_PARAMETERS(Parameters)
+        SHADER_RESOURCE_PARAMETER(RWTexture2D, SourceMip2D)
+        SHADER_RESOURCE_PARAMETER(RWTexture2D, DestMip2D)
+    END_SHADER_PARAMETERS()
+    RDG_SHADER_USE_PARAMETERS(Parameters)
+};
+
+IMPLEMENT_RDG_COMPUTE_SHADER(CloudTextureMipGen2DShader, "mi/renderer/shaders/Cloud.hlsl", "BakeCloudTextureMips2D")
+
 class CloudRayMarchShader : public RDGShader {
 public:
     DECLARE_SHADER()
@@ -172,6 +210,7 @@ public:
         SHADER_RESOURCE_PARAMETER(Texture3D, CloudDetail)
         SHADER_RESOURCE_PARAMETER(Texture2D, CloudCoverageMap)
         SHADER_RESOURCE_PARAMETER(Texture2D, CloudAuxField)
+        SHADER_RESOURCE_PARAMETER(Texture2D, CloudHighBand)
         SHADER_RESOURCE_PARAMETER(Texture2D, G_Depth)
         SHADER_RESOURCE_PARAMETER(TextureCube, EnvironmentMap)    // dynamic sky cube: sky-dome ambient
         SHADER_RESOURCE_PARAMETER(Texture3D, CloudLightingLUT)      // preintegrated sun energy E(cos, tau, density)
@@ -346,9 +385,27 @@ void FillCloudUB(CloudUB & cloud, RendererView *view) {
     cloud.AmbientFlags = (CVar_CloudAmbientUseEnv.Get() ? 1u : 0u)
                        | (CVar_CloudAmbientShape.Get() != 0 ? 2u : 0u);
     cloud.CoverageBias = CVar_CloudCoverageBias.Get();
+    // High band (cirrus family): separate sun irradiance at the band's mid altitude —
+    // at 10 km the atmosphere attenuates the sun far less than at the cumulus mid level
+    // (high clouds stay lit pink long after the low band goes dark at sunset).
+    const float high_alt = 0.5f * (CVar_CloudHighBandFloor.Get() + CVar_CloudHighBandCeil.Get());
+    cloud.SunIrradianceHigh = sun_enabled
+        ? kSolarIrradianceTOA * ComputeAtmosphereSunTransmittance(to_sun, high_alt)
+              * sun_color * sun_intensity
+        : glm::vec3(0.0f);
+    cloud.HighBandExtent = CVar_CloudHighBandExtent.Get();
+    cloud.HighBandFloor = CVar_CloudHighBandFloor.Get();
+    cloud.HighBandCeil = CVar_CloudHighBandCeil.Get();
+    cloud.HighBandDensityScale = CVar_CloudHighBandDensityScale.Get();
+    cloud.HighBandDetailStrength = CVar_CloudHighBandDetailStrength.Get();
+    cloud.HighBandCcAmount = CVar_CloudHighBandCcAmount.Get();
+    cloud.HighBandCiAmount = CVar_CloudHighBandCiAmount.Get();
+    cloud.HighBandMinStep = CVar_CloudHighBandMinStep.Get();
+    cloud.HighBandSeed = (uint32_t)CVar_CloudHighBandSeed.Get();
 }
 
 static void GenerateCloudTextureMips (RenderGraphBuilder &builder, RDGTexture *density, RDGTexture *detail);
+static void GenerateCloudTextureMips2D (RenderGraphBuilder &builder, RDGTexture *tex, uint32_t res, uint32_t mips);
 
 void Renderer::Render_UpdateCloudDensity(RendererView *view, RenderGraphBuilder &builder) {
     auto & cloud = view->persistent_data_->cloud_;
@@ -524,6 +581,30 @@ void Renderer::Render_UpdateCloudDensity(RendererView *view, RenderGraphBuilder 
         cloud.need_coverage_update_ = false;
     }
 
+    // High band (cirrus family) 2D field: baked on the first frame and re-baked only on
+    // seed/extent changes — the weather amounts are march-time thresholds in
+    // EvaluateHighBandDensity and deliberately do NOT trigger a re-bake.
+    if (CVar_CloudHighBandSeed.IsDirty() || CVar_CloudHighBandExtent.IsDirty()
+        || CVar_CloudHighBandFloor.IsDirty() || CVar_CloudHighBandCeil.IsDirty()) {
+        CVar_CloudHighBandSeed.ClearDirty();
+        CVar_CloudHighBandExtent.ClearDirty();
+        CVar_CloudHighBandFloor.ClearDirty();
+        CVar_CloudHighBandCeil.ClearDirty();
+        cloud.need_high_band_update_ = true;
+    }
+    if (cloud.need_high_band_update_) {
+        auto hb_shader = lib.GetShader<CloudHighBandBakeShader>();
+        auto hb_params = builder.Allocate<CloudHighBandBakeShader::ShaderParameters>();
+        auto hb_ub = builder.Allocate<CloudUB>();
+        FillCloudUB(*hb_ub, view);
+        hb_params->Cloud = hb_ub;
+        hb_params->CloudHighBandOutput = cloud.high_band_.Raw();
+        Helpers::AddComputePass(builder, hb_shader, hb_params,
+            kCloudHighBandRes / 8, kCloudHighBandRes / 8, 1, RDGPassFlagBits::kNeverCull);
+        GenerateCloudTextureMips2D(builder, cloud.high_band_.Raw(), kCloudHighBandRes, kCloudHighBandMips);
+        cloud.need_high_band_update_ = false;
+    }
+
     if (!cloud.need_bake_ && !cloud.need_shape_mips_) return;
     bool run_procedural_bake = cloud.need_bake_ && !cloud.shape_file_active_;
     cloud.need_bake_ = false;
@@ -601,6 +682,27 @@ static void GenerateCloudTextureMips (RenderGraphBuilder &builder, RDGTexture *d
     }
 }
 
+// 2D variant of the above for the high-band map: same in-place per-mip binding pattern,
+// one dispatch per level.
+static void GenerateCloudTextureMips2D (RenderGraphBuilder &builder, RDGTexture *tex, uint32_t res, uint32_t mips) {
+    auto & lib = RDGShaderLibrary::Get();
+    auto mip_shader = lib.GetShader<CloudTextureMipGen2DShader>();
+    if (!mip_shader) return;
+    for (uint32_t mip = 1; mip < mips; mip++) {
+        uint32_t src = res >> (mip - 1);
+        auto p = builder.Allocate<CloudTextureMipGen2DShader::ShaderParameters>();
+        p->SourceMip2D = tex;
+        p->SourceMip2D.mip_level = mip - 1;
+        p->DestMip2D = tex;
+        p->DestMip2D.mip_level = mip;
+        Helpers::AddComputePass(
+            builder, mip_shader, p,
+            DivideAndRoundUp(src, 8u), DivideAndRoundUp(src, 8u), 1u,
+            RDGPassFlagBits::kNeverCull
+        );
+    }
+}
+
 void Renderer::Render_CloudRayMarch(RendererView *view, RenderGraphBuilder &builder) {
     if (!CVar_EnableCloud.Get()) {
         // No cloud resources: downstream passes (composition) bind them as nullptr,
@@ -622,6 +724,7 @@ void Renderer::Render_CloudRayMarch(RendererView *view, RenderGraphBuilder &buil
     params->CloudDetail = view->persistent_data_->cloud_.detail_.Raw();
     params->CloudCoverageMap = view->persistent_data_->cloud_.coverage_.Raw();
     params->CloudAuxField = view->persistent_data_->cloud_.aux_field_.Raw();
+    params->CloudHighBand = view->persistent_data_->cloud_.high_band_.Raw();
     params->G_Depth = view->g_buffer_->G_depth_.Raw();
     // Dynamic sky cubemap (or scene env): the cloud ambient integrates the ACTUAL sky, so
     // cloud shadows follow the sky's real colors (sunset warms the undersides automatically)

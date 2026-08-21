@@ -385,6 +385,19 @@ void RendererViewPersistentData::Init() {
     cloud_.aux_field_->SetName("CloudAuxField");
     cloud_.aux_field_->SetExport();
 
+    // High-band (cirrus family) 2D slab field, baked by BakeCloudHighBand. RGBA16F: the
+    // cirrocumulus cell base uses the full [0,1] range with subtractive detail, and the
+    // march cone-LODs read the mip chain on grazing crossings (like the 3D fields).
+    cloud_.high_band_ = RDGTexture::Create(RHITextureDesc{
+        RHITextureType::k2D,
+        {kCloudHighBandRes, kCloudHighBandRes, 1},
+        kCloudHighBandMips, 1, PixelFormatType::kR16G16B16A16_FLOAT,
+        RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kUnorderedAccess
+        | RHITextureUsageFlagBits::kTransferSrc
+    });
+    cloud_.high_band_->SetName("CloudHighBand");
+    cloud_.high_band_->SetExport();
+
     // Preintegrated cloud lighting LUT (B1): 64x16x16 RGBA16F 3D texture, baked by
     // BakeCloudLightingLUT (see r_cloud.cpp). E(cos_theta, tau_far, density): the sun
     // energy in one tap — the density axis separates dense-pocket diffusion from wisp

@@ -77,10 +77,22 @@ struct CloudUB {
                                  // coverage range to empty-sky <-> full overcast; 0 = no change
     float     LightStepGrowth;   // light-march geometric step growth (1 = uniform steps)
     float     LightMipClamp;     // max density mip sampled by the light march (large = off)
+    // --- high band (cirrus family, thin 2D slab at ~9-11 km) ---
+    float     HighBandPad0_ {0.0f}; // cbuffer alignment: vec3 below must not straddle a 16B slot
+    glm::vec3 SunIrradianceHigh; // sun irradiance at the high-band mid altitude (less haze)
+    float     HighBandExtent;    // world extent (m) tiled by the baked high-band map
+    float     HighBandFloor;     // high band base height (world Y)
+    float     HighBandCeil;      // high band top height
+    float     HighBandDensityScale; // high-band density multiplier (cirrus tau << cumulus)
+    float     HighBandDetailStrength; // cirrocumulus detail erosion strength
+    float     HighBandCcAmount;  // cirrocumulus amount [0,1] (0 = off; march-time, no rebake)
+    float     HighBandCiAmount;  // cirrus amount [0,1] (0 = off)
+    float     HighBandMinStep;   // in-band march min step (m): the 2D field is smooth
+    uint32_t  HighBandSeed;      // high-band bake noise seed
 };
-// Guard the UB layout: 236 bytes (DXC reports the trailing float without 16B tail rounding),
-// matching the shader-side cbuffer.
-static_assert(sizeof(CloudUB) == 236, "CloudUB must match the CloudParameters cbuffer layout");
+// Guard the UB layout: 288 bytes (DXC reports the trailing scalar without 16B tail
+// rounding; the float3 above forces one 4B alignment pad at HighBandPad0_).
+static_assert(sizeof(CloudUB) == 288, "CloudUB must match the CloudParameters cbuffer layout");
 
 // Fill the per-frame cloud parameters shared by the bake / march / path-tracing passes.
 void FillCloudUB (CloudUB & cloud, RendererView * view);
@@ -97,6 +109,10 @@ constexpr uint32_t kCloudDensityMips = 9;  // 256 -> 1
 // Detail (erosion + curl) texture resolution — raised from 64 for surface fidelity.
 constexpr uint32_t kCloudDetailRes = 128;
 constexpr uint32_t kCloudDetailMips  = 8;  // 128 -> 1 (detail raised to 128^3 for surface fidelity)
+// High-band (cirrus family) 2D slab map: RGBA16F, 2048^2 over HighBandExtent (32 km) =
+// ~15.6 m texels; full mip chain feeds the march's cone LOD on grazing crossings.
+constexpr uint32_t kCloudHighBandRes  = 2048;
+constexpr uint32_t kCloudHighBandMips = 12; // 2048 -> 1
 
 // Cloud lighting channel: screen-space ray-marched radiance of the procedural cloud
 // layer (r_cloud.cpp). Kept as an independent channel (like DiffuseDirectLightingData)
@@ -154,6 +170,16 @@ extern CVar<float> CVar_CloudLightStepGrowth;
 extern CVar<float> CVar_CloudLightMipClamp;
 extern CVar<float> CVar_CloudMultiScatter;
 extern CVar<float> CVar_CloudLightIntensity;
+// High band (cirrus family) CVars.
+extern CVar<float> CVar_CloudHighBandFloor;
+extern CVar<float> CVar_CloudHighBandCeil;
+extern CVar<float> CVar_CloudHighBandExtent;
+extern CVar<int> CVar_CloudHighBandSeed;
+extern CVar<float> CVar_CloudHighBandCcAmount;
+extern CVar<float> CVar_CloudHighBandCiAmount;
+extern CVar<float> CVar_CloudHighBandDensityScale;
+extern CVar<float> CVar_CloudHighBandDetailStrength;
+extern CVar<float> CVar_CloudHighBandMinStep;
 
 MI_NAMESPACE_END
 
