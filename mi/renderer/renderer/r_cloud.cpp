@@ -85,7 +85,7 @@ CVar<float> CVar_CloudLightIntensity("r.cloud.light.intensity", "Global multipli
 // Multi-scatter source mode: the analytic Schneider octave series (production-industry
 // standard, HZD/Nubis/UE5) as an alternative to the fitted CloudLightingLUT tap.
 // March-time parameters only — no rebake on change (the series never reads the LUT).
-CVar<int> CVar_CloudMsMode("r.cloud.light.ms_mode", "Multi-scatter energy source: 0 = fitted CloudLightingLUT tap (default), 1 = analytic Schneider octave series (orders k=1..N over attenuation/contribution/eccentricity). Single scattering is NOT part of either — it lives in the analytic direct term.", 0);
+CVar<int> CVar_CloudMsMode("r.cloud.light.ms_mode", "Multi-scatter energy source: 0 = fitted CloudLightingLUT tap (default), 1 = analytic Schneider octave series (orders k=1..N over attenuation/contribution/eccentricity), 2 = canonical-slab Monte Carlo table (sun-elevation aware, re-bakes on sun move; underfills lateral transport through broken coverage at grazing sun). Single scattering is NOT part of any mode — it lives in the analytic direct term.", 0);
 CVar<int> CVar_CloudMsOctaves("r.cloud.light.ms_octaves", "Series mode: scattering orders k=1..N summed (1..4). 2 is the production standard (HZD/Nubis).", 2);
 CVar<float> CVar_CloudMsAttenuation("r.cloud.light.ms_attenuation", "Series mode: per-order extinction falloff a — order k transmittance is exp(-tau * a^k) (higher orders see a thinner veil).", 0.5f);
 CVar<float> CVar_CloudMsContribution("r.cloud.light.ms_contribution", "Series mode: per-order energy weight c — order k carries c^k of the sun energy.", 0.5f);
@@ -411,7 +411,7 @@ void FillCloudUB(CloudUB & cloud, RendererView *view) {
     cloud.HighBandMinStep = CVar_CloudHighBandMinStep.Get();
     cloud.HighBandSeed = (uint32_t)CVar_CloudHighBandSeed.Get();
     // Multi-scatter source mode (march-time only; the LUT bake is unaffected).
-    cloud.MsMode = (uint32_t)std::max(0, std::min(1, CVar_CloudMsMode.Get()));
+    cloud.MsMode = (uint32_t)std::max(0, std::min(2, CVar_CloudMsMode.Get()));
     cloud.MsOctaves = (uint32_t)std::max(1, std::min(4, CVar_CloudMsOctaves.Get()));
     cloud.MsAttenuation = CVar_CloudMsAttenuation.Get();
     cloud.MsContribution = CVar_CloudMsContribution.Get();
@@ -446,13 +446,20 @@ void Renderer::Render_UpdateCloudDensity(RendererView *view, RenderGraphBuilder 
     // DebugMode is also a bake input: the probe/basis modes (100+, 300/301) bake basis
     // bumps / the analytic direct term instead of the fitted table. Including it in the
     // dirty check kills the sweep scripts' multi_scatter toggle dance (and the stale-LUT
-    // footgun when switching probes).
+    // footgun when switching probes). MsMode selects the LUT content (fitted bumps vs
+    // slab-MC table); the slab table's sun-elevation axis is resolved at bake time, so a
+    // sun move while in slab mode must re-bake (tracked via lut_baked_sun_y_).
+    const float lut_sun_y = view->scene_ ? -view->scene_->directional_light_.direction.y : 1.0f;
     if (!cloud.lighting_lut_valid_ || CVar_CloudMarchPhaseG.IsDirty() || CVar_CloudMultiScatter.IsDirty()
-        || CVar_CloudDebugMode.IsDirty() || CVar_CloudLightStepGrowth.IsDirty()) {
+        || CVar_CloudDebugMode.IsDirty() || CVar_CloudLightStepGrowth.IsDirty()
+        || CVar_CloudMsMode.IsDirty()
+        || (CVar_CloudMsMode.Get() == 2 && lut_sun_y != cloud.lut_baked_sun_y_)) {
         CVar_CloudMarchPhaseG.ClearDirty();
         CVar_CloudMultiScatter.ClearDirty();
         CVar_CloudDebugMode.ClearDirty();
         CVar_CloudLightStepGrowth.ClearDirty();
+        CVar_CloudMsMode.ClearDirty();
+        cloud.lut_baked_sun_y_ = lut_sun_y;
         cloud.lighting_lut_valid_ = true;
         cloud.need_lighting_lut_bake_ = true;
     }

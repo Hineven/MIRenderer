@@ -101,6 +101,7 @@ struct RendererViewPersistentData {
         TRef<RDGTexture> lighting_lut_;
         bool need_lighting_lut_bake_ { true };
         bool lighting_lut_valid_ { false };
+        float lut_baked_sun_y_ { -1.0f };   // sun elevation the slab-MC LUT was baked for (MsMode 2)
         bool need_bake_ { true };           // density / detail fields need re-baking
         bool need_coverage_update_ { true }; // coverage map needs GPU re-bake (BakeCloudCoverage)
         bool need_high_band_update_ { true }; // high-band slab field needs GPU re-bake (BakeCloudHighBand)
