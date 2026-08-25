@@ -58,6 +58,13 @@ PlatformPopupResult ShowPlatformBlockingPopup (
     const char* title, const char* message,
     const char* file_path = nullptr, int line_number = 0);
 
+// Global switch for modal error popups (e.g. shader compilation errors).
+// When disabled, error paths must take their non-interactive default
+// (cancel/continue or abort) so automated / remote-controlled sessions never
+// wedge on a modal dialog. Enabled by default.
+void SetPlatformBlockingPopupsEnabled (bool enabled);
+bool GetPlatformBlockingPopupsEnabled ();
+
 // Terminate the program immediately with an error message.
 [[noreturn]] void PlatformFatalAbort (const char* message);
 

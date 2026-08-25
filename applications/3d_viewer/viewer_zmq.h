@@ -62,7 +62,18 @@ public:
     // (e.g. texture missing or lacking kTransferSrc usage); they are surfaced in the reply.
     void ReplyExportedFrame(std::vector<std::string> skipped_channels = {});
     bool ConsumeReloadShadersRequest();
-    void ReplyReloadShaders(bool ok, const std::string& err = {});
+
+    // One failed shader compilation from a hot-reload batch, surfaced to RPC clients.
+    struct ShaderReloadError {
+        std::string shader_name;
+        std::string source_location;
+        std::string message;
+        std::string file;   // best-effort parse from message; empty when unknown
+        int line = 0;       // best-effort parse from message; 0 when unknown
+    };
+    // ok = no compile errors. On failure, `errors` carries the structured list and
+    // the reply gets ok=false / err_code=shader_compilation_failed.
+    void ReplyReloadShaders(bool ok, std::vector<ShaderReloadError> errors = {});
 
     // Submit a one-shot notification to clients (best-effort). Optional.
     void BroadcastInfo(const std::string& info);

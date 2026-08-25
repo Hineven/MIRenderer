@@ -571,7 +571,7 @@ std::vector<ViewerZmqServer::RpcHandler> ViewerZmqServer::BuildRpcTable() {
 
     table.push_back({
         "reload_shaders",
-        "Hot-reload cached shaders (deferred reply; replies after the reload finishes). Shader compile errors surface via get_recent_logs.",
+        "Hot-reload cached shaders (deferred reply; replies after the reload finishes). On shader compile failure the reply is ok=false with err_code=shader_compilation_failed and an \"errors\" array of {shader, message, file, line}. Failed shaders stay invalid and are retried on the next reload; the renderer keeps running (no modal popup when popups are disabled, see --no-shader-popup / r.shader.error_popup).",
         "no params",
         [this, no_viewer](const json&) -> RpcOutcome {
             if (!viewer_) return no_viewer();
@@ -1005,15 +1005,28 @@ bool ViewerZmqServer::ConsumeReloadShadersRequest() {
     return true;
 }
 
-void ViewerZmqServer::ReplyReloadShaders(bool ok, const std::string& err) {
+void ViewerZmqServer::ReplyReloadShaders(bool ok, std::vector<ShaderReloadError> errors) {
     if (!rep_ || !pending_op_ || pending_op_->kind != PendingOp::Kind::kReloadShaders) return;
 
     nlohmann::json reply = {
         {"ok", ok},
         {"v", 2}
     };
-    if (!ok && !err.empty()) {
-        reply["err"] = err;
+    if (!ok) {
+        reply["err"] = "shader_compilation_failed";
+        reply["err_code"] = "shader_compilation_failed";
+        nlohmann::json arr = nlohmann::json::array();
+        for (const auto& e : errors) {
+            nlohmann::json item = {
+                {"shader", e.shader_name},
+                {"message", e.message},
+            };
+            if (!e.source_location.empty()) item["source_location"] = e.source_location;
+            if (!e.file.empty()) item["file"] = e.file;
+            if (e.line > 0) item["line"] = e.line;
+            arr.push_back(std::move(item));
+        }
+        reply["errors"] = std::move(arr);
     }
     CompletePendingOp(reply);
 }

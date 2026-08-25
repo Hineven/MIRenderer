@@ -1580,13 +1580,16 @@ void RDGShaderLibrary::Init() {
     TaskGraph::Get().WaitForTasks(compile_tasks);
     putchar('\n');
 
-    // Handle compilation errors: popup + retry loop (Init: cancel = abort)
+    // Handle compilation errors: popup + retry loop (Init: cancel = abort).
+    // With popups disabled (automated sessions), take the cancel branch directly.
     while (error_context_.has_error.load(std::memory_order_acquire)) {
         std::string err_file; int err_line = 0;
         auto msg = error_context_.BuildPopupMessage(&err_file, &err_line);
         MI_LOG(MIInfraLogType::kError, "Shader compilation failed:\n{}", msg);
-        auto result = ShowPlatformBlockingPopup("Shader Compilation Error", msg.c_str(),
-                                                err_file.empty() ? nullptr : err_file.c_str(), err_line);
+        auto result = GetPlatformBlockingPopupsEnabled()
+            ? ShowPlatformBlockingPopup("Shader Compilation Error", msg.c_str(),
+                                        err_file.empty() ? nullptr : err_file.c_str(), err_line)
+            : PlatformPopupResult::kCancel;
         if (result == PlatformPopupResult::kCancel) {
             PlatformFatalAbort("Shader compilation failed during initialization, aborting.");
         }
@@ -1602,6 +1605,11 @@ void RDGShaderLibrary::Init() {
 
 void RDGShaderLibrary::Deinit() {
     ReleaseCompiledShaders();
+}
+
+std::vector<RDGShaderLibrary::ShaderCompileErrorInfo> RDGShaderLibrary::GetLastCompileErrors() {
+    std::lock_guard<std::mutex> lock(error_context_.error_mutex);
+    return error_context_.errors;
 }
 
 
@@ -1647,13 +1655,18 @@ void RDGShaderLibrary::RecompileUpdatedCachedShaders() {
 
     RDGShaderRootSignatureCache::Get().FlushUnused();
 
-    // Handle compilation errors: popup + retry loop (hot-reload: cancel = continue, shaders stay invalid)
+    // Handle compilation errors: popup + retry loop (hot-reload: cancel = continue, shaders stay invalid).
+    // With popups disabled (automated sessions), take the cancel branch directly: the renderer
+    // keeps running with the failed shaders invalid, and the errors stay queryable via
+    // GetLastCompileErrors() (surfaced by the reload RPC).
     while (error_context_.has_error.load(std::memory_order_acquire)) {
         std::string err_file; int err_line = 0;
         auto msg = error_context_.BuildPopupMessage(&err_file, &err_line);
         MI_LOG(MIInfraLogType::kError, "Hot-reload shader compilation failed:\n{}", msg);
-        auto result = ShowPlatformBlockingPopup("Shader Hot-Reload Error", msg.c_str(),
-                                                err_file.empty() ? nullptr : err_file.c_str(), err_line);
+        auto result = GetPlatformBlockingPopupsEnabled()
+            ? ShowPlatformBlockingPopup("Shader Hot-Reload Error", msg.c_str(),
+                                        err_file.empty() ? nullptr : err_file.c_str(), err_line)
+            : PlatformPopupResult::kCancel;
         if (result == PlatformPopupResult::kCancel) {
             MI_LOG(MIInfraLogType::kWarning, "Hot-reload shader compilation cancelled, shaders remain invalid.");
             break;
@@ -1717,8 +1730,11 @@ RDGShader *RDGShaderLibrary::GetShader(size_t type_hash, RDGShaderInitialization
                 }
                 MI_LOG(MIInfraLogType::kError, "Failed to compile shader {} (at {}):\n{}",
                        info.shader_name, reg->second->impl_macro_line_info, info.error_message);
-                auto result = ShowPlatformBlockingPopup("Shader Compilation Error", popup_msg.c_str(),
-                                                        err_file.empty() ? nullptr : err_file.c_str(), err_line);
+                // With popups disabled (automated sessions), take the cancel branch directly.
+                auto result = GetPlatformBlockingPopupsEnabled()
+                    ? ShowPlatformBlockingPopup("Shader Compilation Error", popup_msg.c_str(),
+                                                err_file.empty() ? nullptr : err_file.c_str(), err_line)
+                    : PlatformPopupResult::kCancel;
                 if (result == PlatformPopupResult::kCancel) {
                     PlatformFatalAbort(("Shader compilation failed for '" + info.shader_name + "', aborting.").c_str());
                 }

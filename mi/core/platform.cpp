@@ -5,6 +5,7 @@
  */
 #include "core/platform.h"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -26,6 +27,15 @@ namespace {
     // Track per-thread COM init result to avoid unbalancing CoInitializeEx/CoUninitialize.
     thread_local bool g_com_initialized = false;
 #endif
+    std::atomic<bool> g_blocking_popups_enabled {true};
+}
+
+void SetPlatformBlockingPopupsEnabled(bool enabled) {
+    g_blocking_popups_enabled.store(enabled, std::memory_order_release);
+}
+
+bool GetPlatformBlockingPopupsEnabled() {
+    return g_blocking_popups_enabled.load(std::memory_order_acquire);
 }
 
 void InitializePlatformBackgroundThreadContext_Worker() {
@@ -213,7 +223,11 @@ PlatformPopupResult ShowPlatformBlockingPopup(const char* title, const char* mes
     fprintf(stderr, "FATAL: %s\n", message);
     fflush(stderr);
 #ifdef _WIN32
-    MessageBoxA(NULL, message, "Fatal Error", MB_OK | MB_ICONERROR | MB_TASKMODAL);
+    // Respect the popup switch: automated/headless sessions must terminate
+    // immediately instead of wedging on a modal dialog nobody can dismiss.
+    if (GetPlatformBlockingPopupsEnabled()) {
+        MessageBoxA(NULL, message, "Fatal Error", MB_OK | MB_ICONERROR | MB_TASKMODAL);
+    }
 #endif
     std::abort();
 }

@@ -38,6 +38,44 @@
 
 MI_NAMESPACE_BEGIN
 
+// Modal popup on shader compilation errors. Synced into the platform popup switch
+// every frame (see ProcessDelayedOps); --no-shader-popup forces it off at startup.
+// Disable for automated/headless sessions: hot-reload failures then keep the renderer
+// running and surface via the reload_shaders RPC reply.
+static CVar<bool> CVar_ShaderErrorPopup(
+    "r.shader.error_popup",
+    "Show a modal popup on shader compilation errors (disable for automated sessions)",
+    true);
+
+// Best-effort file:line parse from a DXC error message. Skips a Windows drive
+// letter prefix ("F:/...") before looking for the path:line: colon pair.
+static ViewerZmqServer::ShaderReloadError MakeShaderReloadError(
+    const RDGShaderLibrary::ShaderCompileErrorInfo& info
+) {
+    ViewerZmqServer::ShaderReloadError out;
+    out.shader_name = info.shader_name;
+    out.source_location = info.source_location;
+    out.message = info.error_message;
+    const std::string& msg = info.error_message;
+    size_t path_begin = 0;
+    if (msg.size() > 2 && std::isalpha((unsigned char)msg[0]) && msg[1] == ':'
+        && (msg[2] == '/' || msg[2] == '\\')) {
+        path_begin = 2; // skip drive letter
+    }
+    auto c1 = msg.find(':', path_begin + 1);
+    if (c1 != std::string::npos) {
+        std::string pf = msg.substr(path_begin, c1 - path_begin);
+        if (pf.find_first_of("/\\") != std::string::npos) {
+            out.file = (path_begin == 0) ? pf : msg.substr(0, c1);
+            auto c2 = msg.find(':', c1 + 1);
+            if (c2 != std::string::npos) {
+                try { out.line = std::stoi(msg.substr(c1 + 1, c2 - c1 - 1)); } catch (...) {}
+            }
+        }
+    }
+    return out;
+}
+
 static bool ReadbackRDGTextureToBytes(
     RDGTexture* rdg_tex,
     PixelFormatType fmt,
@@ -955,6 +993,10 @@ void ViewerApp::ProcessDelayedOps(FrameInternalDelayedOps& ops, const TRef<Rende
 
     auto & rhi = RHI::Get();
 
+    // Mirror the popup cvar into the platform switch (cheap; also picks up
+    // runtime changes via console / RPC).
+    SetPlatformBlockingPopupsEnabled(CVar_ShaderErrorPopup.Get());
+
     if (ops.should_start_baking) {
         ops.should_start_baking = false;
         baking_state_.is_baking_mode = true;
@@ -1147,6 +1189,10 @@ void ViewerApp::ProcessDelayedOps(FrameInternalDelayedOps& ops, const TRef<Rende
     if (ops.should_reload_shaders) {
         RHI::Get().WaitForIdle();
         RDGShaderLibrary::Get().RecompileUpdatedCachedShaders();
+        ops.reload_shader_errors.clear();
+        for (const auto& e : RDGShaderLibrary::Get().GetLastCompileErrors()) {
+            ops.reload_shader_errors.push_back(MakeShaderReloadError(e));
+        }
         ops.should_reload_shaders = false;
         ops.did_reload_shaders = true;
     }
@@ -1467,12 +1513,31 @@ void ViewerApp::Run(std::unique_ptr<MIInfraInterface>&& infra, const MainLoopSta
             }
         }
 
+        // An armed export whose channels could not be marked at all this frame
+        // (e.g. the producing feature is disabled, like r.cloud.enable 0 for
+        // cloud_radiance) never reaches the pack block above and would leave the
+        // RPC pending forever. Reply immediately with everything skipped.
+        if (zmq_server_ && !frame_export_requests.empty() && !(any_export_requests_pending && exports)) {
+            std::vector<std::string> skipped;
+            skipped.reserve(frame_export_requests.size());
+            for (const auto& request : frame_export_requests) skipped.push_back(request.name);
+            MI_WARN("Frame export produced no channels; skipping all requested: {}", [&] {
+                std::string s; for (const auto& n : skipped) { if (!s.empty()) s += ", "; s += n; } return s;
+            }());
+            zmq_server_->ReplyExportedFrame(std::move(skipped));
+        }
+
 
         ProcessDelayedOps(ops, exports);
 
         if (zmq_server_ && ops.did_reload_shaders) {
-            zmq_server_->ReplyReloadShaders(true);
+            // Evaluate ok BEFORE moving the vector out: function argument
+            // evaluation order is unspecified, so empty() must not be
+            // evaluated on a potentially moved-from vector.
+            const bool reload_ok = ops.reload_shader_errors.empty();
+            zmq_server_->ReplyReloadShaders(reload_ok, std::move(ops.reload_shader_errors));
             ops.did_reload_shaders = false;
+            ops.reload_shader_errors.clear();
         }
 
         // 必须在 selection 更新后判定拖拽

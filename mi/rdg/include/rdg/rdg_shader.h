@@ -424,6 +424,22 @@ public:
     // Should only be performed when RHI is idle.
     void RecompileUpdatedCachedShaders () ;
 
+    // One failed shader compilation entry (also reported in the error popup / logs).
+    struct ShaderCompileErrorInfo {
+        std::string shader_name;
+        std::string source_location;
+        std::string error_message;
+        std::string compile_command;
+        size_t type_hash; // for RetryFailedShaders lookup
+        RDGShaderInitializationInfo ini;
+    };
+
+    // Snapshot of the errors from the most recent compile/recompile batch
+    // (empty when the batch succeeded). Valid until the next compile call
+    // resets the error context. Used by automated frontends to surface
+    // hot-reload failures without a modal popup.
+    std::vector<ShaderCompileErrorInfo> GetLastCompileErrors () ;
+
     template<typename T>
     FORCEINLINE T * GetShader (RDGShaderInitializationInfo ini = {}) {
         return (T*)GetShader(typeid(T).hash_code(), ini);
@@ -449,15 +465,6 @@ protected:
     std::map<size_t, std::unique_ptr<RDGShader, DeleteShaderType>> cached_shaders_ {};
 
     // --- Shader compilation error reporting ---
-
-    struct ShaderCompileErrorInfo {
-        std::string shader_name;
-        std::string source_location;
-        std::string error_message;
-        std::string compile_command;
-        size_t type_hash; // for RetryFailedShaders lookup
-        RDGShaderInitializationInfo ini;
-    };
 
     struct ShaderCompileErrorContext {
         std::atomic<bool> has_error {false};

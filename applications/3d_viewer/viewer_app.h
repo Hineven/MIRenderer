@@ -78,6 +78,8 @@ public:
     struct FrameInternalDelayedOps {
         bool should_reload_shaders {};
         bool did_reload_shaders {};
+        // Compile errors from the last reload batch (empty = success).
+        std::vector<ViewerZmqServer::ShaderReloadError> reload_shader_errors {};
         bool should_export_result {};
         bool should_start_baking {};
         bool should_process_click_select {};
