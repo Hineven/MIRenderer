@@ -89,6 +89,12 @@ struct CloudParameters {
     float  MsAttenuation;    // series mode: per-order extinction falloff a (order k sees exp(-tau * a^k))
     float  MsContribution;   // series mode: per-order energy weight c (order k carries c^k)
     float  MsEccentricity;   // series mode: per-order phase falloff (order k phase g * e^k)
+    // --- per-band phase model (water low band / ice high band dual-lobe HG) ---
+    float  PhaseGBack;         // water (low band) backward-lobe g
+    float  PhaseBackWeight;    // water backward-lobe mixture weight [0,1] (0 = legacy single lobe)
+    float  PhaseGIce;          // ice (high band) forward-lobe g (narrow diffraction peak)
+    float  PhaseGIceBack;      // ice broad-base-lobe g (halo plateau)
+    float  PhaseIceBackWeight; // ice broad-base mixture weight [0,1]
 };
 ConstantBuffer<CloudParameters> Cloud;
 
@@ -102,6 +108,43 @@ Texture2D<float4>  CloudAuxField;        // baked per-position 2D fields (BakeCl
 Texture2D<float4>  CloudHighBand;        // baked cirrus-family 2D slab field (BakeCloudHighBand):
                                          // R = cirrocumulus cell base, G = cirrus streak base,
                                          // B = coverage patches, A = cc detail erosion
+
+// ------------------------------------------------------------------
+// Per-band dual-lobe phase — the medium's ANGULAR scattering description. Although this
+// header otherwise holds no lighting models, the phase is a MEDIUM property: the screen
+// march shades with it and the reference path tracer both evaluates (NEE) and samples
+// (direction continuation) this exact same function.
+//   Water droplets (low band): forward lobe PhaseG + backward lobe PhaseGBack (the HZD
+//     dual-HG — lifts back-lit bodies, rounds out the silver lining).
+//   Ice crystals (high band): a narrow forward diffraction peak (PhaseGIce) over a broad
+//     still-forward base lobe (PhaseGIceBack — the halo plateau of hexagonal columns).
+// Standard-HG convention: cos_theta = +1 is FORWARD scatter (view direction aligned with
+// the light travel direction — the glare geometry; the march passes
+// dot(view_dir, -SunDirection)).
+// Degenerate parameters (PhaseBackWeight = 0, PhaseGIce = PhaseG, PhaseIceBackWeight = 0)
+// reproduce the legacy single-lobe HG(PhaseG) for both bands.
+float CloudPhaseHG (float cos_theta, float g) {
+    float g2 = g * g;
+    float denom = 1.0f + g2 - 2.0f * g * cos_theta;
+    return (1.0f - g2) / (4.0f * 3.14159265f * max(denom * sqrt(denom), 1e-8f));
+}
+
+// The band's lobe triple (forward g, backward/base g, base weight). pos_y selects the band
+// (same HighBandFloor split as the density / irradiance paths).
+void GetCloudPhaseLobes (float pos_y, out float g_fwd, out float g_back, out float w_back) {
+    bool ice = pos_y >= Cloud.HighBandFloor;
+    g_fwd = ice ? Cloud.PhaseGIce : Cloud.PhaseG;
+    g_back = ice ? Cloud.PhaseGIceBack : Cloud.PhaseGBack;
+    w_back = saturate(ice ? Cloud.PhaseIceBackWeight : Cloud.PhaseBackWeight);
+}
+
+float EvaluateCloudPhase (float cos_theta, float pos_y) {
+    float g_fwd, g_back, w_back;
+    GetCloudPhaseLobes(pos_y, g_fwd, g_back, w_back);
+    // lerp(a, b, 0) is exactly a in IEEE float, so the degenerate water path stays
+    // bit-identical to the legacy single-lobe HG.
+    return lerp(CloudPhaseHG(cos_theta, g_fwd), CloudPhaseHG(cos_theta, g_back), w_back);
+}
 
 // ------------------------------------------------------------------
 // Periodic Worley (cellular) noise

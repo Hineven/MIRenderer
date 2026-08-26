@@ -356,19 +356,34 @@ float3 NEESampleCloudSunLighting (float3 p, float3 view_dir, inout Random rng) {
     float3 to_sun = normalize(Cloud.SunDirection);
     if (!TraceDirectionalLightVisibility(p, to_sun, to_sun)) return 0;
     float T_cloud = EstimateCloudTransmittance(p, to_sun, rng);
-    // Phase at the physical scattering cosine dot(-to_sun, view_dir). HenyeyGreensteinPhaseFunction
-    // is the +2g-convention form (= standard HG of the NEGATED argument), so the argument must be
-    // NEGATED once to land on the standard forward-peaked HG — matching NEESampleDirectLighting's
-    // volume branch (dot(LightDirection, ViewDirection) with ToLightDirection) and the march's
-    // HenyeyGreenstein(dot(view_dir, -SunDirection)). The historical dot(-to_sun, view_dir) here
-    // evaluated the BACKWARD lobe: every path-traced reference's sun term was backward-peaked
-    // while the medium's own sampling stayed forward — caught by the paired T_sun dump (march
-    // no-exp weights vs PT no-exp weights correlated -0.155; the 6.6x "analytic overprediction").
-    float Phase = HenyeyGreensteinPhaseFunction(dot(to_sun, view_dir), Cloud.PhaseG);
+    // Per-band dual-lobe phase (CloudAppearance.hlsl; standard HG convention, cos = +1
+    // forward/glare). The march's cos is dot(view_dir, -SunDirection) == -dot(to_sun,
+    // view_dir); the historical single-lobe form here was HenyeyGreensteinPhaseFunction
+    // (+2g convention = standard HG of the negated argument) of dot(to_sun, view_dir) —
+    // the same value. Degenerate cvars reproduce the legacy model bit-exactly.
+    float Phase = EvaluateCloudPhase(-dot(to_sun, view_dir), p.y);
     // Band-aware sun energy: the high band sits above most of the atmosphere's extinction
     // (matches the march's band split; unreachable with high-band amounts ~ 0).
     float3 sun_irr = (p.y >= Cloud.HighBandFloor) ? Cloud.SunIrradianceHigh : Cloud.SunIrradiance;
     return sun_irr * (Phase * T_cloud);
+}
+
+// Dual-lobe mixture sampling of the cloud phase (the CloudAppearance.hlsl medium
+// description): pick a lobe by its mixture weight, then HG-sample it. Throughput stays
+// unchanged (pure scattering, f/pdf = 1); the returned pdf is the proper mixture value
+// but currently unused downstream. The single-lobe path consumes the EXACT legacy rng
+// stream (no extra dimension) so degenerate cvars reproduce old references bit-for-bit.
+float3 SampleCloudPhaseDirection (float pos_y, inout Random rng, out float pdf) {
+    float g_fwd, g_back, w_back;
+    GetCloudPhaseLobes(pos_y, g_fwd, g_back, w_back);
+    if (w_back <= 0.0f) {
+        return SampleHenyeyGreenstein(g_fwd, rng.rand2(), pdf);
+    }
+    float lobe_pdf;
+    float3 d = SampleHenyeyGreenstein(rng.rand() < w_back ? g_back : g_fwd, rng.rand2(), lobe_pdf);
+    pdf = lerp(HenyeyGreensteinPhaseFunction(d.z, g_fwd),
+               HenyeyGreensteinPhaseFunction(d.z, g_back), w_back);
+    return d;
 }
 
 // ============================================================================
@@ -790,8 +805,9 @@ void ReferencePathTracerRaygen() {
                 // Terrain-shadowed events are skipped entirely: the march's light march has
                 // no terrain occlusion, and folding it in would drag both means identically.
                 float3 to_sun = normalize(Cloud.SunDirection);
-                // same phase-sign fix as NEESampleCloudSunLighting (see the note there)
-                float W = dot(Throughput, 0.333f.xxx) * HenyeyGreensteinPhaseFunction(dot(to_sun, -Ray.Direction), Cloud.PhaseG);
+                // same phase model as NEESampleCloudSunLighting (see the note there):
+                // standard-convention cos = dot(to_sun, Ray.Direction) here
+                float W = dot(Throughput, 0.333f.xxx) * EvaluateCloudPhase(dot(to_sun, Ray.Direction), ScatterPos.y);
                 if (UB.Padding.x == 3u) {
                     Radiance += Cloud.SunIrradiance;
                 } else if (TraceDirectionalLightVisibility(ScatterPos, to_sun, to_sun)) {
@@ -815,7 +831,9 @@ void ReferencePathTracerRaygen() {
                 Radiance += Throughput * NEESampleCloudSunLighting(ScatterPos, -Ray.Direction, rng);
             }
             float PhasePdf;
-            float3 LocalDir = SampleHenyeyGreenstein(Cloud.PhaseG, rng.rand2(), PhasePdf);
+            // Band-aware dual-lobe phase sampling (water low band / ice high band);
+            // degenerate cvars keep the exact legacy single-lobe rng stream.
+            float3 LocalDir = SampleCloudPhaseDirection(ScatterPos.y, rng, PhasePdf);
             // ONB around the propagation axis: the HG forward lobe continues along it.
             float3 UpRef = abs(Ray.Direction.z) < 0.999f ? float3(0, 0, 1) : float3(1, 0, 0);
             float3 TangentX = normalize(cross(UpRef, Ray.Direction));

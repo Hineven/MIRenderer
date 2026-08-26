@@ -873,9 +873,15 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
 
     // Per-pixel + per-frame phase offset on the START position (HDRP integrationNoise*stepS).
     float ignPhase = CloudDither(DispatchThreadID, 0u, RepSeed);
-    uint step_i = 0u; // shared step budget across band segments
     [loop]
     for (uint seg = 0u; seg < num_segs; seg++) {
+    // PER-SEGMENT step budget (was: shared across band segments). A shallow ray's low-band
+    // crossing spans up to the 20 km march cap and alone can eat 42 steps — with a shared
+    // budget the cirrus band above was never reached on shallow rays (the PT delta-tracking
+    // walks both bands exactly; the march's mid-elevation sky read ~2x dark once cirrus was
+    // enabled). The bands are disjoint in t, so per-segment budgets never overlap in cost;
+    // the high band's 200 m min step bounds its share to ~10-70 cheap 2D taps.
+    uint step_i = 0u;
     float t_near = cloud_segs[seg].x;
     float t_far = min(cloud_segs[seg].y, linear_depth);
     // Safety cap on the marched distance: extremely shallow rays can still produce a
@@ -971,9 +977,12 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
                 // carries contribution^k of the energy through a veil thinned by
                 // attenuation^k with a phase isotropized by eccentricity^k. Orders
                 // k=1..N only — order 0 (single scattering) is the analytic direct
-                // term below, shared with the LUT mode.
+                // term below, shared with the LUT mode. The series keeps a single
+                // (forward) lobe per order — multi-scatter isotropizes quickly, so the
+                // band's dual-lobe shape matters only for the direct term.
                 float tau_k = light_tau * Cloud.MsAttenuation;
-                float g_k = Cloud.PhaseG * Cloud.MsEccentricity;
+                float g_band = (p.y >= Cloud.HighBandFloor) ? Cloud.PhaseGIce : Cloud.PhaseG;
+                float g_k = g_band * Cloud.MsEccentricity;
                 float w_k = Cloud.MsContribution;
                 e_sun = 0.0f.xxx;
                 for (uint ms_k = 0u; ms_k < Cloud.MsOctaves; ms_k++) {
@@ -1004,7 +1013,10 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
             // misfires on deep columns). Accumulate UNCORRECTED into direct_radiance.
             float3 e_direct = 0.0f.xxx;
             if (!((Cloud.DebugMode >= 100u && Cloud.DebugMode < 164u) || Cloud.DebugMode == 301u)) {
-                e_direct = HenyeyGreenstein(cos_theta, Cloud.PhaseG).xxx * exp(-light_tau);
+                // Per-band dual-lobe phase (CloudAppearance.hlsl): water dual-lobe in the
+                // low band, ice narrow-peak + halo plateau in the high band. Degenerate
+                // cvars reproduce the legacy single-lobe HG(PhaseG) bit-exactly.
+                e_direct = EvaluateCloudPhase(cos_theta, p.y).xxx * exp(-light_tau);
             }
             // [WRENNINGE 2ND-ORDER EXPERIMENT] analytic multi-scatter octave on top of the
             // fitted LUT (half optical depth, isotropized phase). HIJACKED dead UB fields

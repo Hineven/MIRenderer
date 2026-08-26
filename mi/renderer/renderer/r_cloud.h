@@ -95,10 +95,19 @@ struct CloudUB {
     float     MsAttenuation;     // series mode: per-order extinction falloff a (order k sees exp(-tau * a^k))
     float     MsContribution;    // series mode: per-order energy weight c (order k carries c^k)
     float     MsEccentricity;    // series mode: per-order phase falloff (order k phase g * e^k)
+    // --- per-band phase model (water low band / ice high band dual-lobe HG) ---
+    // The medium's angular scattering description, shared verbatim with the reference
+    // path tracer. Degenerate parameters (PhaseBackWeight = 0, PhaseGIce = PhaseG,
+    // PhaseIceBackWeight = 0) reproduce the legacy single-lobe HG(PhaseG) bit-exactly.
+    float     PhaseGBack;         // water (low band) backward-lobe g (silver lining / backscatter)
+    float     PhaseBackWeight;    // water backward-lobe mixture weight [0,1] (0 = legacy single lobe)
+    float     PhaseGIce;          // ice (high band) forward-lobe g (narrow diffraction peak)
+    float     PhaseGIceBack;      // ice broad-base-lobe g (halo plateau; still forward-biased)
+    float     PhaseIceBackWeight; // ice broad-base mixture weight [0,1]
 };
-// Guard the UB layout: 308 bytes (DXC reports the trailing scalar without 16B tail
+// Guard the UB layout: 328 bytes (DXC reports the trailing scalar without 16B tail
 // rounding; glm::vec3 is 4-aligned in this build, so the C++ size matches exactly).
-static_assert(sizeof(CloudUB) == 308, "CloudUB must match the CloudParameters cbuffer layout");
+static_assert(sizeof(CloudUB) == 328, "CloudUB must match the CloudParameters cbuffer layout");
 
 // Fill the per-frame cloud parameters shared by the bake / march / path-tracing passes.
 void FillCloudUB (CloudUB & cloud, RendererView * view);
@@ -182,6 +191,12 @@ extern CVar<int> CVar_CloudMsOctaves;
 extern CVar<float> CVar_CloudMsAttenuation;
 extern CVar<float> CVar_CloudMsContribution;
 extern CVar<float> CVar_CloudMsEccentricity;
+// Per-band phase model CVars (water low band / ice high band dual-lobe HG).
+extern CVar<float> CVar_CloudPhaseGBack;
+extern CVar<float> CVar_CloudPhaseBackWeight;
+extern CVar<float> CVar_CloudPhaseGIce;
+extern CVar<float> CVar_CloudPhaseGIceBack;
+extern CVar<float> CVar_CloudPhaseIceBackWeight;
 // High band (cirrus family) CVars.
 extern CVar<float> CVar_CloudHighBandFloor;
 extern CVar<float> CVar_CloudHighBandCeil;

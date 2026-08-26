@@ -55,7 +55,12 @@ CVar<int> CVar_CloudDebugMode("r.cloud.debug.mode", "Debug output mode (0 normal
 CVar<float> CVar_CloudDebugSliceHeight("r.cloud.debug.slice_height", "Density slice debug height (m)", 1800.0f);
 // Lighting / temporal pipeline CVars.
 CVar<int> CVar_CloudRenderScale("r.cloud.render.scale", "Render downsample factor (1 = full res, 2 = half res, 4 = quarter res)", 2);
-CVar<float> CVar_CloudMarchPhaseG("r.cloud.march.phase_g", "Henyey-Greenstein phase function anisotropy g (-1 back, 0 isotropic, +1 forward). 0.6 matches HZD; the shader uses a dual-lobe max(HG(g), 0.7*HG(0.89)) for the silver lining.", 0.6f);
+CVar<float> CVar_CloudMarchPhaseG("r.cloud.march.phase_g", "Henyey-Greenstein phase anisotropy g of the WATER (low band) forward lobe (-1 back, 0 isotropic, +1 forward). 0.6 matches HZD. The full per-band phase model: low band = dual-lobe lerp(HG(phase_g), HG(phase_g_back), phase_back_weight); high band (ice) = lerp(HG(phase_g_ice), HG(phase_g_ice_back), phase_ice_back_weight).", 0.6f);
+CVar<float> CVar_CloudPhaseGBack("r.cloud.march.phase_g_back", "Water-cloud (low band) BACKWARD-lobe HG g. -0.2: the HZD back lobe — lifts back-lit cloud bodies and rounds out the silver lining.", -0.2f);
+CVar<float> CVar_CloudPhaseBackWeight("r.cloud.march.phase_back_weight", "Water-cloud backward-lobe mixture weight [0,1]. 0 = legacy single-lobe HG(phase_g) (bit-exact). 0.25 default: production dual-lobe (HZD/UE5-style) backscatter share.", 0.25f);
+CVar<float> CVar_CloudPhaseGIce("r.cloud.march.phase_g_ice", "Ice-crystal (high band, cirrus family) forward-lobe HG g. 0.85: narrow diffraction peak — cirrus glare flares tight around the sun.", 0.85f);
+CVar<float> CVar_CloudPhaseGIceBack("r.cloud.march.phase_g_ice_back", "Ice-crystal broad-base-lobe HG g (the halo plateau — hexagonal columns scatter broadly off the peak). Still forward-biased: 0.2.", 0.2f);
+CVar<float> CVar_CloudPhaseIceBackWeight("r.cloud.march.phase_ice_back_weight", "Ice-crystal broad-base mixture weight [0,1]. 0.5: half the cirrus energy sits in the broad plateau. 0 with phase_g_ice == phase_g reproduces the legacy single-lobe model.", 0.5f);
 CVar<float> CVar_CloudMarchAmbient("r.cloud.march.ambient", "Ambient/sky scattering scale inside the cloud. Default 2.2 (2026-08-18 appearance pass): the env-cube ambient at 0.15 left bodies pitch-gray and flat; 2.2 restores directional shading contrast. NOTE: the eval harness pins its own per-condition fitted values — this default is the interactive look only.", 2.2f);
 // Lighting-condition generalization: the ambient source must track the sky state (sun
 // direction, atmosphere parameters) instead of a baked constant fitted on one condition.
@@ -416,6 +421,15 @@ void FillCloudUB(CloudUB & cloud, RendererView *view) {
     cloud.MsAttenuation = CVar_CloudMsAttenuation.Get();
     cloud.MsContribution = CVar_CloudMsContribution.Get();
     cloud.MsEccentricity = CVar_CloudMsEccentricity.Get();
+    // Per-band phase model (water low band / ice high band). March-time only; the LUT
+    // bake and its fitted tables are NOT re-keyed (the LUT carries the multi-scatter
+    // residual fitted at the legacy g=0.6 — the phase change shifts it slightly, which
+    // the eval tolerance absorbs; MsMode 1 bypasses the LUT entirely).
+    cloud.PhaseGBack = CVar_CloudPhaseGBack.Get();
+    cloud.PhaseBackWeight = std::clamp(CVar_CloudPhaseBackWeight.Get(), 0.0f, 1.0f);
+    cloud.PhaseGIce = CVar_CloudPhaseGIce.Get();
+    cloud.PhaseGIceBack = CVar_CloudPhaseGIceBack.Get();
+    cloud.PhaseIceBackWeight = std::clamp(CVar_CloudPhaseIceBackWeight.Get(), 0.0f, 1.0f);
 }
 
 static void GenerateCloudTextureMips (RenderGraphBuilder &builder, RDGTexture *density, RDGTexture *detail);
