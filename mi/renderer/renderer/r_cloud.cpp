@@ -96,6 +96,7 @@ CVar<int> CVar_CloudMsOctaves("r.cloud.light.ms_octaves", "Series mode: scatteri
 CVar<float> CVar_CloudMsAttenuation("r.cloud.light.ms_attenuation", "Series mode: per-order extinction falloff a — order k transmittance is exp(-tau * a^k) (higher orders see a thinner veil).", 0.5f);
 CVar<float> CVar_CloudMsContribution("r.cloud.light.ms_contribution", "Series mode: per-order energy weight c — order k carries c^k of the sun energy.", 0.5f);
 CVar<float> CVar_CloudMsEccentricity("r.cloud.light.ms_eccentricity", "Series mode: per-order phase falloff — order k phase g * e^k (higher orders isotropize).", 0.5f);
+CVar<float> CVar_CloudMsSideWeight("r.cloud.light.ms_side_weight", "Slab-MC mode: side-entry table blend scale [0,2]. The sun-elevation-driven share cz/(sy+cz) of the vertical-wall side-entry MC table is blended into the top-entry slab table (re-bakes the lighting LUT). 0 = legacy top-only table; 1 = projected-area blend of a convex cloud body (fixes the dark sun-facing sides at low sun).", 1.0f);
 // Cone / mip sampling.
 CVar<float> CVar_CloudConeMipScale("r.cloud.march.cone_mip_scale", "Cone/mip density sampling scale (0 = off / point sampling). The density mip is log2(step / geometric_mean_texel) * this, capped at cone_mip_max. Averages the density over the march step cell to reduce per-frame jitter variance at the cost of blur. The density field is anisotropic (horizontal texel ~250m, vertical ~15.6m); the geometric-mean reference (~62m) partially addresses vertical jitter (the dominant noise source) without destroying cloud features (8000m). 0.6-1.0 is a good range; measure with inter-frame L1.", 0.0f);
 CVar<float> CVar_CloudConeMipMax("r.cloud.march.cone_mip_max", "Maximum density mip level for cone sampling (caps blur). The 128^3 texture has 7 mips; 3-4 keeps cloud structure readable.", 3.0f);
@@ -422,6 +423,8 @@ void FillCloudUB(CloudUB & cloud, RendererView *view) {
     cloud.MsAttenuation = CVar_CloudMsAttenuation.Get();
     cloud.MsContribution = CVar_CloudMsContribution.Get();
     cloud.MsEccentricity = CVar_CloudMsEccentricity.Get();
+    // Slab-MC side-entry blend (LUT bake input; the dirty check re-keys the bake).
+    cloud.MsSideWeight = std::clamp(CVar_CloudMsSideWeight.Get(), 0.0f, 2.0f);
     // Per-band phase model (water low band / ice high band). March-time only; the LUT
     // bake and its fitted tables are NOT re-keyed (the LUT carries the multi-scatter
     // residual fitted at the legacy g=0.6 — the phase change shifts it slightly, which
@@ -471,6 +474,7 @@ void Renderer::Render_UpdateCloudDensity(RendererView *view, RenderGraphBuilder 
     if (!cloud.lighting_lut_valid_ || CVar_CloudMarchPhaseG.IsDirty() || CVar_CloudMultiScatter.IsDirty()
         || CVar_CloudDebugMode.IsDirty() || CVar_CloudLightStepGrowth.IsDirty()
         || CVar_CloudMsMode.IsDirty() || CVar_CloudTypeStrength.IsDirty()
+        || CVar_CloudMsSideWeight.IsDirty()
         || (CVar_CloudMsMode.Get() == 2 && lut_sun_y != cloud.lut_baked_sun_y_)) {
         CVar_CloudMarchPhaseG.ClearDirty();
         CVar_CloudMultiScatter.ClearDirty();
@@ -478,6 +482,7 @@ void Renderer::Render_UpdateCloudDensity(RendererView *view, RenderGraphBuilder 
         CVar_CloudLightStepGrowth.ClearDirty();
         CVar_CloudMsMode.ClearDirty();
         CVar_CloudTypeStrength.ClearDirty();
+        CVar_CloudMsSideWeight.ClearDirty();
         cloud.lut_baked_sun_y_ = lut_sun_y;
         cloud.lighting_lut_valid_ = true;
         cloud.need_lighting_lut_bake_ = true;

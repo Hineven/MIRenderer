@@ -333,12 +333,18 @@ float FitBump (float x, float center, float width) {
     return b * b;
 }
 
-// [SLAB-MS-TABLE BEGIN] canonical-slab Monte Carlo multi-scatter table
-// (tmp/slab_bake/slab_bake.py; rewritten by tmp/slab_bake/emit_slab.py).
+// [SLAB-MS-TABLE BEGIN] canonical-slab Monte Carlo multi-scatter tables
+// (tmp/slab_bake/slab_bake.py + slab_side_bake.py; rewritten by tmp/slab_bake/emit_slab.py).
 // e_ms(sun_elevation_y, cos_theta, veil_tau): multi-scatter sun energy per unit
 // SunIrradiance, DIRECT TERM EXCLUDED (the march adds HG*exp(-tau) analytically).
-// Uniform half-infinite slab, pure scattering, HG g=0.6, 12 bounces, 400k paths/texel.
+// Pure scattering, HG g=0.6, 12 bounces, 400k paths/texel. veil_tau is the SLANT
+// optical depth along the sun path (matches the march's light_tau tap).
 // Scale invariance in optical units makes the fitted LUT's density axis degenerate.
+// Two entry-surface geometries (the march blends them by sun-facing projected area):
+//   kSlabMS:     half-infinite slab, light enters through the horizontal TOP
+//   kSlabMSSide: half-space behind a VERTICAL sun-facing wall — the broken-field
+//                gap geometry that dominates at low sun (top entry dies as
+//                exp(-tau/sun_y) while side entry dies as exp(-tau/cz)).
 static const float kSlabElev[5] = { 0.08f, 0.20f, 0.40f, 0.65f, 0.90f };
 static const float kSlabTau[6]  = { 0.00f, 0.50f, 1.50f, 3.00f, 5.00f, 8.00f };
 static const float kSlabMS[5][8][6] = {
@@ -393,6 +399,58 @@ static const float kSlabMS[5][8][6] = {
         { 0.00000f, 0.17713f, 0.26491f, 0.20248f, 0.10641f, 0.03240f },
     },
 };
+static const float kSlabMSSide[5][8][6] = {
+    { // elev 0.08
+        { 0.10512f, 0.10270f, 0.08367f, 0.05193f, 0.02191f, 0.00451f },
+        { 0.11305f, 0.11609f, 0.10108f, 0.06486f, 0.02862f, 0.00621f },
+        { 0.11168f, 0.12728f, 0.11826f, 0.08041f, 0.03747f, 0.00839f },
+        { 0.09025f, 0.12872f, 0.13451f, 0.09874f, 0.04879f, 0.01179f },
+        { 0.00000f, 0.10786f, 0.14716f, 0.11959f, 0.06298f, 0.01628f },
+        { 0.00000f, 0.08181f, 0.15104f, 0.13996f, 0.08033f, 0.02274f },
+        { 0.00000f, 0.08007f, 0.16066f, 0.16258f, 0.10097f, 0.03167f },
+        { 0.00000f, 0.12783f, 0.22514f, 0.21032f, 0.12961f, 0.04294f },
+    },
+    { // elev 0.20
+        { 0.10448f, 0.10323f, 0.08618f, 0.05385f, 0.02337f, 0.00505f },
+        { 0.10903f, 0.11619f, 0.10374f, 0.06895f, 0.03181f, 0.00714f },
+        { 0.10029f, 0.12193f, 0.12034f, 0.08607f, 0.04189f, 0.01004f },
+        { 0.00000f, 0.11428f, 0.13316f, 0.10444f, 0.05434f, 0.01385f },
+        { 0.00000f, 0.08290f, 0.13829f, 0.12309f, 0.06940f, 0.01939f },
+        { 0.00000f, 0.06647f, 0.13745f, 0.13964f, 0.08650f, 0.02655f },
+        { 0.00000f, 0.07015f, 0.14783f, 0.15973f, 0.10564f, 0.03544f },
+        { 0.00000f, 0.12101f, 0.21678f, 0.20751f, 0.13221f, 0.04646f },
+    },
+    { // elev 0.40
+        { 0.10042f, 0.10161f, 0.08702f, 0.05740f, 0.02697f, 0.00649f },
+        { 0.09582f, 0.10967f, 0.10557f, 0.07558f, 0.03770f, 0.00987f },
+        { 0.00000f, 0.10394f, 0.11686f, 0.09274f, 0.05051f, 0.01416f },
+        { 0.00000f, 0.07253f, 0.11956f, 0.10889f, 0.06435f, 0.01987f },
+        { 0.00000f, 0.05282f, 0.11326f, 0.12102f, 0.07895f, 0.02675f },
+        { 0.00000f, 0.04800f, 0.11234f, 0.13103f, 0.09363f, 0.03492f },
+        { 0.00000f, 0.05670f, 0.12689f, 0.14837f, 0.10945f, 0.04330f },
+        { 0.00000f, 0.11039f, 0.20077f, 0.19873f, 0.13306f, 0.05158f },
+    },
+    { // elev 0.65
+        { 0.08540f, 0.09047f, 0.08251f, 0.05992f, 0.03315f, 0.01103f },
+        { 0.00000f, 0.08496f, 0.09473f, 0.07815f, 0.04771f, 0.01716f },
+        { 0.00000f, 0.04928f, 0.09064f, 0.09058f, 0.06130f, 0.02462f },
+        { 0.00000f, 0.03371f, 0.08001f, 0.09543f, 0.07363f, 0.03282f },
+        { 0.00000f, 0.02930f, 0.07499f, 0.09891f, 0.08291f, 0.04042f },
+        { 0.00000f, 0.03098f, 0.07842f, 0.10616f, 0.09261f, 0.04791f },
+        { 0.00000f, 0.04222f, 0.09762f, 0.12365f, 0.10471f, 0.05446f },
+        { 0.00000f, 0.09411f, 0.17697f, 0.18049f, 0.12857f, 0.05920f },
+    },
+    { // elev 0.90
+        { 0.00000f, 0.05157f, 0.05530f, 0.04798f, 0.03575f, 0.02152f },
+        { 0.00000f, 0.01699f, 0.03960f, 0.04993f, 0.04534f, 0.03085f },
+        { 0.00000f, 0.01169f, 0.03076f, 0.04551f, 0.04818f, 0.03684f },
+        { 0.00000f, 0.01036f, 0.02848f, 0.04417f, 0.04916f, 0.04116f },
+        { 0.00000f, 0.01148f, 0.03006f, 0.04644f, 0.05215f, 0.04510f },
+        { 0.00000f, 0.01486f, 0.03687f, 0.05465f, 0.05943f, 0.04941f },
+        { 0.00000f, 0.02408f, 0.05553f, 0.07442f, 0.07338f, 0.05502f },
+        { 0.00000f, 0.06738f, 0.13020f, 0.13610f, 0.10493f, 0.06147f },
+    },
+};
 
 float EvalSlabMS (float sun_y, float cos_t, float tau) {
     // fractional axis coordinates (PWL; cos axis is uniform cell-centered)
@@ -413,6 +471,27 @@ float EvalSlabMS (float sun_y, float cos_t, float tau) {
     float e01 = lerp(kSlabMS[ie0][ic1][it0], kSlabMS[ie0][ic1][it1], wt);
     float e10 = lerp(kSlabMS[ie1][ic0][it0], kSlabMS[ie1][ic0][it1], wt);
     float e11 = lerp(kSlabMS[ie1][ic1][it0], kSlabMS[ie1][ic1][it1], wt);
+    return lerp(lerp(e00, e01, wc), lerp(e10, e11, wc), we);
+}
+float EvalSlabMSSide (float sun_y, float cos_t, float tau) {
+    // fractional axis coordinates (PWL; cos axis is uniform cell-centered)
+    float fe = 0.0f, ft = 0.0f;
+    [unroll] for (int i = 0; i < 4; i++)
+        if (sun_y > kSlabElev[i] && sun_y < kSlabElev[i + 1])
+            fe = float(i) + (sun_y - kSlabElev[i]) / (kSlabElev[i + 1] - kSlabElev[i]);
+    fe = sun_y >= kSlabElev[4] ? 4.0f : fe;
+    [unroll] for (int j = 0; j < 5; j++)
+        if (tau > kSlabTau[j] && tau < kSlabTau[j + 1])
+            ft = float(j) + (tau - kSlabTau[j]) / (kSlabTau[j + 1] - kSlabTau[j]);
+    ft = tau >= kSlabTau[5] ? 5.0f : ft;
+    float fc = clamp((cos_t - (-0.875f)) / 0.25f, 0.0f, 7.0f);
+    int ie0 = int(fe), it0 = int(ft), ic0 = int(fc);
+    float we = fe - ie0, wt = ft - it0, wc = fc - ic0;
+    int ie1 = min(ie0 + 1, 4), it1 = min(it0 + 1, 5), ic1 = min(ic0 + 1, 7);
+    float e00 = lerp(kSlabMSSide[ie0][ic0][it0], kSlabMSSide[ie0][ic0][it1], wt);
+    float e01 = lerp(kSlabMSSide[ie0][ic1][it0], kSlabMSSide[ie0][ic1][it1], wt);
+    float e10 = lerp(kSlabMSSide[ie1][ic0][it0], kSlabMSSide[ie1][ic0][it1], wt);
+    float e11 = lerp(kSlabMSSide[ie1][ic1][it0], kSlabMSSide[ie1][ic1][it1], wt);
     return lerp(lerp(e00, e01, wc), lerp(e10, e11, wc), we);
 }
 // [SLAB-MS-TABLE END]
@@ -464,8 +543,19 @@ void BakeCloudLightingLUT (uint3 tid : SV_DispatchThreadID) {
     // [SLAB-MC MODE] MsMode 2: canonical-slab Monte Carlo table replaces the fitted
     // bumps. The sun-elevation axis is interpolated at bake time (rebaked on sun move);
     // the density axis is degenerate in the uniform slab (optical scale invariance).
+    // The TOP-entry table alone starves low-sun lighting: a half-infinite slab only
+    // admits light through its top (grazing entry dies as exp(-tau/sun_y)), while real
+    // broken cumulus are side-lit through their vertical walls and the gaps between
+    // masses. Blend in the SIDE-entry (vertical sun-facing wall) table by the
+    // sun-facing projected area of a convex body: side share = cz / (sy + cz).
     if (Cloud.MsMode == 2u) {
-        float e_ms = EvalSlabMS(Cloud.SunDirection.y, cos_t, tau);
+        float sy = Cloud.SunDirection.y;
+        float e_ms = EvalSlabMS(sy, cos_t, tau);
+        if (Cloud.MsSideWeight > 0.0f) {
+            float cz = sqrt(max(1.0f - sy * sy, 1e-6f));
+            float w_side = saturate(cz / max(sy + cz, 1e-4f) * Cloud.MsSideWeight);
+            e_ms = lerp(e_ms, EvalSlabMSSide(sy, cos_t, tau), w_side);
+        }
         CloudLightingLUTOutput[tid] = float4(e_ms, e_ms, e_ms, 1.0f);
         return;
     }

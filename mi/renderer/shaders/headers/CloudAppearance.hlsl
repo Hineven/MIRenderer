@@ -100,6 +100,11 @@ struct CloudParameters {
     // shape, 1 = Cb). TypeStrength scales the morph amount; 0 reproduces the legacy
     // (type-agnostic) density field bit-exactly (every morph multiplies by exactly 1).
     float  TypeStrength;       // [0,2], default 1
+    // --- slab-MC side-entry blend (MsMode 2) ---
+    // Scales the sun-elevation-driven share (cz/(sy+cz)) of the vertical-wall side-entry
+    // MC table blended into the top-entry slab table at LUT bake time. 0 = legacy
+    // top-only table (bit-exact); 1 = projected-area blend of a convex cloud body.
+    float  MsSideWeight;       // [0,2], default 1
 };
 ConstantBuffer<CloudParameters> Cloud;
 
