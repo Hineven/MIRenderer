@@ -158,12 +158,14 @@ void BakeCloudCoverage (uint2 tid : SV_DispatchThreadID) {
     if (any(tid >= res)) return;
     float2 uv = (float2(tid) + 0.5f) / float2(res);
     float2 xz = uv * Cloud.CoverageExtent;
-    float cov; uint cell_id;
-    EvaluateCoverageField(xz, cov, cell_id);
+    float cov; uint cell_id; float cloud_type;
+    EvaluateCoverageField(xz, cov, cell_id, cloud_type);
     // With an authored weather map the file owns the coverage texture — skip its write
     // but still bake the aux fields below (they stay procedural in both modes).
+    // G = cloud type (0 = stratus .. 0.5 = cumulus .. 1 = Cb), consumed by the type
+    // morphing in EvaluateCloudDensity (CloudAppearance.hlsl).
     if (Cloud.AuthoredCoverageMap == 0u)
-        CloudCoverageOutput[tid] = float4(cov, 0.0f, 0.0f, 1.0f);
+        CloudCoverageOutput[tid] = float4(cov, cloud_type, 0.0f, 1.0f);
     // Aux fields MUST stay formula-identical to the decode in EvaluateCloudDensity
     // (CloudAppearance.hlsl) — one bake replaces ~14 Perlin octaves per density sample.
     float tile = Cloud.CoverageExtent;

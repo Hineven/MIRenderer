@@ -61,6 +61,7 @@ CVar<float> CVar_CloudPhaseBackWeight("r.cloud.march.phase_back_weight", "Water-
 CVar<float> CVar_CloudPhaseGIce("r.cloud.march.phase_g_ice", "Ice-crystal (high band, cirrus family) forward-lobe HG g. 0.85: narrow diffraction peak — cirrus glare flares tight around the sun.", 0.85f);
 CVar<float> CVar_CloudPhaseGIceBack("r.cloud.march.phase_g_ice_back", "Ice-crystal broad-base-lobe HG g (the halo plateau — hexagonal columns scatter broadly off the peak). Still forward-biased: 0.2.", 0.2f);
 CVar<float> CVar_CloudPhaseIceBackWeight("r.cloud.march.phase_ice_back_weight", "Ice-crystal broad-base mixture weight [0,1]. 0.5: half the cirrus energy sits in the broad plateau. 0 with phase_g_ice == phase_g reproduces the legacy single-lobe model.", 0.5f);
+CVar<float> CVar_CloudTypeStrength("r.cloud.type.strength", "Cloud-type morphing strength [0,2]. The coverage map G channel (0 = stratus .. 0.5 = cumulus .. 1 = Cb) morphs the low-band shape: top height, coverage height-contraction, detail erosion and the Cb anvil widening. 0 = legacy type-agnostic density field (bit-exact); 1 = full authored/procedural type response. Density-only change: the reference path tracer shares EvaluateCloudDensity, so ground truth tracks automatically.", 1.0f);
 CVar<float> CVar_CloudMarchAmbient("r.cloud.march.ambient", "Ambient/sky scattering scale inside the cloud. Default 2.2 (2026-08-18 appearance pass): the env-cube ambient at 0.15 left bodies pitch-gray and flat; 2.2 restores directional shading contrast. NOTE: the eval harness pins its own per-condition fitted values — this default is the interactive look only.", 2.2f);
 // Lighting-condition generalization: the ambient source must track the sky state (sun
 // direction, atmosphere parameters) instead of a baked constant fitted on one condition.
@@ -430,6 +431,9 @@ void FillCloudUB(CloudUB & cloud, RendererView *view) {
     cloud.PhaseGIce = CVar_CloudPhaseGIce.Get();
     cloud.PhaseGIceBack = CVar_CloudPhaseGIceBack.Get();
     cloud.PhaseIceBackWeight = std::clamp(CVar_CloudPhaseIceBackWeight.Get(), 0.0f, 1.0f);
+    // Cloud-type morphing (density-only; the LUT's fitted multi-scatter residual is
+    // re-keyed via the bake dirty check when this changes).
+    cloud.TypeStrength = std::clamp(CVar_CloudTypeStrength.Get(), 0.0f, 2.0f);
 }
 
 static void GenerateCloudTextureMips (RenderGraphBuilder &builder, RDGTexture *density, RDGTexture *detail);
@@ -466,13 +470,14 @@ void Renderer::Render_UpdateCloudDensity(RendererView *view, RenderGraphBuilder 
     const float lut_sun_y = view->scene_ ? -view->scene_->directional_light_.direction.y : 1.0f;
     if (!cloud.lighting_lut_valid_ || CVar_CloudMarchPhaseG.IsDirty() || CVar_CloudMultiScatter.IsDirty()
         || CVar_CloudDebugMode.IsDirty() || CVar_CloudLightStepGrowth.IsDirty()
-        || CVar_CloudMsMode.IsDirty()
+        || CVar_CloudMsMode.IsDirty() || CVar_CloudTypeStrength.IsDirty()
         || (CVar_CloudMsMode.Get() == 2 && lut_sun_y != cloud.lut_baked_sun_y_)) {
         CVar_CloudMarchPhaseG.ClearDirty();
         CVar_CloudMultiScatter.ClearDirty();
         CVar_CloudDebugMode.ClearDirty();
         CVar_CloudLightStepGrowth.ClearDirty();
         CVar_CloudMsMode.ClearDirty();
+        CVar_CloudTypeStrength.ClearDirty();
         cloud.lut_baked_sun_y_ = lut_sun_y;
         cloud.lighting_lut_valid_ = true;
         cloud.need_lighting_lut_bake_ = true;

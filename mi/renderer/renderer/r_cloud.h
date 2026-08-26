@@ -104,10 +104,14 @@ struct CloudUB {
     float     PhaseGIce;          // ice (high band) forward-lobe g (narrow diffraction peak)
     float     PhaseGIceBack;      // ice broad-base-lobe g (halo plateau; still forward-biased)
     float     PhaseIceBackWeight; // ice broad-base mixture weight [0,1]
+    // --- cloud-type morphing (stratus <-> cumulus <-> Cb) ---
+    // Coverage map G channel = cloud type in [0,1]; TypeStrength scales the morph applied
+    // in EvaluateCloudDensity. 0 reproduces the legacy type-agnostic field bit-exactly.
+    float     TypeStrength;       // [0,2], default 1
 };
-// Guard the UB layout: 328 bytes (DXC reports the trailing scalar without 16B tail
+// Guard the UB layout: 332 bytes (DXC reports the trailing scalar without 16B tail
 // rounding; glm::vec3 is 4-aligned in this build, so the C++ size matches exactly).
-static_assert(sizeof(CloudUB) == 328, "CloudUB must match the CloudParameters cbuffer layout");
+static_assert(sizeof(CloudUB) == 332, "CloudUB must match the CloudParameters cbuffer layout");
 
 // Fill the per-frame cloud parameters shared by the bake / march / path-tracing passes.
 void FillCloudUB (CloudUB & cloud, RendererView * view);
@@ -197,6 +201,9 @@ extern CVar<float> CVar_CloudPhaseBackWeight;
 extern CVar<float> CVar_CloudPhaseGIce;
 extern CVar<float> CVar_CloudPhaseGIceBack;
 extern CVar<float> CVar_CloudPhaseIceBackWeight;
+// Cloud-type morphing strength (coverage map G channel drives the stratus/cumulus/Cb
+// shape morph in EvaluateCloudDensity; 0 = legacy type-agnostic field).
+extern CVar<float> CVar_CloudTypeStrength;
 // High band (cirrus family) CVars.
 extern CVar<float> CVar_CloudHighBandFloor;
 extern CVar<float> CVar_CloudHighBandCeil;

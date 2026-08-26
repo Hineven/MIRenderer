@@ -95,6 +95,11 @@ struct CloudParameters {
     float  PhaseGIce;          // ice (high band) forward-lobe g (narrow diffraction peak)
     float  PhaseGIceBack;      // ice broad-base-lobe g (halo plateau)
     float  PhaseIceBackWeight; // ice broad-base mixture weight [0,1]
+    // --- cloud-type morphing (stratus <-> cumulus <-> Cb) ---
+    // Coverage map G channel = cloud type in [0,1] (0 = stratus, 0.5 = cumulus = legacy
+    // shape, 1 = Cb). TypeStrength scales the morph amount; 0 reproduces the legacy
+    // (type-agnostic) density field bit-exactly (every morph multiplies by exactly 1).
+    float  TypeStrength;       // [0,2], default 1
 };
 ConstantBuffer<CloudParameters> Cloud;
 
@@ -418,7 +423,7 @@ void Worley2DF1Periodic (float2 p, float2 cells, uint seed, out float f1, out ui
     f1 = sqrt(best_sq);
 }
 
-void EvaluateCoverageField (float2 xz, out float cov, out uint cell_id) {
+void EvaluateCoverageField (float2 xz, out float cov, out uint cell_id, out float cloud_type) {
     // Coverage field: a discrete Worley patch envelope (where clouds form) driven
     // primarily by thresholded patch-scale Perlin iso-contours.
     float tile = Cloud.CoverageExtent;
@@ -456,6 +461,15 @@ void EvaluateCoverageField (float2 xz, out float cov, out uint cell_id) {
     float envelope = patch + 0.35f * drift + 0.20f * cell + cov_bias;
     cov = smoothstep(0.10f, 0.40f, envelope);
     cov = saturate(cov);
+
+    // Cloud type (coverage map G channel): a convective-instability proxy. Where the
+    // patch-scale Perlin dominates the broad drift, active updraft cores grow into
+    // towering Cb (type -> 1); broad drift-dominated decks stay stratus (type -> 0);
+    // the mid range is ordinary cumulus (type ~ 0.5 = legacy shape). A per-cell hash
+    // jitter keeps neighboring cells from collapsing onto one morphological class.
+    float instability = patch - 0.5f * drift;
+    float cell_jitter = (HashToUnit(cell_id ^ 0xA53A9D1Bu) - 0.5f) * 0.25f;
+    cloud_type = saturate(smoothstep(-0.15f, 0.25f, instability) + cell_jitter);
 }
 
 // ------------------------------------------------------------------
@@ -479,10 +493,12 @@ float CumulusHeightGradientVarying (float h, float top_frac, float shape_var) {
 
 // Coarse LOD density: thresholded coverage × height gradient, used by the cone/mip LOD
 // early-out (lod_factor >= 0.99). Applies the SAME height contraction as the full path
-// (EvaluateCloudDensity stage 3) so far clouds keep the narrow-top silhouette.
-float CoarseLodDensity (float coverage, float height_frac, float top_frac, float shape_var) {
+// (EvaluateCloudDensity stage 3) so far clouds keep the narrow-top silhouette. type_m is
+// the cloud-type morph amount (Cb side keeps dense cores aloft), mirrored from the caller.
+float CoarseLodDensity (float coverage, float height_frac, float top_frac, float shape_var, float type_m = 0.0f) {
     float nh_c = saturate(height_frac / max(top_frac, 0.05f));
-    float cov_eff = coverage * lerp(1.0f, 0.35f, nh_c * nh_c);
+    float contract_floor = lerp(0.35f, 0.65f, saturate(max(type_m, 0.0f)));
+    float cov_eff = coverage * lerp(1.0f, contract_floor, nh_c * nh_c);
     float thresholded = saturate((2.0f * cov_eff - 1.0f) / max(cov_eff, 1e-4f));
     return thresholded * CumulusHeightGradientVarying(height_frac, top_frac, shape_var);
 }
@@ -585,9 +601,14 @@ float EvaluateCloudDensity (float3 world, float density_mip = 0.0f, bool skip_de
     // ---- coverage field: baked 2D weather map (one texture fetch replaces the
     // per-sample procedural coverage evaluation) ----
     float cov = saturate(Cloud.Coverage);
+    float cloud_type = 0.5f; // cumulus (legacy shape) when coverage comes from the scalar cvar
     if (Cloud.UseCoverageMap != 0) {
-        // R-only: the procedural bake (BakeCloudCoverage) writes G = 0.
-        cov = CloudCoverageMap.SampleLevel(LinearWrapSampler, world.xz / Cloud.CoverageExtent, 0).r;
+        // R = coverage, G = cloud type (0 = stratus .. 0.5 = cumulus .. 1 = Cb). The
+        // procedural bake (BakeCloudCoverage) derives G from the patch/drift instability;
+        // an authored weather map owns both channels outright.
+        float4 cov_tap = CloudCoverageMap.SampleLevel(LinearWrapSampler, world.xz / Cloud.CoverageExtent, 0);
+        cov = cov_tap.r;
+        cloud_type = cov_tap.g;
         // Cheap early-out (threshold 0.005): only genuinely-clear pixels skip the 3D
         // texture samples; the soft edge below keeps the [0, 0.04] band continuous.
         if (cov <= 0.005f) return 0.0f;
@@ -605,14 +626,25 @@ float EvaluateCloudDensity (float3 world, float density_mip = 0.0f, bool skip_de
     float top_frac  = lerp(0.10f, 0.55f, smoothstep(0.25f, 0.85f, cov)) * (0.85f + 0.30f * aux.g);
     float shape_var = aux.b;
 
+    // Cloud-type morph amount in [-1, 1] (stratus .. Cb). TypeStrength = 0 (or type = 0.5)
+    // makes every morph below multiply/divide by exactly 1 -> the bit-exact legacy
+    // (type-agnostic) density field, which is also what the reference path tracer sees.
+    float type_m = (cloud_type - 0.5f) * 2.0f * Cloud.TypeStrength;
+    // Top height: stratus decks stay thin and flat, Cb columns tower toward the layer top.
+    top_frac *= 1.0f + type_m * (type_m >= 0.0f ? 0.75f : 0.7f);
+    float nh_cloud = saturate(h_global / max(top_frac, 0.05f));
+
     // Pure coarse early-out: skip ALL 3D texture sampling for far samples.
     if (Cloud.UsePWShape != 0 && Cloud.UseCumulusProfile != 0 && lod_factor >= 0.99f) {
-        return CoarseLodDensity(cov, h_global, top_frac, shape_var) * Cloud.DensityScale;
+        return CoarseLodDensity(cov, h_global, top_frac, shape_var, type_m) * Cloud.DensityScale;
     }
 
     // ---- shape noise (baked; octave weights applied at march time) ----
     float3 shape_uv = world / tile_scale;
     shape_uv.y += (aux.a - 0.5f) * 0.04f; // ~4% of the layer — vertical variety, flat base kept
+    // Cb anvil: lower the horizontal shape frequency toward the top so the crown spreads
+    // sideways (a divide by exactly 1 on the stratus/legacy side is bit-identical).
+    shape_uv.xz /= 1.0f + max(type_m, 0.0f) * 1.2f * smoothstep(0.45f, 1.0f, nh_cloud);
 
     float4 shape4 = CloudDensity.SampleLevel(LinearWrapSampler, shape_uv, density_mip);
     float density;
@@ -631,9 +663,11 @@ float EvaluateCloudDensity (float3 world, float density_mip = 0.0f, bool skip_de
         float hg = CumulusHeightGradientVarying(h_global, top_frac, shape_var);
         base *= hg;
 
-        // (3) Coverage threshold with HEIGHT CONTRACTION (下宽上窄 + cauliflower tops):
-        float nh_cloud = saturate(h_global / max(top_frac, 0.05f));
-        float cov_eff = cov * lerp(1.0f, 0.35f, nh_cloud * nh_cloud);
+        // (3) Coverage threshold with HEIGHT CONTRACTION (下宽上窄 + cauliflower tops).
+        // Cb morph: the contraction floor rises so towering columns keep dense cores
+        // aloft instead of tapering to cauliflower puffs.
+        float contract_floor = lerp(0.35f, 0.65f, saturate(max(type_m, 0.0f)));
+        float cov_eff = cov * lerp(1.0f, contract_floor, nh_cloud * nh_cloud);
         float full_density;
         if (Cloud.UseCoverageMap != 0) {
             full_density = remap(base, 1.0f - cov_eff, 1.0f, 0.0f, 1.0f);
@@ -653,8 +687,7 @@ float EvaluateCloudDensity (float3 world, float density_mip = 0.0f, bool skip_de
             float4 detail4 = CloudDetail.SampleLevel(LinearWrapSampler, detail_coord, density_mip);
             float detail_fbm = dot(detail4.rgb, float3(0.625f, 0.25f, 0.125f));
             float detail_mod = lerp(detail_fbm, 1.0f - detail_fbm, saturate(h_global * 10.0f));
-            float nh_erode = saturate(h_global / max(top_frac, 0.05f));
-            float erosion_scale = lerp(0.25f, 2.5f, smoothstep(0.10f, 0.85f, nh_erode));
+            float erosion_scale = lerp(0.25f, 2.5f, smoothstep(0.10f, 0.85f, nh_cloud));
             float erosion = detail_mod * Cloud.DetailErosion * erosion_scale
                           * smoothstep(0.0f, 0.12f, h_global); // flat-base gate
             // Fringe-fade gate (2026-08-20): where the pre-erosion density is thin,
@@ -663,6 +696,9 @@ float EvaluateCloudDensity (float3 world, float density_mip = 0.0f, bool skip_de
             // at low density turns those fringes into continuous wispy veils instead;
             // thick cores keep the full carve.
             erosion *= lerp(0.15f, 1.0f, smoothstep(0.04f, 0.40f, full_density));
+            // Cloud-type morph: Cb cores get a harder cauliflower carve, stratus decks
+            // stay smooth (a multiply by exactly 1 on the legacy side is bit-identical).
+            erosion *= 1.0f + type_m * 0.5f;
             full_density = remap(full_density, erosion, 1.0f, 0.0f, 1.0f);
         }
 
