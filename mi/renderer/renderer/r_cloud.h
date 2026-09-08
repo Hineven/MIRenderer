@@ -16,15 +16,17 @@
 MI_NAMESPACE_BEGIN
 
 // Must stay in sync with the shader-side CloudParameters in headers/CloudAppearance.hlsl
-// (16-byte register packing, reflected cbuffer size 228 = 3 vec3 + 31 scalars).
+// (DX cbuffer layout: 16-byte register packing, a vec3 must not straddle a 16B boundary).
 // Shared by the cloud bake / march passes AND the reference path tracer (which integrates
 // the same medium unbiasedly — the lighting ground truth).
+// The RDG layer only validates the TOTAL cbuffer size against shader reflection, NOT
+// member offsets — so any field added/removed/reordered here MUST be mirrored in
+// CloudAppearance.hlsl in the same position, and the size guard below re-checked.
 struct CloudUB {
     glm::vec3 SunDirection;      // toward the sun (light falls from the layer top down)
     float  DensityTileSize;      // world extent tiled by the density texture (x / z)
     glm::vec3 SunIrradiance;     // sun radiance (TOA spectrum * color * intensity)
     float  DensityFrequency;     // base Worley cells across the texture (octaves scale it)
-    float  DensityTileSizeY;     // vertical world extent tiled by the density texture (y)
     float  DensityScale;         // global density multiplier
     uint32_t   DensitySeed;          // noise seed offset
     float  HeightFloor;          // cloud layer base height (world Y)
@@ -36,7 +38,7 @@ struct CloudUB {
     uint32_t   MarchSteps;           // max ray march steps
     uint32_t   DebugMode;            // 0 normal, 1 density, 2 transmittance, 3 density slice
     float  Extinction;           // extinction coefficient per unit density (1/m)
-    float  Powder;               // powder effect strength (0 = off)
+    float  Powder;               // Wrenninge hook: tau falloff a in exp(-tau*a); 0 = off
     float  DebugSliceHeight;     // density slice debug height (world Y)
     uint32_t   DensityRes;           // density texture resolution (per axis)
     float  DetailTileSize;       // world extent tiled by the 64^3 detail texture (all axes)
@@ -44,15 +46,12 @@ struct CloudUB {
     uint32_t   UseDetail;            // sample the detail erosion texture
     uint32_t   DetailRes;            // detail texture resolution (per axis)
     float  CoverageDriftScale;   // coverage drift (density modulation) world scale (m)
-    uint32_t   UsePerCloudTop;       // derive the cloud top height per coverage patch
     uint32_t   UsePWShape;           // channel A holds Perlin-Worley (M-4) instead of clustering
     uint32_t   UseCumulusProfile;    // prototype asymmetric profile + per-cloud top (M-2)
     uint32_t   CoverageSeed;         // march-time coverage field seed (drift seed = seed + 31)
     // --- lighting / temporal extensions (register block 9-12) ---
     float  PhaseG;               // HG phase function anisotropy g
     float  Ambient;              // ambient/sky scattering term [0,1]
-    uint32_t   RenderScale;          // downsample factor (1/2/4)
-    uint32_t   TemporalEnable;       // 1 = run temporal accumulation pass
     float  TemporalAlpha;        // current-frame blend weight for temporal accumulation
     uint32_t   TemporalReset;        // 1 = reset history this frame
     uint32_t   HalfFilmDimensions_X; // half-resolution film width (for the march dispatch / shaders)
@@ -60,12 +59,9 @@ struct CloudUB {
     // --- self-shadowing / multi-scatter light extensions ---
     uint32_t   LightSteps;           // light-direction march sample count (0 = vertical approximation)
     float  LightStepSize;        // light-march step length (m)
-    float  MultiScatter;         // multi-scattering ambient bounce strength [0,1]
-    float  PowderFactor;         // reserved (was Beer-Powder factor; always 0, unread)
     float  LightIntensity;       // global sun in-scatter brightness multiplier
     float  TemporalForceBlend;   // DEBUG: override temporal history weight (-1 = off)
-    float  ConeMipScale;         // cone/mip density sampling scale (0 = off)
-    float  ConeMipMax;           // max density mip level for cone sampling
+    float  ConeMipScale;         // Wrenninge hook: 2nd-order octave weight; 0 = off
     // --- sparse sampling / wind advection (Nubis 1/16 temporal reconstruction) ---
     glm::vec3 WindVelocityWorld; // global cloud advection velocity (m/s); 0 = static clouds
     float     WindDeltaTime;     // frame delta time (s) for reprojection / advection
@@ -114,9 +110,9 @@ struct CloudUB {
     // top-only table (bit-exact); 1 = projected-area blend of a convex cloud body.
     float     MsSideWeight;       // [0,2], default 1
 };
-// Guard the UB layout: 336 bytes (DXC reports the trailing scalar without 16B tail
+// Guard the UB layout: 308 bytes (DXC reports the trailing scalar without 16B tail
 // rounding; glm::vec3 is 4-aligned in this build, so the C++ size matches exactly).
-static_assert(sizeof(CloudUB) == 336, "CloudUB must match the CloudParameters cbuffer layout");
+static_assert(sizeof(CloudUB) == 308, "CloudUB must match the CloudParameters cbuffer layout");
 
 // Fill the per-frame cloud parameters shared by the bake / march / path-tracing passes.
 void FillCloudUB (CloudUB & cloud, RendererView * view);
@@ -164,7 +160,6 @@ struct CloudLightingData : public RefCounted<> {
 extern CVar<bool> CVar_EnableCloud;
 extern CVar<float> CVar_CloudDensityTileSize;
 extern CVar<float> CVar_CloudDensityFrequency;
-extern CVar<float> CVar_CloudDensityTileSizeY;
 extern CVar<int> CVar_CloudDensitySeed;
 extern CVar<int> CVar_CloudDensityOctaves;
 extern CVar<float> CVar_CloudDensityScale;
@@ -192,7 +187,6 @@ extern CVar<int> CVar_CloudLightSteps;
 extern CVar<float> CVar_CloudLightStepSize;
 extern CVar<float> CVar_CloudLightStepGrowth;
 extern CVar<float> CVar_CloudLightMipClamp;
-extern CVar<float> CVar_CloudMultiScatter;
 extern CVar<float> CVar_CloudLightIntensity;
 // Multi-scatter source mode CVars (Schneider octave series vs fitted LUT).
 extern CVar<int> CVar_CloudMsMode;

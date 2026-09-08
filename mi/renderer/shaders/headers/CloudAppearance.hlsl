@@ -18,7 +18,6 @@ struct CloudParameters {
     float  DensityTileSize;   // world extent tiled by the density texture (x / z)
     float3 SunIrradiance;     // sun radiance (TOA spectrum * color * intensity)
     float  DensityFrequency;  // base lattice cells across the texture (x / z); octaves double it
-    float  DensityTileSizeY;  // vertical world extent tiled by the density texture (y)
     float  DensityScale;      // global density multiplier
     uint   DensitySeed;       // noise seed offset
     float  HeightFloor;       // cloud layer base height (world Y)
@@ -30,7 +29,7 @@ struct CloudParameters {
     uint   MarchSteps;        // max ray march steps
     uint   DebugMode;         // 0 normal, 1 density, 2 transmittance, 3 density slice
     float  Extinction;        // extinction coefficient per unit density (1/m)
-    float  Powder;            // powder effect strength (0 = off)
+    float  Powder;            // Wrenninge hook: tau falloff a in exp(-tau*a); 0 = off
     float  DebugSliceHeight;  // density slice debug height (world Y)
     uint   DensityRes;        // density texture resolution (per axis)
     float  DetailTileSize;    // world extent tiled by the 64^3 detail texture (all axes)
@@ -38,15 +37,12 @@ struct CloudParameters {
     uint   UseDetail;         // sample the detail erosion texture
     uint   DetailRes;         // detail texture resolution (per axis)
     float  CoverageDriftScale; // coverage drift (density modulation) world scale (m)
-    uint   UsePerCloudTop;    // derive the cloud top height per coverage patch
     uint   UsePWShape;        // channel A holds Perlin-Worley (M-4) instead of clustering
     uint   UseCumulusProfile; // prototype asymmetric profile + per-cloud top (M-2)
     uint   CoverageSeed;      // march-time coverage field seed (drift seed = seed + 31)
     // --- lighting / temporal extensions ---
     float  PhaseG;            // HG phase function anisotropy g
     float  Ambient;           // ambient/sky scattering term [0,1]
-    uint   RenderScale;       // downsample factor (1/2/4)
-    uint   TemporalEnable;    // 1 = run temporal accumulation pass
     float  TemporalAlpha;     // current-frame blend weight for temporal accumulation
     uint   TemporalReset;     // 1 = reset history this frame
     uint   HalfFilmDimensions_X; // half-resolution film width
@@ -54,12 +50,9 @@ struct CloudParameters {
     // --- self-shadowing / multi-scatter light extensions ---
     uint   LightSteps;        // light-direction march sample count (0 = vertical approximation)
     float  LightStepSize;     // light-march step length (m)
-    float  MultiScatter;      // multi-scattering ambient bounce strength [0,1]
-    float  PowderFactor;      // Beer-Powder factor for the light term (0 disables)
     float  LightIntensity;    // global sun in-scatter brightness multiplier
     float  TemporalForceBlend; // DEBUG: override temporal history weight (-1 = off)
-    float  ConeMipScale;       // cone/mip density sampling scale (0 = off)
-    float  ConeMipMax;         // max density mip level for cone sampling
+    float  ConeMipScale;       // Wrenninge hook: 2nd-order octave weight; 0 = off
     // --- sparse sampling / wind advection (Nubis 1/16 temporal reconstruction) ---
     float3 WindVelocityWorld;  // global cloud advection velocity (m/s); 0 = static
     float  WindDeltaTime;      // frame delta time (s) for reprojection offset
@@ -594,11 +587,11 @@ float EvaluateCloudDensity (float3 world, float density_mip = 0.0f, bool skip_de
     // aux base_offset reaches at most +-300 m.)
     if (world.y >= Cloud.HighBandFloor) return EvaluateHighBandDensity(world, density_mip);
     if (world.y > Cloud.HeightCeil + 300.0f) return 0.0f; // the gap between the bands
-    // cells per texture period (x/z); vertical: one period per DensityTileSizeY,
-    // stacked to cover the layer (no vertical wrap inside the cloud band).
+    // cells per texture period (x/z). Vertical: the shape texture's [0,1] in Y maps to the
+    // FULL layer thickness, so the bake's 6 vertical cells span HeightCeil-HeightFloor
+    // (no vertical wrap inside the cloud band).
     float cells_xz = clamp(round(Cloud.DensityFrequency), 4.0f, 32.0f);
     float layer_thick0 = max(Cloud.HeightCeil - Cloud.HeightFloor, 1e-4f);
-    // tile_scale.y == the full layer thickness: the texture's [0,1] in Y maps exactly to the
     float3 tile_scale = float3(Cloud.DensityTileSize * cells_xz,
                                layer_thick0,
                                Cloud.DensityTileSize * cells_xz);

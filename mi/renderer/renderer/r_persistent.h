@@ -25,13 +25,13 @@ constexpr float kCloudCoverageMapExtent = 16000.0f;   // >= 2x the coverage drif
 // height / scale / octave-mix are march-time parameters and intentionally not part of
 // the snapshot.
 struct CloudDensityParams {
-    float tile_size, frequency, tile_size_y;
+    float tile_size, frequency;
     int seed;
     float height_floor, height_ceil; // vertical cell count derives from the layer
     int use_pw_shape;                // A channel bake content (clustering vs perlin-worley)
 
     bool operator==(const CloudDensityParams & o) const {
-        return tile_size == o.tile_size && frequency == o.frequency && tile_size_y == o.tile_size_y
+        return tile_size == o.tile_size && frequency == o.frequency
             && seed == o.seed && height_floor == o.height_floor && height_ceil == o.height_ceil
             && use_pw_shape == o.use_pw_shape;
     }
@@ -97,7 +97,7 @@ struct RendererViewPersistentData {
         TRef<RDGTexture> high_band_;        // 2D 2048^2 RGBA16F cirrus-family slab field (BakeCloudHighBand), full mip chain
         // Preintegrated sun in-scatter energy LUT: 64x16x16 (cos, tau, density), fitted
         // bump-basis coefficients baked by BakeCloudLightingLUT (r_cloud.cpp). Re-baked
-        // when PhaseG / MultiScatter / DebugMode change.
+        // when PhaseG / DebugMode change.
         TRef<RDGTexture> lighting_lut_;
         bool need_lighting_lut_bake_ { true };
         bool lighting_lut_valid_ { false };
