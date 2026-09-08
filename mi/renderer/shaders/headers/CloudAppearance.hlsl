@@ -98,6 +98,7 @@ struct CloudParameters {
     // MC table blended into the top-entry slab table at LUT bake time. 0 = legacy
     // top-only table (bit-exact); 1 = projected-area blend of a convex cloud body.
     float  MsSideWeight;       // [0,2], default 1
+    float  CloudDetailInvertRate; // detail-carve inversion rate; 10 = legacy
 };
 ConstantBuffer<CloudParameters> Cloud;
 
@@ -684,7 +685,14 @@ float EvaluateCloudDensity (float3 world, float density_mip = 0.0f, bool skip_de
             float3 detail_coord = world / Cloud.DetailTileSize;
             float4 detail4 = CloudDetail.SampleLevel(LinearWrapSampler, detail_coord, density_mip);
             float detail_fbm = dot(detail4.rgb, float3(0.625f, 0.25f, 0.125f));
-            float detail_mod = lerp(detail_fbm, 1.0f - detail_fbm, saturate(h_global * 10.0f));
+            // detail_mod inverts below/above the condensation ramp so the base stays wispy
+            // and the crown is carved. The legacy rate (h*10) completes the inversion at
+            // h_global = 0.10, i.e. 200 m above the layer base — INSIDE a typical cloud
+            // (median height ~330 m), so the carve flips sign in the middle of the body and
+            // punches a hole through 20% of cloud columns (measured runs>1: 20.4% at rate 10
+            // vs 1.0% at rate 4). Lower rates push the inversion higher; 10 = legacy.
+            float detail_mod = lerp(detail_fbm, 1.0f - detail_fbm,
+                                    saturate(h_global * Cloud.CloudDetailInvertRate));
             float erosion_scale = lerp(0.25f, 2.5f, smoothstep(0.10f, 0.85f, nh_cloud));
             float erosion = detail_mod * Cloud.DetailErosion * erosion_scale
                           * smoothstep(0.0f, 0.12f, h_global); // flat-base gate

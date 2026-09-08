@@ -94,6 +94,7 @@ CVar<float> CVar_CloudMsAttenuation("r.cloud.light.ms_attenuation", "Series mode
 CVar<float> CVar_CloudMsContribution("r.cloud.light.ms_contribution", "Series mode: per-order energy weight c — order k carries c^k of the sun energy.", 0.5f);
 CVar<float> CVar_CloudMsEccentricity("r.cloud.light.ms_eccentricity", "Series mode: per-order phase falloff — order k phase g * e^k (higher orders isotropize).", 0.5f);
 CVar<float> CVar_CloudMsSideWeight("r.cloud.light.ms_side_weight", "Slab-MC mode: side-entry table blend scale [0,2]. The sun-elevation-driven share cz/(sy+cz) of the vertical-wall side-entry MC table is blended into the top-entry slab table (re-bakes the lighting LUT). 0 = legacy top-only table; 1 = projected-area blend of a convex cloud body (fixes the dark sun-facing sides at low sun). Default 1.1: +10% over the convex-body share — broken fields expose more side area than a convex hull (cross-validated on two low-sun user views against 512spp PT).", 1.1f);
+CVar<float> CVar_CloudDetailInvertRate("r.cloud.detail.invert_rate", "Detail-carve inversion rate: detail_mod = lerp(detail_fbm, 1-detail_fbm, saturate(h_global * rate)). The legacy 10 completes the inversion 200 m above the layer base, which is INSIDE a typical cloud (median height ~330 m) — the carve flips sign mid-body and punches a hole through 20% of cloud columns (measured runs>1: 20.4% at 10, 1.0% at 4). Lower rates push the inversion above the body so small clouds stay solid. 10 = legacy.", 10.0f);
 // Cone / mip sampling. NOTE: cone_mip_scale is NOT a cone-mip parameter — it is the
 // Wrenninge 2nd-order experiment's octave weight (hijacked field, default 0 = off, see
 // Cloud.hlsl). There is no cone-mip-max cvar; the light march caps its mip with
@@ -415,6 +416,7 @@ void FillCloudUB(CloudUB & cloud, RendererView *view) {
     cloud.MsEccentricity = CVar_CloudMsEccentricity.Get();
     // Slab-MC side-entry blend (LUT bake input; the dirty check re-keys the bake).
     cloud.MsSideWeight = std::clamp(CVar_CloudMsSideWeight.Get(), 0.0f, 2.0f);
+    cloud.CloudDetailInvertRate = std::clamp(CVar_CloudDetailInvertRate.Get(), 1.0f, 20.0f);
     // Per-band phase model (water low band / ice high band). March-time only; the LUT
     // bake and its fitted tables are NOT re-keyed (the LUT carries the multi-scatter
     // residual fitted at the legacy g=0.6 — the phase change shifts it slightly, which
