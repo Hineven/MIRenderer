@@ -144,10 +144,27 @@ struct CloudUB {
     // subtracts 4 detail octaves with decreasing amplitude and progressive shear; without
     // them the high band has no content below ~1 km and reads as smooth repetitive blobs.
     uint32_t  HighBandDetailOctaves;
+    // Wind-aligned anisotropic lattice (bake): the cirrus field is baked at
+    // p = (uv.x*C, uv.y*C + WindShear*uv.x*C) — an INTEGER shear matrix, so the bake stays
+    // exactly tileable (the matrix maps the integer lattice to itself). Isotropic blobs
+    // smeared by a grazing view produce a radial fan of streaks; fibers that are already
+    // elongated along the wind project to coherent, parallel cirrus bands. 0 = legacy.
+    int32_t   HighBandWindShear;
+    // Base / detail lattice cell counts of the high-band bake (cells per tile). Coarser
+    // lattices give larger, longer-lived fibers; 6 / 24 = legacy (bit-exact).
+    float     HighBandBaseCells;
+    float     HighBandDetailCells;
+    // Meandering altitude-shear direction (march-time, cheap 2-sine rotation). A single
+    // global shear direction turns the slab integral into a directional filter and fills
+    // the sky with parallel bands; letting the direction drift with a ~30 km wavelength
+    // makes the fibers meander. 0 = fixed direction (legacy, bit-exact).
+    float     HighBandShearVary;
+    // High-band field contrast expansion about the mean (bake-time). 1.0 = legacy.
+    float     HighBandContrast;
 };
-// Guard the UB layout: 344 bytes (DXC reports the trailing scalar without 16B tail
+// Guard the UB layout: 356 bytes (DXC reports the trailing scalar without 16B tail
 // rounding; glm::vec3 is 4-aligned in this build, so the C++ size matches exactly).
-static_assert(sizeof(CloudUB) == 344, "CloudUB must match the CloudParameters cbuffer layout");
+static_assert(sizeof(CloudUB) == 364, "CloudUB must match the CloudParameters cbuffer layout");
 
 // Fill the per-frame cloud parameters shared by the bake / march / path-tracing passes.
 void FillCloudUB (CloudUB & cloud, RendererView * view);
@@ -239,6 +256,12 @@ extern CVar<float> CVar_CloudFringeErosion;
 extern CVar<float> CVar_CloudUpscaleColorSigma;
 extern CVar<float> CVar_CloudHighBandShear;
 extern CVar<int> CVar_CloudHighBandDetailOctaves;
+// Wind-aligned anisotropic bake lattice (integer shear + base/detail cell counts).
+extern CVar<int> CVar_CloudHighBandWindShear;
+extern CVar<float> CVar_CloudHighBandBaseCells;
+extern CVar<float> CVar_CloudHighBandDetailCells;
+extern CVar<float> CVar_CloudHighBandShearVary;
+extern CVar<float> CVar_CloudHighBandContrast;
 extern CVar<float> CVar_CloudDetailInvertRate;
 // Per-band phase model CVars (water low band / ice high band dual-lobe HG).
 extern CVar<float> CVar_CloudPhaseGBack;

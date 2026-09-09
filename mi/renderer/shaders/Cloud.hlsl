@@ -201,7 +201,16 @@ void BakeCloudHighBand (uint2 tid : SV_DispatchThreadID) {
     float2 curl = 0.5f  * Curl2D(uv01 * 8.0f,  8.0f,  seed + 100u)
                 + 0.25f * Curl2D(uv01 * 16.0f, 16.0f, seed + 200u);
     float cc_base = FBMPerlin2Periodic(uv01 * 64.0f + curl * 0.35f, 64.0f, seed + 2u, 2);
-    float ci_base = FBMPerlin2Periodic(uv01 * 6.0f  + curl * 1.2f, 6.0f,  seed + 3u, 3);
+    // [WIND-ALIGNED FIBERS] Sampling lattice p = (uv.x*C, uv.y*C + k*uv.x*C). The matrix
+    // [[1,0],[k,1]] is integer, so it maps the lattice onto itself and the bake stays
+    // exactly tileable; the field's features become elongated ~sqrt(1+k^2) along the
+    // (1,-k) direction. Isotropic blobs smeared by the grazing view produce the radial
+    // fan of streaks; pre-elongated fibers project to coherent parallel cirrus bands.
+    // k = 0 reproduces the legacy lattice bit-exactly.
+    float base_cells = Cloud.HighBandBaseCells;
+    float2 lat = uv01 * base_cells;
+    if (Cloud.HighBandWindShear != 0) lat.y += float(Cloud.HighBandWindShear) * lat.x;
+    float ci_base = FBMPerlin2Periodic(lat + curl * 1.2f, base_cells, seed + 3u, 3);
     // [CIRRUS FINE DETAIL] The base FBM above carries all its energy at 1-8 km wavelengths,
     // so the high band reads as smooth repetitive blobs instead of wispy cirrus. Photon's
     // recipe subtracts 4 detail octaves (2e-5 * 2^i lattice, decreasing amplitude 0.2*0.6^i)
@@ -214,12 +223,14 @@ void BakeCloudHighBand (uint2 tid : SV_DispatchThreadID) {
         // progressive shear is what turns blobs into fibrous streaks. The base's curl
         // multiplier is 1.2, so start the detail at 1.5 and grow.
         float det_amp = 0.45f * Cloud.HighBandDetailStrength;
-        float det_cells = 24.0f;                      // 1333 m at 32 km
+        float det_cells = Cloud.HighBandDetailCells;  // 1333 m at 32 km (legacy)
         float det_curl = 1.5f;
         [unroll]
         for (uint o = 0u; o < 4u; o++) {
             if (o >= Cloud.HighBandDetailOctaves) break;
-            float2 det_uv = uv01 * det_cells + curl * det_curl;
+            float2 dlat = uv01 * det_cells;
+            if (Cloud.HighBandWindShear != 0) dlat.y += float(Cloud.HighBandWindShear) * dlat.x;
+            float2 det_uv = dlat + curl * det_curl;
             float det = FBMPerlin2Periodic(det_uv, det_cells, seed + 10u + o, 1);
             // CENTERED subtraction: the march thresholds ci_base against (0.7 - amount),
             // so subtracting raw [0,1] noise shifts the mean below the threshold and wipes
@@ -230,6 +241,15 @@ void BakeCloudHighBand (uint2 tid : SV_DispatchThreadID) {
             det_curl *= 2.0f;
         }
         ci_base = saturate(ci_base);
+    }
+    // [FIELD CONTRAST] The FBM distribution is narrow (std ~0.074), so the march's
+    // threshold ramp LinearStep(0.7-amount, 1, ci) spans ~8 sigma and essentially every
+    // texel sits mid-ramp: the band reads as a uniform low-contrast veil instead of the
+    // discrete, bright masses with feathered edges that real cirrus shows. Expanding the
+    // contrast about the mean makes the ramp span 2-3 sigma, so the threshold produces
+    // distinct masses whose cores reach high optical depth. 1.0 = legacy (bit-exact).
+    if (Cloud.HighBandContrast != 1.0f) {
+        ci_base = saturate(0.5f + (ci_base - 0.5f) * Cloud.HighBandContrast);
     }
     float patches = FBMPerlin2Periodic(uv01 * 2.0f, 2.0f, seed + 1u, 2);
     float d1 = FBMPerlin2Periodic(uv01 * 128.0f, 128.0f, seed + 4u, 1);

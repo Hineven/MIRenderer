@@ -107,6 +107,11 @@ struct CloudParameters {
     float  UpscaleColorSigma;  // bilateral upscale color-sigma floor; 0.5 = legacy
     float  HighBandShear;      // high-band altitude shear; 0 = legacy
     uint   HighBandDetailOctaves; // cirrus fine-detail octaves in the bake; 0 = legacy
+    int    HighBandWindShear;  // integer lattice shear (wind-aligned fibers); 0 = legacy
+    float  HighBandBaseCells;  // base lattice cells per tile; 6 = legacy
+    float  HighBandDetailCells; // detail lattice cells per tile; 24 = legacy
+    float  HighBandShearVary;   // meandering altitude-shear direction amount; 0 = fixed
+    float  HighBandContrast;    // bake-time field contrast expansion; 1 = legacy
 };
 ConstantBuffer<CloudParameters> Cloud;
 
@@ -589,7 +594,28 @@ float EvaluateHighBandDensity (float3 world, float density_mip) {
     float2 hb_uv = world.xz / Cloud.HighBandExtent;
     if (Cloud.HighBandShear != 0.0f) {
         // deterministic direction, magnitude in units of the band extent
-        hb_uv += Cloud.HighBandShear * h * float2(0.786f, 0.618f);
+        float2 shear_dir = float2(0.786f, 0.618f);
+        // [ALIGN WITH THE FIBERS] The baked lattice shear elongates every feature along
+        // the uv direction (1, -k). The altitude shear is what the ray INTEGRATES along,
+        // so unless the two agree the integral runs across the fibers and smooths them
+        // away (that mismatch made the wind-lattice build read as soft haze). Point the
+        // altitude shear down the fiber direction.
+        if (Cloud.HighBandWindShear != 0) {
+            shear_dir = normalize(float2(1.0f, -float(Cloud.HighBandWindShear)));
+        }
+        // [MEANDERING WIND] A single global shear direction turns the altitude integral
+        // into a directional filter: the sky fills with bands all parallel to that one
+        // direction. Rotating the direction with a low-frequency field makes the fibers
+        // meander (real cirrus winds are not uniform), which breaks the comb. Wavelength
+        // ~30 km so the direction varies within one view. 0 = fixed direction (legacy).
+        if (Cloud.HighBandShearVary > 0.0f) {
+            float a = Cloud.HighBandShearVary
+                    * sin(world.x * 2.1e-4f) * sin(world.z * 2.6e-4f + 1.3f) * 2.5f;
+            float ca = cos(a), sa = sin(a);
+            shear_dir = float2(shear_dir.x * ca - shear_dir.y * sa,
+                               shear_dir.x * sa + shear_dir.y * ca);
+        }
+        hb_uv += Cloud.HighBandShear * h * shear_dir;
     }
     float4 hb = CloudHighBand.SampleLevel(LinearWrapSampler, hb_uv, density_mip);
     float hwin = 1.0f - abs(1.0f - 2.0f * h); // triangle window across the slab

@@ -103,6 +103,11 @@ CVar<float> CVar_CloudFringeErosion("r.cloud.detail.fringe_erosion", "Erosion fl
 CVar<float> CVar_CloudUpscaleColorSigma("r.cloud.upscale.color_sigma", "Bilateral-upscale color-similarity sigma floor. The legacy max(luma*2, 0.5) is 12x the local luma variation inside a cloud (~0.04), so all 16 taps of the 4x4 footprint get weight ~1 and the upscale degenerates to a box blur — the cloud interior loses the fine density structure the path-traced reference resolves. Lower it to preserve interior detail (too low re-introduces grain at edges). 0.5 = legacy (bit-exact).", 0.5f);
 CVar<float> CVar_CloudHighBandShear("r.cloud.highband.shear", "Altitude shear of the high-band 2D field, in units of the band extent [0,0.2]. Without shear the SAME pattern sits at every altitude, so a grazing ray crosses 1.8-2.7 pattern features vertically while the field only varies horizontally: each cloud column projects to a long vertical streak (measured: density correlates +0.99 between altitudes 800 m apart, and the rendered T std is 0.050). Real cirrus/altostratus are wind-sheared layers; Photon advects each detail octave 0.3*wind*age more than the last for the same reason. Default 0.10: drops the rendered T std to 0.042 and breaks the extrusion into a soft sheet; 0 = legacy (bit-exact).", 0.10f);
 CVar<int> CVar_CloudHighBandDetailOctaves("r.cloud.highband.detail_octaves", "Cirrus fine-detail octaves added to the high-band bake (0..4). The base FBM carries all its energy at 1-8 km wavelengths, so without detail the band reads as smooth repetitive blobs instead of wispy cirrus. Each octave subtracts CENTERED noise ((det-0.5)*amp, so the mean is not shifted below the march threshold) at lattice 24*2^o cells (1333 m down to 167 m), amplitude 0.45*detail_strength*0.6^o, with a progressively larger curl offset (1.5*2^o) for per-octave wind shear (Photon's recipe). Re-bakes on change. Default 4; 0 = legacy (bit-exact).", 4);
+CVar<int> CVar_CloudHighBandWindShear("r.cloud.highband.wind_shear", "Wind-aligned fiber shear of the high-band bake lattice (integer, -8..8). The bake samples p = (uv.x*C, uv.y*C + k*uv.x*C); because the matrix [[1,0],[k,1]] is integer it maps the lattice onto itself, so the field stays exactly tileable while its features are elongated ~sqrt(1+k^2) along (1,-k). Why: the field is isotropic ~300-800 m blobs, and a grazing view (3-25 deg elevation across a 2 km slab) smears every blob into a short radial streak, producing a fan-shaped comb over the sky. Fibers pre-elongated along the wind project to coherent parallel bands instead. Re-bakes on change. 0 = legacy (bit-exact).", 8);
+CVar<float> CVar_CloudHighBandBaseCells("r.cloud.highband.base_cells", "Base lattice cells per high-band tile (6 = legacy, 5333 m features at 32 km extent). Coarser lattices (2-3) give larger, longer-lived cirrus fibers that survive grazing projection. Re-bakes on change.", 6.0f);
+CVar<float> CVar_CloudHighBandShearVary("r.cloud.highband.shear_vary", "Meandering of the high-band altitude-shear direction (march-time, 0..2). A single global shear direction makes the slab integral a directional filter, so the whole sky fills with parallel bands; letting the direction drift with a ~30 km wavelength (2-sine rotation) makes the fibers meander like a real non-uniform cirrus wind. 0 = fixed direction (bit-exact).", 0.0f);
+CVar<float> CVar_CloudHighBandContrast("r.cloud.highband.contrast", "High-band field contrast expansion about the mean, applied in the bake (0.5 + (ci-0.5)*contrast). The FBM std is only ~0.074, so the march's threshold ramp spans ~8 sigma and the cirrus reads as a uniform veil; expanding the contrast makes the ramp span 2-3 sigma, producing discrete bright masses with feathered edges (as in real cirrus). 1.0 = legacy (bit-exact).", 2.5f);
+CVar<float> CVar_CloudHighBandDetailCells("r.cloud.highband.detail_cells", "Detail-octave lattice cells per high-band tile (24 = legacy, 1333 m at 32 km extent). Re-bakes on change.", 24.0f);
 // Cone / mip sampling. NOTE: cone_mip_scale is NOT a cone-mip parameter — it is the
 // Wrenninge 2nd-order experiment's octave weight (hijacked field, default 0 = off, see
 // Cloud.hlsl). There is no cone-mip-max cvar; the light march caps its mip with
@@ -432,6 +437,11 @@ void FillCloudUB(CloudUB & cloud, RendererView *view) {
     cloud.UpscaleColorSigma = std::clamp(CVar_CloudUpscaleColorSigma.Get(), 0.01f, 4.0f);
     cloud.HighBandShear = std::clamp(CVar_CloudHighBandShear.Get(), 0.0f, 0.2f);
     cloud.HighBandDetailOctaves = (uint32_t)std::clamp(CVar_CloudHighBandDetailOctaves.Get(), 0, 4);
+    cloud.HighBandWindShear = std::clamp(CVar_CloudHighBandWindShear.Get(), -8, 8);
+    cloud.HighBandBaseCells = std::clamp(CVar_CloudHighBandBaseCells.Get(), 1.0f, 32.0f);
+    cloud.HighBandDetailCells = std::clamp(CVar_CloudHighBandDetailCells.Get(), 2.0f, 256.0f);
+    cloud.HighBandShearVary = std::clamp(CVar_CloudHighBandShearVary.Get(), 0.0f, 2.0f);
+    cloud.HighBandContrast = std::clamp(CVar_CloudHighBandContrast.Get(), 0.5f, 6.0f);
     cloud.CloudDetailInvertRate = std::clamp(CVar_CloudDetailInvertRate.Get(), 1.0f, 20.0f);
     // Per-band phase model (water low band / ice high band). March-time only; the LUT
     // bake and its fitted tables are NOT re-keyed (the LUT carries the multi-scatter
@@ -644,6 +654,14 @@ void Renderer::Render_UpdateCloudDensity(RendererView *view, RenderGraphBuilder 
         CVar_CloudHighBandFloor.ClearDirty();
         CVar_CloudHighBandCeil.ClearDirty();
         CVar_CloudHighBandDetailOctaves.ClearDirty();
+        cloud.need_high_band_update_ = true;
+    }
+    if (CVar_CloudHighBandWindShear.IsDirty() || CVar_CloudHighBandBaseCells.IsDirty()
+        || CVar_CloudHighBandDetailCells.IsDirty() || CVar_CloudHighBandContrast.IsDirty()) {
+        CVar_CloudHighBandWindShear.ClearDirty();
+        CVar_CloudHighBandBaseCells.ClearDirty();
+        CVar_CloudHighBandDetailCells.ClearDirty();
+        CVar_CloudHighBandContrast.ClearDirty();
         cloud.need_high_band_update_ = true;
     }
     if (cloud.need_high_band_update_) {
