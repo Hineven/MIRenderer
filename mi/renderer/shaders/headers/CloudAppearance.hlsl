@@ -112,6 +112,7 @@ struct CloudParameters {
     float  HighBandDetailCells; // detail lattice cells per tile; 24 = legacy
     float  HighBandShearVary;   // meandering altitude-shear direction amount; 0 = fixed
     float  HighBandContrast;    // bake-time field contrast expansion; 1 = legacy
+    float  HighBandWarp;        // bake-time curl-warp magnitude; 1.2 = legacy
 };
 ConstantBuffer<CloudParameters> Cloud;
 

@@ -161,10 +161,14 @@ struct CloudUB {
     float     HighBandShearVary;
     // High-band field contrast expansion about the mean (bake-time). 1.0 = legacy.
     float     HighBandContrast;
+    // Curl-warp magnitude of the high-band bake (bake-time). The warp displacement is
+    // ~1.2 * |curl| * extent = 12 km at the default, i.e. >2x the base feature size, so it
+    // swirled the wind-aligned fibers back into isotropic turbulence. 1.2 = legacy.
+    float     HighBandWarp;
 };
 // Guard the UB layout: 356 bytes (DXC reports the trailing scalar without 16B tail
 // rounding; glm::vec3 is 4-aligned in this build, so the C++ size matches exactly).
-static_assert(sizeof(CloudUB) == 364, "CloudUB must match the CloudParameters cbuffer layout");
+static_assert(sizeof(CloudUB) == 368, "CloudUB must match the CloudParameters cbuffer layout");
 
 // Fill the per-frame cloud parameters shared by the bake / march / path-tracing passes.
 void FillCloudUB (CloudUB & cloud, RendererView * view);
@@ -262,6 +266,7 @@ extern CVar<float> CVar_CloudHighBandBaseCells;
 extern CVar<float> CVar_CloudHighBandDetailCells;
 extern CVar<float> CVar_CloudHighBandShearVary;
 extern CVar<float> CVar_CloudHighBandContrast;
+extern CVar<float> CVar_CloudHighBandWarp;
 extern CVar<float> CVar_CloudDetailInvertRate;
 // Per-band phase model CVars (water low band / ice high band dual-lobe HG).
 extern CVar<float> CVar_CloudPhaseGBack;

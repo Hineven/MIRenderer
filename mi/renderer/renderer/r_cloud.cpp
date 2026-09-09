@@ -107,6 +107,7 @@ CVar<int> CVar_CloudHighBandWindShear("r.cloud.highband.wind_shear", "Wind-align
 CVar<float> CVar_CloudHighBandBaseCells("r.cloud.highband.base_cells", "Base lattice cells per high-band tile (6 = legacy, 5333 m features at 32 km extent). Coarser lattices (2-3) give larger, longer-lived cirrus fibers that survive grazing projection. Re-bakes on change.", 6.0f);
 CVar<float> CVar_CloudHighBandShearVary("r.cloud.highband.shear_vary", "Meandering of the high-band altitude-shear direction (march-time, 0..2). A single global shear direction makes the slab integral a directional filter, so the whole sky fills with parallel bands; letting the direction drift with a ~30 km wavelength (2-sine rotation) makes the fibers meander like a real non-uniform cirrus wind. 0 = fixed direction (bit-exact).", 0.0f);
 CVar<float> CVar_CloudHighBandContrast("r.cloud.highband.contrast", "High-band field contrast expansion about the mean, applied in the bake (0.5 + (ci-0.5)*contrast). The FBM std is only ~0.074, so the march's threshold ramp spans ~8 sigma and the cirrus reads as a uniform veil; expanding the contrast makes the ramp span 2-3 sigma, producing discrete bright masses with feathered edges (as in real cirrus). 1.0 = legacy (bit-exact).", 2.5f);
+CVar<float> CVar_CloudHighBandWarp("r.cloud.highband.warp", "Curl-warp magnitude of the high-band bake. The warp displacement is ~warp*|curl|*extent (~12 km at the 1.2 default), i.e. >2x the base feature size: it swirls the wind-aligned fibers back into isotropic turbulence and is the main destroyer of the fibrous cirrus morphology (measured on the bake: warp 1.2 = isotropic swirls, 0.3 = natural meandering fibers). 1.2 = legacy (bit-exact).", 1.2f);
 CVar<float> CVar_CloudHighBandDetailCells("r.cloud.highband.detail_cells", "Detail-octave lattice cells per high-band tile (24 = legacy, 1333 m at 32 km extent). Re-bakes on change.", 24.0f);
 // Cone / mip sampling. NOTE: cone_mip_scale is NOT a cone-mip parameter — it is the
 // Wrenninge 2nd-order experiment's octave weight (hijacked field, default 0 = off, see
@@ -442,6 +443,7 @@ void FillCloudUB(CloudUB & cloud, RendererView *view) {
     cloud.HighBandDetailCells = std::clamp(CVar_CloudHighBandDetailCells.Get(), 2.0f, 256.0f);
     cloud.HighBandShearVary = std::clamp(CVar_CloudHighBandShearVary.Get(), 0.0f, 2.0f);
     cloud.HighBandContrast = std::clamp(CVar_CloudHighBandContrast.Get(), 0.5f, 6.0f);
+    cloud.HighBandWarp = std::clamp(CVar_CloudHighBandWarp.Get(), 0.0f, 2.0f);
     cloud.CloudDetailInvertRate = std::clamp(CVar_CloudDetailInvertRate.Get(), 1.0f, 20.0f);
     // Per-band phase model (water low band / ice high band). March-time only; the LUT
     // bake and its fitted tables are NOT re-keyed (the LUT carries the multi-scatter
@@ -657,11 +659,13 @@ void Renderer::Render_UpdateCloudDensity(RendererView *view, RenderGraphBuilder 
         cloud.need_high_band_update_ = true;
     }
     if (CVar_CloudHighBandWindShear.IsDirty() || CVar_CloudHighBandBaseCells.IsDirty()
-        || CVar_CloudHighBandDetailCells.IsDirty() || CVar_CloudHighBandContrast.IsDirty()) {
+        || CVar_CloudHighBandDetailCells.IsDirty() || CVar_CloudHighBandContrast.IsDirty()
+        || CVar_CloudHighBandWarp.IsDirty()) {
         CVar_CloudHighBandWindShear.ClearDirty();
         CVar_CloudHighBandBaseCells.ClearDirty();
         CVar_CloudHighBandDetailCells.ClearDirty();
         CVar_CloudHighBandContrast.ClearDirty();
+        CVar_CloudHighBandWarp.ClearDirty();
         cloud.need_high_band_update_ = true;
     }
     if (cloud.need_high_band_update_) {

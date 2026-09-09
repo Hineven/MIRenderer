@@ -210,7 +210,7 @@ void BakeCloudHighBand (uint2 tid : SV_DispatchThreadID) {
     float base_cells = Cloud.HighBandBaseCells;
     float2 lat = uv01 * base_cells;
     if (Cloud.HighBandWindShear != 0) lat.y += float(Cloud.HighBandWindShear) * lat.x;
-    float ci_base = FBMPerlin2Periodic(lat + curl * 1.2f, base_cells, seed + 3u, 3);
+    float ci_base = FBMPerlin2Periodic(lat + curl * Cloud.HighBandWarp, base_cells, seed + 3u, 3);
     // [CIRRUS FINE DETAIL] The base FBM above carries all its energy at 1-8 km wavelengths,
     // so the high band reads as smooth repetitive blobs instead of wispy cirrus. Photon's
     // recipe subtracts 4 detail octaves (2e-5 * 2^i lattice, decreasing amplitude 0.2*0.6^i)
@@ -224,7 +224,8 @@ void BakeCloudHighBand (uint2 tid : SV_DispatchThreadID) {
         // multiplier is 1.2, so start the detail at 1.5 and grow.
         float det_amp = 0.45f * Cloud.HighBandDetailStrength;
         float det_cells = Cloud.HighBandDetailCells;  // 1333 m at 32 km (legacy)
-        float det_curl = 1.5f;
+        // detail warp keeps the legacy 1.5/1.2 ratio to the base warp
+        float det_curl = 1.5f * (Cloud.HighBandWarp / 1.2f);
         [unroll]
         for (uint o = 0u; o < 4u; o++) {
             if (o >= Cloud.HighBandDetailOctaves) break;
