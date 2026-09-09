@@ -136,10 +136,14 @@ struct CloudUB {
     // upscale degenerates to a box blur, flattening interior structure the PT resolves.
     // Lowering the floor preserves that structure. 0.5 = legacy (bit-exact).
     float     UpscaleColorSigma;
+    // High-band altitude shear: shifts the 2D slab sample horizontally by h*shear (in
+    // units of the band extent) so the pattern changes with altitude instead of extruding
+    // vertically into streaks. 0 = legacy (bit-exact).
+    float     HighBandShear;
 };
-// Guard the UB layout: 336 bytes (DXC reports the trailing scalar without 16B tail
+// Guard the UB layout: 340 bytes (DXC reports the trailing scalar without 16B tail
 // rounding; glm::vec3 is 4-aligned in this build, so the C++ size matches exactly).
-static_assert(sizeof(CloudUB) == 336, "CloudUB must match the CloudParameters cbuffer layout");
+static_assert(sizeof(CloudUB) == 340, "CloudUB must match the CloudParameters cbuffer layout");
 
 // Fill the per-frame cloud parameters shared by the bake / march / path-tracing passes.
 void FillCloudUB (CloudUB & cloud, RendererView * view);
@@ -229,6 +233,7 @@ extern CVar<float> CVar_CloudSilverLiningWeight;
 extern CVar<float> CVar_CloudEdgeGate;
 extern CVar<float> CVar_CloudFringeErosion;
 extern CVar<float> CVar_CloudUpscaleColorSigma;
+extern CVar<float> CVar_CloudHighBandShear;
 extern CVar<float> CVar_CloudDetailInvertRate;
 // Per-band phase model CVars (water low band / ice high band dual-lobe HG).
 extern CVar<float> CVar_CloudPhaseGBack;

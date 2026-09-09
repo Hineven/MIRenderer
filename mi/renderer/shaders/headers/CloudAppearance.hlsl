@@ -105,6 +105,7 @@ struct CloudParameters {
     float  EdgeGate;           // coverage-edge soft-gate width; 0.04 = legacy
     float  FringeErosion;      // erosion floor at the cloud fringe; 0.15 = legacy
     float  UpscaleColorSigma;  // bilateral upscale color-sigma floor; 0.5 = legacy
+    float  HighBandShear;      // high-band altitude shear; 0 = legacy
 };
 ConstantBuffer<CloudParameters> Cloud;
 
@@ -575,8 +576,21 @@ float EvaluateHighBandDensity (float3 world, float density_mip) {
     if (world.y >= Cloud.HighBandCeil) return 0.0f;
     float cc_amt = Cloud.HighBandCcAmount, ci_amt = Cloud.HighBandCiAmount;
     if (cc_amt + ci_amt <= 1e-3f) return 0.0f;
-    float4 hb = CloudHighBand.SampleLevel(LinearWrapSampler, world.xz / Cloud.HighBandExtent, density_mip);
     float h = (world.y - Cloud.HighBandFloor) / max(Cloud.HighBandCeil - Cloud.HighBandFloor, 1.0f);
+    // [ALTITUDE SHEAR] The band is a 2D field; without shear the SAME pattern sits at every
+    // altitude, so a grazing ray travels 1.8-2.7 pattern features vertically while the
+    // field only varies horizontally — each cloud column projects to a long vertical streak
+    // (measured: density correlates +0.99 between altitudes 800 m apart). Real cirrus and
+    // altostratus are sheared by wind (the layers slide over each other), which is exactly
+    // Photon's recipe (their detail octaves each advect 0.3*wind*age more than the last).
+    // Displacing the sample coordinate horizontally by h * shear breaks the extrusion and
+    // makes the slab read as a thin, layered sheet. 0 = legacy (bit-exact).
+    float2 hb_uv = world.xz / Cloud.HighBandExtent;
+    if (Cloud.HighBandShear != 0.0f) {
+        // deterministic direction, magnitude in units of the band extent
+        hb_uv += Cloud.HighBandShear * h * float2(0.786f, 0.618f);
+    }
+    float4 hb = CloudHighBand.SampleLevel(LinearWrapSampler, hb_uv, density_mip);
     float hwin = 1.0f - abs(1.0f - 2.0f * h); // triangle window across the slab
     float d = 0.0f;
     if (cc_amt > 1e-3f) {
