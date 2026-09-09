@@ -102,6 +102,9 @@ struct CloudParameters {
     float  MsPhaseG;           // multi-scatter phase anisotropy; 0 = legacy isotropic
     float  SilverLiningG;      // silver-lining spike lobe g; 0 = legacy (no spike)
     float  SilverLiningWeight; // spike share of the forward lobe
+    float  EdgeGate;           // coverage-edge soft-gate width; 0.04 = legacy
+    float  FringeErosion;      // erosion floor at the cloud fringe; 0.15 = legacy
+    float  UpscaleColorSigma;  // bilateral upscale color-sigma floor; 0.5 = legacy
 };
 ConstantBuffer<CloudParameters> Cloud;
 
@@ -689,9 +692,9 @@ float EvaluateCloudDensity (float3 world, float density_mip = 0.0f, bool skip_de
         if (Cloud.UseCoverageMap != 0) {
             full_density = remap(base, 1.0f - cov_eff, 1.0f, 0.0f, 1.0f);
             // SOFT coverage edge (replaces the old hard `cov <= 0.02 -> 0`): a smoothstep
-            // ramp over [0, 0.04] keeps the density CONTINUOUS across the clearing boundary
-            // so jittered edge samples no longer binary-jump between 0 and the remap output.
-            full_density *= smoothstep(0.0f, 0.04f, cov);
+            // ramp keeps the density CONTINUOUS across the clearing boundary so jittered
+            // edge samples no longer binary-jump between 0 and the remap output.
+            full_density *= smoothstep(0.0f, Cloud.EdgeGate, cov);
         } else {
             full_density = base * cov;
         }
@@ -719,7 +722,11 @@ float EvaluateCloudDensity (float3 world, float density_mip = 0.0f, bool skip_de
             // detached popcorn shreds hovering around cloud crowns. Scaling erosion down
             // at low density turns those fringes into continuous wispy veils instead;
             // thick cores keep the full carve.
-            erosion *= lerp(0.15f, 1.0f, smoothstep(0.04f, 0.40f, full_density));
+            // EDGE LOOK: the 0.15 floor keeps only 15% of the carve at the fringe, so the
+            // silhouette is a smooth blob boundary (an alpha-like fade) rather than the
+            // ragged, eroded edge of a real cumulus. FringeErosion raises the floor toward
+            // 1.0 so the detail carve reaches the boundary. 0.15 = legacy (bit-exact).
+            erosion *= lerp(Cloud.FringeErosion, 1.0f, smoothstep(0.04f, 0.40f, full_density));
             // Cloud-type morph: Cb cores get a harder cauliflower carve, stratus decks
             // stay smooth (a multiply by exactly 1 on the legacy side is bit-identical).
             erosion *= 1.0f + type_m * 0.5f;

@@ -123,10 +123,23 @@ struct CloudUB {
     // HG mixture gives the same effect and stays exactly sampleable by the PT. 0 = legacy.
     float     SilverLiningG;      // spike lobe g (Photon's KN(2600) ~ HG(0.9))
     float     SilverLiningWeight; // spike share of the forward lobe
+    // Coverage-edge gate width: the density is multiplied by smoothstep(0, EdgeGate, cov).
+    // Legacy 0.04 spans 88-158 m of world distance = an alpha-like fade; real cumulus
+    // edges fall within tens of metres. 0.04 = legacy (bit-exact).
+    float     EdgeGate;
+    // Fringe erosion floor: the detail carve is scaled by lerp(FringeErosion, 1,
+    // smoothstep(0.04,0.40,density)), so the legacy 0.15 leaves the cloud boundary almost
+    // un-eroded (smooth alpha-like edge). Raising it lets the carve reach the silhouette.
+    float     FringeErosion;
+    // Bilateral-upscale color-sigma floor. The legacy max(luma*2, 0.5) is 12x the local
+    // luma variation of a cloud interior (~0.04), so every 4x4 tap gets weight ~1 and the
+    // upscale degenerates to a box blur, flattening interior structure the PT resolves.
+    // Lowering the floor preserves that structure. 0.5 = legacy (bit-exact).
+    float     UpscaleColorSigma;
 };
-// Guard the UB layout: 324 bytes (DXC reports the trailing scalar without 16B tail
+// Guard the UB layout: 336 bytes (DXC reports the trailing scalar without 16B tail
 // rounding; glm::vec3 is 4-aligned in this build, so the C++ size matches exactly).
-static_assert(sizeof(CloudUB) == 324, "CloudUB must match the CloudParameters cbuffer layout");
+static_assert(sizeof(CloudUB) == 336, "CloudUB must match the CloudParameters cbuffer layout");
 
 // Fill the per-frame cloud parameters shared by the bake / march / path-tracing passes.
 void FillCloudUB (CloudUB & cloud, RendererView * view);
@@ -213,6 +226,9 @@ extern CVar<float> CVar_CloudMsSideWeight;
 extern CVar<float> CVar_CloudMsPhaseG;
 extern CVar<float> CVar_CloudSilverLiningG;
 extern CVar<float> CVar_CloudSilverLiningWeight;
+extern CVar<float> CVar_CloudEdgeGate;
+extern CVar<float> CVar_CloudFringeErosion;
+extern CVar<float> CVar_CloudUpscaleColorSigma;
 extern CVar<float> CVar_CloudDetailInvertRate;
 // Per-band phase model CVars (water low band / ice high band dual-lobe HG).
 extern CVar<float> CVar_CloudPhaseGBack;

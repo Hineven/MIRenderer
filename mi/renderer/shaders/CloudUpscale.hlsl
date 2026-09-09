@@ -46,7 +46,7 @@ void CloudUpscaleMain (uint2 tid : SV_DispatchThreadID) {
     float NearestLuma = dot(NearestSample.rgb, float3(0.299f, 0.587f, 0.114f));
     // Self-scaling color sigma: 30% of the reference luma (HDR radiance spans ~[0,3]; a
     // fixed absolute sigma would over-blur dark shadows and under-blur bright tops).
-    float ColorSigma = max(NearestLuma * 2.0f, 0.5f);
+    float ColorSigma = max(NearestLuma * 2.0f, Cloud.UpscaleColorSigma);
     float NearestCloudDepth = HalfDepth.Load(uint3(clamp(BaseTexel, int2(0, 0), int2(HalfDims) - 1), 0));
 
     float4 Acc = 0.0f.xxxx;
