@@ -117,10 +117,16 @@ struct CloudUB {
     // this applies a mild HG lobe on top so the MS angular distribution is forward-biased
     // like PT's (measured PT MS corr +0.95 vs march -0.68 with cos_theta). 0 = legacy.
     float     MsPhaseG;
+    // Silver lining: blends a high-g HG lobe into the cloud phase's forward lobe
+    // (w*HG(g_sl) + (1-w)*HG(g_fwd)). HG alone has no narrow forward peak, so a back-lit
+    // cloud rim never lights up. Photon uses max(KleinNishina(2600), HG(0.8)); a normalized
+    // HG mixture gives the same effect and stays exactly sampleable by the PT. 0 = legacy.
+    float     SilverLiningG;      // spike lobe g (Photon's KN(2600) ~ HG(0.9))
+    float     SilverLiningWeight; // spike share of the forward lobe
 };
-// Guard the UB layout: 316 bytes (DXC reports the trailing scalar without 16B tail
+// Guard the UB layout: 324 bytes (DXC reports the trailing scalar without 16B tail
 // rounding; glm::vec3 is 4-aligned in this build, so the C++ size matches exactly).
-static_assert(sizeof(CloudUB) == 316, "CloudUB must match the CloudParameters cbuffer layout");
+static_assert(sizeof(CloudUB) == 324, "CloudUB must match the CloudParameters cbuffer layout");
 
 // Fill the per-frame cloud parameters shared by the bake / march / path-tracing passes.
 void FillCloudUB (CloudUB & cloud, RendererView * view);
@@ -205,6 +211,8 @@ extern CVar<float> CVar_CloudMsEccentricity;
 // Slab-MC side-entry blend weight (MsMode 2): scales the cz/(sy+cz) side-table share.
 extern CVar<float> CVar_CloudMsSideWeight;
 extern CVar<float> CVar_CloudMsPhaseG;
+extern CVar<float> CVar_CloudSilverLiningG;
+extern CVar<float> CVar_CloudSilverLiningWeight;
 extern CVar<float> CVar_CloudDetailInvertRate;
 // Per-band phase model CVars (water low band / ice high band dual-lobe HG).
 extern CVar<float> CVar_CloudPhaseGBack;

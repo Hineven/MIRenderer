@@ -100,6 +100,8 @@ struct CloudParameters {
     float  MsSideWeight;       // [0,2], default 1
     float  CloudDetailInvertRate; // detail-carve inversion rate; 10 = legacy
     float  MsPhaseG;           // multi-scatter phase anisotropy; 0 = legacy isotropic
+    float  SilverLiningG;      // silver-lining spike lobe g; 0 = legacy (no spike)
+    float  SilverLiningWeight; // spike share of the forward lobe
 };
 ConstantBuffer<CloudParameters> Cloud;
 
@@ -146,9 +148,24 @@ void GetCloudPhaseLobes (float pos_y, out float g_fwd, out float g_back, out flo
 float EvaluateCloudPhase (float cos_theta, float pos_y) {
     float g_fwd, g_back, w_back;
     GetCloudPhaseLobes(pos_y, g_fwd, g_back, w_back);
+    float p_fwd = CloudPhaseHG(cos_theta, g_fwd);
+    // [SILVER LINING] HG has no narrow forward peak, so a back-lit cloud rim never lights
+    // up (at the user's view cos_theta = 0.9875, 9 deg off the sun, our phase is 4.3x
+    // dimmer than Photon's). Photon's clouds_phase_single max()es a narrow Klein-Nishina
+    // spike with a broad HG lobe — max() (not a sum) keeps the peak from double-counting
+    // and hands over smoothly around cos ~0.97.
+    // We use a NORMALIZED MIXTURE instead of max(): f = w*HG(g_sl) + (1-w)*HG(g_fwd), both
+    // lobes HG, weights summing to 1. Same forward-peak effect, but it stays a true phase
+    // function (sphere integral 1) AND is exactly sampleable by the reference path tracer's
+    // HG mixture sampler — max() is not, and an unmatched sampler would bias the PT that we
+    // use as ground truth. SilverLiningG <= 0 disables the term (bit-exact).
+    if (Cloud.SilverLiningG > 0.0f) {
+        float w_sl = saturate(Cloud.SilverLiningWeight);
+        p_fwd = w_sl * CloudPhaseHG(cos_theta, Cloud.SilverLiningG) + (1.0f - w_sl) * p_fwd;
+    }
     // lerp(a, b, 0) is exactly a in IEEE float, so the degenerate water path stays
     // bit-identical to the legacy single-lobe HG.
-    return lerp(CloudPhaseHG(cos_theta, g_fwd), CloudPhaseHG(cos_theta, g_back), w_back);
+    return lerp(p_fwd, CloudPhaseHG(cos_theta, g_back), w_back);
 }
 
 // ------------------------------------------------------------------

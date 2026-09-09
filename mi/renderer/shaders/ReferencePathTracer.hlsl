@@ -373,16 +373,43 @@ float3 NEESampleCloudSunLighting (float3 p, float3 view_dir, inout Random rng) {
 // unchanged (pure scattering, f/pdf = 1); the returned pdf is the proper mixture value
 // but currently unused downstream. The single-lobe path consumes the EXACT legacy rng
 // stream (no extra dimension) so degenerate cvars reproduce old references bit-for-bit.
+//
+// SILVER LINING: EvaluateCloudPhase blends a high-g HG lobe into the forward lobe
+// (w_sl*HG(g_sl) + (1-w_sl)*HG(g_fwd)), so the sampler must use the SAME 3-lobe mixture
+// or the PT is biased (its weights would no longer equal f/pdf). All three lobes are HG,
+// so the existing HG sampler covers them.
 float3 SampleCloudPhaseDirection (float pos_y, inout Random rng, out float pdf) {
     float g_fwd, g_back, w_back;
     GetCloudPhaseLobes(pos_y, g_fwd, g_back, w_back);
-    if (w_back <= 0.0f) {
-        return SampleHenyeyGreenstein(g_fwd, rng.rand2(), pdf);
+    // no silver lining: exact legacy path (identical rng stream)
+    if (Cloud.SilverLiningG <= 0.0f) {
+        if (w_back <= 0.0f) {
+            return SampleHenyeyGreenstein(g_fwd, rng.rand2(), pdf);
+        }
+        float lobe_pdf;
+        float3 d = SampleHenyeyGreenstein(rng.rand() < w_back ? g_back : g_fwd, rng.rand2(), lobe_pdf);
+        pdf = lerp(HenyeyGreensteinPhaseFunction(d.z, g_fwd),
+                   HenyeyGreensteinPhaseFunction(d.z, g_back), w_back);
+        return d;
     }
+    // 3-lobe mixture: back / silver-lining spike / forward, weights (w_back,
+    // (1-w_back)*w_sl, (1-w_back)*(1-w_sl)).
+    float w_sl = saturate(Cloud.SilverLiningWeight);
+    float w_spike = (1.0f - w_back) * w_sl;
+    float w_fwd_lobe = (1.0f - w_back) * (1.0f - w_sl);
+    float u = rng.rand();
+    float3 d;
     float lobe_pdf;
-    float3 d = SampleHenyeyGreenstein(rng.rand() < w_back ? g_back : g_fwd, rng.rand2(), lobe_pdf);
-    pdf = lerp(HenyeyGreensteinPhaseFunction(d.z, g_fwd),
-               HenyeyGreensteinPhaseFunction(d.z, g_back), w_back);
+    if (u < w_back) {
+        d = SampleHenyeyGreenstein(g_back, rng.rand2(), lobe_pdf);
+    } else if (u < w_back + w_spike) {
+        d = SampleHenyeyGreenstein(Cloud.SilverLiningG, rng.rand2(), lobe_pdf);
+    } else {
+        d = SampleHenyeyGreenstein(g_fwd, rng.rand2(), lobe_pdf);
+    }
+    pdf = w_back * HenyeyGreensteinPhaseFunction(d.z, g_back)
+        + w_spike * HenyeyGreensteinPhaseFunction(d.z, Cloud.SilverLiningG)
+        + w_fwd_lobe * HenyeyGreensteinPhaseFunction(d.z, g_fwd);
     return d;
 }
 

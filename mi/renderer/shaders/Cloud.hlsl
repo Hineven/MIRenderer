@@ -947,6 +947,11 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
     // direction toward the camera (+1 = forward scatter / glare). Cloud.SunDirection
     // points TOWARD the sun (FillCloudUB).
     float cos_theta = dot(view_dir, -Cloud.SunDirection);
+    // The phase depends only on cos_theta and the BAND (low/water vs high/ice), both of
+    // which are fixed for the whole march of this pixel — evaluate the two band values once
+    // instead of per sample (EvaluateCloudPhase now carries the silver-lining mixture).
+    float phase_low = EvaluateCloudPhase(cos_theta, Cloud.HeightFloor);
+    float phase_high = EvaluateCloudPhase(cos_theta, Cloud.HighBandFloor);
     float phase_iso = 1.0f / (4.0f * 3.14159265f);
     // Sky-dome ambient (AmbientFlags bit0): integrate the dynamic sky cube over the upper
     // hemisphere — tracks any lighting-condition change automatically. The legacy branch
@@ -1128,7 +1133,10 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
                 // Per-band dual-lobe phase (CloudAppearance.hlsl): water dual-lobe in the
                 // low band, ice narrow-peak + halo plateau in the high band. Degenerate
                 // cvars reproduce the legacy single-lobe HG(PhaseG) bit-exactly.
-                e_direct = EvaluateCloudPhase(cos_theta, p.y).xxx * exp(-light_tau);
+                // phase_low / phase_high are hoisted above the march loop (they depend only
+                // on cos_theta and the band, both fixed per pixel).
+                float phase_p = (p.y >= Cloud.HighBandFloor) ? phase_high : phase_low;
+                e_direct = phase_p.xxx * exp(-light_tau);
             }
             // [WRENNINGE 2ND-ORDER EXPERIMENT] analytic multi-scatter octave on top of the
             // fitted LUT (half optical depth, isotropized phase). HIJACKED dead UB fields
