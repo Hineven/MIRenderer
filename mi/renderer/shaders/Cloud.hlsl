@@ -1099,6 +1099,22 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
                                     saturate(seg_density / kCloudLightLUTDensMax));
             e_sun = CloudLightingLUT.SampleLevel(LinearEdgeSampler, lut_uvw, 0).rgb;
             }
+            // [MS ANGULAR WEIGHT — slab-MC mode only] The slab table supplies only the
+            // multi-scatter ENERGY (per unit sun irradiance): achromatic and baked for an
+            // isotropic-ish medium. Measured against 512spp PT at fixed sun elevation with
+            // the azimuth swept (tmp/ms2_light/): the PT multi-scatter term correlates
+            // +0.95 with cos_theta while the march's correlates -0.68 — the SIGN is
+            // inverted, because forward-scatter configurations also sit at higher
+            // light_tau and the table falls steeply with tau. Result: backscatter clouds
+            // read up to 24% dark, forward clouds up to 16% bright in thick bins.
+            // Fix: a MILD linear angular weight. The measured PT swing is only ~25% of the
+            // mean across the full cos range, so an HG lobe (3x swing) overcorrects badly.
+            // SCOPED TO MsMode 2: the fitted LUT (mode 0) already bakes the angular
+            // dependence into its coefficients, and re-weighting it measurably regresses
+            // (eval2 0.00465 -> 0.00481). MsPhaseG = 0 = legacy (bit-exact).
+            if (Cloud.MsMode == 2u) {
+                e_sun *= 1.0f + Cloud.MsPhaseG * cos_theta;
+            }
             // [MARCH-TIME ANALYTIC DIRECT] the direct term is added here, NOT through the
             // LUT (exact in cos and tau; the LUT would clamp the HG forward peak). Probe
             // batches (DebugMode 100..163) and mode 301 must NOT see it; the 300/302

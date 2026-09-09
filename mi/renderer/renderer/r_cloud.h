@@ -113,10 +113,14 @@ struct CloudUB {
     // Legacy 10 completes the inversion 200 m above the base = inside typical clouds, which
     // punches holes through 20% of columns. Lower = inversion higher up. 10 = legacy.
     float     CloudDetailInvertRate;
+    // Multi-scatter phase anisotropy: the LUT/slab table supplies only the MS energy;
+    // this applies a mild HG lobe on top so the MS angular distribution is forward-biased
+    // like PT's (measured PT MS corr +0.95 vs march -0.68 with cos_theta). 0 = legacy.
+    float     MsPhaseG;
 };
-// Guard the UB layout: 312 bytes (DXC reports the trailing scalar without 16B tail
+// Guard the UB layout: 316 bytes (DXC reports the trailing scalar without 16B tail
 // rounding; glm::vec3 is 4-aligned in this build, so the C++ size matches exactly).
-static_assert(sizeof(CloudUB) == 312, "CloudUB must match the CloudParameters cbuffer layout");
+static_assert(sizeof(CloudUB) == 316, "CloudUB must match the CloudParameters cbuffer layout");
 
 // Fill the per-frame cloud parameters shared by the bake / march / path-tracing passes.
 void FillCloudUB (CloudUB & cloud, RendererView * view);
@@ -200,6 +204,7 @@ extern CVar<float> CVar_CloudMsContribution;
 extern CVar<float> CVar_CloudMsEccentricity;
 // Slab-MC side-entry blend weight (MsMode 2): scales the cz/(sy+cz) side-table share.
 extern CVar<float> CVar_CloudMsSideWeight;
+extern CVar<float> CVar_CloudMsPhaseG;
 extern CVar<float> CVar_CloudDetailInvertRate;
 // Per-band phase model CVars (water low band / ice high band dual-lobe HG).
 extern CVar<float> CVar_CloudPhaseGBack;

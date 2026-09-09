@@ -95,6 +95,7 @@ CVar<float> CVar_CloudMsContribution("r.cloud.light.ms_contribution", "Series mo
 CVar<float> CVar_CloudMsEccentricity("r.cloud.light.ms_eccentricity", "Series mode: per-order phase falloff — order k phase g * e^k (higher orders isotropize).", 0.5f);
 CVar<float> CVar_CloudMsSideWeight("r.cloud.light.ms_side_weight", "Slab-MC mode: side-entry table blend scale [0,2]. The sun-elevation-driven share cz/(sy+cz) of the vertical-wall side-entry MC table is blended into the top-entry slab table (re-bakes the lighting LUT). 0 = legacy top-only table; 1 = projected-area blend of a convex cloud body (fixes the dark sun-facing sides at low sun). Default 1.1: +10% over the convex-body share — broken fields expose more side area than a convex hull (cross-validated on two low-sun user views against 512spp PT).", 1.1f);
 CVar<float> CVar_CloudDetailInvertRate("r.cloud.detail.invert_rate", "Detail-carve inversion rate: detail_mod = lerp(detail_fbm, 1-detail_fbm, saturate(h_global * rate)). The legacy 10 completes the inversion 200 m above the layer base, which is INSIDE a typical cloud (median height ~330 m) — the carve flips sign mid-body and punches a hole through 20% of cloud columns (measured runs>1: 20.4% at 10, 1.0% at 4). Lower rates push the inversion above the body so small clouds stay solid. 10 = legacy.", 10.0f);
+CVar<float> CVar_CloudMsPhaseG("r.cloud.light.ms_phase_g", "Slab-MC mode (ms_mode 2) angular weight [0,1]: e_ms *= 1 + MsPhaseG * cos_theta. The slab table supplies only the multi-scatter ENERGY (achromatic, baked isotropic), but PT's MS term correlates +0.95 with cos_theta while the march's correlates -0.68 (sign inverted: forward configs sit at higher light_tau where the table falls steeply). The measured PT swing is only ~25% of the mean, so a LINEAR weight is used — an HG lobe swings 3x and overcorrects. Scoped to ms_mode 2: the fitted LUT already bakes the angular dependence (re-weighting it regresses eval2 0.00465 -> 0.00481). 0 = legacy (bit-exact). Default 0.15: nulls the measured angular bias (corr(cos_t, march/PT ratio) -0.826 -> +0.038) and improves eval2 ms_mode 2 from 0.00503/0.00592 to 0.00480/0.00523.", 0.15f);
 // Cone / mip sampling. NOTE: cone_mip_scale is NOT a cone-mip parameter — it is the
 // Wrenninge 2nd-order experiment's octave weight (hijacked field, default 0 = off, see
 // Cloud.hlsl). There is no cone-mip-max cvar; the light march caps its mip with
@@ -416,6 +417,7 @@ void FillCloudUB(CloudUB & cloud, RendererView *view) {
     cloud.MsEccentricity = CVar_CloudMsEccentricity.Get();
     // Slab-MC side-entry blend (LUT bake input; the dirty check re-keys the bake).
     cloud.MsSideWeight = std::clamp(CVar_CloudMsSideWeight.Get(), 0.0f, 2.0f);
+    cloud.MsPhaseG = std::clamp(CVar_CloudMsPhaseG.Get(), 0.0f, 0.95f);
     cloud.CloudDetailInvertRate = std::clamp(CVar_CloudDetailInvertRate.Get(), 1.0f, 20.0f);
     // Per-band phase model (water low band / ice high band). March-time only; the LUT
     // bake and its fitted tables are NOT re-keyed (the LUT carries the multi-scatter

@@ -99,6 +99,7 @@ struct CloudParameters {
     // top-only table (bit-exact); 1 = projected-area blend of a convex cloud body.
     float  MsSideWeight;       // [0,2], default 1
     float  CloudDetailInvertRate; // detail-carve inversion rate; 10 = legacy
+    float  MsPhaseG;           // multi-scatter phase anisotropy; 0 = legacy isotropic
 };
 ConstantBuffer<CloudParameters> Cloud;
 
