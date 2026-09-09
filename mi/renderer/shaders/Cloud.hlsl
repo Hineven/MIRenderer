@@ -202,6 +202,35 @@ void BakeCloudHighBand (uint2 tid : SV_DispatchThreadID) {
                 + 0.25f * Curl2D(uv01 * 16.0f, 16.0f, seed + 200u);
     float cc_base = FBMPerlin2Periodic(uv01 * 64.0f + curl * 0.35f, 64.0f, seed + 2u, 2);
     float ci_base = FBMPerlin2Periodic(uv01 * 6.0f  + curl * 1.2f, 6.0f,  seed + 3u, 3);
+    // [CIRRUS FINE DETAIL] The base FBM above carries all its energy at 1-8 km wavelengths,
+    // so the high band reads as smooth repetitive blobs instead of wispy cirrus. Photon's
+    // recipe subtracts 4 detail octaves (2e-5 * 2^i lattice, decreasing amplitude 0.2*0.6^i)
+    // and advects each one progressively more — that per-octave shear is what makes the
+    // fibrous streaks. We do the same in the bake: subtract detail octaves from ci_base and
+    // give each a different curl offset. HighBandDetailOctaves = 0 reproduces the legacy
+    // channel bit-exactly.
+    if (Cloud.HighBandDetailOctaves > 0u) {
+        // Photon's detail octaves each get a LARGER curl advection than the last — that
+        // progressive shear is what turns blobs into fibrous streaks. The base's curl
+        // multiplier is 1.2, so start the detail at 1.5 and grow.
+        float det_amp = 0.45f * Cloud.HighBandDetailStrength;
+        float det_cells = 24.0f;                      // 1333 m at 32 km
+        float det_curl = 1.5f;
+        [unroll]
+        for (uint o = 0u; o < 4u; o++) {
+            if (o >= Cloud.HighBandDetailOctaves) break;
+            float2 det_uv = uv01 * det_cells + curl * det_curl;
+            float det = FBMPerlin2Periodic(det_uv, det_cells, seed + 10u + o, 1);
+            // CENTERED subtraction: the march thresholds ci_base against (0.7 - amount),
+            // so subtracting raw [0,1] noise shifts the mean below the threshold and wipes
+            // the cloud. (det - 0.5) adds texture without moving the mean.
+            ci_base -= (det - 0.5f) * det_amp;
+            det_amp *= 0.6f;
+            det_cells *= 2.0f;
+            det_curl *= 2.0f;
+        }
+        ci_base = saturate(ci_base);
+    }
     float patches = FBMPerlin2Periodic(uv01 * 2.0f, 2.0f, seed + 1u, 2);
     float d1 = FBMPerlin2Periodic(uv01 * 128.0f, 128.0f, seed + 4u, 1);
     float d2 = FBMPerlin2Periodic(uv01 * 256.0f, 256.0f, seed + 5u, 1);

@@ -106,6 +106,7 @@ struct CloudParameters {
     float  FringeErosion;      // erosion floor at the cloud fringe; 0.15 = legacy
     float  UpscaleColorSigma;  // bilateral upscale color-sigma floor; 0.5 = legacy
     float  HighBandShear;      // high-band altitude shear; 0 = legacy
+    uint   HighBandDetailOctaves; // cirrus fine-detail octaves in the bake; 0 = legacy
 };
 ConstantBuffer<CloudParameters> Cloud;
 

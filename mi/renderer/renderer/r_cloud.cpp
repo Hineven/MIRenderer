@@ -102,6 +102,7 @@ CVar<float> CVar_CloudEdgeGate("r.cloud.density.edge_gate", "Coverage-edge soft-
 CVar<float> CVar_CloudFringeErosion("r.cloud.detail.fringe_erosion", "Erosion floor at the cloud fringe [0,1]: erosion *= lerp(fringe_erosion, 1, smoothstep(0.04, 0.40, full_density)). The legacy 0.15 keeps only 15% of the detail carve where the density is thin, so cloud boundaries are smooth alpha-like blobs instead of the ragged eroded silhouette of a real cumulus. Raising it toward 1.0 lets the carve reach the edge (crisper, more natural boundaries; too high can shatter thin fringes into detached shreds — that is what the gate was added for). 0.15 = legacy (bit-exact).", 0.15f);
 CVar<float> CVar_CloudUpscaleColorSigma("r.cloud.upscale.color_sigma", "Bilateral-upscale color-similarity sigma floor. The legacy max(luma*2, 0.5) is 12x the local luma variation inside a cloud (~0.04), so all 16 taps of the 4x4 footprint get weight ~1 and the upscale degenerates to a box blur — the cloud interior loses the fine density structure the path-traced reference resolves. Lower it to preserve interior detail (too low re-introduces grain at edges). 0.5 = legacy (bit-exact).", 0.5f);
 CVar<float> CVar_CloudHighBandShear("r.cloud.highband.shear", "Altitude shear of the high-band 2D field, in units of the band extent [0,0.2]. Without shear the SAME pattern sits at every altitude, so a grazing ray crosses 1.8-2.7 pattern features vertically while the field only varies horizontally: each cloud column projects to a long vertical streak (measured: density correlates +0.99 between altitudes 800 m apart, and the rendered T std is 0.050). Real cirrus/altostratus are wind-sheared layers; Photon advects each detail octave 0.3*wind*age more than the last for the same reason. Default 0.10: drops the rendered T std to 0.042 and breaks the extrusion into a soft sheet; 0 = legacy (bit-exact).", 0.10f);
+CVar<int> CVar_CloudHighBandDetailOctaves("r.cloud.highband.detail_octaves", "Cirrus fine-detail octaves added to the high-band bake (0..4). The base FBM carries all its energy at 1-8 km wavelengths, so without detail the band reads as smooth repetitive blobs instead of wispy cirrus. Each octave subtracts CENTERED noise ((det-0.5)*amp, so the mean is not shifted below the march threshold) at lattice 24*2^o cells (1333 m down to 167 m), amplitude 0.45*detail_strength*0.6^o, with a progressively larger curl offset (1.5*2^o) for per-octave wind shear (Photon's recipe). Re-bakes on change. Default 4; 0 = legacy (bit-exact).", 4);
 // Cone / mip sampling. NOTE: cone_mip_scale is NOT a cone-mip parameter — it is the
 // Wrenninge 2nd-order experiment's octave weight (hijacked field, default 0 = off, see
 // Cloud.hlsl). There is no cone-mip-max cvar; the light march caps its mip with
@@ -430,6 +431,7 @@ void FillCloudUB(CloudUB & cloud, RendererView *view) {
     cloud.FringeErosion = std::clamp(CVar_CloudFringeErosion.Get(), 0.0f, 1.0f);
     cloud.UpscaleColorSigma = std::clamp(CVar_CloudUpscaleColorSigma.Get(), 0.01f, 4.0f);
     cloud.HighBandShear = std::clamp(CVar_CloudHighBandShear.Get(), 0.0f, 0.2f);
+    cloud.HighBandDetailOctaves = (uint32_t)std::clamp(CVar_CloudHighBandDetailOctaves.Get(), 0, 4);
     cloud.CloudDetailInvertRate = std::clamp(CVar_CloudDetailInvertRate.Get(), 1.0f, 20.0f);
     // Per-band phase model (water low band / ice high band). March-time only; the LUT
     // bake and its fitted tables are NOT re-keyed (the LUT carries the multi-scatter
@@ -635,11 +637,13 @@ void Renderer::Render_UpdateCloudDensity(RendererView *view, RenderGraphBuilder 
     // seed/extent changes — the weather amounts are march-time thresholds in
     // EvaluateHighBandDensity and deliberately do NOT trigger a re-bake.
     if (CVar_CloudHighBandSeed.IsDirty() || CVar_CloudHighBandExtent.IsDirty()
-        || CVar_CloudHighBandFloor.IsDirty() || CVar_CloudHighBandCeil.IsDirty()) {
+        || CVar_CloudHighBandFloor.IsDirty() || CVar_CloudHighBandCeil.IsDirty()
+        || CVar_CloudHighBandDetailOctaves.IsDirty()) {
         CVar_CloudHighBandSeed.ClearDirty();
         CVar_CloudHighBandExtent.ClearDirty();
         CVar_CloudHighBandFloor.ClearDirty();
         CVar_CloudHighBandCeil.ClearDirty();
+        CVar_CloudHighBandDetailOctaves.ClearDirty();
         cloud.need_high_band_update_ = true;
     }
     if (cloud.need_high_band_update_) {
