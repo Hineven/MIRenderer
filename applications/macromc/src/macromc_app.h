@@ -32,6 +32,7 @@
 #include "render_command.h"
 #include "render_thread_context.h"
 #include "gigavoxel_shell_handle.h"
+#include "ui/ui_host.h"
 
 struct GLFWwindow;
 
@@ -42,6 +43,8 @@ struct MacroMCStartConfig {
     std::string window_name = "MacroMC";
     uint32_t window_width = 1280;
     uint32_t window_height = 720;
+    // Executed once after startup; set from MACROMC_STARTUP_COMMAND.
+    std::string startup_command;
 };
 
 // =============================================================================
@@ -52,10 +55,6 @@ struct MacroMCStartConfig {
 // S2 Derivation, S3 Upload, boundary, S4 LoosePhysics) driven by a fixed-timestep
 // accumulator. This is the spine that wires ChunkRegistry / EventBus /
 // ChunkMeshingContext to the renderer.
-//
-// Stage methods are placeholders for now (S0/S2 call into the registry/mesher;
-// S1/S3/S4 are stubs) — the goal of this skeleton is to establish the tick
-// structure and verify the pacing contract end-to-end.
 // =============================================================================
 class MacroMCApp {
 public:
@@ -74,6 +73,10 @@ public:
     // macromc_app_commands.cpp). The profiler is owned by the app; commands
     // capture the raw pointer, safe because commands live no longer than the app.
     Profiler* GetProfiler() const { return profiler_.Raw(); }
+
+    bool HasUi() const { return ui_ != nullptr; }
+    bool IsConsoleVisible() const;
+    void SetConsoleVisible(bool visible);
 
 private:
     // --- Window / RHI setup helpers (extracted from ViewerApp) ---
@@ -95,9 +98,7 @@ private:
     void StageS1_Simulation();
     // S2: mesh rebuild + collision derivation. Parallel, drains dirty set.
     void StageS2_Derivation();
-    // boundary: gameplay→render command dispatch. Pushes UpdateCamera (and
-    // future UploadChunkMesh) into the render command queue. Was a stage
-    // separator in single-thread; now the real cross-thread handoff point.
+    // boundary: gameplay→render command dispatch.
     void StageBoundary();
     // S4: loose physics, crosses into N+1. Stub.
     void StageS4_LoosePhysics();
@@ -107,7 +108,7 @@ private:
     // on the render thread (called from TickRender via the render callback).
     void StageS3_Upload();
 
-    // --- Rendering (consume S3 output). Stub-level for now. ---
+    // --- Rendering (consume S3 output) ---
     void RenderFrame();
 
     // --- Thread entry points ---
@@ -118,14 +119,15 @@ private:
     // Build a UpdateCameraCmd from the current view_->camera_ (gameplay side).
     UpdateCameraCmd MakeCameraCommand() const;
 
+    // --- UI (bypass mode only) ---
+    ui::UiStatus MakeUiStatus() const;
+
     // --- Members: window / RHI / renderer (mirrors ViewerApp) ---
     GLFWwindow* window_ = nullptr;
     mi::TRef<mi::RDGResourcePool> pool_;
     mi::TRef<mi::DeviceBindlessResourceAllocator> resource_allocator_;
     std::unique_ptr<mi::Scene> scene_;
     std::unique_ptr<mi::RendererView> view_;
-    // NOTE: previous_frame_future_ / previous_frame_sync_point_ moved to
-    // RenderThreadContext (frame-overlap state is owned by the render side).
 
     // --- Thread model (see THREAD_MODEL.md) ---
     // The render-thread side: owns the command queue, frame-overlap sync, and
@@ -138,6 +140,12 @@ private:
     // From MACROMC_BYPASS_RENDER_THREAD: true = single-threaded (debug),
     // false = real three-thread split. Set once at Initialize.
     bool bypass_render_thread_ = true;
+
+    // Declarative UI host (bypass mode only).
+    std::unique_ptr<ui::UiHost> ui_;
+    float ui_fps_ = 0.0f;
+    float ui_frame_ms_ = 0.0f;
+    uint64_t tick_index_ = 0;
 
     // --- MacroMC world subsystems ---
     // WorldData is the sole owner of ChunkData (each shell holds owning
@@ -195,10 +203,12 @@ private:
     // Fixed-timestep accumulator (standard game loop).
     double tick_accumulator_ = 0.0;
     static constexpr double kFixedTickDt = 1.0 / 60.0;  // 60 Hz simulation
+
+    uint64_t render_frame_count_ = 0;
 };
 
-// Register MacroMC console commands (mc.profiler.dump / .reset) into the
-// global mi::CommandRegistry. Call once after the profiler is created.
+// Register MacroMC console commands into the global mi::CommandRegistry.
+// Call once after the profiler is created.
 void RegisterMacroMCCommands(MacroMCApp& app);
 
 // Entry point used by main().

@@ -95,7 +95,7 @@ struct Event {
 // =============================================================================
 // EventBus
 //
-// Two-tier model (the second tier is a planned extension, see TODO below):
+// Two-tier model (the second tier is a planned extension):
 //   - Tier 1 (this class): per-region inboxes for INSTANT events — events whose
 //     target is in the active set and will be consumed this tick. DrainAll()
 //     flushes them wholesale every S1 start. No cross-tick accumulation here.
@@ -128,7 +128,7 @@ public:
     // consumer (chunk not loaded / not simulating) are returned here but have
     // nowhere to go — the caller currently drops them. Once the per-chunk
     // persistent tier lands, the dispatcher should redirect these to the
-    // target's persistent inbox instead of dropping. See class header TODO.
+    // target's persistent inbox instead of dropping. See the class header.
     std::vector<Event> DrainAll();
 
     // Garbage-collect region inboxes whose region no longer has any resident

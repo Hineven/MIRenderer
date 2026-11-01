@@ -20,13 +20,6 @@ struct BlockDefinition {
     bool solid = true;          // Whether the block is solid
     bool transparent = false;   // Whether the block is transparent (for rendering culling)
     bool render = true;         // Whether the block should be rendered
-    
-    // Phase 1: Simple single texture index.
-    // Deprecated: use face_textures[] instead. Kept for compatibility; the
-    // mesher now reads GetFaceTexture() exclusively. Will be removed once all
-    // registrations migrate.
-    [[deprecated("use face_textures[] / SetUniformTexture / SetTopSideBottom")]]
-    uint16_t texture_index = 0;
 
     // Per-face texture indices into the atlas. Indexed by BlockFace.
     // A block can have up to 6 different textures (one per face); most blocks

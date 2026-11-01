@@ -40,28 +40,25 @@ public:
     explicit GigaVoxelShellRegistry(mi::Scene * scene);
     ~GigaVoxelShellRegistry();
 
-    // The partition allocator shared by all shells' GigaVoxel assets. Each
-    // chunk gets one partition id from this allocator. Bookkeeping-only until
-    // PTLAS RHI support lands (legacy TLAS ignores partition ids).
-    mi::PartitionAllocator & PartitionAlloc() { return partition_allocator_; }
-
     // Command handlers (one per shell-level RenderCommand). Idempotent where it
     // makes sense: Create on an existing shell replaces it; Destroy on an
     // unknown shell is a no-op.
     void HandleCommand(const CreateGigaVoxelShellCmd & cmd);
     void HandleCommand(const DestroyGigaVoxelShellCmd & cmd);
-    void HandleCommand(const UploadChunkMeshCmd & cmd);
+    void HandleCommand(UploadChunkMeshCmd & cmd);  // moves the mesh payload
     void HandleCommand(const DestroyChunkMeshCmd & cmd);
 
     bool Has(ShellId shell) const { return shells_.count(shell) > 0; }
     size_t GetShellCount() const { return shells_.size(); }
 
 private:
-    // Encode a 2D ChunkCoord into the GigaVoxelChunkId space (stable, injective).
-    // 21 bits per axis covers ±1M chunks — far beyond any realistic world.
+    // Stable, injective 2D key; the renderer only uses it as an opaque map key.
+    // NOTE: unrelated to the renderer-side per-chunk indexing (header index /
+    // RT customIndex) despite the similar names.
     static mi::GigaVoxelChunkId EncodeChunkId(const ChunkCoord & c) {
-        return (static_cast<mi::GigaVoxelChunkId>(static_cast<uint32_t>(c.x)) << 21)
-             |  static_cast<mi::GigaVoxelChunkId>(static_cast<uint32_t>(c.z));
+        constexpr uint32_t kAxisMask = 0xFFFFFFu;
+        return (static_cast<mi::GigaVoxelChunkId>(static_cast<uint32_t>(c.x) & kAxisMask) << 24)
+             |  static_cast<mi::GigaVoxelChunkId>(static_cast<uint32_t>(c.z) & kAxisMask);
     }
 
     mi::Scene * scene_ = nullptr;
@@ -71,7 +68,6 @@ private:
     // Stored alongside the asset so HandleCommand(Create/Destroy) manages it.
     std::unordered_map<ShellId, uint8_t> shell_indices_;
     std::vector<uint8_t> shell_index_free_;
-    mi::PartitionAllocator partition_allocator_;
 };
 
 MACROMC_NAMESPACE_END

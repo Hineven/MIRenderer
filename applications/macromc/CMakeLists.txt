@@ -28,6 +28,7 @@ add_subdirectory(registry)
 add_subdirectory(world)
 add_subdirectory(worldgen)
 add_subdirectory(meshing)
+add_subdirectory(ui)
 
 # Main application
 add_subdirectory(src)

@@ -18,10 +18,15 @@ mi_apply_app_manifest(macromc_app)
 # MacroMC has its own shaders eventually; none for the skeleton yet.
 # add_resources(macromc_app shaders "shaders/*.hlsl")
 
+# Crash stack traces (headless debugging without an attached debugger).
+find_package(cpptrace CONFIG REQUIRED)
+
 target_link_libraries(macromc_app PUBLIC
     infra core rhi rdg renderer util glfw
     macromc_registry macromc_world macromc_worldgen macromc_meshing
+    macromc_ui
     macromc_public_headers
+    cpptrace::cpptrace
 )
 
 # Expose the bypass flag to the preprocessor (defined in parent CMakeLists).

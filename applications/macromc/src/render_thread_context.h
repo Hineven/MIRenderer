@@ -32,8 +32,7 @@ MACROMC_NAMESPACE_BEGIN
 //     thread is the single producer (EnqueueCommand); the render thread is the
 //     single consumer (drained each frame in the render loop).
 //   - Own the frame-overlap sync primitives (previous_frame_future_ /
-//     previous_frame_sync_point_), migrated here from MacroMCApp so the render
-//     thread is the sole owner of frame-advance state.
+//     previous_frame_sync_point_); the render thread is their sole owner.
 //   - Own a render-side camera snapshot, updated from UpdateCameraCmd. The
 //     gameplay thread never shares its live camera; it pushes an
 //     UpdateCameraCmd each tick and the render thread paints from the latest
@@ -108,9 +107,10 @@ public:
 
 private:
     void RenderThreadLoop();
-    void ApplyCommand(const RenderCommand& cmd);
+    void ApplyCommand(RenderCommand& cmd);  // moves mesh payloads
 
     mi::RHI* rhi_ = nullptr;
+    mi::Scene* scene_ = nullptr;
     std::function<void()> render_frame_fn_;
     bool bypass_ = true;
 
@@ -123,6 +123,8 @@ private:
     // Frame overlap (owned exclusively by the render side).
     std::future<void> previous_frame_future_;
     mi::TRef<mi::RHISyncPoint> previous_frame_sync_point_;
+    // The sync point stays unsignaled until the first frame is submitted.
+    bool first_frame_ = true;
 
     // Render thread (non-bypass only).
     std::thread render_thread_;

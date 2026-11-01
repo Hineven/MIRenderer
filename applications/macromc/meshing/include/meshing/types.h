@@ -62,8 +62,8 @@ FORCEINLINE glm::vec2 AtlasTileOriginUV(MACROMC_REGISTRY_NAMESPACE::BlockId tile
 //
 // Carries uv_base + uv_scale (+ texture_index) so the fragment shader can
 // reconstruct the per-pixel atlas UV with frac() tiling. Decoupled from the
-// renderer's DefaultStaticMeshVertex; uploaded via a dedicated geometry heap
-// in a future task.
+// renderer's DefaultStaticMeshVertex; uploaded through the GigaVoxel geometry
+// heap.
 //
 // Extensibility: PBR channels (normal/ORM/emissive maps) and per-face tiles
 // can be added here without changing the greedy-meshing algorithm.
@@ -74,7 +74,7 @@ struct VoxelVertex {
     glm::vec3 normal;          // face normal (one of ±X/±Y/±Z)
     glm::vec2 uv_base;         // atlas-space origin (bottom-left) of the block's tile
     glm::vec2 uv_scale;        // how many tiles the owning quad spans (u, v), integer counts as float
-    uint32_t  texture_index;   // block tile index (== BlockDefinition::texture_index), for future use / debug
+    uint32_t  texture_index;   // per-face tile index (from BlockDefinition::GetFaceTexture); debug only
 
     VoxelVertex() = default;
     VoxelVertex(glm::vec3 pos, glm::vec3 nrm, glm::vec2 base, glm::vec2 scale, uint32_t tex)

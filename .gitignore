@@ -41,11 +41,13 @@ local_scripts/
 # Data directory for applications/3d_viewer
 applications/3d_viewer/data/
 /applications/3d_viewer/viewer_scene.json
+applications/3d_viewer/camera_configs/
 
 # AI Agent related stuff
 AGENTS.md
 */*PLAN.md
 /.claude/settings.local.json
+.zcode/
 
 tmp/
 nul
@@ -53,3 +55,7 @@ nul
 # Build logs and temporary scripts
 *.log
 move_solutions.sh
+
+# Scratch experiments and in-progress app
+exp/
+applications/raster_display/

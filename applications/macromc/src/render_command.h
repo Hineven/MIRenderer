@@ -68,6 +68,10 @@ struct DestroyGigaVoxelShellCmd {
 struct UploadChunkMeshCmd {
     ShellId shell = kInvalidShellId;
     ChunkCoord coord {};
+    // Per non-empty subchunk, ascending; counts are derived from the next offset.
+    std::vector<uint32_t> subchunk_vertex_offsets;
+    std::vector<uint32_t> subchunk_index_offsets;
+    std::vector<mi::GigaVoxelSubchunkMetadata> subchunk_metadata;
     std::vector<mi::GigaVoxelVertex> vertices;
     std::vector<uint32_t> indices;
 };

@@ -6,16 +6,43 @@
 
 #include "macromc_app.h"
 
+#include <cstdio>
+#include <cstdlib>
 #include <iostream>
+
+#include <cpptrace/cpptrace.hpp>
+#include <windows.h>
 
 #if MI_ENABLE_SHADER_DEBUGGING
 #include "infra_impl/infra.h"
 #endif
 
+namespace {
+// Print a symbolized trace for crashes in headless runs.
+LONG WINAPI MacroMCCrashHandler(EXCEPTION_POINTERS * info) {
+    std::fprintf(stderr, "MacroMC crashed: exception code 0x%08lx\n",
+                 info && info->ExceptionRecord ? info->ExceptionRecord->ExceptionCode : 0ul);
+    std::fflush(stderr);
+    try {
+        auto trace = cpptrace::generate_trace(1, 64);
+        std::fprintf(stderr, "%s\n", trace.to_string().c_str());
+    } catch (...) {
+        std::fprintf(stderr, "cpptrace failed to unwind\n");
+    }
+    std::fflush(stderr);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+} // namespace
+
 int main(int argc, char** argv) {
     using namespace MI_NAMESPACE;
 
+    SetUnhandledExceptionFilter(MacroMCCrashHandler);
+
     macromc::MacroMCStartConfig cfg {};
+    if (const char* startup_command = std::getenv("MACROMC_STARTUP_COMMAND")) {
+        cfg.startup_command = startup_command;
+    }
 
 #if MI_ENABLE_SHADER_DEBUGGING
     auto infra = std::make_unique<MyInfra>(false, MI_PROJECT_ROOT);

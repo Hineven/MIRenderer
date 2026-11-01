@@ -92,8 +92,6 @@ public:
 
 private:
     void Push(RenderCommand cmd) {
-        // In bypass mode EnqueueCommand runs inline; otherwise it Pushes to the
-        // SPSC ring. The queue itself is owned by RenderThreadContext.
         queue_->Push(std::move(cmd));
     }
 

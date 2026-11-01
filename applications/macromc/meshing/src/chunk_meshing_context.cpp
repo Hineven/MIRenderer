@@ -107,25 +107,37 @@ mi::TaskRef ChunkMeshingContext::RequestMesh(ChunkCoord coord, ChunkCoord camera
     auto it = chunks_.find(coord);
     if (it == chunks_.end()) return nullptr;
     Entry& entry = it->second;
-    entry.done->store(false);
+
+    // One in-flight mesh job per chunk.
+    if (entry.pending_task) {
+        const auto state = entry.pending_task->GetState();
+        if (state == mi::TaskStateType::kReady || state == mi::TaskStateType::kPending ||
+            state == mi::TaskStateType::kRunning) {
+            return nullptr;
+        }
+    }
 
     uint32_t priority = ComputePriority(coord, camera_chunk, max_priority_distance);
 
-    // Build the TRef snapshot for the center + 8 neighbours (XZ ring; Y is full
-    // height). Each TRef copy IncRefs the chunk, keeping it alive for the task.
+    // Snapshot the center + 8 neighbours (XZ ring; Y is full height) so the
+    // worker does not touch chunks_ directly.
     ContextVoxelSource::Snapshot snapshot;
     for (int dx = -1; dx <= 1; ++dx)
         for (int dz = -1; dz <= 1; ++dz) {
             ChunkCoord nc{coord.x + dx, coord.z + dz};
             auto nit = chunks_.find(nc);
             if (nit != chunks_.end() && nit->second.chunk) {
-                snapshot.emplace(nc, nit->second.chunk);  // TRef copy = IncRef
+                snapshot.emplace(nc, nit->second.chunk);
             }
         }
 
     GreedyMesher* mesher_raw = mesher_.Raw();
-    auto result_ptr = entry.result;  // shared_ptr: keep result alive across re-mesh
-    auto done_ptr = entry.done;      // shared_ptr<atomic<bool>>: worker signals completion
+    // The previous result may still be read by the render thread.
+    auto result_ptr = std::make_shared<VoxelMeshJobResult>();
+    result_ptr->Init();
+    auto done_ptr = std::make_shared<std::atomic<bool>>(false);
+    entry.result = result_ptr;
+    entry.done = done_ptr;
 
     // The task body owns the snapshot (TRef leases) and the result; it never
     // touches chunks_ directly, so it is safe to run on a worker lock-free.

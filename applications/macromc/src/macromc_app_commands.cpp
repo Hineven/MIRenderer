@@ -4,14 +4,9 @@
  * See LICENSE for licensing.
  */
 
-// Console command registration for MacroMC. Mirrors the viewer_commands.cpp
-// pattern: each command is registered into the global mi::CommandRegistry via
-// MakeAndRegister, and its callback prints results through MI_LOG (there is no
-// separate "console output API"; the console UI / std::out consumes log lines).
-//
-// Note: MacroMC does not yet have an interactive ImGui console UI to dispatch
-// typed input through CommandRegistry::Match. Until it does, these commands are
-// reachable programmatically (e.g. a test or a scripted harness calls Match()).
+// Console command registration for MacroMC. Commands are registered into the
+// global mi::CommandRegistry; results are printed through MI_LOG, which the
+// console panel consumes.
 
 #include "macromc_app.h"
 
@@ -75,6 +70,29 @@ void RegisterMacroMCCommands(MacroMCApp& app) {
                 MI_LOG(mi::MIInfraLogType::kInfo, "mc.profiler.reset: metrics cleared");
             }
         });
+
+    mi::CommandRegistry::Get().MakeAndRegisterWithResult(
+        "mc.ui.console",
+        {mi::CommandTokenSpec::KeywordSet({"mc"}),
+         mi::CommandTokenSpec::KeywordSet({"ui"}),
+         mi::CommandTokenSpec::KeywordSet({"console"}),
+         mi::CommandTokenSpec::Free("toggle", "visible")},
+        [&app](const mi::CommandMatchResult& match) -> mi::CommandExecuteResult {
+            if (!app.HasUi()) {
+                return {false, "UI is not enabled (bypass mode only)", {}};
+            }
+            const std::string arg =
+                match.args.size() >= 4 ? match.args[3] : std::string("toggle");
+            bool visible = false;
+            if (arg.empty() || arg == "toggle") {
+                visible = !app.IsConsoleVisible();
+            } else {
+                visible = (arg == "1" || arg == "true" || arg == "on");
+            }
+            app.SetConsoleVisible(visible);
+            return {true, visible ? "console visible" : "console hidden", {}};
+        },
+        "Show or hide the MacroMC console: mc.ui.console [1|0|toggle].");
 }
 
 MACROMC_NAMESPACE_END

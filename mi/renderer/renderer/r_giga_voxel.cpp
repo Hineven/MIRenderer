@@ -104,6 +104,15 @@ void Renderer::Render_PrepareGigaVoxel(RendererView * view, [[maybe_unused]] Ren
     };
     SpawnDraws();
 
+    // No visible GigaVoxel geometry: skip the per-frame indirect buffers
+    // entirely. Creating zero-sized RDG buffers still enrolls them in the
+    // upload/barrier path and provides no draw data.
+    if (data.draw_invocation_sorting_headers.empty()) {
+        data.d_draw_commands = nullptr;
+        data.d_renderable_chunk_indices = nullptr;
+        return;
+    }
+
     data.d_draw_commands = RDGBuffer::Create(
         RHIBufferUsageFlagBits::kIndirect,
         sizeof(RHIDrawIndexedIndirectCommand) * data.draw_invocation_sorting_headers.size());

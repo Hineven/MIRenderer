@@ -69,7 +69,6 @@ BlockId BlockRegistry::GetBlockId(const std::string& name) const {
 bool BlockRegistry::IsBlockOpaque(BlockId id, BlockFace face) const {
     const BlockDefinition* def = GetDefinition(id);
     if (!def) return false;  // unknown => not opaque (conservative)
-    // TODO
     return def->solid && !def->transparent && def->IsFaceSolid(face);
 }
 

@@ -38,7 +38,6 @@ void GigaVoxelShellRegistry::HandleCommand(const CreateGigaVoxelShellCmd & cmd) 
     }
     shell_indices_[cmd.shell] = idx;
     gv->SetShellIndex(idx);
-    gv->SetPartitionAllocator(&partition_allocator_);
     // Build the instance (owns the asset) and register it into the scene.
     auto instance = mi::GigaVoxelInstance::Create(scene_, gv);
     if (!instance) return;
@@ -54,13 +53,18 @@ void GigaVoxelShellRegistry::HandleCommand(const DestroyGigaVoxelShellCmd & cmd)
     }
 }
 
-void GigaVoxelShellRegistry::HandleCommand(const UploadChunkMeshCmd & cmd) {
+void GigaVoxelShellRegistry::HandleCommand(UploadChunkMeshCmd & cmd) {
     auto it = shells_.find(cmd.shell);
     if (it == shells_.end()) return;  // shell not created yet / already destroyed
     auto chunk_id = EncodeChunkId(cmd.coord);
     mi::GigaVoxelChunkCoord gv_coord{cmd.coord.x, cmd.coord.z};
-    it->second->GetGigaVoxel()->UploadChunk(chunk_id, gv_coord,
-                                            std::move(cmd.vertices), std::move(cmd.indices));
+    it->second->GetGigaVoxel()->UploadChunk_Async(
+        chunk_id, gv_coord,
+        std::move(cmd.subchunk_vertex_offsets),
+        std::move(cmd.subchunk_index_offsets),
+        std::move(cmd.subchunk_metadata),
+        std::move(cmd.vertices),
+        std::move(cmd.indices));
 }
 
 void GigaVoxelShellRegistry::HandleCommand(const DestroyChunkMeshCmd & cmd) {

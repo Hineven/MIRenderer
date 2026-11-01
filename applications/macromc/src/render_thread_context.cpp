@@ -11,6 +11,8 @@
 
 #include "core/thr.h"
 #include "core/platform.h"
+#include "renderer/mi_renderer.h"
+#include "renderer/mi_scene.h"
 
 MACROMC_NAMESPACE_BEGIN
 
@@ -22,6 +24,7 @@ void RenderThreadContext::Initialize(mi::RHI& rhi, mi::Scene * scene,
                                      std::function<void()> render_frame_fn,
                                      bool bypass) {
     rhi_ = &rhi;
+    scene_ = scene;
     render_frame_fn_ = std::move(render_frame_fn);
     bypass_ = bypass;
     if (rhi_) {
@@ -65,8 +68,8 @@ void RenderThreadContext::DrainCommands() {
     }
 }
 
-void RenderThreadContext::ApplyCommand(const RenderCommand& cmd) {
-    std::visit([this](const auto& c) {
+void RenderThreadContext::ApplyCommand(RenderCommand& cmd) {
+    std::visit([this](auto& c) {
         using T = std::decay_t<decltype(c)>;
         if constexpr (std::is_same_v<T, UpdateCameraCmd>) {
             // Camera is owned by the RTC itself (it's per-view, not per-shell).
@@ -99,11 +102,21 @@ void RenderThreadContext::TickRender() {
     //    the frame-before-last to finish (host future + GPU fence), then submit
     //    this frame. See THREAD_MODEL.md and viewer_app.cpp.
     if (!rhi_) return;
-    if (previous_frame_future_.valid()) previous_frame_future_.wait();
-    if (previous_frame_sync_point_) {
-        previous_frame_sync_point_->Wait();
-        previous_frame_sync_point_->Reset();
+    // The sync point stays unsignaled until the first frame is submitted.
+    if (first_frame_) {
+        first_frame_ = false;
+    } else {
+        if (previous_frame_future_.valid()) previous_frame_future_.wait();
+        if (previous_frame_sync_point_) {
+            previous_frame_sync_point_->Wait();
+            previous_frame_sync_point_->Reset();
+        }
     }
+    // Drain delayed frees; must happen between the frame wait and AdvanceFrame.
+    if (scene_) scene_->AdvanceFrameForDelayedDestruction();
+    if (auto *alloc = mi::Renderer::Get().GetDeviceAllocator())
+        alloc->AdvanceFrameForDelayedDestruction();
+
     previous_frame_future_ = rhi_->AdvanceFrame(previous_frame_sync_point_.Raw());
 }
 
@@ -116,9 +129,8 @@ void RenderThreadContext::RenderThreadLoop() {
 
     while (!stop_requested_.load(std::memory_order_relaxed)) {
         TickRender();
-        // Free-running render loop. Real frame-pacing (vsync / target FPS cap)
-        // lands with the GigaVoxel rendering phase; for now this spins as fast
-        // as the GPU lets it (AdvanceFrame blocks on the overlap sync).
+        // Free-running: no vsync / FPS cap yet. AdvanceFrame blocks on the
+        // overlap sync, so this runs as fast as the GPU allows.
     }
 
     mi::SetCurrentThreadType(mi::ThreadType::kUnknown);

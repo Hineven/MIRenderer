@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cmath>
 #include <iostream>
+#include <ranges>
 #include <utility>
 
 #include <glm/glm.hpp>
@@ -28,6 +29,9 @@
 
 #include "world/chunk_coord.h"
 #include "world/shell_data.h"
+
+#include "ui/console_panel.h"
+#include "ui/status_panel.h"
 
 #include <renderer/mi_giga_voxel.h>
 #include <renderer/mi_texture.h>
@@ -68,14 +72,20 @@ mi::GigaVoxelVertex ToGigaVoxelVertex(const MACROMC_MESHING_NAMESPACE::VoxelVert
 // Flatten a chunk's VoxelMeshJobResult (256 subchunk meshes) into a single
 // vertex/index pair with indices re-based into the merged vertex range.
 struct FlattenedChunk {
+    std::vector<uint32_t> subchunk_vertex_offsets;
+    std::vector<uint32_t> subchunk_index_offsets;
+    std::vector<mi::GigaVoxelSubchunkMetadata> subchunk_metadata;
     std::vector<mi::GigaVoxelVertex> vertices;
     std::vector<uint32_t> indices;
 };
 FlattenedChunk FlattenChunkMesh(const std::shared_ptr<MACROMC_MESHING_NAMESPACE::VoxelMeshJobResult> & result) {
     FlattenedChunk out;
     if (!result) return out;
-    for (const auto & sub : result->subchunk_meshes) {
+    for (const auto & [sy, sub] : std::views::enumerate(result->subchunk_meshes)) {
         if (sub.IsEmpty()) continue;
+        out.subchunk_vertex_offsets.push_back(static_cast<uint32_t>(out.vertices.size()));
+        out.subchunk_index_offsets.push_back(static_cast<uint32_t>(out.indices.size()));
+        out.subchunk_metadata.emplace_back(static_cast<uint32_t>(sy), sub.opaque);
         uint32_t base = static_cast<uint32_t>(out.vertices.size());
         for (const auto & v : sub.vertices) out.vertices.push_back(ToGigaVoxelVertex(v));
         for (auto idx : sub.indices) out.indices.push_back(idx + base);
@@ -307,8 +317,20 @@ void MacroMCApp::Initialize(std::unique_ptr<MIInfraInterface> infra, const Macro
     rhi.InitializeSwapChain(&surface, cfg.window_width, cfg.window_height);
 
     InitRenderer();
-    // TODO: configure view_ film size / camera once the renderer hookup lands
-    // (part of the GigaVoxel rendering phase).
+
+    view_->film_width_ = cfg.window_width;
+    view_->film_height_ = cfg.window_height;
+    view_->camera_.position = glm::vec3(0.0f, 130.0f, 0.0f);
+    view_->camera_.direction = glm::normalize(glm::vec3(0.0f, -0.5f, -1.0f));
+    view_->camera_.up = glm::vec3(0.0f, 1.0f, 0.0f);
+    view_->camera_.fov_Y = glm::radians(60.0f);
+    view_->camera_.near_plane = 0.1f;
+    view_->camera_.far_plane = 1000.0f;
+    scene_->CreateOnDevice();
+    scene_->directional_light_.enabled = true;
+    scene_->directional_light_.direction = glm::normalize(glm::vec3(-6.5f, -3.7f, 7.5f));
+    scene_->directional_light_.color = glm::vec3(1.0f, 0.95f, 0.9f);
+    scene_->directional_light_.intensity = 1.0f;
 
     // Wire the render-thread context. The render callback is bound to this app
     // (it calls RenderFrame + StageS3_Upload). bypass_render_thread_ comes from
@@ -325,7 +347,30 @@ void MacroMCApp::Initialize(std::unique_ptr<MIInfraInterface> infra, const Macro
     }, bypass_render_thread_);
 
     InitWorldSubsystems();
-    RegisterMacroMCCommands(*this);  // mc.profiler.dump / .reset
+
+    if (bypass_render_thread_) {
+        ui_ = std::make_unique<ui::UiHost>();
+        ui::UiConfig ui_config;
+        ui_config.show_console = true;
+        if (ui_->Initialize(window_, ui_config)) {
+            auto* console = ui_->AddPanel<ui::ConsolePanel>();
+            console->SetVisible(ui_config.show_console);
+            auto* status = ui_->AddPanel<ui::StatusPanel>();
+            status->SetProvider([this] { return MakeUiStatus(); });
+        } else {
+            MI_WARN("MacroMC: failed to initialize the UI; continuing without it.");
+            ui_.reset();
+        }
+    } else {
+        MI_WARN("MacroMC: UI is only enabled in bypass mode for now.");
+    }
+
+    RegisterMacroMCCommands(*this);
+
+    if (ui_ && !cfg.startup_command.empty()) {
+        MI_INFO("MacroMC: executing startup command: {}", cfg.startup_command);
+        ui_->ExecuteCommand(cfg.startup_command);
+    }
 
     MI_LOG(MIInfraLogType::kInfo, "MacroMC initialization complete.");
 }
@@ -354,11 +399,20 @@ void MacroMCApp::Destroy() {
     chunk_registry_ = nullptr;  // drops non-owning ChunkData* refs
     world_data_ = nullptr;      // releases the owning TRef<ChunkData> storage
 
+    // Must run while the RHI is still alive (font atlas, log callback).
+    if (ui_) {
+        ui_->Shutdown();
+        ui_.reset();
+    }
+
+    // The shell registry owns GigaVoxel instances, which are scene renderables.
+    // Drop them (and the RHI sync point) while the scene is still alive, so the
+    // instances can be queued for delayed destruction.
+    render_ctx_.reset();
+
     view_.reset();
     if (scene_) scene_->ForceFlushDelayedDestruction();
     scene_.reset();
-
-    render_ctx_.reset();  // drops the RHI sync point; RHI teardown comes next
 
     Renderer::DestroySingleton();
 
@@ -386,6 +440,7 @@ void MacroMCApp::Destroy() {
 // Tick stages (TICK_PACING contract).
 // =============================================================================
 void MacroMCApp::TickGameplay() {
+    ++tick_index_;
     // Time the whole gameplay tick. Individual stages also self-time.
     auto tick_scope = profiler_ ? profiler_->Scope("tick.total") : Profiler::ScopeHandle{};
 
@@ -422,8 +477,7 @@ void MacroMCApp::StageS0_Registry() {
     // chunk set + active set is stable for the tick.
     if (!chunk_registry_ || !streamer_) return;
 
-    // Compute the camera chunk (fly camera stands in for the player for now)
-    // and drive the streamer. The streamer does envelope diff, graceful
+    // Compute the camera chunk (stands in for the player) and drive the streamer. The streamer does envelope diff, graceful
     // unload, worldgen harvest, and dirty-set production — everything that
     // does not depend on the renderer.
     ChunkCoord cam_chunk{};
@@ -517,14 +571,22 @@ void MacroMCApp::StageS3_Upload() {
     // context's chunks_ map is single-threaded), so flattening happens here.
     if (!pending_uploads_.empty() && render_ctx_ && primary_terrain_shell_ != kInvalidShellId) {
         auto & registry = render_ctx_->ShellRegistry();
+        // Bound the per-frame geometry/BLAS churn; the rest stays queued.
+        constexpr size_t kMaxUploadsPerFrame = 32;
+        size_t uploads_this_frame = 0;
         for (auto it = pending_uploads_.begin(); it != pending_uploads_.end();) {
+            if (uploads_this_frame >= kMaxUploadsPerFrame) break;
             const ChunkCoord & coord = it->first;
             auto flat = FlattenChunkMesh(it->second);
             it = pending_uploads_.erase(it);
             if (flat.vertices.empty() || flat.indices.empty()) continue;
+            ++uploads_this_frame;
             UploadChunkMeshCmd cmd;
             cmd.shell = primary_terrain_shell_;
             cmd.coord = coord;
+            cmd.subchunk_vertex_offsets = std::move(flat.subchunk_vertex_offsets);
+            cmd.subchunk_index_offsets = std::move(flat.subchunk_index_offsets);
+            cmd.subchunk_metadata = std::move(flat.subchunk_metadata);
             cmd.vertices = std::move(flat.vertices);
             cmd.indices = std::move(flat.indices);
             registry.HandleCommand(cmd);
@@ -542,12 +604,6 @@ void MacroMCApp::StageS3_Upload() {
 
 void MacroMCApp::StageBoundary() {
     auto stage_scope = profiler_ ? profiler_->Scope("stage.boundary") : Profiler::ScopeHandle{};
-    // The cross-thread handoff point (THREAD_MODEL.md §6): push the gameplay-
-    // side state the render thread needs into the command queue. At minimum,
-    // an UpdateCamera each tick so the render-side camera snapshot tracks the
-    // player. (Future: UploadChunkMesh for newly-meshed chunks, DestroyChunkMesh
-    // for unloaded chunks — wired in the GigaVoxel phase.)
-    // In bypass mode EnqueueCommand runs inline, so this is a no-cost direct call.
     if (render_ctx_) {
         render_ctx_->EnqueueCommand(MakeCameraCommand());
     }
@@ -559,13 +615,9 @@ void MacroMCApp::StageS4_LoosePhysics() {
     // Emits physics events back into the bus for next tick's S1. Stub.
 }
 
-// =============================================================================
-// RenderFrame — placeholder. The real graph (clear backbuffer + Renderer::Render
-// + ImGui overlay) lands with the GigaVoxel rendering phase; for now the loop
-// only advances the frame so the window stays responsive.
-// =============================================================================
 void MacroMCApp::RenderFrame() {
     if (!view_ || !scene_ || !render_ctx_) return;
+    ++render_frame_count_;
 
     // Apply the latest render-side camera snapshot (updated from UpdateCameraCmd
     // in DrainCommands) to the view's camera, so the renderer paints from it
@@ -587,6 +639,10 @@ void MacroMCApp::RenderFrame() {
     // Render the scene (adds the GigaVoxel per-chunk BLAS build pass + the
     // standard deferred/ray-tracing passes into the builder).
     Renderer::Get().Render(view_.get(), builder);
+
+    if (ui_) {
+        ui_->RenderTo(builder, backbuffer);
+    }
 
     auto graph = builder.Compile("MacroMCFrame");
     graph->Execute(pool_.Raw());
@@ -614,6 +670,16 @@ void MacroMCApp::RunSingleThreaded() {
     while (!glfwWindowShouldClose(window_)) {
         glfwPollEvents();
         auto frame_start = std::chrono::steady_clock::now();
+
+        if (ui_) {
+            ui_frame_ms_ = cpu_duration * 1000.0f;
+            const float fps = cpu_duration > 0.0f ? 1.0f / cpu_duration : 0.0f;
+            ui_fps_ = ui_fps_ > 0.0f ? ui_fps_ * 0.9f + fps * 0.1f : fps;
+            ui_->BeginFrame(cpu_duration);
+            ui_->TickPanels();
+            ui_->DrawPanels();
+            ui_->EndFrame();
+        }
 
         // Fixed-timestep simulation: catch up the world in kFixedTickDt steps.
         tick_accumulator_ += static_cast<double>(cpu_duration);
@@ -651,14 +717,11 @@ void MacroMCApp::RunMultiThreaded() {
     gameplay_thread_ = std::thread([this] { GameplayThreadLoop(); });
     render_ctx_->Start();
 
-    // Main loop: glfw + a minimal input handoff to gameplay.
-    // (Full input routing — key/mouse state → gameplay — lands with the input
-    // system. For now the gameplay thread reads view_->camera_ directly since
-    // in this skeleton the fly-camera controller still runs where it always did;
-    // real decoupling of input ownership is a follow-up.)
+    // Main loop: window events only. There is no input routing yet, so the
+    // camera stays where Initialize put it.
     while (!glfwWindowShouldClose(window_)) {
         glfwPollEvents();
-        std::this_thread::yield();  // don't spin; glfwPollEvents isn't blocking
+        std::this_thread::yield();
     }
 
     // Shutdown: signal threads, join, then Destroy() does the subsystem teardown.
@@ -700,6 +763,38 @@ UpdateCameraCmd MacroMCApp::MakeCameraCommand() const {
         cmd.fov_y_rad = view_->camera_.fov_Y;     // Camera uses `fov_Y` (radians)
     }
     return cmd;
+}
+
+// =============================================================================
+// UI panel data
+// =============================================================================
+ui::UiStatus MacroMCApp::MakeUiStatus() const {
+    ui::UiStatus status;
+    status.fps = ui_fps_;
+    status.frame_ms = ui_frame_ms_;
+    status.frame_index = render_frame_count_;
+    status.tick_index = tick_index_;
+    if (chunk_registry_) {
+        status.chunks = static_cast<uint32_t>(chunk_registry_->GetEntryCount());
+    }
+    status.uploads_pending = static_cast<uint32_t>(pending_uploads_.size());
+    status.meshes_in_flight = static_cast<uint32_t>(meshes_in_flight_.size());
+    return status;
+}
+
+void MacroMCApp::SetConsoleVisible(bool visible) {
+    if (!ui_) return;
+    if (auto* console = ui_->Console()) {
+        console->SetVisible(visible);
+    }
+}
+
+bool MacroMCApp::IsConsoleVisible() const {
+    if (!ui_) return false;
+    if (auto* console = ui_->Console()) {
+        return console->IsVisible();
+    }
+    return false;
 }
 
 MACROMC_NAMESPACE_END

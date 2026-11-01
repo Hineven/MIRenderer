@@ -7,13 +7,35 @@
 #include <renderer/mi_renderer.h>
 #include <renderer/mi_noise.h>
 #include <renderer/mi_resource_allocator.h>
+#include <renderer/mi_static_mesh.h>
+#include <renderer/mi_volume_grid.h>
+#include <renderer/mi_giga_voxel.h>
 #include "dlss/ngx_context.h"
 #include "dlss/dlss_rr_context.h"
 #include "sobol_samples.h"
 #include "rhi/rhi_buffer.h"
 
 MI_NAMESPACE_BEGIN
+
+namespace {
+// Shader macro injection (MI_RENDERABLE_TYPE_*) is driven by the static
+// RayTracedRenderableClassRegistrator objects defined in each built-in
+// renderable's translation unit. A static library only pulls object files that
+// resolve a referenced symbol, so an application that never mentions
+// StaticMesh/VolumeGrid (for example a voxel-only app) would otherwise compile
+// its shaders without those macros and fail on undeclared MI_RENDERABLE_TYPE_*.
+// Referencing the registrators here forces the object files (and therefore
+// their static initializers) into every executable that links the renderer.
+const void * const g_builtin_renderable_class_anchors[] = {
+    &StaticMeshInstance::kClassRegistrator,
+    &VolumeGridInstance::kClassRegistrator,
+    &GigaVoxelInstance::kClassRegistrator,
+};
+} // namespace
+
 void Renderer::Init(DeviceBindlessResourceAllocator * allocator, RDGResourcePool * pool) {
+    // Keep the anchor array alive (see its comment above).
+    (void)g_builtin_renderable_class_anchors;
     device_allocator_ = allocator;
     pool_ = pool;
     // Initialize blue noise texture
