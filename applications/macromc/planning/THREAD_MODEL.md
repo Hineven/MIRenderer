@@ -5,7 +5,7 @@
 
 ## 0. 为什么要分离
 
-S3 即将从 stub 变成真正的 GPU upload（GigaVoxel）。单线程下 S3 的 GPU upload 会阻塞 gameplay 的固定时间步长（20 TPS）。而且 GigaVoxel 的 LOD streaming 是 render 侧的自主行为（见 §2），它和 gameplay tick 是两种不同频率、不同数据的工作，强行串在一个线程里会互相拖累。
+S3 即将从 stub 变成真正的 GPU upload（GigaVoxel）。单线程下 S3 的 GPU upload 会阻塞 gameplay 的固定时间步长（当前 60 Hz）。而且 GigaVoxel 的 LOD streaming 是 render 侧的自主行为（见 §2），它和 gameplay tick 是两种不同频率、不同数据的工作，强行串在一个线程里会互相拖累。
 
 核心原则：**gameplay 线程永远不碰 RHI**。这绕开了 mi/renderer 核心层的所有跨线程风险（RHIResource 非原子 refcount、SPSC 删除队列、owner_thread_ 断言）——因为只有 render 线程碰 RHIResource，那套单线程假设全部成立，不用改。
 
@@ -17,7 +17,7 @@ S3 即将从 stub 变成真正的 GPU upload（GigaVoxel）。单线程下 S3 �
 
 ```
 main 线程:     glfw + 窗口 + input 处理 → 投递 input 给 gameplay
-gameplay 线程: 固定 20 TPS, S0→S1→S2→boundary→S4, 纯 host 计算
+gameplay 线程: 固定 60 Hz（统一速率；多速率以后再加）, S0→S1→S2→boundary→S4, 纯 host 计算
 render 线程:   自由 FPS, drain gameplay 命令 + GigaVoxel 自主 streaming/LOD + RenderFrame + AdvanceFrame
 ```
 
@@ -92,7 +92,7 @@ TICK_PACING 的 stage 契约（S0→S1→S2→S3→boundary→S4）在分离后�
 
 ## 7. 风险与待定点
 
-- **命令队列积压**：gameplay 20 TPS × 每次 N 条命令，render 60 FPS drain。如果 render 帧率掉到 gameplay 以下，队列积压。需要监控（profiler gauge）+ 可能的限流。SPSC ring 满了要处理（丢/等/动态扩容）。
+- **命令队列积压**：gameplay 60 TPS × 每次 N 条命令，render 60 FPS drain。如果 render 帧率掉到 gameplay 以下，队列积压。需要监控（profiler gauge）+ 可能的限流。SPSC ring 满了要处理（丢/等/动态扩容）。
 - **bypass 宏的覆盖度**：所有跨线程代码路径都要被 bypass 短路。漏一处，bypass 模式下仍并发 = 失去调试意义。需要一个清晰的抽象（命令队列本身在 bypass 下变成直接执行）。
 - ~~**GigaVoxel 的数据入口**~~ **[已确认 2026-06-17]**：mesh 数据移交（路径 A）。`UploadChunkMeshCmd` 携带扁平化后的 `{vector<GigaVoxelVertex>, vector<uint32_t>}`，indices chunk-local。`GigaVoxelVertex` 作为跨层数据契约（renderer 层类型对 game 层可见，符合 mirenderer "下层对上层可见"的分层约定）。LFC/TFC 需要的"表面块 + 颜色旁路"是 macromc mesher 的另一个输出，以后作为另一条命令（非同一 payload）。flatten + 转换在 **render thread** 做（因为 meshing result 只能在 render/main thread 读，`ChunkMeshingContext::chunks_` 单线程），StageS3 直接调 GigaVoxelShellRegistry（不经 SPSC 队列，那是 game→render 专用）。
 

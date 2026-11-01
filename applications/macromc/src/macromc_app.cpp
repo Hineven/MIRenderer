@@ -63,9 +63,7 @@ mi::GigaVoxelVertex ToGigaVoxelVertex(const MACROMC_MESHING_NAMESPACE::VoxelVert
     out.position = v.position;
     out.normal = v.normal;
     out.uv_base = v.uv_base;
-    out.uv_scale = v.uv_scale;
     out.texture_index = v.texture_index;
-    out._pad = 0;
     return out;
 }
 
@@ -93,8 +91,9 @@ FlattenedChunk FlattenChunkMesh(const std::shared_ptr<MACROMC_MESHING_NAMESPACE:
     return out;
 }
 
-// Placeholder 4096^2 atlas: one solid color per builtin block tile. Enough to
-// exercise the atlas bindless path; real atlas baking is out of scope.
+// Placeholder block atlas: one solid color per builtin block tile. Dimensions
+// come from the macromc atlas layout constants. Enough to exercise the atlas
+// bindless path; real atlas baking is out of scope.
 TRef<mi::Texture> BuildPlaceholderAtlas() {
     struct Color { uint8_t r, g, b, a; };
     const std::array<Color, 8> tile_colors = {{
@@ -108,8 +107,8 @@ TRef<mi::Texture> BuildPlaceholderAtlas() {
         {130, 100,  60, 255}, // 7: grass side
     }};
     auto atlas = mi::Texture::Create(mi::PixelFormatType::kR8G8B8A8_UNORM,
-        MACROMC_MESHING_NAMESPACE::kAtlasTilesPerRow * MACROMC_MESHING_NAMESPACE::kAtlasTileTexelSize,
-        MACROMC_MESHING_NAMESPACE::kAtlasTilesPerCol * MACROMC_MESHING_NAMESPACE::kAtlasTileTexelSize, 1, 1);
+        MACROMC_MESHING_NAMESPACE::kAtlasWidthTexels,
+        MACROMC_MESHING_NAMESPACE::kAtlasHeightTexels, 1, 1);
     atlas->SetName("GigaVoxelAtlasPlaceholder");
     // Procedurally paint the CPU mirror in place (constructor pre-allocates it
     // zero-filled; GetBinaryMutable marks it as holding meaningful data + dirty).
@@ -307,6 +306,15 @@ void MacroMCApp::Initialize(std::unique_ptr<MIInfraInterface> infra, const Macro
 
     StartWindow(cfg);
 
+    // Unified input. Installed before the UI backend (ImGui chains onto our
+    // GLFW callbacks); the adapter itself also chains whatever was installed
+    // before it, so either init order is safe.
+    input_ = std::make_unique<input::InputAdapter>();
+    if (!input_->Initialize(window_)) {
+        MI_WARN("MacroMC: failed to initialize the input adapter; continuing without input.");
+        input_.reset();
+    }
+
     // Swapchain.
     VkSurfaceKHR surface {};
     auto& rhi = RHI::Get();
@@ -320,12 +328,16 @@ void MacroMCApp::Initialize(std::unique_ptr<MIInfraInterface> infra, const Macro
 
     view_->film_width_ = cfg.window_width;
     view_->film_height_ = cfg.window_height;
-    view_->camera_.position = glm::vec3(0.0f, 130.0f, 0.0f);
-    view_->camera_.direction = glm::normalize(glm::vec3(0.0f, -0.5f, -1.0f));
-    view_->camera_.up = glm::vec3(0.0f, 1.0f, 0.0f);
     view_->camera_.fov_Y = glm::radians(60.0f);
     view_->camera_.near_plane = 0.1f;
     view_->camera_.far_plane = 1000.0f;
+
+    // Fly-camera player. The initial orientation matches the old fixed camera
+    // (looking down -Z at ~26.6 degrees).
+    player_ = std::make_unique<gameplay::PlayerEntity>(1);
+    player_->SetPosition(glm::dvec3(0.0, 130.0, 0.0));
+    player_->SetViewAngles(0.0f, glm::radians(-26.565f));
+    SyncCameraFromPlayer();
     scene_->CreateOnDevice();
     scene_->directional_light_.enabled = true;
     scene_->directional_light_.direction = glm::normalize(glm::vec3(-6.5f, -3.7f, 7.5f));
@@ -398,6 +410,13 @@ void MacroMCApp::Destroy() {
     event_bus_ = nullptr;
     chunk_registry_ = nullptr;  // drops non-owning ChunkData* refs
     world_data_ = nullptr;      // releases the owning TRef<ChunkData> storage
+
+    // Input adapter first: unhook it before the window/UI go away. Its GLFW
+    // thunks stay installed but become no-ops once the instance is removed.
+    if (input_) {
+        input_->Shutdown();
+        input_.reset();
+    }
 
     // Must run while the RHI is still alive (font atlas, log callback).
     if (ui_) {
@@ -500,6 +519,13 @@ void MacroMCApp::StageS0_Registry() {
 
 void MacroMCApp::StageS1_Simulation() {
     auto stage_scope = profiler_ ? profiler_->Scope("stage.S1_simulation") : Profiler::ScopeHandle{};
+    // Drain the input adapter once per tick. Held keys persist here without new
+    // events; edges/scroll are the accumulated deltas since the previous tick.
+    // The action layer then turns it into semantic actions for gameplay.
+    if (input_) {
+        last_gameplay_input_ = input_->ConsumeGameplay();
+        action_state_.Update(last_gameplay_input_, action_map_);
+    }
     // Checkerboard gameplay tick. Drains events from the bus at start, emits
     // new events during the tick. Stub for now.
     if (event_bus_) {
@@ -668,8 +694,27 @@ void MacroMCApp::Run() {
 void MacroMCApp::RunSingleThreaded() {
     float cpu_duration = 0.0f;
     while (!glfwWindowShouldClose(window_)) {
+        // Clear app-level key edges before GLFW fills them this frame.
+        if (input_) input_->BeginFrame();
         glfwPollEvents();
         auto frame_start = std::chrono::steady_clock::now();
+
+        // Esc releases the mouse and brings the console back. App-level
+        // shortcut: it works regardless of the UI/gameplay input gates.
+        if (input_ && input_->WasKeyPressed(input::Key::kEscape) && input_->IsMouseCaptured()) {
+            input_->SetMouseCaptured(false);
+            SetConsoleVisible(true);
+        }
+
+        // Input arbitration: any focused/hovered ImGui panel owns the keyboard
+        // and mouse, so the gameplay tick must not see those events. A captured
+        // mouse is owned by the player, so hovering is irrelevant then.
+        if (input_) {
+            const bool ui_owns_input = ui_ &&
+                (ui_->WantCaptureKeyboard() ||
+                 (!input_->IsMouseCaptured() && ui_->WantCaptureMouse()));
+            input_->SetGameplayEnabled(!ui_owns_input);
+        }
 
         if (ui_) {
             ui_frame_ms_ = cpu_duration * 1000.0f;
@@ -683,12 +728,24 @@ void MacroMCApp::RunSingleThreaded() {
 
         // Fixed-timestep simulation: catch up the world in kFixedTickDt steps.
         tick_accumulator_ += static_cast<double>(cpu_duration);
-        if (tick_accumulator_ > kFixedTickDt * 5.0) {
-            tick_accumulator_ = kFixedTickDt * 5.0;  // clamp: avoid spiral-of-death
+        constexpr double kMaxAccumulated = kFixedTickDt * kMaxCatchUpTicks;
+        if (tick_accumulator_ > kMaxAccumulated) {
+            tick_accumulator_ = kMaxAccumulated;  // clamp: avoid spiral-of-death
         }
         while (tick_accumulator_ >= kFixedTickDt) {
             TickGameplay();       // S0/S1/S2/boundary/S4 (boundary pushes cmds inline)
             tick_accumulator_ -= kFixedTickDt;
+        }
+
+        // Fly camera: one update per rendered frame, after the ticks so the
+        // action state is fresh. RenderFrame paints from the render-side camera
+        // snapshot, so push the pose every frame; the tick boundary only pushes
+        // it once per tick.
+        if (player_ && input_) {
+            const input::ViewInputDelta look = input_->ConsumeViewDelta();
+            player_->Update(action_state_, look.look, cpu_duration);
+            SyncCameraFromPlayer();
+            if (render_ctx_) render_ctx_->EnqueueCommand(MakeCameraCommand());
         }
 
         // Render side: drains the (inline-applied) command queue + paints +
@@ -717,9 +774,12 @@ void MacroMCApp::RunMultiThreaded() {
     gameplay_thread_ = std::thread([this] { GameplayThreadLoop(); });
     render_ctx_->Start();
 
-    // Main loop: window events only. There is no input routing yet, so the
-    // camera stays where Initialize put it.
+    // Main loop: window events only. Input is collected by the adapter's GLFW
+    // callbacks; the gameplay thread drains it per tick. There is no UI in this
+    // mode. The fly camera is bypass-only for now: a per-frame camera on main
+    // has no channel to the render thread yet.
     while (!glfwWindowShouldClose(window_)) {
+        if (input_) input_->BeginFrame();
         glfwPollEvents();
         std::this_thread::yield();
     }
@@ -731,27 +791,49 @@ void MacroMCApp::RunMultiThreaded() {
 }
 
 // -----------------------------------------------------------------------------
-// Gameplay thread body: fixed 20 TPS loop running TickGameplay. Never touches
+// Gameplay thread body: fixed-rate loop running TickGameplay. Never touches
 // the RHI — all rendering intent flows through the command queue.
 // -----------------------------------------------------------------------------
 void MacroMCApp::GameplayThreadLoop() {
     mi::SetCurrentThreadType(mi::ThreadType::kGameplayThread);
     InitializePlatformBackgroundThreadContext_Worker();
 
-    constexpr auto kTickInterval = std::chrono::milliseconds(50);  // 20 TPS
+    // Deadline pacing instead of "tick then sleep(interval)": sleeping a fixed
+    // duration accumulates scheduler/sleep-granularity drift and holds the rate
+    // below nominal. Advancing a deadline keeps the long-run rate exact; a tick
+    // that overran runs immediately (catch-up). If we fall further than
+    // kMaxCatchUpTicks behind, resync instead of replaying stale ticks.
+    const auto tick_interval = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+        std::chrono::duration<double>(kFixedTickDt));
+    const auto max_lag = tick_interval * kMaxCatchUpTicks;
+    auto next_tick = std::chrono::steady_clock::now();
     while (!stop_requested_.load(std::memory_order_relaxed)) {
-        auto tick_start = std::chrono::steady_clock::now();
         TickGameplay();
-        // Sleep the remainder of the tick interval to hold 20 TPS. If the tick
-        // overran the interval, don't sleep (we're behind) — but the loop won't
-        // spiral because TickGameplay is bounded (no blocking waits).
-        auto elapsed = std::chrono::steady_clock::now() - tick_start;
-        if (elapsed < kTickInterval) {
-            std::this_thread::sleep_for(kTickInterval - elapsed);
+        next_tick += tick_interval;
+        const auto now = std::chrono::steady_clock::now();
+        if (next_tick > now) {
+            std::this_thread::sleep_until(next_tick);
+        } else if (now - next_tick > max_lag) {
+            next_tick = now;
         }
     }
 
     mi::SetCurrentThreadType(mi::ThreadType::kUnknown);
+}
+
+void MacroMCApp::SyncCameraFromPlayer() {
+    if (!view_ || !player_) return;
+    view_->camera_.position = glm::vec3(player_->GetPosition());
+    view_->camera_.direction = player_->GetForward();
+    view_->camera_.up = glm::vec3(0.0f, 1.0f, 0.0f);
+}
+
+bool MacroMCApp::IsMouseCaptured() const {
+    return input_ && input_->IsMouseCaptured();
+}
+
+void MacroMCApp::SetMouseCaptured(bool captured) {
+    if (input_) input_->SetMouseCaptured(captured);
 }
 
 UpdateCameraCmd MacroMCApp::MakeCameraCommand() const {

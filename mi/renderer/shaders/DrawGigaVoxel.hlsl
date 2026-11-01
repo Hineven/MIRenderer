@@ -47,8 +47,9 @@ struct DrawGigaVoxelVCVSOut {
 
 DrawGigaVoxelVCVSOut DrawGigaVoxelVCVS (
     // Only the position attribute is bound (see SHADER_VERTEX_ATTRIBUTE in
-    // r_giga_voxel.cpp). normal/uv_base/uv_scale are resolved at decode time
-    // from the global GigaVoxelVertex uber buffer, not needed in the raster VS.
+    // r_giga_voxel.cpp). normal/uv_base/texture_index are resolved at decode
+    // time from the global GigaVoxelVertex uber buffer, not needed in the
+    // raster VS.
     float3 Position SEMANTICS(position),
     VERTEX_SHADER_INSTANCE_INDEX_SV_PARAMS
 ) {

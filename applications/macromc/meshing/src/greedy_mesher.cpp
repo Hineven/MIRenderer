@@ -121,23 +121,28 @@ void GreedyMesher::MeshFaceDirection(const ChunkData& chunk,
     constexpr int N = static_cast<int>(kSubChunkSize); // 16
     std::array<MaskEntry, N * N> mask{};
 
-    // BlockFace the face looks toward (front), and the owner face we see (back).
+    // The face we are emitting belongs to the OWNER block and points along
+    // normal_sign * axis[d]. The neighbour across it exposes the OPPOSITE face
+    // toward us, and that is the face whose solidity decides occlusion.
     // BlockFace order: kPosX=0,kNegX=1,kPosY=2,kNegY=3,kPosZ=4,kNegZ=5 (Pos=even, Neg=odd).
     using F = BlockFace;
-    F front_face;
+    F owner_face;
     if (d == 0) {
-        front_face = (normal_sign > 0) ? F::kPosX : F::kNegX;
+        owner_face = (normal_sign > 0) ? F::kPosX : F::kNegX;
     } else if (d == 1) {
-        front_face = (normal_sign > 0) ? F::kPosY : F::kNegY;
+        owner_face = (normal_sign > 0) ? F::kPosY : F::kNegY;
     } else {
-        front_face = (normal_sign > 0) ? F::kPosZ : F::kNegZ;
+        owner_face = (normal_sign > 0) ? F::kPosZ : F::kNegZ;
     }
-    F back_face = OppositeFace(front_face);
+    F neighbor_face = OppositeFace(owner_face);
 
     // Chunks span full height, so block_origin.y is already the absolute local y
     // of the subchunk's (0,0,0) corner within the chunk.
-    const int chunk_local_y_base = subchunk_index * kSubChunkSize;
-    glm::ivec3 subchunk_world_origin = glm::ivec3(chunk.GetCoord().x * kChunkSizeX, chunk_local_y_base, chunk.GetCoord().z * kChunkSizeZ);
+    const int chunk_local_y_base = subchunk_index * static_cast<int>(kSubChunkSize);
+    glm::ivec3 subchunk_world_origin(
+        static_cast<int>(chunk.GetCoord().x) * static_cast<int>(kChunkSizeX),
+        chunk_local_y_base,
+        static_cast<int>(chunk.GetCoord().z) * static_cast<int>(kChunkSizeZ));
 
     for (int L = 0; L < N; ++L) {
         // Build the visibility mask for this sweep layer.
@@ -159,7 +164,7 @@ void GreedyMesher::MeshFaceDirection(const ChunkData& chunk,
                 if (!IsRenderable(owner)) continue;
                 // Does the block actually render this face?
                 const BlockDefinition* odef = registry_.GetDefinition(owner);
-                if (!odef || !odef->IsFaceRendered(back_face)) continue;
+                if (!odef || !odef->IsFaceRendered(owner_face)) continue;
 
                 // Front neighbor: voxel at local depth L + normal_sign.
                 glm::ivec3 nlp = subchunk_local_position;
@@ -180,8 +185,8 @@ void GreedyMesher::MeshFaceDirection(const ChunkData& chunk,
                     front_id = source.GetBlockIdAtWorld(neighbor_world_position.x, neighbor_world_position.y, neighbor_world_position.z);
                 }
 
-                // Face is visible iff front neighbor is NOT solid on its opposing face.
-                if (IsFaceSolid(front_id, front_face)) {
+                // Face is visible iff the neighbour's facing side is NOT solid.
+                if (IsFaceSolid(front_id, neighbor_face)) {
                     continue; // culled
                 }
                 me.owner = owner;
@@ -196,7 +201,7 @@ void GreedyMesher::MeshFaceDirection(const ChunkData& chunk,
                 if (merged[iu * N + iv]) continue;
                 BlockId owner = mask[iu * N + iv].owner;
                 if (owner == kAirBlockId) continue;
-                if (!GetGlobalBlockRegistry().IsBlockOpaque(owner)) {
+                if (!GetGlobalBlockRegistry().IsBlockOpaque(owner, owner_face)) {
                     out_mesh.opaque = false;
                 }
 
@@ -239,12 +244,10 @@ void GreedyMesher::MeshFaceDirection(const ChunkData& chunk,
                 corner1[u] = static_cast<float>(iu + h);
                 corner1[v] = static_cast<float>(iv + w);
 
-                // Per-face texture: resolve the atlas tile for the face we are
-                // rendering (back_face = the owner's face turned toward us).
-                uint32_t tex = GetTextureIndex(owner, back_face);
-                glm::vec2 uv_base = AtlasTileOriginUV(static_cast<BlockId>(tex));
-                // UV scale: quad spans (h along u, w along v) blocks -> that many tiles.
-                glm::vec2 uv_scale(static_cast<float>(h), static_cast<float>(w));
+                // Per-face texture: resolve the atlas tile of the owner's face
+                // that points along the emission direction.
+                uint32_t tex = GetTextureIndex(owner, owner_face);
+                glm::vec2 uv_base = AtlasTileOriginUV(tex);
 
                 // Normal.
                 glm::vec3 normal(0.0f);
@@ -264,10 +267,10 @@ void GreedyMesher::MeshFaceDirection(const ChunkData& chunk,
                 glm::vec3 p01 = subchunk_chunk_local_base + corner0; p01[v] += static_cast<float>(w);
 
                 uint32_t base = static_cast<uint32_t>(out_mesh.vertices.size());
-                out_mesh.vertices.emplace_back(p00, normal, uv_base, uv_scale, tex);
-                out_mesh.vertices.emplace_back(p10, normal, uv_base, uv_scale, tex);
-                out_mesh.vertices.emplace_back(p11, normal, uv_base, uv_scale, tex);
-                out_mesh.vertices.emplace_back(p01, normal, uv_base, uv_scale, tex);
+                out_mesh.vertices.emplace_back(p00, normal, uv_base, tex);
+                out_mesh.vertices.emplace_back(p10, normal, uv_base, tex);
+                out_mesh.vertices.emplace_back(p11, normal, uv_base, tex);
+                out_mesh.vertices.emplace_back(p01, normal, uv_base, tex);
 
                 // Winding: ensure CCW when viewed from the front (normal side),
                 // so backface culling / front-face determination is correct.

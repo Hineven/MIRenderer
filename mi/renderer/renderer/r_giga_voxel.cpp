@@ -38,7 +38,7 @@ public:
         SHADER_RESOURCE_PARAMETER(StructuredBuffer, GigaVoxelChunkHeaderBuffer)
 
         // GigaVoxelVertex position attribute only (VS reads position directly;
-        // normal/uv_base/uv_scale are resolved at decode time from the global
+        // normal/uv_base are resolved at decode time from the global
         // vertex/index buffers).
         SHADER_VERTEX_BUFFER(sizeof(GigaVoxelVertex), VertexBuffer)
         SHADER_VERTEX_ATTRIBUTE(0, offsetof(GigaVoxelVertex, position),

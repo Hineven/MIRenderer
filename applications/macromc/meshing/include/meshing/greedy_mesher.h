@@ -69,9 +69,10 @@ private:
 //     on block B is visible iff B is renderable AND the neighbor across that
 //     face is not face-solid (air, water, glass, ...).
 //   - Greedily merge contiguous same-block-type visible faces into quads.
-//   - Each merged quad spanning (w,d) blocks emits 4 VoxelVertex carrying
-//     uv_base (the block's atlas tile origin) + uv_scale (w,d) for frac()
-//     tiling in the shader.
+//   - Each merged quad emits 4 VoxelVertex carrying the atlas tile origin
+//     (uv_base) + tile index. No per-vertex UV: the shader derives the
+//     per-block tiling coordinate from the chunk-local position and the face
+//     normal, so the pattern phase is independent of how quads were merged.
 //
 // The mesher is constructed with the BlockRegistry (to resolve per-face
 // solid/render flags + texture indices) and reused across many subchunks.

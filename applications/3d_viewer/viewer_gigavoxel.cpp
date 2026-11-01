@@ -43,9 +43,7 @@ GigaVoxelVertex ToGigaVoxelVertex(const MACROMC_MESHING_NAMESPACE::VoxelVertex &
     out.position = v.position;
     out.normal = v.normal;
     out.uv_base = v.uv_base;
-    out.uv_scale = v.uv_scale;
     out.texture_index = v.texture_index;
-    out._pad = 0;
     return out;
 }
 
@@ -78,9 +76,10 @@ FlattenedChunk FlattenChunkMesh(const std::shared_ptr<MACROMC_MESHING_NAMESPACE:
     return out;
 }
 
-// Build a placeholder 4096^2 block atlas: one solid color per builtin block
-// tile (stone/dirt/grass/bedrock/sand/water), 16^2 texels each. This is enough
-// to exercise the atlas bindless index path; real atlas baking is out of scope.
+// Build a placeholder block atlas: one solid color per builtin block tile.
+// Dimensions come from the macromc atlas layout constants (never hardcoded
+// here). This is enough to exercise the atlas bindless index path; real atlas
+// baking is out of scope.
 TRef<Texture> BuildPlaceholderAtlas() {
     // RGBA8 colors per atlas tile index. Tiles 0-5 are the original single-
     // texture builtins; tiles 6/7 are grass top/side (grass now uses a
@@ -98,8 +97,8 @@ TRef<Texture> BuildPlaceholderAtlas() {
     }};
 
     auto atlas = Texture::Create(PixelFormatType::kR8G8B8A8_UNORM,
-                                 MACROMC_MESHING_NAMESPACE::kAtlasTilesPerRow * MACROMC_MESHING_NAMESPACE::kAtlasTileTexelSize,
-                                 MACROMC_MESHING_NAMESPACE::kAtlasTilesPerCol * MACROMC_MESHING_NAMESPACE::kAtlasTileTexelSize,
+                                 MACROMC_MESHING_NAMESPACE::kAtlasWidthTexels,
+                                 MACROMC_MESHING_NAMESPACE::kAtlasHeightTexels,
                                  1, 1);
     atlas->SetName("GigaVoxelAtlasPlaceholder");
 

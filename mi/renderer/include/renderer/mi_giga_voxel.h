@@ -47,7 +47,8 @@ class Scene;
 //     loop (GigaVoxelInstance::Update) via an RDG pass. TLAS/PTLAS integration
 //     lands later; until then GetBLAS() returns null and the per-chunk BLASes
 //     are build-verified but not traced against.
-//   - A block-texture atlas (4096^2, 256x256 tiles of 16^2) is a GLOBAL config
+//   - A block-texture atlas (layout defined by the content side, shared by all
+//     GigaVoxel assets) is a GLOBAL config
 //     shared by all GigaVoxel assets, referenced by bindless index through
 //     GigaVoxelHeader.AtlasBindlessIndex.
 // =============================================================================
@@ -125,7 +126,7 @@ public:
 
     static TRef<GigaVoxel> Create();
 
-    // ---- Global atlas (block texture atlas, 4096^2, 256x256 tiles of 16^2) ----
+    // ---- Global atlas (block texture atlas) ----
     // Shared by ALL GigaVoxel assets. Call once at app init with a texture that
     // is already uploaded to the device; this converts it to bindless and caches
     // the bindless index. All GigaVoxelHeaders read from this global index.

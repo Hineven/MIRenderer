@@ -1,61 +1,72 @@
-# ---> CMake
+# =============================================================================
+# Build output
+# =============================================================================
+cmake-build-*/
+/build/
+/out/
 CMakeCache.txt
-CMakeFiles
-CMakeScripts
-Testing
-Makefile
+CMakeFiles/
+CMakeScripts/
+Testing/
 cmake_install.cmake
 install_manifest.txt
 compile_commands.json
 CTestTestfile.cmake
-CmakeSettngs.json
-vcpkg.json
-
-# JetBrains
-.idea/
-# CMake
-cmake-build-*/
-# vscode
-.idea/
-build/
-.vscode/
-# visual stdio
-.vs/
 CMakeSettings.json
-# Trae
+CMakeUserPresets.json
+Makefile
+*.vcxproj
+*.vcxproj.*
+*.sln
+
+# =============================================================================
+# IDE / editor
+# =============================================================================
+.idea/
+.vs/
+.vscode/
 .trae/
 
-# vcpkg
-vcpkg.json
-
-# temp file
+# =============================================================================
+# Generated at runtime (renderer, native plugins)
+# =============================================================================
 pipeline_cache.bin
 imgui.ini
+*.log
+*.nv-gpudmp
+shader_binaries/
+nul
 
-# any conda environment
-*.conda
-
-# locally used scrips for constant computation, data processing, etc.
+# =============================================================================
+# Scratch / local-only working material
+# =============================================================================
+tmp/
 local_scripts/
+exp/
+applications/raster_display/
+move_solutions.sh
 
-# Data directory for applications/3d_viewer
+# Local reference material and third-party sample dumps (not part of the build)
+ref/
+external/nvpro_ptlas_sample/
+
+# Per-machine data / config for 3d_viewer
 applications/3d_viewer/data/
 /applications/3d_viewer/viewer_scene.json
 applications/3d_viewer/camera_configs/
 
-# AI Agent related stuff
+# Stale shader experiment copies (kept on disk by accident; safe to delete)
+mi/renderer/shaders/shared/*.hlsl.tmp
+mi/renderer/shaders/shared/SharedCommon2.hlsl
+mi/renderer/shaders/shared/SharedRenderable2.hlsl
+
+# =============================================================================
+# AI tooling (local-only)
+# =============================================================================
 AGENTS.md
-*/*PLAN.md
-/.claude/settings.local.json
+.claude/
 .zcode/
+.workbuddy/
 
-tmp/
-nul
-
-# Build logs and temporary scripts
-*.log
-move_solutions.sh
-
-# Scratch experiments and in-progress app
-exp/
-applications/raster_display/
+# any conda environment
+*.conda

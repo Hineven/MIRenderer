@@ -93,7 +93,7 @@ using RenderCommand = std::variant<
 
 // SPSC lock-free ring. gameplay = single producer, render = single consumer.
 // Budget 16384 matches the RHI resource-recycle queue (rhi.h) — generous for a
-// per-tick command stream at 20 TPS. If Push ever returns false (ring full),
+// per-tick command stream at 60 TPS. If Push ever returns false (ring full),
 // the gameplay thread should retry next tick rather than drop (commands must
 // not be lost: a dropped UploadChunkMesh leaks a chunk visually).
 using RenderCommandQueue = mi::TLockFreeQueue<

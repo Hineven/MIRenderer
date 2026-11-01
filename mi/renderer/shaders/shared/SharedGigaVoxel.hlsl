@@ -15,16 +15,9 @@ MI_SHARED_HLSL_BEGIN
 // ALL GigaVoxel assets, like an MC resource pack). Per-chunk geometry
 // addressing lives in GigaVoxelChunkHeader (one row per chunk, indexed by a
 // global chunk index).
-//
-// NOTE: VertexOffset/IndexOffset/VertexCount/IndexCount below are the legacy
-// Phase-1 merged-range fields (covering the whole heap watermark) and are now
-// SUPERSEDED by the per-chunk GigaVoxelChunkHeader for geometry addressing.
-// They remain for backward compatibility / transitional code; new code should
-// resolve geometry via GigaVoxelChunkHeaderBuffer. AtlasBindlessIndex is the
-// only field still actively read here.
 // =============================================================================
 struct GigaVoxelHeader {
-    uint AtlasBindlessIndex;  // Bindless descriptor index of the 4096^2 block atlas (SRV, global)
+    uint AtlasBindlessIndex;  // Bindless descriptor index of the global block atlas (SRV)
     uint3 _Padding;
 };
 
@@ -75,11 +68,19 @@ void UnpackNonEmptySubchunkMetadataListOffset_Count(uint Packed, out uint Offset
 #endif
 
 // =============================================================================
+// Block atlas layout. Mirrors macromc::meshing::kAtlasTilesPerRow (see
+// applications/macromc/meshing/include/meshing/types.h); the atlas dimensions
+// and the per-tile UV extent are derived from this, never written out by hand.
+// =============================================================================
+#define GIGA_VOXEL_ATLAS_TILES_PER_ROW 256u
+#define GIGA_VOXEL_ATLAS_TILE_UV_EXTENT (1.0f / float(GIGA_VOXEL_ATLAS_TILES_PER_ROW))
+
+// =============================================================================
 // GigaVoxelVertex: GPU-friendly vertex format for VC (Vanilla Chunk) geometry.
 //
 // Mirrors macromc::meshing::VoxelVertex field-for-field but lives in the
-// renderer layer (no dependency on macromc) and is padded to a clean 48 bytes.
-// The macromc host code converts VoxelVertex -> GigaVoxelVertex at upload time.
+// renderer layer (no dependency on macromc). The macromc host code converts
+// VoxelVertex -> GigaVoxelVertex at upload time.
 //
 // Positions are in CHUNK-LOCAL space: the origin is the chunk's min corner, so
 // a vertex at local (0,0,0) sits at the chunk's world placement
@@ -88,17 +89,18 @@ void UnpackNonEmptySubchunkMetadataListOffset_Count(uint Packed, out uint Offset
 // (ObjectToWorld3x4() in RT) and by GigaVoxelChunkHeader.ChunkOrigin in the
 // raster / visibility path.
 //
-// Atlas UV convention (see macromc meshing/types.h):
-//   finalUv = uv_base + frac(localUv * uv_scale) * (1 / 256)
-// keeps sampling inside one 16x16 tile (256x256 tile grid in a 4096^2 atlas).
+// Atlas UV: the vertex carries no per-vertex UV. A greedy quad tiles exactly
+// one atlas tile per block, so the tile-local coordinate is recovered from the
+// CHUNK-LOCAL position and the face normal at shading time (see
+// GigaVoxelFaceTileUV in resources/GigaVoxelResources.hlsl). This keeps the
+// tiling phase identical no matter how blocks were merged into quads.
+// uv_base is the atlas-space origin (bottom-left) of the block's tile.
 // =============================================================================
 struct GigaVoxelVertex {
     float3 position;        // chunk-local vertex position (meters; world = ChunkOrigin + position)
     float3 normal;          // axis-aligned face normal (one of +-X/+-Y/+-Z)
     float2 uv_base;         // atlas-space origin (bottom-left) of the block's tile
-    float2 uv_scale;        // how many tiles the owning quad spans (u, v)
     uint   texture_index;   // block tile index (== BlockDefinition::texture_index)
-    uint   _pad;            // explicit pad -> 48 bytes, 4-byte aligned
 };
 
 // =============================================================================

@@ -12,7 +12,7 @@
 //
 // CreateGigaVoxelBringUp() generates a small voxel terrain in-process (worldgen
 // over a small chunk grid -> greedy meshing -> flatten to GigaVoxelVertex),
-// builds a placeholder 4096^2 block atlas, uploads everything into a GigaVoxel
+// builds a placeholder block atlas, uploads everything into a GigaVoxel
 // asset and returns a GigaVoxelInstance registered into the given scene.
 
 #ifndef VIEWER_GIGA_VOXEL_H

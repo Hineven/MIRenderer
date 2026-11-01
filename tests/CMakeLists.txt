@@ -172,3 +172,24 @@ target_link_libraries(macromc_profiler_test PRIVATE
     macromc_prof core infra ${GTEST_LIBRARIES})
 mi_apply_app_manifest(macromc_profiler_test)
 add_test(NAME macromc_profiler COMMAND macromc_profiler_test)
+
+# MacroMC - Input accumulator (view/gameplay consumption, gating, focus loss)
+add_executable(macromc_input_test macromc/input_accumulator_test.cpp)
+target_link_libraries(macromc_input_test PRIVATE
+    macromc_input ${GTEST_LIBRARIES})
+mi_apply_app_manifest(macromc_input_test)
+add_test(NAME macromc_input COMMAND macromc_input_test)
+
+# MacroMC - Gameplay actions (semantic actions + rebindable mapping)
+add_executable(macromc_gameplay_action_test macromc/gameplay_action_test.cpp)
+target_link_libraries(macromc_gameplay_action_test PRIVATE
+    macromc_input ${GTEST_LIBRARIES})
+mi_apply_app_manifest(macromc_gameplay_action_test)
+add_test(NAME macromc_gameplay_action COMMAND macromc_gameplay_action_test)
+
+# MacroMC - Player entity (fly camera movement + look)
+add_executable(macromc_player_entity_test macromc/player_entity_test.cpp)
+target_link_libraries(macromc_player_entity_test PRIVATE
+    macromc_gameplay ${GTEST_LIBRARIES})
+mi_apply_app_manifest(macromc_player_entity_test)
+add_test(NAME macromc_player_entity COMMAND macromc_player_entity_test)

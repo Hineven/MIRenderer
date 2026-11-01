@@ -74,6 +74,7 @@ public:
         SHADER_RESOURCE_PARAMETER(RWTexture2D, RWDebugOutput)
         SHADER_RESOURCE_PARAMETER(TextureCube, EnvironmentMap)
         SHADER_RESOURCE_PARAMETER(SamplerState, LinearWrapSampler)
+        SHADER_RESOURCE_PARAMETER(SamplerState, PointWrapSampler)
     END_SHADER_PARAMETERS()
     RDG_SHADER_USE_PARAMETERS(Params)
     DECLARE_SHADER()
@@ -214,6 +215,7 @@ void Renderer::Render_DebugView(RendererView *view, RenderGraphBuilder &builder)
         params->RWDebugOutput = view->debug_views_.visualize_ray_tracing_scene_output_.Raw();
         params->EnvironmentMap = GetSceneEnvironmentMap(view->scene_, view, builder);
         params->LinearWrapSampler = RHI::Get().GetGlobalSamplers().linear_wrap;
+        params->PointWrapSampler = RHI::Get().GetGlobalSamplers().point_wrap;
         Helpers::AddTraceRaysPass(builder, shader, params, view->film_width_, view->film_height_);
     }
     // Visualize traced rays

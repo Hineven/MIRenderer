@@ -69,7 +69,11 @@ BlockId BlockRegistry::GetBlockId(const std::string& name) const {
 bool BlockRegistry::IsBlockOpaque(BlockId id, BlockFace face) const {
     const BlockDefinition* def = GetDefinition(id);
     if (!def) return false;  // unknown => not opaque (conservative)
-    return def->solid && !def->transparent && def->IsFaceSolid(face);
+    if (!def->solid || def->transparent) return false;
+    // kCount means "block-level" (any face); indexing face_solid with it would
+    // read past the array.
+    if (face == BlockFace::kCount) return true;
+    return def->IsFaceSolid(face);
 }
 
 bool BlockRegistry::IsValidBlockId(BlockId id) const {

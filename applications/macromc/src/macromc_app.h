@@ -32,6 +32,9 @@
 #include "render_command.h"
 #include "render_thread_context.h"
 #include "gigavoxel_shell_handle.h"
+#include "input/input_adapter.h"
+#include "input/gameplay_action.h"
+#include "gameplay/player_entity.h"
 #include "ui/ui_host.h"
 
 struct GLFWwindow;
@@ -77,6 +80,14 @@ public:
     bool HasUi() const { return ui_ != nullptr; }
     bool IsConsoleVisible() const;
     void SetConsoleVisible(bool visible);
+
+    // --- Fly-camera player (bypass mode; see gameplay/player_entity.h) ---
+    gameplay::PlayerEntity* GetPlayer() const { return player_.get(); }
+    // Push the player's position/orientation into the render camera. Called
+    // after every player update and after console commands that move it.
+    void SyncCameraFromPlayer();
+    bool IsMouseCaptured() const;
+    void SetMouseCaptured(bool captured);
 
 private:
     // --- Window / RHI setup helpers (extracted from ViewerApp) ---
@@ -147,6 +158,21 @@ private:
     float ui_frame_ms_ = 0.0f;
     uint64_t tick_index_ = 0;
 
+    // Unified input adapter (main thread collects; gameplay thread consumes).
+    // Look input is consumed per rendered frame by the camera controller, not
+    // here, so it is not part of the gameplay tick.
+    std::unique_ptr<input::InputAdapter> input_;
+    // Gameplay input drained at the start of S1. Player/physics reads this.
+    input::GameplayInput last_gameplay_input_;
+    // Rebinding table + its per-tick evaluation. Gameplay reads actions, never
+    // physical keys; a rebinding UI edits action_map_ directly.
+    input::ActionMap action_map_ = input::ActionMap::CreateDefault();
+    input::ActionState action_state_;
+
+    // Fly-camera player. Frame-rate driven on the main thread in bypass mode;
+    // a future simulated player will move this state into the tick.
+    std::unique_ptr<gameplay::PlayerEntity> player_;
+
     // --- MacroMC world subsystems ---
     // WorldData is the sole owner of ChunkData (each shell holds owning
     // TRef<ChunkData>). ChunkRegistry only tracks chunk state (presence/sim)
@@ -200,9 +226,18 @@ private:
     ChunkGeneratorFn terrain_gen_fn_;
     ChunkGeneratorFn empty_gen_fn_;
 
-    // Fixed-timestep accumulator (standard game loop).
+    // Fixed-rate gameplay tick. ONE rate for everything for now (entities,
+    // physics, block updates). Split into per-system rates later if the main
+    // simulation or the wire budget demands it (see TICK_PACING.md §3).
+    static constexpr int kGameplayTicksPerSecond = 60;
+    static constexpr double kFixedTickDt = 1.0 / static_cast<double>(kGameplayTicksPerSecond);
+    // Upper bound on catch-up ticks after a stall. Beyond this the world runs
+    // slower for a moment instead of spiraling.
+    static constexpr int kMaxCatchUpTicks = 5;
+
+    // Fixed-timestep accumulator (bypass loop only; the gameplay thread paces
+    // against wall-clock deadlines).
     double tick_accumulator_ = 0.0;
-    static constexpr double kFixedTickDt = 1.0 / 60.0;  // 60 Hz simulation
 
     uint64_t render_frame_count_ = 0;
 };

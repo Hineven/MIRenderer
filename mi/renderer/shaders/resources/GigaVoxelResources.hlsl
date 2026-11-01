@@ -47,6 +47,49 @@ void DecodeGigaVoxelInstanceCustomIndex(uint InstanceCustomIndex,
 }
 
 // =============================================================================
+// Atlas UV derivation for GigaVoxel block faces.
+//
+// Vertices carry no per-vertex UV. Blocks are unit cubes and the chunk origin
+// is block-aligned, so the tile-local coordinate is a pure function of the
+// CHUNK-LOCAL position and the face normal: one atlas tile per block face, with
+// the phase independent of how the greedy mesher merged quads.
+//
+// The per-face (U,V) basis is chosen so that
+//   - cross(U, V) == face normal (consistent, non-mirrored orientation),
+//   - vertical faces have V = +Y (textures stand upright),
+//   - horizontal faces have U = +X.
+//
+//   face   U    V
+//   +X    -Z   +Y
+//   -X    +Z   +Y
+//   +Y    +X   -Z
+//   -Y    +X   +Z
+//   +Z    +X   +Y
+//   -Z    -X   +Y
+// =============================================================================
+float2 GigaVoxelFaceTileUV(float3 ChunkLocalPosition, float3 FaceNormal) {
+    // Normals are exactly axis-aligned; pick the dominant axis defensively.
+    float3 N = FaceNormal;
+    float ax = abs(N.x), ay = abs(N.y), az = abs(N.z);
+    if (ax >= ay && ax >= az) {
+        return (N.x > 0.0) ? float2(-ChunkLocalPosition.z, ChunkLocalPosition.y)
+                           : float2( ChunkLocalPosition.z, ChunkLocalPosition.y);
+    }
+    if (ay >= az) {
+        return (N.y > 0.0) ? float2(ChunkLocalPosition.x, -ChunkLocalPosition.z)
+                           : float2(ChunkLocalPosition.x,  ChunkLocalPosition.z);
+    }
+    return (N.z > 0.0) ? float2( ChunkLocalPosition.x, ChunkLocalPosition.y)
+                       : float2(-ChunkLocalPosition.x, ChunkLocalPosition.y);
+}
+
+// Map a tile-local coordinate (block units, one tile per unit) into the atlas
+// tile whose origin is UvBase. frac() keeps the sample inside the tile.
+float2 GigaVoxelAtlasUV(float2 TileUV, float2 UvBase) {
+    return UvBase + frac(TileUV) * GIGA_VOXEL_ATLAS_TILE_UV_EXTENT;
+}
+
+// =============================================================================
 // Evaluate a GigaVoxel RT hit into an IntersectionMaterial.
 //
 // `InstanceCustomIndex` is the raw InstanceID() value (NOT pre-masked): it
@@ -63,8 +106,8 @@ void DecodeGigaVoxelInstanceCustomIndex(uint InstanceCustomIndex,
 // CHUNK-LOCAL space; the per-chunk TLAS instance transform (set in
 // GigaVoxelInstance::RebuildCachedInstances = the chunk world origin) maps them
 // to world space. The caller passes ObjectToWorld3x4() / WorldToObject3x4()
-// (RT builtins, valid only at the hit-shader entry point). Atlas UV convention:
-//   finalUv = uv_base + frac(localUv * uv_scale) * (1 / 256)
+// (RT builtins, valid only at the hit-shader entry point). Atlas UV is derived
+// per block from the chunk-local position + face normal (GigaVoxelFaceTileUV).
 // =============================================================================
 IntersectionMaterial EvaluateGigaVoxelRenderableIntersectionMaterial (
     uint InstanceCustomIndex, // raw InstanceID() (encodes RenderableIndex + ChunkIndex)
@@ -129,16 +172,15 @@ IntersectionMaterial EvaluateGigaVoxelRenderableIntersectionMaterial (
     float3 LocalShadingNormal = normalize(VA.normal * w0 + VB.normal * w1 + VC.normal * w2);
     Intersection.ShadingNormal = normalize(TransformVector(NormalTransform, LocalShadingNormal));
 
-    // Interpolate atlas-local UV, then map into the atlas tile.
-    float2 LocalUV = VA.uv_base * w0 + VB.uv_base * w1 + VC.uv_base * w2;
-    float2 UVScale = VA.uv_scale; // uniform per quad
-    float2 AtlasUV = LocalUV + frac(LocalUV * UVScale) * (1.0 / 256.0);
+    // No per-vertex UV: derive one tile per block from the chunk-local position
+    // and the face normal. uv_base is uniform across the quad.
+    float2 AtlasUV = GigaVoxelAtlasUV(GigaVoxelFaceTileUV(LocalPosition, VA.normal), VA.uv_base);
 
     // Sample the block atlas (global bindless texture). RGB = albedo, A = opacity.
     Intersection.Albedo = 1.0;
     Intersection.Opacity = 1.0;
     if (GV.AtlasBindlessIndex != 0xFFFFFFFFu) {
-        float4 AlbedoOpacity = GetBindlessSRV(GV.AtlasBindlessIndex).SampleLevel(LinearWrapSampler, AtlasUV, 0);
+        float4 AlbedoOpacity = GetBindlessSRV(GV.AtlasBindlessIndex).SampleLevel(PointWrapSampler, AtlasUV, 0);
         Intersection.Albedo = AlbedoOpacity.rgb;
         Intersection.Opacity = AlbedoOpacity.a;
     }
@@ -211,16 +253,15 @@ IntersectionMaterial EvaluateGigaVoxelRenderableIntersectionMaterial (
     Intersection.GeometryNormal = normalize(TransformVector(NormalTransform, LocalGeoNormal));
     Intersection.ShadingNormal  = normalize(TransformVector(NormalTransform, LocalShadingNormal));
 
-    // Interpolate atlas-local UV, then map into the atlas tile.
-    float2 LocalUV = VA.uv_base * w0 + VB.uv_base * w1 + VC.uv_base * w2;
-    float2 UVScale = VA.uv_scale; // uniform per quad
-    float2 AtlasUV = LocalUV + frac(LocalUV * UVScale) * (1.0 / 256.0);
+    // No per-vertex UV: derive one tile per block from the chunk-local position
+    // and the face normal. uv_base is uniform across the quad.
+    float2 AtlasUV = GigaVoxelAtlasUV(GigaVoxelFaceTileUV(LocalPosition, VA.normal), VA.uv_base);
 
     // Sample the block atlas (global bindless texture). RGB = albedo, A = opacity.
     Intersection.Albedo = 1.0;
     Intersection.Opacity = 1.0;
     if (GV.AtlasBindlessIndex != 0xFFFFFFFFu) {
-        float4 AlbedoOpacity = GetBindlessSRV(GV.AtlasBindlessIndex).SampleLevel(LinearWrapSampler, AtlasUV, 0);
+        float4 AlbedoOpacity = GetBindlessSRV(GV.AtlasBindlessIndex).SampleLevel(PointWrapSampler, AtlasUV, 0);
         Intersection.Albedo = AlbedoOpacity.rgb;
         Intersection.Opacity = AlbedoOpacity.a;
     }
@@ -294,14 +335,12 @@ IntersectionMaterial EvaluateGigaVoxelVisibilityIntersectionMaterial (
     Intersection.GeometryNormal = GeometryNormal;
     Intersection.ShadingNormal  = ShadingNormal;
 
-    float2 LocalUV = VA.uv_base * w0 + VB.uv_base * w1 + VC.uv_base * w2;
-    float2 UVScale = VA.uv_scale;
-    float2 AtlasUV = LocalUV + frac(LocalUV * UVScale) * (1.0 / 256.0);
+    float2 AtlasUV = GigaVoxelAtlasUV(GigaVoxelFaceTileUV(LocalPosition, VA.normal), VA.uv_base);
 
     Intersection.Albedo = 1.0;
     Intersection.Opacity = 1.0;
     if (GV.AtlasBindlessIndex != 0xFFFFFFFFu) {
-        float4 AlbedoOpacity = GetBindlessSRV(GV.AtlasBindlessIndex).SampleLevel(LinearWrapSampler, AtlasUV, 0);
+        float4 AlbedoOpacity = GetBindlessSRV(GV.AtlasBindlessIndex).SampleLevel(PointWrapSampler, AtlasUV, 0);
         Intersection.Albedo = AlbedoOpacity.rgb;
         Intersection.Opacity = AlbedoOpacity.a;
     }
