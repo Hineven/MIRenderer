@@ -437,11 +437,7 @@ void GigaVoxel::BuildDirtyChunkBLAS_Async(DeviceBindlessResourceAllocator * allo
                 continue;
             }
             const auto & subchunk_meta = chunk_subchunks_.find(id)->second.subchunks;
-            // Lazy-create the per-chunk BLAS RHI object.
             TRef<RHIAccelerationStructure> & blas_slot = chunk_BLAS_[id];
-            if (!blas_slot) {
-                blas_slot = RHI::Get().CreateAccelerationStructure(RHIAccelerationStructureType::kBottomLevel);
-            }
             auto num_subchunks = static_cast<uint32_t>(subchunk_meta.size());
             auto as_geom = queue.Allocate<RHIASGeometry[]>(num_subchunks);
             // Each subchunk is a geometry.
@@ -463,6 +459,16 @@ void GigaVoxel::BuildDirtyChunkBLAS_Async(DeviceBindlessResourceAllocator * allo
                     }
                 };
             }
+            auto sizes = RHI::Get().GetAccelerationStructureBuildSizes({
+                RHIAccelerationStructureType::kBottomLevel,
+                RHIAccelerationStructureBuildFlagBits::kPreferFastTrace,
+                std::span<const RHIASGeometry>(as_geom, num_subchunks),
+                0
+            });
+            if (!blas_slot || blas_slot->GetSize() < sizes.acceleration_structure_size) {
+                blas_slot = RHI::Get().CreateAccelerationStructure(
+                    RHIAccelerationStructureType::kBottomLevel, sizes.acceleration_structure_size);
+            }
             auto build_info = RHIAccelerationStructureBuildGeometryInfo{
                 RHIAccelerationStructureType::kBottomLevel,
                 RHIAccelerationStructureBuildFlagBits::kPreferFastTrace,
@@ -471,11 +477,14 @@ void GigaVoxel::BuildDirtyChunkBLAS_Async(DeviceBindlessResourceAllocator * allo
                 blas_slot.Raw(),
                 {as_geom, num_subchunks}, {}, {}
             };
-            auto sizes = blas_slot->GetBuildSizes(build_info);
-            blas_slot->Create(sizes.acceleration_structure_size);
             auto scratch = RHI::Get().CreateBuffer(sizes.build_scratch_size,
                                                    RHIBufferUsageFlagBits::kAccelerationStructureScratch);
-            // Src data is already barrierred correctly.
+            queue.AccelerationStructureBarrier(
+                blas_slot.Raw(),
+                RHIPipelineStageFlagBits::kRayTracing | RHIPipelineStageFlagBits::kAccelerationStructureBuild,
+                RHIPipelineStageFlagBits::kAccelerationStructureBuild,
+                RHIGPUAccessFlagBits::kAccelerationStructureRW,
+                RHIGPUAccessFlagBits::kAccelerationStructureRW);
             queue.BuildAccelerationStructure(build_info, scratch->GetSpan());
             queue.AccelerationStructureBarrier(
                 blas_slot.Raw(),

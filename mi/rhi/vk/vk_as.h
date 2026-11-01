@@ -15,18 +15,17 @@
 
 MI_NAMESPACE_BEGIN
 
+// Device-level, stateless build-size query. Used by VulkanRHI.
+RHIAccelerationStructureBuildSizesInfo VulkanQueryAccelerationStructureBuildSizes(
+    const RHIAccelerationStructureBuildSizesQuery& query);
+
 class VulkanAccelerationStructure : public RHIAccelerationStructure {
 public:
-    VulkanAccelerationStructure(RHIAccelerationStructureType type);
+    VulkanAccelerationStructure(RHIAccelerationStructureType type, size_t size);
     virtual ~VulkanAccelerationStructure();
-
-    // Create acceleration structure with given size
-    bool Create(size_t size) override;
 
     // RHIAccelerationStructure interface
     uint64_t GetDeviceAddress() const override;
-    RHIAccelerationStructureBuildSizesInfo GetBuildSizes(
-        const RHIAccelerationStructureBuildGeometryInfo& build_info) const override;
 
     FORCEINLINE  void *GetAPIHandle() const override {
         return (void*)acceleration_structure_;

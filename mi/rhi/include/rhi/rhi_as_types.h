@@ -6,6 +6,7 @@
 
 #ifndef RHI_AS_TYPES_H
 #define RHI_AS_TYPES_H
+#include <span>
 #include <vector>
 #include <core/common.h>
 #include <rhi/rhi_desc.h>
@@ -114,6 +115,16 @@ struct RHIAccelerationStructureBuildGeometryInfo {
     // For TLAS
     RHIBufferSpan instance_data;        // Instance buffer for TLAS
     uint32_t instance_count;            // Number of instances
+};
+
+// Stateless build-size query for the acceleration structure family.
+struct RHIAccelerationStructureBuildSizesQuery {
+    RHIAccelerationStructureType type = RHIAccelerationStructureType::kBottomLevel;
+    RHIAccelerationStructureBuildFlags flags;
+    // For BLAS. Must be empty for a TLAS.
+    std::span<const RHIASGeometry> geometries;
+    // For TLAS.
+    uint32_t instance_count = 0;
 };
 
 struct RHIAccelerationStructureBuildSizesInfo {

@@ -56,9 +56,17 @@ public:
 
     RHITextureRef CreateTexture(RHITextureDesc desc) override;
 
-    TRef<RHIAccelerationStructure> CreateAccelerationStructure(RHIAccelerationStructureType type) override;
+    RHIAccelerationStructureBuildSizesInfo GetAccelerationStructureBuildSizes(
+        const RHIAccelerationStructureBuildSizesQuery& query) const override;
 
-    TRef<RHIPartitionedTLAS> CreatePartitionedTLAS() override;
+    TRef<RHIAccelerationStructure> CreateAccelerationStructure(
+        RHIAccelerationStructureType type, size_t size) override;
+
+    RHIPartitionedTLASBuildSizes GetPartitionedTLASBuildSizes(
+        const RHIPartitionedTLASInstancesInput& input) const override;
+
+    TRef<RHIPartitionedTLAS> CreatePartitionedTLAS(
+        size_t size, const RHIPartitionedTLASInstancesInput& config) override;
 
     RHISamplerRef CreateSampler(RHISamplerDesc desc) override;
 

@@ -378,19 +378,16 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
             ptlas_instances_input.partition_count = partition_count;
             ptlas_instances_input.max_instance_in_global_partition_count = global_instance_count;
 
-            // Create PTLAS resource if missing.
-            if (!scene_ds->PTLAS_) {
-                scene_ds->PTLAS_ = RHI::Get().CreatePartitionedTLAS();
-            }
-
-            // (Re)allocate if capacity grew.
-            ptlas_need_rebuild = !scene_ds->ptlas_allocated_
+            // Capacity grew: replace the PTLAS.
+            ptlas_need_rebuild = !scene_ds->PTLAS_
+                || !scene_ds->ptlas_allocated_
                 || scene_ds->ptlas_partition_count_ < partition_count
                 || scene_ds->ptlas_instance_count_ < instance_count;
 
             if (ptlas_need_rebuild) {
-                auto sizes = scene_ds->PTLAS_->GetBuildSizes(ptlas_instances_input);
-                scene_ds->PTLAS_->Allocate(sizes.acceleration_structure_size, ptlas_instances_input);
+                auto sizes = RHI::Get().GetPartitionedTLASBuildSizes(ptlas_instances_input);
+                scene_ds->PTLAS_ = RHI::Get().CreatePartitionedTLAS(
+                    sizes.acceleration_structure_size, ptlas_instances_input);
                 scene_ds->ptlas_allocated_ = true;
                 scene_ds->ptlas_partition_count_ = partition_count;
                 scene_ds->ptlas_instance_count_ = instance_count;
@@ -526,7 +523,7 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
             auto indirect_count_buffer = builder.CreateBuffer(RHIBufferUsageFlagBits::kShaderDeviceAddress | RHIBufferUsageFlagBits::kIndirect, 16);
 
             // Scratch buffer.
-            auto scratch_sizes = scene_ds->PTLAS_->GetBuildSizes(ptlas_instances_input);
+            auto scratch_sizes = RHI::Get().GetPartitionedTLASBuildSizes(ptlas_instances_input);
             auto scratch_buffer = builder.CreateBuffer(RHIBufferUsageFlagBits::kAccelerationStructureScratch, scratch_sizes.build_scratch_size);
 
             builder.AddPass("BuildPartitionedTLAS", RDGPassType::kGeneric,

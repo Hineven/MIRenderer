@@ -870,13 +870,31 @@ RHITextureRef VulkanRHI::CreateTexture(RHITextureDesc desc) {
     return TRef<RHITexture>(texture);
 }
 
-TRef<RHIAccelerationStructure> VulkanRHI::CreateAccelerationStructure(RHIAccelerationStructureType type) {
-    auto as = new VulkanAccelerationStructure(type);
+RHIAccelerationStructureBuildSizesInfo VulkanRHI::GetAccelerationStructureBuildSizes(
+    const RHIAccelerationStructureBuildSizesQuery& query) const {
+    return VulkanQueryAccelerationStructureBuildSizes(query);
+}
+
+TRef<RHIAccelerationStructure> VulkanRHI::CreateAccelerationStructure(
+    RHIAccelerationStructureType type, size_t size) {
+    if (size == 0) {
+        return {};
+    }
+    auto as = new VulkanAccelerationStructure(type, size);
     return TRef<RHIAccelerationStructure>(as);
 }
 
-TRef<RHIPartitionedTLAS> VulkanRHI::CreatePartitionedTLAS() {
-    auto ptlas = new VulkanPartitionedTLAS();
+RHIPartitionedTLASBuildSizes VulkanRHI::GetPartitionedTLASBuildSizes(
+    const RHIPartitionedTLASInstancesInput& input) const {
+    return VulkanQueryPartitionedTLASBuildSizes(input);
+}
+
+TRef<RHIPartitionedTLAS> VulkanRHI::CreatePartitionedTLAS(
+    size_t size, const RHIPartitionedTLASInstancesInput& config) {
+    if (size == 0) {
+        return {};
+    }
+    auto ptlas = new VulkanPartitionedTLAS(size, config);
     return TRef<RHIPartitionedTLAS>(ptlas);
 }
 

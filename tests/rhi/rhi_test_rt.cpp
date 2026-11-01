@@ -292,8 +292,16 @@ TEST(RHITest, RHIRayTracedTriangle) {
                     .index_count = 3,
                     .index_type = RHIIndexType::kUint32,
                 };
+                // Query the storage size first, then create the AS with it.
+                auto blas_sizes = RHI::Get().GetAccelerationStructureBuildSizes({
+                    RHIAccelerationStructureType::kBottomLevel,
+                    RHIAccelerationStructureBuildFlagBits::kPreferFastTrace,
+                    std::span<const RHIASGeometry>(&geometry, 1),
+                    0
+                });
                 blas = RHI::Get().CreateAccelerationStructure(
-                        RHIAccelerationStructureType::kBottomLevel
+                        RHIAccelerationStructureType::kBottomLevel,
+                        blas_sizes.acceleration_structure_size
                 );
                 auto build_info = RHIAccelerationStructureBuildGeometryInfo{
                     RHIAccelerationStructureType::kBottomLevel,
@@ -303,10 +311,8 @@ TEST(RHITest, RHIRayTracedTriangle) {
                     nullptr,
                     {&geometry, 1}
                 };
-                auto sizes = blas->GetBuildSizes(build_info);
-                blas->Create(sizes.acceleration_structure_size);
                 auto scratch = RHI::Get().CreateBuffer(
-                        sizes.build_scratch_size,
+                        blas_sizes.build_scratch_size,
                         RHIBufferUsageFlagBits::kAccelerationStructureScratch
                 );
                 build_info.dst_acceleration_structure = blas.Raw();
@@ -314,8 +320,15 @@ TEST(RHITest, RHIRayTracedTriangle) {
                 queue.WaitForIdle();
 
                 // TLAS
+                auto tlas_sizes = RHI::Get().GetAccelerationStructureBuildSizes({
+                    RHIAccelerationStructureType::kTopLevel,
+                    RHIAccelerationStructureBuildFlagBits::kPreferFastTrace,
+                    {}, // A TLAS has no geometries, only instances
+                    (uint32_t)1
+                });
                 tlas = RHI::Get().CreateAccelerationStructure(
-                        RHIAccelerationStructureType::kTopLevel
+                        RHIAccelerationStructureType::kTopLevel,
+                        tlas_sizes.acceleration_structure_size
                 );
                 build_info = RHIAccelerationStructureBuildGeometryInfo{
                     RHIAccelerationStructureType::kTopLevel,
@@ -327,11 +340,9 @@ TEST(RHITest, RHIRayTracedTriangle) {
                     {}, // For querying, we don't need to specify any instance data here
                     1
                 };
-                sizes = tlas->GetBuildSizes(build_info);
-                tlas->Create(sizes.acceleration_structure_size);
 
                 scratch = RHI::Get().CreateBuffer(
-                        sizes.build_scratch_size,
+                        tlas_sizes.build_scratch_size,
                         RHIBufferUsageFlagBits::kAccelerationStructureScratch
                 );
                 build_info.dst_acceleration_structure = tlas.Raw();

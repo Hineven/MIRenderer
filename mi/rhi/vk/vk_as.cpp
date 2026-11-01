@@ -10,24 +10,13 @@
 
 MI_NAMESPACE_BEGIN
 
-VulkanAccelerationStructure::VulkanAccelerationStructure(RHIAccelerationStructureType type)
+VulkanAccelerationStructure::VulkanAccelerationStructure(
+    RHIAccelerationStructureType type, size_t size)
     : RHIAccelerationStructure(type), allocation_(nullptr) {
-}
-
-VulkanAccelerationStructure::~VulkanAccelerationStructure() {
-    ResetRHI();
-}
-
-size_t VulkanAccelerationStructure::GetSize() const {
-    return size_;
-}
-
-bool VulkanAccelerationStructure::Create(size_t size) {
     if (size == 0) {
         MI_LOG(MIInfraLogType::kWarning, "Acceleration structure size cannot be zero");
-        return false;
+        return;
     }
-    ResetRHI();
 
     auto device = GetVulkanRHI()->GetDevice();
     auto& allocator = GetVulkanRHI()->GetVmaAllocator();
@@ -58,7 +47,14 @@ bool VulkanAccelerationStructure::Create(size_t size) {
     auto as_result = device.createAccelerationStructureKHR(create_info);
     acceleration_structure_ = as_result;
     size_ = size;
-    return true;
+}
+
+VulkanAccelerationStructure::~VulkanAccelerationStructure() {
+    ResetRHI();
+}
+
+size_t VulkanAccelerationStructure::GetSize() const {
+    return size_;
 }
 
 uint64_t VulkanAccelerationStructure::GetDeviceAddress() const {
@@ -72,8 +68,8 @@ uint64_t VulkanAccelerationStructure::GetDeviceAddress() const {
     return GetVulkanRHI()->GetDevice().getAccelerationStructureAddressKHR(address_info);
 }
 
-RHIAccelerationStructureBuildSizesInfo VulkanAccelerationStructure::GetBuildSizes(
-    const RHIAccelerationStructureBuildGeometryInfo& build_info) const {
+RHIAccelerationStructureBuildSizesInfo VulkanQueryAccelerationStructureBuildSizes(
+    const RHIAccelerationStructureBuildSizesQuery& query) {
 
     RHIAccelerationStructureBuildSizesInfo sizes{};
 
@@ -83,9 +79,9 @@ RHIAccelerationStructureBuildSizesInfo VulkanAccelerationStructure::GetBuildSize
     std::vector<vk::AccelerationStructureGeometryKHR> geometries;
     std::vector<uint32_t> primitive_counts;
 
-    if (build_info.type == RHIAccelerationStructureType::kBottomLevel) {
+    if (query.type == RHIAccelerationStructureType::kBottomLevel) {
         // Convert geometries for BLAS
-        for (const auto& geom : build_info.geometries) {
+        for (const auto& geom : query.geometries) {
             vk::AccelerationStructureGeometryKHR vk_geom{};
             vk_geom.flags = GetVulkanGeometryFlags(geom.flags);
 
@@ -127,8 +123,8 @@ RHIAccelerationStructureBuildSizesInfo VulkanAccelerationStructure::GetBuildSize
         }
     } else {
         // For TLAS, we have instances
-        assert(build_info.geometries.size() == 0 && "TLAS should not have geometries, use instance data instead");
-        primitive_counts.push_back(build_info.instance_count);
+        assert(query.geometries.size() == 0 && "TLAS should not have geometries, use instance data instead");
+        primitive_counts.push_back(query.instance_count);
         vk::AccelerationStructureGeometryKHR vk_geom{};
         vk_geom.geometry.instances = vk::AccelerationStructureGeometryInstancesDataKHR{};
         vk_geom.geometryType = vk::GeometryTypeKHR::eInstances;
@@ -139,13 +135,12 @@ RHIAccelerationStructureBuildSizesInfo VulkanAccelerationStructure::GetBuildSize
 
     // Query build sizes
     vk::AccelerationStructureBuildGeometryInfoKHR vk_build_info{};
-    vk_build_info.type = (build_info.type == RHIAccelerationStructureType::kBottomLevel)
+    vk_build_info.type = (query.type == RHIAccelerationStructureType::kBottomLevel)
         ? vk::AccelerationStructureTypeKHR::eBottomLevel
         : vk::AccelerationStructureTypeKHR::eTopLevel;
-    vk_build_info.flags = GetVulkanBuildAccelerationStructureFlags(build_info.flags);
-    vk_build_info.mode = (build_info.mode == RHIAccelerationStructureBuildMode::kBuild)
-        ? vk::BuildAccelerationStructureModeKHR::eBuild
-        : vk::BuildAccelerationStructureModeKHR::eUpdate;
+    vk_build_info.flags = GetVulkanBuildAccelerationStructureFlags(query.flags);
+    // The query returns both build and update scratch sizes regardless of mode.
+    vk_build_info.mode = vk::BuildAccelerationStructureModeKHR::eBuild;
     vk_build_info.geometryCount = static_cast<uint32_t>(geometries.size());
     vk_build_info.pGeometries = geometries.data();
 

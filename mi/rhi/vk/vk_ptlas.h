@@ -15,6 +15,10 @@
 
 MI_NAMESPACE_BEGIN
 
+// Device-level, stateless PTLAS build-size query. Used by VulkanRHI.
+RHIPartitionedTLASBuildSizes VulkanQueryPartitionedTLASBuildSizes(
+    const RHIPartitionedTLASInstancesInput& input);
+
 // Vulkan backend implementation of RHIPartitionedTLAS.
 //
 // A PTLAS is NOT a Vulkan object — it has no VkAccelerationStructureKHR handle.
@@ -23,13 +27,8 @@ MI_NAMESPACE_BEGIN
 // buffer (allocated via VMA) and exposes its device address for descriptor binding.
 class VulkanPartitionedTLAS : public RHIPartitionedTLAS {
 public:
-    VulkanPartitionedTLAS();
+    VulkanPartitionedTLAS(size_t size, const RHIPartitionedTLASInstancesInput& config);
     ~VulkanPartitionedTLAS() override;
-
-    RHIPartitionedTLASBuildSizes GetBuildSizes(
-        const RHIPartitionedTLASInstancesInput& input) const override;
-
-    bool Allocate(size_t size, const RHIPartitionedTLASInstancesInput& config) override;
 
     uint64_t GetDeviceAddress() const override;
     size_t GetSize() const override { return size_; }

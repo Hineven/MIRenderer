@@ -11,14 +11,43 @@
 
 MI_NAMESPACE_BEGIN
 
-VulkanPartitionedTLAS::VulkanPartitionedTLAS() = default;
+VulkanPartitionedTLAS::VulkanPartitionedTLAS(
+    size_t size, const RHIPartitionedTLASInstancesInput& config) {
+    if (size == 0) {
+        MI_LOG(MIInfraLogType::kWarning, "Partitioned TLAS size cannot be zero");
+        return;
+    }
+    config_ = config;
+
+    auto& allocator = GetVulkanRHI()->GetVmaAllocator();
+
+    // The PTLAS backing buffer holds acceleration structure data produced by the
+    // build command and is read by shaders via a PTLAS descriptor. It needs both
+    // AS storage usage and a device address.
+    vk::BufferCreateInfo buffer_info{};
+    buffer_info.size = size;
+    buffer_info.usage = vk::BufferUsageFlagBits::eAccelerationStructureStorageKHR |
+                        vk::BufferUsageFlagBits::eShaderDeviceAddress;
+    buffer_info.sharingMode = vk::SharingMode::eExclusive;
+
+    vma::AllocationCreateInfo alloc_info{};
+    alloc_info.usage = vma::MemoryUsage::eAutoPreferDevice;
+    alloc_info.flags = vma::AllocationCreateFlagBits::eDedicatedMemory;
+    alloc_info.requiredFlags = vk::MemoryPropertyFlagBits::eDeviceLocal;
+
+    auto [allocation_result, buffer_result] = allocator.createBuffer(buffer_info, alloc_info);
+
+    buffer_ = buffer_result;
+    allocation_ = allocation_result;
+    size_ = size;
+}
 
 VulkanPartitionedTLAS::~VulkanPartitionedTLAS() {
     ResetRHI();
 }
 
-RHIPartitionedTLASBuildSizes VulkanPartitionedTLAS::GetBuildSizes(
-    const RHIPartitionedTLASInstancesInput& input) const {
+RHIPartitionedTLASBuildSizes VulkanQueryPartitionedTLASBuildSizes(
+    const RHIPartitionedTLASInstancesInput& input) {
 
     // VkPartitionedAccelerationStructureInstancesInputNV requires a
     // VkPartitionedAccelerationStructureFlagsNV chained via pNext. Without it the
@@ -42,39 +71,6 @@ RHIPartitionedTLASBuildSizes VulkanPartitionedTLAS::GetBuildSizes(
     sizes.acceleration_structure_size = vk_sizes.accelerationStructureSize;
     sizes.build_scratch_size = vk_sizes.buildScratchSize;
     return sizes;
-}
-
-bool VulkanPartitionedTLAS::Allocate(size_t size, const RHIPartitionedTLASInstancesInput& config) {
-    if (size == 0) {
-        MI_LOG(MIInfraLogType::kWarning, "Partitioned TLAS size cannot be zero");
-        return false;
-    }
-    ResetRHI();
-    config_ = config;
-
-    auto device = GetVulkanRHI()->GetDevice();
-    auto& allocator = GetVulkanRHI()->GetVmaAllocator();
-
-    // The PTLAS backing buffer holds acceleration structure data produced by the
-    // build command and is read by shaders via a PTLAS descriptor. It needs both
-    // AS storage usage and a device address.
-    vk::BufferCreateInfo buffer_info{};
-    buffer_info.size = size;
-    buffer_info.usage = vk::BufferUsageFlagBits::eAccelerationStructureStorageKHR |
-                        vk::BufferUsageFlagBits::eShaderDeviceAddress;
-    buffer_info.sharingMode = vk::SharingMode::eExclusive;
-
-    vma::AllocationCreateInfo alloc_info{};
-    alloc_info.usage = vma::MemoryUsage::eAutoPreferDevice;
-    alloc_info.flags = vma::AllocationCreateFlagBits::eDedicatedMemory;
-    alloc_info.requiredFlags = vk::MemoryPropertyFlagBits::eDeviceLocal;
-
-    auto [allocation_result, buffer_result] = allocator.createBuffer(buffer_info, alloc_info);
-
-    buffer_ = buffer_result;
-    allocation_ = allocation_result;
-    size_ = size;
-    return true;
 }
 
 uint64_t VulkanPartitionedTLAS::GetDeviceAddress() const {

@@ -49,8 +49,8 @@ MAKE_FLAGS(RHIPTLASInstance)
 // not occupying a slot in partitionCount.
 constexpr uint32_t kPTLASPartitionIndexGlobal = ~0u;
 
-// Capacity descriptor. This is both the input for GetBuildSizes and the
-// "input" field of the build command. Capacity is fixed at creation time.
+// Capacity descriptor. This is both the input for GetPartitionedTLASBuildSizes
+// and the "input" field of the build command.
 struct RHIPartitionedTLASInstancesInput {
     RHIAccelerationStructureBuildFlags flags = RHIAccelerationStructureBuildFlagBits::kPreferFastTrace;
     uint32_t instance_count                        = 0; // Total instance count (across all partitions)
@@ -59,7 +59,7 @@ struct RHIPartitionedTLASInstancesInput {
     uint32_t max_instance_in_global_partition_count = 0;
 };
 
-// Build sizes returned by GetBuildSizes.
+// Build sizes returned by GetPartitionedTLASBuildSizes.
 struct RHIPartitionedTLASBuildSizes {
     size_t acceleration_structure_size = 0; // Size of the backing buffer
     size_t build_scratch_size          = 0; // Scratch memory for build
@@ -114,18 +114,6 @@ class RHIPartitionedTLAS : public RHIResource {
 public:
     RHIPartitionedTLAS() = default;
     ~RHIPartitionedTLAS() override = default;
-
-    // Query the build sizes for the given capacity descriptor.
-    // Internally calls vkGetPartitionedAccelerationStructuresBuildSizesNV.
-    virtual RHIPartitionedTLASBuildSizes GetBuildSizes(
-        const RHIPartitionedTLASInstancesInput& input) const = 0;
-
-    // Allocate the backing buffer for the acceleration structure data.
-    // size comes from GetBuildSizes().acceleration_structure_size.
-    // config is the capacity descriptor used to query sizes; it is stored so
-    // GetConfig() remains valid and the build command can verify compatibility.
-    // Call again with a different size to re-allocate (old buffer is released).
-    virtual bool Allocate(size_t size, const RHIPartitionedTLASInstancesInput& config) = 0;
 
     // The device address of the backing buffer. This is the identity of the
     // PTLAS — it is what gets written into a PTLAS descriptor for shader binding.

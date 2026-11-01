@@ -25,15 +25,7 @@ public:
     // Get the device address of this acceleration structure (for instance references)
     virtual uint64_t GetDeviceAddress() const = 0;
 
-    // Get the build sizes information for the given build info
-    // If you are building a TLAS, you should not fill the geometries field.
-    virtual RHIAccelerationStructureBuildSizesInfo GetBuildSizes(
-        const RHIAccelerationStructureBuildGeometryInfo& build_info) const = 0;
-
-    // Create acceleration structure with given size (which you should firt query with GetBuildSizes)
-    // Call twice to re-create the acceleration structure with a different size.
-    virtual bool Create(size_t size) = 0;
-
+    // Storage size the object was created with.
     virtual size_t GetSize() const = 0;
 
 protected:

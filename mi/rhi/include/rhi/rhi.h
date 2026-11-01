@@ -81,12 +81,22 @@ public:
             RHITextureType type, RHITextureDimensions dimensions, PixelFormatType format, RHITextureUsageFlags usage, int mip_levels = 1, int array_layers = 1
     ) = 0;
 
-    virtual TRef<RHIAccelerationStructure> CreateAccelerationStructure (RHIAccelerationStructureType type) = 0;
+    // Stateless build-size query; call before creating the object.
+    virtual RHIAccelerationStructureBuildSizesInfo GetAccelerationStructureBuildSizes (
+        const RHIAccelerationStructureBuildSizesQuery& query) const = 0;
 
-    // Create a Partitioned TLAS (VK_NV_partitioned_acceleration_structure).
-    // The returned object has no backing buffer allocated yet — call GetBuildSizes
-    // then Allocate before issuing a build command.
-    virtual TRef<RHIPartitionedTLAS> CreatePartitionedTLAS () = 0;
+    // Create an acceleration structure with its final storage size.
+    virtual TRef<RHIAccelerationStructure> CreateAccelerationStructure (
+        RHIAccelerationStructureType type, size_t size) = 0;
+
+    // Stateless PTLAS build-size query.
+    virtual RHIPartitionedTLASBuildSizes GetPartitionedTLASBuildSizes (
+        const RHIPartitionedTLASInstancesInput& input) const = 0;
+
+    // Create a Partitioned TLAS (VK_NV_partitioned_acceleration_structure) with
+    // its final backing storage. `config` is the capacity descriptor.
+    virtual TRef<RHIPartitionedTLAS> CreatePartitionedTLAS (
+        size_t size, const RHIPartitionedTLASInstancesInput& config) = 0;
 
     // Create a sampler, thread safe
     virtual RHISamplerRef CreateSampler (RHISamplerDesc desc) = 0;

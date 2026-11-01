@@ -393,11 +393,19 @@ void StaticMesh::UpdateOnDevice_Async (DeviceBindlessResourceAllocator * alloc, 
                     }
                 };
             }
-            if (!device_static_mesh_->BLAS_) {
-                // Create
+            auto sizes = RHI::Get().GetAccelerationStructureBuildSizes({
+                RHIAccelerationStructureType::kBottomLevel,
+                build_flags,
+                std::span<const RHIASGeometry>(geometries, geometries_.size()),
+                0
+            });
+            bool recreated = false;
+            if (!device_static_mesh_->BLAS_ ||
+                device_static_mesh_->BLAS_->GetSize() < sizes.acceleration_structure_size) {
                 device_static_mesh_->BLAS_ = RHI::Get().CreateAccelerationStructure(
-                    RHIAccelerationStructureType::kBottomLevel
+                    RHIAccelerationStructureType::kBottomLevel, sizes.acceleration_structure_size
                 );
+                recreated = true;
             }
             auto build_info = RHIAccelerationStructureBuildGeometryInfo{
                 RHIAccelerationStructureType::kBottomLevel,
@@ -407,10 +415,9 @@ void StaticMesh::UpdateOnDevice_Async (DeviceBindlessResourceAllocator * alloc, 
                 device_static_mesh_->BLAS_.Raw(),
                 {geometries, geometries_.size()}, {}, {}
             };
-            auto sizes = device_static_mesh_->BLAS_->GetBuildSizes(build_info);
             bool updated = false;
             // Try to update
-            if (dynamic_ && sizes.acceleration_structure_size <= device_static_mesh_->BLAS_->GetSize()) {
+            if (!recreated && dynamic_) {
                 queue.AccelerationStructureBarrier(
                     device_static_mesh_->BLAS_.Raw(),
                     RHIPipelineStageFlagBits::kRayTracing | RHIPipelineStageFlagBits::kAccelerationStructureBuild,
@@ -424,9 +431,6 @@ void StaticMesh::UpdateOnDevice_Async (DeviceBindlessResourceAllocator * alloc, 
             }
             if (!updated) {
                 // Need rebuild
-                // Re-create
-                device_static_mesh_->BLAS_->Create(sizes.acceleration_structure_size);
-                // Build
                 build_info.mode = RHIAccelerationStructureBuildMode::kBuild;
                 build_info.src_acceleration_structure = {};
                 build_info.dst_acceleration_structure = device_static_mesh_->BLAS_.Raw();

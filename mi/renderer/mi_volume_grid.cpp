@@ -138,9 +138,17 @@ void VolumeGrid::UpdateOnDevice_Async(DeviceBindlessResourceAllocator* alloc, RH
             }
         };
 
-        // 如果 BLAS 未创建，则创建
-        if (!device_volume_grid_->BLAS_) {
-            device_volume_grid_->BLAS_ = RHI::Get().CreateAccelerationStructure(RHIAccelerationStructureType::kBottomLevel);
+        auto sizes = RHI::Get().GetAccelerationStructureBuildSizes({
+            RHIAccelerationStructureType::kBottomLevel,
+            RHIAccelerationStructureBuildFlagBits::kPreferFastTrace,
+            std::span<const RHIASGeometry>(as_geom, 1),
+            0
+        });
+
+        if (!device_volume_grid_->BLAS_ ||
+            device_volume_grid_->BLAS_->GetSize() < sizes.acceleration_structure_size) {
+            device_volume_grid_->BLAS_ = RHI::Get().CreateAccelerationStructure(
+                RHIAccelerationStructureType::kBottomLevel, sizes.acceleration_structure_size);
         }
 
         auto build_info = RHIAccelerationStructureBuildGeometryInfo{
@@ -152,14 +160,14 @@ void VolumeGrid::UpdateOnDevice_Async(DeviceBindlessResourceAllocator* alloc, RH
             {as_geom, 1}, {}, {}
         };
 
-        auto sizes = device_volume_grid_->BLAS_->GetBuildSizes(build_info);
-
-        // 如果现有 buffer 不够大，重新创建
-        if (device_volume_grid_->BLAS_->GetSize() < sizes.acceleration_structure_size) {
-            device_volume_grid_->BLAS_->Create(sizes.acceleration_structure_size);
-        }
-
         auto scratch_buffer = RHI::Get().CreateBuffer(sizes.build_scratch_size, RHIBufferUsageFlagBits::kAccelerationStructureScratch);
+        queue.AccelerationStructureBarrier(
+            device_volume_grid_->BLAS_.Raw(),
+            RHIPipelineStageFlagBits::kRayTracing | RHIPipelineStageFlagBits::kAccelerationStructureBuild,
+            RHIPipelineStageFlagBits::kAccelerationStructureBuild,
+            RHIGPUAccessFlagBits::kAccelerationStructureRW,
+            RHIGPUAccessFlagBits::kAccelerationStructureRW
+        );
         queue.BuildAccelerationStructure(build_info, scratch_buffer->GetSpan());
 
         queue.AccelerationStructureBarrier(
