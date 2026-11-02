@@ -6,6 +6,8 @@
 
 #include "input/input_accumulator.h"
 
+#include <utility>
+
 MACROMC_NAMESPACE_BEGIN
 namespace input {
 
@@ -18,31 +20,25 @@ bool InRange(T v, size_t count) {
 
 void InputAccumulator::PushKey(Key key, bool pressed, bool repeat) {
     if (key == Key::kUnknown || !InRange(key, kKeyCount)) return;
-    std::lock_guard<std::mutex> lock(mu_);
     pending_.keys_down[static_cast<size_t>(key)] = pressed;
     pending_.key_events.push_back(KeyEvent{key, pressed, repeat});
 }
 
 void InputAccumulator::PushButton(MouseButton button, bool pressed) {
     if (!InRange(button, kMouseButtonCount)) return;
-    std::lock_guard<std::mutex> lock(mu_);
     pending_.buttons_down[static_cast<size_t>(button)] = pressed;
     pending_.button_events.push_back(ButtonEvent{button, pressed});
 }
 
 void InputAccumulator::PushLookDelta(glm::vec2 delta) {
-    // Main-thread-only: deliberately not under mu_ (the gameplay consumer never
-    // touches the view channel).
     pending_view_.look += delta;
 }
 
 void InputAccumulator::PushScroll(glm::vec2 delta) {
-    std::lock_guard<std::mutex> lock(mu_);
     pending_.scroll += delta;
 }
 
 void InputAccumulator::OnFocusLost() {
-    std::lock_guard<std::mutex> lock(mu_);
     pending_.keys_down.fill(false);
     pending_.buttons_down.fill(false);
     pending_.key_events.clear();
@@ -58,8 +54,6 @@ ViewInputDelta InputAccumulator::ConsumeViewDelta() {
 }
 
 GameplayInput InputAccumulator::ConsumeGameplay() {
-    std::lock_guard<std::mutex> lock(mu_);
-
     GameplayInput out;
     if (!gameplay_enabled_) {
         // Discard edges so a later re-enable cannot replay UI interactions.
@@ -82,7 +76,6 @@ GameplayInput InputAccumulator::ConsumeGameplay() {
 }
 
 void InputAccumulator::SetGameplayEnabled(bool enabled) {
-    std::lock_guard<std::mutex> lock(mu_);
     if (gameplay_enabled_ == enabled) return;
     gameplay_enabled_ = enabled;
     if (!enabled) {
@@ -94,19 +87,16 @@ void InputAccumulator::SetGameplayEnabled(bool enabled) {
 }
 
 bool InputAccumulator::IsGameplayEnabled() const {
-    std::lock_guard<std::mutex> lock(mu_);
     return gameplay_enabled_;
 }
 
 bool InputAccumulator::IsKeyDown(Key key) const {
     if (key == Key::kUnknown || !InRange(key, kKeyCount)) return false;
-    std::lock_guard<std::mutex> lock(mu_);
     return pending_.keys_down[static_cast<size_t>(key)];
 }
 
 bool InputAccumulator::IsButtonDown(MouseButton button) const {
     if (!InRange(button, kMouseButtonCount)) return false;
-    std::lock_guard<std::mutex> lock(mu_);
     return pending_.buttons_down[static_cast<size_t>(button)];
 }
 

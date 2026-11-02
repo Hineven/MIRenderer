@@ -8,7 +8,7 @@
 #define MACROMC_GAMEPLAY_PLAYER_ENTITY_H
 
 #include "gameplay/entity.h"
-#include "input/gameplay_action.h"
+#include "gameplay/player_intent.h"
 
 MACROMC_NAMESPACE_BEGIN
 namespace gameplay {
@@ -16,17 +16,9 @@ namespace gameplay {
 // =============================================================================
 // PlayerEntity: fly-camera player for the bring-up phase.
 //
-// No physics yet: Update() applies mouse look and free 6-DOF movement directly.
-// Controls come from semantic actions:
-//   Move action  -> horizontal fly (WASD)
-//   Jump action  -> up (Space)
-//   Sneak action -> down (LeftShift)
-//   Sprint action-> speed multiplier (LeftCtrl)
-//
-// Update() is frame-rate driven (the caller decides when and how often), so the
-// camera stays responsive and does not depend on the tick rate. When a real
-// simulated player lands, this class can keep the state and delegate the input
-// to a tick-driven controller.
+// No physics: ApplyIntent() applies mouse look and free 6-DOF movement directly.
+// Controls: Move = horizontal fly, vertical > 0 = up, vertical < 0 = down,
+// sprint = speed multiplier. Driven per rendered frame by the caller.
 // =============================================================================
 class PlayerEntity : public Entity {
 public:
@@ -34,7 +26,7 @@ public:
         float fly_speed = 12.0f;          // m/s
         float sprint_multiplier = 3.0f;
         float look_sensitivity = 0.0025f; // radians per mouse pixel
-        float max_pitch = 1.5533430f;     // 89 degrees
+        float max_pitch = glm::radians(89.0f);
     };
 
     PlayerEntity() = default;
@@ -44,18 +36,28 @@ public:
     const Config& GetConfig() const { return config_; }
     void SetConfig(const Config& config) { config_ = config; }
 
-    // Applies mouse look + movement for `dt` seconds. `look_pixels` is the raw
-    // mouse displacement accumulated since the previous call.
-    void Update(const input::ActionState& actions, glm::vec2 look_pixels, float dt);
+    // Applies the held part of `intent` for `dt` seconds. Call once per fixed
+    // tick; records the previous position for render interpolation. Events
+    // (press/release edges, scroll) are for the gameplay simulation, not the
+    // fly camera.
+    void ApplyIntent(const PlayerIntent& intent, float dt);
 
+    // Teleports without interpolation.
+    void SnapTo(const glm::dvec3& position);
+
+    const glm::dvec3& GetPreviousPosition() const { return previous_position_; }
+    // Position between the previous and current tick, alpha in [0, 1].
+    glm::dvec3 GetInterpolatedPosition(float alpha) const;
+
+    // Applies raw mouse displacement since the previous call.
     void ApplyLook(glm::vec2 look_pixels);
 
-    // Same as Entity::SetRotation but clamps pitch to the camera limit so the
-    // view cannot flip over.
+    // Entity::SetRotation with the pitch clamp applied.
     void SetViewAngles(float yaw, float pitch);
 
 private:
     Config config_ {};
+    glm::dvec3 previous_position_ {0.0};
 };
 
 } // namespace gameplay

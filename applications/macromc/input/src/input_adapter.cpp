@@ -17,9 +17,21 @@ namespace input {
 
 namespace {
 
-// Single adapter per window; callbacks are main-thread-only, so a plain map is
-// enough. Adapter pointers are removed on Shutdown so a stale thunk becomes a
-// no-op instead of dereferencing a destroyed object.
+// FromGlfwKey maps contiguous GLFW ranges with arithmetic; keep the Key enum
+// layout in lockstep.
+static_assert(static_cast<int>(Key::kZ) - static_cast<int>(Key::kA) ==
+                  GLFW_KEY_Z - GLFW_KEY_A,
+              "Key::kA..kZ must stay contiguous and in GLFW order");
+static_assert(static_cast<int>(Key::kDigit9) - static_cast<int>(Key::kDigit0) ==
+                  GLFW_KEY_9 - GLFW_KEY_0,
+              "Key::kDigit0..kDigit9 must stay contiguous and in GLFW order");
+static_assert(static_cast<int>(Key::kF12) - static_cast<int>(Key::kF1) ==
+                  GLFW_KEY_F12 - GLFW_KEY_F1,
+              "Key::kF1..kF12 must stay contiguous and in GLFW order");
+
+// Single adapter per window; callbacks run on the frame thread, so a plain map
+// is enough. Adapter pointers are removed on Shutdown so a stale thunk becomes
+// a no-op instead of dereferencing a destroyed object.
 std::unordered_map<GLFWwindow*, InputAdapter*>& Instances() {
     static std::unordered_map<GLFWwindow*, InputAdapter*> instances;
     return instances;
@@ -195,7 +207,7 @@ void InputAdapter::HandleCursorPos(double xpos, double ypos) {
 
 void InputAdapter::HandleFocus(int focused) {
     if (!focused) {
-        // The OS now routes input elsewhere; never leave keys stuck down.
+        // Clear held state on focus loss.
         accumulator_.OnFocusLost();
         has_cursor_ = false;
     } else {

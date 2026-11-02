@@ -10,8 +10,6 @@
 #include <variant>
 #include <vector>
 
-#include <glm/glm.hpp>
-
 #include "core/util/queue.h"
 #include "renderer/mi_giga_voxel.h"
 #include "world/types.h"
@@ -36,15 +34,8 @@ MACROMC_NAMESPACE_BEGIN
 // shell; see THREAD_MODEL.md §7).
 // =============================================================================
 
-// Update the render-side camera snapshot from the gameplay-side camera.
-// Sent every gameplay tick (the render thread paints from the latest received
-// snapshot; missing a beat just means it reuses the previous one).
-struct UpdateCameraCmd {
-    glm::vec3 position;
-    glm::vec3 forward;
-    glm::vec3 up;
-    float fov_y_rad = 0.0f;
-};
+// Per-frame camera state goes through RenderThreadContext::PublishView
+// (latest-wins); this queue carries discrete commands.
 
 // Create a GigaVoxel asset for a shell and register it in the scene. The atlas
 // is a global config (set once at app init via GigaVoxel::SetGlobalAtlas), so
@@ -85,7 +76,6 @@ struct DestroyChunkMeshCmd {
 };
 
 using RenderCommand = std::variant<
-    UpdateCameraCmd,
     CreateGigaVoxelShellCmd,
     DestroyGigaVoxelShellCmd,
     UploadChunkMeshCmd,

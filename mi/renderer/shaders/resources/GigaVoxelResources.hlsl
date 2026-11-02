@@ -89,6 +89,20 @@ float2 GigaVoxelAtlasUV(float2 TileUV, float2 UvBase) {
     return UvBase + frac(TileUV) * GIGA_VOXEL_ATLAS_TILE_UV_EXTENT;
 }
 
+// Sample the global block atlas for one block face. Returns (albedo.rgb,
+// opacity); a missing atlas yields opaque white.
+float4 SampleGigaVoxelBlockAtlas(
+    GigaVoxelHeader GV,
+    float3 ChunkLocalPosition,
+    float3 FaceNormal,
+    float2 UvBase
+) {
+    if (GV.AtlasBindlessIndex == 0xFFFFFFFFu) return float4(1.0, 1.0, 1.0, 1.0);
+    float2 AtlasUV =
+        GigaVoxelAtlasUV(GigaVoxelFaceTileUV(ChunkLocalPosition, FaceNormal), UvBase);
+    return GetBindlessSRV(GV.AtlasBindlessIndex).SampleLevel(PointWrapSampler, AtlasUV, 0);
+}
+
 // =============================================================================
 // Evaluate a GigaVoxel RT hit into an IntersectionMaterial.
 //
@@ -172,18 +186,11 @@ IntersectionMaterial EvaluateGigaVoxelRenderableIntersectionMaterial (
     float3 LocalShadingNormal = normalize(VA.normal * w0 + VB.normal * w1 + VC.normal * w2);
     Intersection.ShadingNormal = normalize(TransformVector(NormalTransform, LocalShadingNormal));
 
-    // No per-vertex UV: derive one tile per block from the chunk-local position
-    // and the face normal. uv_base is uniform across the quad.
-    float2 AtlasUV = GigaVoxelAtlasUV(GigaVoxelFaceTileUV(LocalPosition, VA.normal), VA.uv_base);
-
-    // Sample the block atlas (global bindless texture). RGB = albedo, A = opacity.
-    Intersection.Albedo = 1.0;
-    Intersection.Opacity = 1.0;
-    if (GV.AtlasBindlessIndex != 0xFFFFFFFFu) {
-        float4 AlbedoOpacity = GetBindlessSRV(GV.AtlasBindlessIndex).SampleLevel(PointWrapSampler, AtlasUV, 0);
-        Intersection.Albedo = AlbedoOpacity.rgb;
-        Intersection.Opacity = AlbedoOpacity.a;
-    }
+    // One atlas tile per block, derived from the chunk-local position and face
+    // normal; uv_base selects the tile.
+    float4 AlbedoOpacity = SampleGigaVoxelBlockAtlas(GV, LocalPosition, VA.normal, VA.uv_base);
+    Intersection.Albedo = AlbedoOpacity.rgb;
+    Intersection.Opacity = AlbedoOpacity.a;
 
     // GigaVoxel blocks: no emission, no PBR metalness (treat as diffuse dielectric).
     Intersection.Emission = 0;
@@ -253,18 +260,11 @@ IntersectionMaterial EvaluateGigaVoxelRenderableIntersectionMaterial (
     Intersection.GeometryNormal = normalize(TransformVector(NormalTransform, LocalGeoNormal));
     Intersection.ShadingNormal  = normalize(TransformVector(NormalTransform, LocalShadingNormal));
 
-    // No per-vertex UV: derive one tile per block from the chunk-local position
-    // and the face normal. uv_base is uniform across the quad.
-    float2 AtlasUV = GigaVoxelAtlasUV(GigaVoxelFaceTileUV(LocalPosition, VA.normal), VA.uv_base);
-
-    // Sample the block atlas (global bindless texture). RGB = albedo, A = opacity.
-    Intersection.Albedo = 1.0;
-    Intersection.Opacity = 1.0;
-    if (GV.AtlasBindlessIndex != 0xFFFFFFFFu) {
-        float4 AlbedoOpacity = GetBindlessSRV(GV.AtlasBindlessIndex).SampleLevel(PointWrapSampler, AtlasUV, 0);
-        Intersection.Albedo = AlbedoOpacity.rgb;
-        Intersection.Opacity = AlbedoOpacity.a;
-    }
+    // One atlas tile per block, derived from the chunk-local position and face
+    // normal; uv_base selects the tile.
+    float4 AlbedoOpacity = SampleGigaVoxelBlockAtlas(GV, LocalPosition, VA.normal, VA.uv_base);
+    Intersection.Albedo = AlbedoOpacity.rgb;
+    Intersection.Opacity = AlbedoOpacity.a;
 
     // GigaVoxel blocks: no emission, no PBR metalness (treat as diffuse dielectric).
     Intersection.Emission = 0;
@@ -335,15 +335,9 @@ IntersectionMaterial EvaluateGigaVoxelVisibilityIntersectionMaterial (
     Intersection.GeometryNormal = GeometryNormal;
     Intersection.ShadingNormal  = ShadingNormal;
 
-    float2 AtlasUV = GigaVoxelAtlasUV(GigaVoxelFaceTileUV(LocalPosition, VA.normal), VA.uv_base);
-
-    Intersection.Albedo = 1.0;
-    Intersection.Opacity = 1.0;
-    if (GV.AtlasBindlessIndex != 0xFFFFFFFFu) {
-        float4 AlbedoOpacity = GetBindlessSRV(GV.AtlasBindlessIndex).SampleLevel(PointWrapSampler, AtlasUV, 0);
-        Intersection.Albedo = AlbedoOpacity.rgb;
-        Intersection.Opacity = AlbedoOpacity.a;
-    }
+    float4 AlbedoOpacity = SampleGigaVoxelBlockAtlas(GV, LocalPosition, VA.normal, VA.uv_base);
+    Intersection.Albedo = AlbedoOpacity.rgb;
+    Intersection.Opacity = AlbedoOpacity.a;
 
     Intersection.Emission = 0;
     Intersection.MetallicRoughness = float2(0.0, 1.0);

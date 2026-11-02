@@ -6,14 +6,13 @@
 
 // GigaVoxel bring-up bridge for the 3d_viewer.
 //
-// This is the integration glue between macromc's CPU voxel pipeline (worldgen
-// + greedy meshing) and the renderer-layer GigaVoxel asset. It exists only in
-// the 3d_viewer app so the macromc libraries stay free of renderer deps.
-//
 // CreateGigaVoxelBringUp() generates a small voxel terrain in-process (worldgen
 // over a small chunk grid -> greedy meshing -> flatten to GigaVoxelVertex),
-// builds a placeholder block atlas, uploads everything into a GigaVoxel
-// asset and returns a GigaVoxelInstance registered into the given scene.
+// builds a placeholder block atlas, uploads everything into a GigaVoxel asset
+// and returns a GigaVoxelInstance registered into the given scene. The mesh
+// flattening and the placeholder atlas are shared with macromc_app through
+// macromc_gigavoxel_bridge; the macromc libraries themselves stay free of
+// renderer deps.
 
 #ifndef VIEWER_GIGA_VOXEL_H
 #define VIEWER_GIGA_VOXEL_H

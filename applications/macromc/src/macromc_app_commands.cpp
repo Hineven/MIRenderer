@@ -130,8 +130,8 @@ void RegisterMacroMCCommands(MacroMCApp& app) {
                 const glm::dvec3 position(std::stod(match.args[3]),
                                           std::stod(match.args[4]),
                                           std::stod(match.args[5]));
-                player->SetPosition(position);
-                app.SyncCameraFromPlayer();
+                player->SnapTo(position);
+                app.PublishPlayerView();
                 return {true,
                         std::format("teleported to ({:.3f}, {:.3f}, {:.3f})",
                                     position.x, position.y, position.z),
@@ -172,7 +172,7 @@ void RegisterMacroMCCommands(MacroMCApp& app) {
                 const float yaw_deg = static_cast<float>(std::stod(match.args[3]));
                 const float pitch_deg = static_cast<float>(std::stod(match.args[4]));
                 player->SetViewAngles(glm::radians(yaw_deg), glm::radians(pitch_deg));
-                app.SyncCameraFromPlayer();
+                app.PublishPlayerView();
                 return {true,
                         std::format("view angles set to yaw={:.2f} pitch={:.2f} (deg)",
                                     glm::degrees(player->GetYaw()),
@@ -185,27 +185,19 @@ void RegisterMacroMCCommands(MacroMCApp& app) {
         "Set the player view angles in degrees (pitch clamped): mc.player.face <yaw_deg> <pitch_deg>.");
 
     mi::CommandRegistry::Get().MakeAndRegisterWithResult(
-        "mc.player.capture",
+        "mc.menu",
         {mi::CommandTokenSpec::KeywordSet({"mc"}),
-         mi::CommandTokenSpec::KeywordSet({"player"}),
-         mi::CommandTokenSpec::KeywordSet({"capture"}),
+         mi::CommandTokenSpec::KeywordSet({"menu"}),
          mi::CommandTokenSpec::Free("toggle", "on|off|toggle")},
         [&app](const mi::CommandMatchResult& match) -> mi::CommandExecuteResult {
-            if (!app.GetPlayer()) return {false, "player not initialized", {}};
-            const std::string arg = match.args.size() > 3 ? match.args[3] : std::string("toggle");
-            const bool capture = (arg.empty() || arg == "toggle")
-                                     ? !app.IsMouseCaptured()
-                                     : (arg == "1" || arg == "true" || arg == "on");
-            app.SetMouseCaptured(capture);
-            // Hiding the console on capture avoids leaving a text field with
-            // keyboard focus, which would keep gameplay input disabled.
-            if (app.HasUi()) app.SetConsoleVisible(!capture);
-            return {true,
-                    capture ? "mouse captured (Esc releases, console hidden)"
-                            : "mouse released, console visible",
-                    {}};
+            const std::string arg = match.args.size() > 2 ? match.args[2] : std::string("toggle");
+            const bool open = (arg.empty() || arg == "toggle")
+                                  ? !app.IsMenuOpen()
+                                  : (arg == "1" || arg == "true" || arg == "on");
+            app.SetMenuOpen(open);
+            return {true, open ? "menu open" : "menu closed", {}};
         },
-        "Capture/release the mouse for camera look: mc.player.capture [1|0|toggle].");
+        "Open/close the menu placeholder (same as Esc): mc menu [1|0|toggle].");
 }
 
 MACROMC_NAMESPACE_END

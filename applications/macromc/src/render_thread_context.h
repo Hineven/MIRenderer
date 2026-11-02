@@ -11,6 +11,7 @@
 #include <future>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <thread>
 
 #include <glm/glm.hpp>
@@ -33,10 +34,9 @@ MACROMC_NAMESPACE_BEGIN
 //     single consumer (drained each frame in the render loop).
 //   - Own the frame-overlap sync primitives (previous_frame_future_ /
 //     previous_frame_sync_point_); the render thread is their sole owner.
-//   - Own a render-side camera snapshot, updated from UpdateCameraCmd. The
-//     gameplay thread never shares its live camera; it pushes an
-//     UpdateCameraCmd each tick and the render thread paints from the latest
-//     received snapshot.
+//   - Own a render-side view snapshot published by the frame thread
+//     (latest-wins, mutex-protected). The render thread paints from it; a slow
+//     tick leaves the previous pose in place.
 //   - Run the render loop (its own std::thread when not in bypass mode).
 //
 // Bypass mode (MACROMC_BYPASS_RENDER_THREAD): EnqueueCommand executes the
@@ -45,13 +45,15 @@ MACROMC_NAMESPACE_BEGIN
 // This collapses the three-thread model back to single-threaded for debugging.
 // =============================================================================
 
-// A render-side snapshot of the camera, updated from UpdateCameraCmd.
-// RenderFrame reads from this, never from the gameplay thread's view_.
+// A render-side camera snapshot published from the frame thread.
+// RenderFrame reads this copy.
+inline constexpr float kDefaultViewFovYDegrees = 60.0f;
+
 struct RenderCameraSnapshot {
     glm::vec3 position {0, 0, 0};
     glm::vec3 forward  {0, 0, -1};
     glm::vec3 up       {0, 1, 0};
-    float fov_y_rad = 1.0472f;  // 60 deg default
+    float fov_y_rad = glm::radians(kDefaultViewFovYDegrees);
 };
 
 class RenderThreadContext {
@@ -89,8 +91,8 @@ public:
 
     // --- Consumer side (render thread, or main in bypass) ---
     // Drain all queued commands, applying them to the render-side state
-    // (camera snapshot, future GigaVoxel renderable state). Called at the top
-    // of each rendered frame.
+    // (chunk uploads, shell lifecycle). Called at the top of each rendered
+    // frame. The view is not a command; see PublishView.
     void DrainCommands();
 
     // --- Frame advance (render thread, or main in bypass) ---
@@ -99,9 +101,11 @@ public:
     // single-threaded Run loop; otherwise it's called by the render thread loop.
     void TickRender();
 
-    // The render-side camera snapshot. RenderFrame reads this.
-    RenderCameraSnapshot& Camera() { return camera_; }
-    const RenderCameraSnapshot& Camera() const { return camera_; }
+    // --- View snapshot (frame thread → render thread) ---
+    // Latest-wins: the render thread paints from the most recent pose. Safe to
+    // call PublishView from the frame thread while the render thread runs.
+    void PublishView(const RenderCameraSnapshot& view);
+    RenderCameraSnapshot GetView() const;
 
     RenderCommandQueue& Queue() { return command_queue_; }
 
@@ -115,7 +119,10 @@ private:
     bool bypass_ = true;
 
     RenderCommandQueue command_queue_;
-    RenderCameraSnapshot camera_;
+    // Latest view pose published by the frame thread. The tiny critical
+    // section is a struct copy; this is not a per-command queue.
+    mutable std::mutex view_mutex_;
+    RenderCameraSnapshot view_;
     // Render-thread-side GigaVoxel asset owner. Driven by RenderCommand dispatch
     // (ApplyCommand routes shell-level commands here; camera is handled inline).
     std::unique_ptr<GigaVoxelShellRegistry> shell_registry_;

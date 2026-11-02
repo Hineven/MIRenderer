@@ -14,9 +14,8 @@ struct GLFWwindow;
 MACROMC_NAMESPACE_BEGIN
 namespace input {
 
-// GLFW callback signatures, mirrored here so this header does not pull in
-// <GLFW/glfw3.h>: macromc_app.cpp includes GLFW separately with Vulkan support,
-// and an early plain GLFW include would block that variant via the header guard.
+// GLFW callback signatures, mirrored here to keep <GLFW/glfw3.h> out of this
+// header (macromc_app.cpp includes it with GLFW_INCLUDE_VULKAN).
 using KeyCallbackFn = void (*)(GLFWwindow*, int, int, int, int);
 using CursorPosCallbackFn = void (*)(GLFWwindow*, double, double);
 using MouseButtonCallbackFn = void (*)(GLFWwindow*, int, int, int);
@@ -26,20 +25,13 @@ using WindowFocusCallbackFn = void (*)(GLFWwindow*, int);
 // =============================================================================
 // InputAdapter: the single place where macromc talks to GLFW input.
 //
-// Wire it once after the window is created (before or after the ImGui backend;
-// GLFW callbacks are chained either way) and drive it from the main thread:
+// Wire it after the window is created; GLFW callbacks are chained, so either
+// init order relative to ImGui works.
 //
-//   main thread, every frame:   ConsumeViewDelta()  -> camera look
-//   gameplay thread, every tick: ConsumeGameplay()   -> player/intent
+//   frame thread, every frame:  ConsumeViewDelta() + ConsumeGameplay()
+//   gameplay thread:            receives PlayerIntent
 //
-// The camera is intentionally NOT derived from the gameplay tick: look input is
-// consumed at render rate, so it stays responsive and keeps moving when a tick
-// overruns. Gameplay only receives held keys / edges / scroll.
-//
-// Threading:
-//   - All GLFW calls, SetGameplayEnabled, SetMouseCaptured, ConsumeViewDelta
-//     and IsKeyDown/IsButtonDown are main-thread-only.
-//   - ConsumeGameplay is safe from the gameplay thread.
+// Threading: all GLFW calls, gates and consumption are frame-thread-only.
 // =============================================================================
 class InputAdapter {
 public:
@@ -55,6 +47,7 @@ public:
 
     // --- Consumers ---
     ViewInputDelta ConsumeViewDelta();
+    // Player input controller (frame thread, once per frame).
     GameplayInput ConsumeGameplay();
 
     // --- State / gates ---
@@ -63,10 +56,10 @@ public:
     bool IsKeyDown(Key key) const;
     bool IsButtonDown(MouseButton button) const;
 
-    // Raw key-press edges for app-level shortcuts (Esc releases the mouse,
+    // Raw key-press edges for app-level shortcuts (Esc toggles the menu,
     // function keys), independent of the UI and gameplay gates. Call
     // BeginFrame() once per rendered frame BEFORE glfwPollEvents(); edges are
-    // valid until the next BeginFrame(). Main thread only.
+    // valid until the next BeginFrame().
     void BeginFrame();
     bool WasKeyPressed(Key key) const;
 
@@ -90,7 +83,7 @@ private:
 
     GLFWwindow* window_ = nullptr;
     InputAccumulator accumulator_;
-    // App-level edges (main thread only; no lock needed).
+    // App-level edges (frame thread only).
     std::array<bool, kKeyCount> raw_pressed_ {};
     bool mouse_captured_ = false;
     bool has_cursor_ = false;

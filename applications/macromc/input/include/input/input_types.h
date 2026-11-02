@@ -23,9 +23,9 @@ namespace input {
 // =============================================================================
 // Backend-neutral input types.
 //
-// The adapter (input_adapter.h) maps GLFW events onto these types; gameplay and
-// view code never sees a GLFW key code. Adding a backend (gamepad, replay) only
-// means producing the same events.
+// The adapter (input_adapter.h) maps GLFW events onto these types; gameplay
+// and view code use only these. Another backend (gamepad, replay) produces the
+// same events.
 // =============================================================================
 
 // Physical key identity. Letters / digits / function keys must stay contiguous
@@ -72,11 +72,8 @@ struct ButtonEvent {
 };
 
 // =============================================================================
-// GameplayInput: everything the simulation consumes, once per gameplay tick.
-//
-// Consumed on the gameplay thread. `keys_down` is the physical held state at
-// consume time (persists across ticks without new events); the event vectors
-// and scroll are the accumulated edges/deltas since the previous consume.
+// GameplayInput: held state + press/release edges + scroll accumulated since
+// the previous consume. Consumed by the player input controller (frame thread).
 // =============================================================================
 struct GameplayInput {
     std::array<bool, kKeyCount> keys_down {};
@@ -126,12 +123,8 @@ struct GameplayInput {
 };
 
 // =============================================================================
-// ViewInputDelta: mouse look consumed once per rendered frame.
-//
-// The camera is NOT derived from gameplay tick state: look input is consumed on
-// the main thread at render rate so it stays responsive and keeps moving when a
-// gameplay tick overruns. Gameplay sees no look deltas; it can receive the
-// resulting view state (aim ray etc.) when it actually needs it.
+// ViewInputDelta: mouse look, consumed once per rendered frame by the view
+// controller. Kept separate from gameplay input.
 // =============================================================================
 struct ViewInputDelta {
     glm::vec2 look {0.0f};   // raw mouse displacement (pixels / counts)

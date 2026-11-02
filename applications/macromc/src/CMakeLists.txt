@@ -24,6 +24,7 @@ find_package(cpptrace CONFIG REQUIRED)
 target_link_libraries(macromc_app PUBLIC
     infra core rhi rdg renderer util glfw
     macromc_registry macromc_world macromc_worldgen macromc_meshing
+    macromc_gigavoxel_bridge
     macromc_input
     macromc_gameplay
     macromc_ui

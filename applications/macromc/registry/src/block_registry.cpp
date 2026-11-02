@@ -5,6 +5,7 @@
  */
 
 #include "registry/block_registry.h"
+#include "registry/atlas_tiles.h"
 
 MACROMC_REGISTRY_NAMESPACE_BEGIN
 
@@ -81,70 +82,70 @@ bool BlockRegistry::IsValidBlockId(BlockId id) const {
 }
 
 void BlockRegistry::RegisterBuiltinBlocks() {
-    // Stone (tile 0)
+    // Stone
     BlockDefinition stone;
     stone.id = BuiltinBlocks::kStoneId;
     stone.name = "stone";
     stone.solid = true;
     stone.transparent = false;
     stone.render = true;
-    stone.SetUniformTexture(0);
+    stone.SetUniformTexture(AtlasTiles::kStone);
     stone.SetAllFacesSolid();
     RegisterBlock("stone", stone);
 
-    // Dirt (tile 1)
+    // Dirt
     BlockDefinition dirt;
     dirt.id = BuiltinBlocks::kDirtId;
     dirt.name = "dirt";
     dirt.solid = true;
     dirt.transparent = false;
     dirt.render = true;
-    dirt.SetUniformTexture(1);
+    dirt.SetUniformTexture(AtlasTiles::kDirt);
     dirt.SetAllFacesSolid();
     RegisterBlock("dirt", dirt);
 
-    // Grass: top/side/bottom split (top=6, side=7, bottom=1=dirt).
-    // Tiles 6/7 are new placeholder slots added to the bring-up atlas.
+    // Grass: top/side/bottom split.
     BlockDefinition grass;
     grass.id = BuiltinBlocks::kGrassId;
     grass.name = "grass";
     grass.solid = true;
     grass.transparent = false;
     grass.render = true;
-    grass.SetTopSideBottom(/*top*/ 6, /*side*/ 7, /*bottom*/ 1);
+    grass.SetTopSideBottom(AtlasTiles::kGrassTop, AtlasTiles::kGrassSide,
+                           AtlasTiles::kDirt);
     grass.SetAllFacesSolid();
     RegisterBlock("grass", grass);
 
-    // Bedrock (tile 3)
+    // Bedrock
     BlockDefinition bedrock;
     bedrock.id = BuiltinBlocks::kBedrockId;
     bedrock.name = "bedrock";
     bedrock.solid = true;
     bedrock.transparent = false;
     bedrock.render = true;
-    bedrock.SetUniformTexture(3);
+    bedrock.SetUniformTexture(AtlasTiles::kBedrock);
     bedrock.SetAllFacesSolid();
     RegisterBlock("bedrock", bedrock);
 
-    // Sand (tile 4)
+    // Sand
     BlockDefinition sand;
     sand.id = BuiltinBlocks::kSandId;
     sand.name = "sand";
     sand.solid = true;
     sand.transparent = false;
     sand.render = true;
-    sand.SetUniformTexture(4);
+    sand.SetUniformTexture(AtlasTiles::kSand);
     sand.SetAllFacesSolid();
     RegisterBlock("sand", sand);
 
-    // Water (tile 5)
+    // Water
     BlockDefinition water;
     water.id = BuiltinBlocks::kWaterId;
     water.name = "water";
     water.solid = false;
     water.transparent = true;
     water.render = true;
-    water.SetUniformTexture(5);
+    water.SetUniformTexture(AtlasTiles::kWater);
     // Water faces are not solid (allows seeing through adjacent water)
     for (int i = 0; i < static_cast<int>(BlockFace::kCount); ++i) {
         water.face_solid[i] = false;

@@ -5,12 +5,12 @@
  */
 
 #include "macromc_app.h"
+#include "macromc/frame_pacer.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <iostream>
-#include <ranges>
 #include <utility>
 
 #include <glm/glm.hpp>
@@ -18,10 +18,12 @@
 
 #include "core/thr.h"
 #include "core/task.h"
+#include "core/util/command_line.h"
 #include "renderer/mi_renderer.h"
 #include "renderer/mi_resource_allocator.h"
 #include "renderer/mi_scene.h"
 #include "renderer/mi_renderer_view.h"
+#include "renderer/mi_cvar.h"
 #include "rdg/rdg_pool.h"
 #include "rdg/rdg_shader.h"
 #include "rhi/rhi.h"
@@ -30,14 +32,14 @@
 #include "world/chunk_coord.h"
 #include "world/shell_data.h"
 
+#include "gigavoxel_bridge/gigavoxel_bridge.h"
+
 #include "ui/console_panel.h"
 #include "ui/status_panel.h"
 
 #include <renderer/mi_giga_voxel.h>
 #include <renderer/mi_texture.h>
 #include <core/pixel_format.h>
-
-#include <array>
 
 #define GLFW_INCLUDE_VULKAN
 #include <GLFW/glfw3.h>
@@ -51,91 +53,47 @@ using namespace mi;
 
 namespace {
 
-// ---- GigaVoxel bridge helpers (mirrors viewer_gigavoxel.cpp) ---------------
-// These convert macromc meshing output (VoxelVertex / VoxelMeshJobResult) into
-// the renderer-layer GigaVoxelVertex + flattened index list, and build the
-// placeholder block atlas. Kept here (duplicated from viewer) rather than
-// shared across targets to avoid a cross-application dependency.
+// Physics step policy: false = up to 2x tick time, true = strictly 1x.
+CVar<bool> CVar_PhysicsStrictTick(
+    "r.physics.strict_tick",
+    "Clamp the physics step to one game tick (default: up to two)",
+    false);
 
-// Convert one macromc VoxelVertex into the renderer-layer GigaVoxelVertex.
-mi::GigaVoxelVertex ToGigaVoxelVertex(const MACROMC_MESHING_NAMESPACE::VoxelVertex & v) {
-    mi::GigaVoxelVertex out;
-    out.position = v.position;
-    out.normal = v.normal;
-    out.uv_base = v.uv_base;
-    out.texture_index = v.texture_index;
-    return out;
-}
-
-// Flatten a chunk's VoxelMeshJobResult (256 subchunk meshes) into a single
-// vertex/index pair with indices re-based into the merged vertex range.
-struct FlattenedChunk {
-    std::vector<uint32_t> subchunk_vertex_offsets;
-    std::vector<uint32_t> subchunk_index_offsets;
-    std::vector<mi::GigaVoxelSubchunkMetadata> subchunk_metadata;
-    std::vector<mi::GigaVoxelVertex> vertices;
-    std::vector<uint32_t> indices;
-};
-FlattenedChunk FlattenChunkMesh(const std::shared_ptr<MACROMC_MESHING_NAMESPACE::VoxelMeshJobResult> & result) {
-    FlattenedChunk out;
-    if (!result) return out;
-    for (const auto & [sy, sub] : std::views::enumerate(result->subchunk_meshes)) {
-        if (sub.IsEmpty()) continue;
-        out.subchunk_vertex_offsets.push_back(static_cast<uint32_t>(out.vertices.size()));
-        out.subchunk_index_offsets.push_back(static_cast<uint32_t>(out.indices.size()));
-        out.subchunk_metadata.emplace_back(static_cast<uint32_t>(sy), sub.opaque);
-        uint32_t base = static_cast<uint32_t>(out.vertices.size());
-        for (const auto & v : sub.vertices) out.vertices.push_back(ToGigaVoxelVertex(v));
-        for (auto idx : sub.indices) out.indices.push_back(idx + base);
+// Target rate for the frame loops: the window monitor's refresh rate.
+// FramePacer itself is platform-agnostic. Falls back to 60 Hz.
+int ResolveFrameRateHz(GLFWwindow* window) {
+    GLFWmonitor* monitor = window ? glfwGetWindowMonitor(window) : nullptr;
+    if (!monitor) monitor = glfwGetPrimaryMonitor();
+    if (const GLFWvidmode* mode = monitor ? glfwGetVideoMode(monitor) : nullptr) {
+        if (mode->refreshRate > 0) return mode->refreshRate;
     }
-    return out;
+    return 60;
 }
 
-// Placeholder block atlas: one solid color per builtin block tile. Dimensions
-// come from the macromc atlas layout constants. Enough to exercise the atlas
-// bindless path; real atlas baking is out of scope.
-TRef<mi::Texture> BuildPlaceholderAtlas() {
-    struct Color { uint8_t r, g, b, a; };
-    const std::array<Color, 8> tile_colors = {{
-        {128, 128, 128, 255}, // 0: stone
-        {120,  80,  50, 255}, // 1: dirt (also grass bottom)
-        { 90, 160,  70, 255}, // 2: legacy grass (unused)
-        { 40,  40,  40, 255}, // 3: bedrock
-        {220, 200, 140, 255}, // 4: sand
-        { 60, 110, 200, 255}, // 5: water
-        {110, 180,  80, 255}, // 6: grass top
-        {130, 100,  60, 255}, // 7: grass side
-    }};
-    auto atlas = mi::Texture::Create(mi::PixelFormatType::kR8G8B8A8_UNORM,
-        MACROMC_MESHING_NAMESPACE::kAtlasWidthTexels,
-        MACROMC_MESHING_NAMESPACE::kAtlasHeightTexels, 1, 1);
-    atlas->SetName("GigaVoxelAtlasPlaceholder");
-    // Procedurally paint the CPU mirror in place (constructor pre-allocates it
-    // zero-filled; GetBinaryMutable marks it as holding meaningful data + dirty).
-    auto & data = atlas->GetBinaryMutable();
-    const uint32_t aw = atlas->GetWidth();
-    const uint32_t tile = MACROMC_MESHING_NAMESPACE::kAtlasTileTexelSize;
-    const uint32_t tpr = MACROMC_MESHING_NAMESPACE::kAtlasTilesPerRow;
-    Color fill {128, 128, 128, 255};
-    for (uint32_t y = 0; y < atlas->GetHeight(); ++y)
-        for (uint32_t x = 0; x < aw; ++x) {
-            size_t o = (y * aw + x) * 4;
-            data[o] = fill.r; data[o+1] = fill.g; data[o+2] = fill.b; data[o+3] = fill.a;
-        }
-    for (uint32_t t = 0; t < tile_colors.size(); ++t) {
-        uint32_t tx = t % tpr, ty = t / tpr;
-        const Color & c = tile_colors[t];
-        for (uint32_t dy = 0; dy < tile; ++dy)
-            for (uint32_t dx = 0; dx < tile; ++dx) {
-                uint32_t x = tx * tile + dx, y = ty * tile + dy;
-                size_t o = (y * aw + x) * 4;
-                data[o] = c.r; data[o+1] = c.g; data[o+2] = c.b; data[o+3] = c.a;
-            }
-    }
-    atlas->UpdateOnDevice();
-    atlas->ConvertToBindless();
-    return atlas;
+// Spawn pose for the bring-up player.
+constexpr glm::dvec3 kInitialPlayerPosition {0.0, 130.0, 0.0};
+
+// ActionState -> PlayerIntent. This is the single translation point; gameplay
+// libraries receive action events, never physical input or held state.
+gameplay::PlayerIntent PlayerIntentFromActions(const input::ActionState& actions) {
+    gameplay::PlayerIntent intent;
+    intent.held.move = actions.GetAxis(input::GameplayAction::kMove);
+    intent.held.vertical =
+        (actions.IsDown(input::GameplayAction::kJump) ? 1.0f : 0.0f) -
+        (actions.IsDown(input::GameplayAction::kSneak) ? 1.0f : 0.0f);
+    intent.held.sprint = actions.IsDown(input::GameplayAction::kSprint);
+    intent.actions.jump_pressed = actions.WasPressed(input::GameplayAction::kJump);
+    intent.actions.jump_released = actions.WasReleased(input::GameplayAction::kJump);
+    intent.actions.attack_pressed = actions.WasPressed(input::GameplayAction::kAttack);
+    intent.actions.attack_released = actions.WasReleased(input::GameplayAction::kAttack);
+    intent.actions.use_pressed = actions.WasPressed(input::GameplayAction::kUse);
+    intent.actions.use_released = actions.WasReleased(input::GameplayAction::kUse);
+    return intent;
 }
+
+// ---- GigaVoxel bridge helpers ----------------------------------------------
+// VoxelVertex -> GigaVoxelVertex flattening and the placeholder atlas live in
+// macromc_gigavoxel_bridge (shared with 3d_viewer).
 
 } // namespace
 
@@ -328,16 +286,16 @@ void MacroMCApp::Initialize(std::unique_ptr<MIInfraInterface> infra, const Macro
 
     view_->film_width_ = cfg.window_width;
     view_->film_height_ = cfg.window_height;
-    view_->camera_.fov_Y = glm::radians(60.0f);
+    view_->camera_.fov_Y = view_fov_y_rad_;
     view_->camera_.near_plane = 0.1f;
     view_->camera_.far_plane = 1000.0f;
 
     // Fly-camera player. The initial orientation matches the old fixed camera
-    // (looking down -Z at ~26.6 degrees).
+    // (looking down -Z at ~26.6 degrees). The camera itself is published after
+    // the render context exists.
     player_ = std::make_unique<gameplay::PlayerEntity>(1);
-    player_->SetPosition(glm::dvec3(0.0, 130.0, 0.0));
+    player_->SnapTo(kInitialPlayerPosition);
     player_->SetViewAngles(0.0f, glm::radians(-26.565f));
-    SyncCameraFromPlayer();
     scene_->CreateOnDevice();
     scene_->directional_light_.enabled = true;
     scene_->directional_light_.direction = glm::normalize(glm::vec3(-6.5f, -3.7f, 7.5f));
@@ -357,6 +315,13 @@ void MacroMCApp::Initialize(std::unique_ptr<MIInfraInterface> infra, const Macro
         StageS3_Upload();   // poll completed meshes into pending_uploads_
         RenderFrame();      // paint
     }, bypass_render_thread_);
+
+    // Publish the initial view for the render thread and the streaming position
+    // before any thread starts.
+    PublishPlayerView();
+
+    // Start in the menu: cursor free, player input disconnected.
+    SetMenuOpen(true);
 
     InitWorldSubsystems();
 
@@ -379,9 +344,23 @@ void MacroMCApp::Initialize(std::unique_ptr<MIInfraInterface> infra, const Macro
 
     RegisterMacroMCCommands(*this);
 
-    if (ui_ && !cfg.startup_command.empty()) {
+    if (!cfg.startup_command.empty()) {
         MI_INFO("MacroMC: executing startup command: {}", cfg.startup_command);
-        ui_->ExecuteCommand(cfg.startup_command);
+        if (ui_) {
+            ui_->ExecuteCommand(cfg.startup_command);
+        } else {
+            // No console in the split model: run the command through the
+            // registry directly so headless/automated startup stays usable.
+            auto match = mi::CommandRegistry::Get().Match(cfg.startup_command);
+            if (!match) {
+                MI_WARN("MacroMC: startup command matched no registered command.");
+            } else {
+                const auto result = match->command->Execute(*match);
+                if (!result.message.empty()) {
+                    MI_LOG(MIInfraLogType::kInfo, "{}", result.message);
+                }
+            }
+        }
     }
 
     MI_LOG(MIInfraLogType::kInfo, "MacroMC initialization complete.");
@@ -458,7 +437,20 @@ void MacroMCApp::Destroy() {
 // =============================================================================
 // Tick stages (TICK_PACING contract).
 // =============================================================================
-void MacroMCApp::TickGameplay() {
+float MacroMCApp::ComputePhysicsDeltaTime(double elapsed_seconds) const {
+    const double max_multiplier = CVar_PhysicsStrictTick.Get() ? 1.0 : 2.0;
+    return static_cast<float>(std::clamp(
+        elapsed_seconds, kFixedTickDt, kFixedTickDt * max_multiplier));
+}
+
+void MacroMCApp::TickGameplay(float physics_dt) {
+    physics_delta_time_ = physics_dt;
+    // Action events from the frame thread. The local player's movement is
+    // integrated on the frame thread; gameplay only consumes actions.
+    DrainPlayerActions();
+    // Commands posted from the main thread run at the start of the tick, before
+    // the stages observe the world. In bypass this drains on the same thread.
+    main_to_gameplay_.Drain();
     ++tick_index_;
     // Time the whole gameplay tick. Individual stages also self-time.
     auto tick_scope = profiler_ ? profiler_->Scope("tick.total") : Profiler::ScopeHandle{};
@@ -470,7 +462,7 @@ void MacroMCApp::TickGameplay() {
     // RenderThreadContext::TickRender (the render callback calls StageS3_Upload
     // + RenderFrame). In bypass mode TickRender is called inline right after
     // TickGameplay by RunSingleThreaded, so S3 ordering is preserved.
-    StageBoundary();   // gameplay→render command dispatch (UpdateCamera etc.)
+    StageBoundary();   // gameplay→render command dispatch
     StageS4_LoosePhysics();
 
     // Frame-end profiler merge point. All workers are idle now, so it's safe
@@ -496,12 +488,14 @@ void MacroMCApp::StageS0_Registry() {
     // chunk set + active set is stable for the tick.
     if (!chunk_registry_ || !streamer_) return;
 
-    // Compute the camera chunk (stands in for the player) and drive the streamer. The streamer does envelope diff, graceful
-    // unload, worldgen harvest, and dirty-set production — everything that
-    // does not depend on the renderer.
+    // Compute the player chunk and drive the streamer. The streamer does
+    // envelope diff, graceful unload, worldgen harvest, and dirty-set
+    // production — everything that does not depend on the renderer. The
+    // position comes from the frame thread's published snapshot, not from the
+    // render camera (S0 must not touch render/view state).
     ChunkCoord cam_chunk{};
-    if (view_) {
-        glm::ivec3 cam_block = glm::ivec3(glm::floor(view_->camera_.position));
+    {
+        glm::ivec3 cam_block = glm::ivec3(glm::floor(GetStreamPosition()));
         cam_chunk = BlockWorldToChunkCoord(cam_block);
     }
     streamer_->Tick(cam_chunk);
@@ -519,13 +513,9 @@ void MacroMCApp::StageS0_Registry() {
 
 void MacroMCApp::StageS1_Simulation() {
     auto stage_scope = profiler_ ? profiler_->Scope("stage.S1_simulation") : Profiler::ScopeHandle{};
-    // Drain the input adapter once per tick. Held keys persist here without new
-    // events; edges/scroll are the accumulated deltas since the previous tick.
-    // The action layer then turns it into semantic actions for gameplay.
-    if (input_) {
-        last_gameplay_input_ = input_->ConsumeGameplay();
-        action_state_.Update(last_gameplay_input_, action_map_);
-    }
+    // Gameplay effects from this tick's action events (tick_player_actions_).
+    // The local player's pose is frame-thread-owned; never integrate movement
+    // here.
     // Checkerboard gameplay tick. Drains events from the bus at start, emits
     // new events during the tick. Stub for now.
     if (event_bus_) {
@@ -546,8 +536,8 @@ void MacroMCApp::StageS2_Derivation() {
     if (dirty.empty()) return;
 
     ChunkCoord cam_chunk;
-    if (view_) {
-        glm::ivec3 cam_block = glm::ivec3(glm::floor(view_->camera_.position));
+    {
+        glm::ivec3 cam_block = glm::ivec3(glm::floor(GetStreamPosition()));
         cam_chunk = BlockWorldToChunkCoord(cam_block);
     }
 
@@ -630,25 +620,25 @@ void MacroMCApp::StageS3_Upload() {
 
 void MacroMCApp::StageBoundary() {
     auto stage_scope = profiler_ ? profiler_->Scope("stage.boundary") : Profiler::ScopeHandle{};
-    if (render_ctx_) {
-        render_ctx_->EnqueueCommand(MakeCameraCommand());
-    }
+    // Tick boundary marker. Camera view state is published per frame from the
+    // frame thread (RenderThreadContext::PublishView); chunk/shell commands
+    // leave through their own queue paths.
 }
 
 void MacroMCApp::StageS4_LoosePhysics() {
     auto stage_scope = profiler_ ? profiler_->Scope("stage.S4_loose_physics") : Profiler::ScopeHandle{};
-    // Loose physics steps into N+1; reads committed VoxelShape/body snapshot.
-    // Emits physics events back into the bus for next tick's S1. Stub.
+    // Loose physics advances by physics_delta_time_ ([T, 2T]).
+    // Reads committed VoxelShape/body snapshot. Emits physics events back into
+    // the bus for next tick's S1. Stub.
 }
 
 void MacroMCApp::RenderFrame() {
     if (!view_ || !scene_ || !render_ctx_) return;
     ++render_frame_count_;
 
-    // Apply the latest render-side camera snapshot (updated from UpdateCameraCmd
-    // in DrainCommands) to the view's camera, so the renderer paints from it
-    // rather than the gameplay thread's live camera.
-    auto & snap = render_ctx_->Camera();
+    // Apply the latest view snapshot published by the frame thread. The camera
+    // keeps responding while the gameplay thread is behind.
+    const RenderCameraSnapshot snap = render_ctx_->GetView();
     view_->camera_.position = snap.position;
     view_->camera_.direction = snap.forward;
     view_->camera_.up = snap.up;
@@ -692,68 +682,75 @@ void MacroMCApp::Run() {
 // asserts see the single thread as kRenderThread.
 // -----------------------------------------------------------------------------
 void MacroMCApp::RunSingleThreaded() {
-    float cpu_duration = 0.0f;
+    FramePacer pacer(ResolveFrameRateHz(window_));
+    auto last_tick_wall = std::chrono::steady_clock::now() -
+        std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::duration<double>(kFixedTickDt));
     while (!glfwWindowShouldClose(window_)) {
+        const float frame_dt = pacer.BeginFrame();
         // Clear app-level key edges before GLFW fills them this frame.
         if (input_) input_->BeginFrame();
         glfwPollEvents();
-        auto frame_start = std::chrono::steady_clock::now();
 
-        // Esc releases the mouse and brings the console back. App-level
-        // shortcut: it works regardless of the UI/gameplay input gates.
-        if (input_ && input_->WasKeyPressed(input::Key::kEscape) && input_->IsMouseCaptured()) {
-            input_->SetMouseCaptured(false);
-            SetConsoleVisible(true);
+        // Esc toggles the menu (cursor + player input).
+        if (input_ && input_->WasKeyPressed(input::Key::kEscape)) {
+            ToggleMenu();
         }
 
         // Input arbitration: any focused/hovered ImGui panel owns the keyboard
-        // and mouse, so the gameplay tick must not see those events. A captured
-        // mouse is owned by the player, so hovering is irrelevant then.
+        // and mouse, so the gameplay tick must not see those events.
         if (input_) {
             const bool ui_owns_input = ui_ &&
                 (ui_->WantCaptureKeyboard() ||
                  (!input_->IsMouseCaptured() && ui_->WantCaptureMouse()));
-            input_->SetGameplayEnabled(!ui_owns_input);
+            input_->SetGameplayEnabled(!menu_open_ && !ui_owns_input);
         }
 
         if (ui_) {
-            ui_frame_ms_ = cpu_duration * 1000.0f;
-            const float fps = cpu_duration > 0.0f ? 1.0f / cpu_duration : 0.0f;
+            ui_frame_ms_ = pacer.GetLastWorkSeconds() * 1000.0f;
+            const float fps = frame_dt > 0.0f ? 1.0f / frame_dt : 0.0f;
             ui_fps_ = ui_fps_ > 0.0f ? ui_fps_ * 0.9f + fps * 0.1f : fps;
-            ui_->BeginFrame(cpu_duration);
+            ui_->BeginFrame(frame_dt);
             ui_->TickPanels();
             ui_->DrawPanels();
             ui_->EndFrame();
         }
 
-        // Fixed-timestep simulation: catch up the world in kFixedTickDt steps.
-        tick_accumulator_ += static_cast<double>(cpu_duration);
-        constexpr double kMaxAccumulated = kFixedTickDt * kMaxCatchUpTicks;
-        if (tick_accumulator_ > kMaxAccumulated) {
-            tick_accumulator_ = kMaxAccumulated;  // clamp: avoid spiral-of-death
-        }
-        while (tick_accumulator_ >= kFixedTickDt) {
-            TickGameplay();       // S0/S1/S2/boundary/S4 (boundary pushes cmds inline)
-            tick_accumulator_ -= kFixedTickDt;
+        // Player input controller: consumes this frame's input, applies look,
+        // and publishes the intent for the client tick and the gameplay thread.
+        UpdatePlayerInput();
+
+        // Client-authoritative local player: fixed 60 Hz steps, bounded catch-up.
+        const int client_steps =
+            client_tick_accumulator_.Advance(frame_dt, kMaxClientTicksPerFrame);
+        for (int i = 0; i < client_steps; ++i) {
+            TickLocalPlayer();
         }
 
-        // Fly camera: one update per rendered frame, after the ticks so the
-        // action state is fresh. RenderFrame paints from the render-side camera
-        // snapshot, so push the pose every frame; the tick boundary only pushes
-        // it once per tick.
-        if (player_ && input_) {
-            const input::ViewInputDelta look = input_->ConsumeViewDelta();
-            player_->Update(action_state_, look.look, cpu_duration);
-            SyncCameraFromPlayer();
-            if (render_ctx_) render_ctx_->EnqueueCommand(MakeCameraCommand());
+        // One fixed tick per frame at most. A slow frame runs one tick and the
+        // game slows; whole-tick backlog is discarded (game time is tick-count
+        // based).
+        if (world_tick_accumulator_.Advance(frame_dt, 1) > 0) {
+            const auto tick_now = std::chrono::steady_clock::now();
+            const double elapsed =
+                std::chrono::duration<double>(tick_now - last_tick_wall).count();
+            last_tick_wall = tick_now;
+            TickGameplay(ComputePhysicsDeltaTime(elapsed));
         }
+
+        // Commands the gameplay side posted to the main thread (UI/overlay
+        // updates, window requests). In bypass this runs on the same thread.
+        gameplay_to_main_.Drain();
+
+        // Publish the interpolated camera pose after the client tick and any
+        // commands that may have teleported the player.
+        PublishPlayerView();
 
         // Render side: drains the (inline-applied) command queue + paints +
         // advances the frame. In bypass this is all on the main thread.
         if (render_ctx_) render_ctx_->TickRender();
 
-        auto frame_end = std::chrono::steady_clock::now();
-        cpu_duration = std::chrono::duration<float>(frame_end - frame_start).count();
+        pacer.EndFrame();
     }
 }
 
@@ -774,14 +771,36 @@ void MacroMCApp::RunMultiThreaded() {
     gameplay_thread_ = std::thread([this] { GameplayThreadLoop(); });
     render_ctx_->Start();
 
-    // Main loop: window events only. Input is collected by the adapter's GLFW
-    // callbacks; the gameplay thread drains it per tick. There is no UI in this
-    // mode. The fly camera is bypass-only for now: a per-frame camera on main
-    // has no channel to the render thread yet.
+    // Main loop: window events, input, and the frame-rate player controller.
+    // The gameplay thread ticks the world; the render thread paints. The input
+    // controller runs here and publishes its view every frame, so a slow
+    // gameplay tick cannot freeze it.
+    FramePacer pacer(ResolveFrameRateHz(window_));
     while (!glfwWindowShouldClose(window_)) {
+        const float frame_dt = pacer.BeginFrame();
         if (input_) input_->BeginFrame();
         glfwPollEvents();
-        std::this_thread::yield();
+
+        // Esc toggles the menu (cursor + player input).
+        if (input_ && input_->WasKeyPressed(input::Key::kEscape)) {
+            ToggleMenu();
+        }
+
+        // Commands the gameplay thread posted to the main thread.
+        gameplay_to_main_.Drain();
+
+        UpdatePlayerInput();
+
+        // Client-authoritative local player: fixed 60 Hz steps, bounded catch-up.
+        // A slow render frame does not slow the player's movement.
+        const int client_steps =
+            client_tick_accumulator_.Advance(frame_dt, kMaxClientTicksPerFrame);
+        for (int i = 0; i < client_steps; ++i) {
+            TickLocalPlayer();
+        }
+        PublishPlayerView();
+
+        pacer.EndFrame();
     }
 
     // Shutdown: signal threads, join, then Destroy() does the subsystem teardown.
@@ -798,53 +817,115 @@ void MacroMCApp::GameplayThreadLoop() {
     mi::SetCurrentThreadType(mi::ThreadType::kGameplayThread);
     InitializePlatformBackgroundThreadContext_Worker();
 
-    // Deadline pacing instead of "tick then sleep(interval)": sleeping a fixed
-    // duration accumulates scheduler/sleep-granularity drift and holds the rate
-    // below nominal. Advancing a deadline keeps the long-run rate exact; a tick
-    // that overran runs immediately (catch-up). If we fall further than
-    // kMaxCatchUpTicks behind, resync instead of replaying stale ticks.
-    const auto tick_interval = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-        std::chrono::duration<double>(kFixedTickDt));
-    const auto max_lag = tick_interval * kMaxCatchUpTicks;
-    auto next_tick = std::chrono::steady_clock::now();
+    // One fixed tick per iteration. If a tick overruns, the next starts
+    // immediately: the game runs slow, without skipping or catching up ticks.
+    // Game logic advances by T per tick; physics gets the real elapsed time
+    // clamped to [T, 2T] ([T, T] with r.physics.strict_tick).
+    FramePacer pacer(kGameplayTicksPerSecond);
     while (!stop_requested_.load(std::memory_order_relaxed)) {
-        TickGameplay();
-        next_tick += tick_interval;
-        const auto now = std::chrono::steady_clock::now();
-        if (next_tick > now) {
-            std::this_thread::sleep_until(next_tick);
-        } else if (now - next_tick > max_lag) {
-            next_tick = now;
-        }
+        const float elapsed = pacer.BeginFrame();
+        TickGameplay(ComputePhysicsDeltaTime(elapsed));
+        pacer.EndFrame();
     }
 
     mi::SetCurrentThreadType(mi::ThreadType::kUnknown);
 }
 
-void MacroMCApp::SyncCameraFromPlayer() {
-    if (!view_ || !player_) return;
-    view_->camera_.position = glm::vec3(player_->GetPosition());
-    view_->camera_.direction = player_->GetForward();
-    view_->camera_.up = glm::vec3(0.0f, 1.0f, 0.0f);
-}
+void MacroMCApp::UpdatePlayerInput() {
+    if (!input_) return;
 
-bool MacroMCApp::IsMouseCaptured() const {
-    return input_ && input_->IsMouseCaptured();
-}
+    // Raw input is consumed here, once per frame.
+    player_input_ = input_->ConsumeGameplay();
+    player_action_state_.Update(player_input_, action_map_);
 
-void MacroMCApp::SetMouseCaptured(bool captured) {
-    if (input_) input_->SetMouseCaptured(captured);
-}
+    // ActionState -> PlayerIntent. Held state stays on this thread; action
+    // events are forwarded to gameplay.
+    client_player_intent_ = PlayerIntentFromActions(player_action_state_);
+    client_player_intent_.actions.scroll = player_input_.scroll;
 
-UpdateCameraCmd MacroMCApp::MakeCameraCommand() const {
-    UpdateCameraCmd cmd;
-    if (view_) {
-        cmd.position = view_->camera_.position;
-        cmd.forward = view_->camera_.direction;   // Camera uses `direction`
-        cmd.up = view_->camera_.up;
-        cmd.fov_y_rad = view_->camera_.fov_Y;     // Camera uses `fov_Y` (radians)
+    // Look is frame-rate: the camera orientation must not wait for a tick.
+    // Movement is applied by TickLocalPlayer.
+    const input::ViewInputDelta look = input_->ConsumeViewDelta();
+    if (player_) player_->ApplyLook(look.look);
+
+    // Hand this frame's action events to the gameplay thread. Held state stays
+    // on this thread; only edges and scroll cross the queue.
+    gameplay::MergePlayerActionEvents(unsent_actions_, client_player_intent_.actions);
+    if (gameplay::HasPlayerActionEvents(unsent_actions_)) {
+        if (player_actions_.Push(unsent_actions_)) {
+            unsent_actions_ = {};
+            intent_queue_full_warned_ = false;
+        } else if (!intent_queue_full_warned_) {
+            MI_WARN("MacroMC: player action queue full; retrying next frame.");
+            intent_queue_full_warned_ = true;
+        }
     }
-    return cmd;
+}
+
+void MacroMCApp::TickLocalPlayer() {
+    if (!player_) return;
+    player_->ApplyIntent(client_player_intent_, static_cast<float>(kFixedTickDt));
+}
+
+void MacroMCApp::DrainPlayerActions() {
+    tick_player_actions_ = {};
+
+    gameplay::PlayerActionEvents frame_actions;
+    while (player_actions_.Pop(frame_actions)) {
+        gameplay::MergePlayerActionEvents(tick_player_actions_, frame_actions);
+    }
+}
+
+void MacroMCApp::PublishPlayerView() {
+    if (!player_) return;
+
+    const glm::dvec3 position = player_->GetPosition();
+    {
+        std::lock_guard<std::mutex> lock(stream_position_mutex_);
+        stream_position_ = position;
+    }
+    if (!render_ctx_) return;
+
+    const float alpha = static_cast<float>(client_tick_accumulator_.GetAlpha());
+    RenderCameraSnapshot view;
+    view.position = glm::vec3(player_->GetInterpolatedPosition(alpha));
+    view.forward = player_->GetForward();
+    view.up = glm::vec3(0.0f, 1.0f, 0.0f);
+    view.fov_y_rad = view_fov_y_rad_;
+    render_ctx_->PublishView(view);
+}
+
+glm::dvec3 MacroMCApp::GetStreamPosition() const {
+    std::lock_guard<std::mutex> lock(stream_position_mutex_);
+    return stream_position_;
+}
+
+void MacroMCApp::SetMenuOpen(bool open) {
+    if (menu_open_ == open) return;
+    menu_open_ = open;
+    if (input_) {
+        input_->SetMouseCaptured(!open);
+        input_->SetGameplayEnabled(!open);
+        if (open) (void) input_->ConsumeViewDelta();
+    }
+    if (ui_) SetConsoleVisible(open);
+    MI_LOG(MIInfraLogType::kInfo, "MacroMC: menu {}", open ? "open" : "closed");
+}
+
+void MacroMCApp::ToggleMenu() {
+    SetMenuOpen(!menu_open_);
+}
+
+bool MacroMCApp::PostToGameplayThread(ThreadCommandQueue::Command command) {
+    if (main_to_gameplay_.Push(std::move(command))) return true;
+    MI_WARN("MacroMC: gameplay command queue full; command dropped.");
+    return false;
+}
+
+bool MacroMCApp::PostToMainThread(ThreadCommandQueue::Command command) {
+    if (gameplay_to_main_.Push(std::move(command))) return true;
+    MI_WARN("MacroMC: main command queue full; command dropped.");
+    return false;
 }
 
 // =============================================================================

@@ -16,16 +16,27 @@ S3 即将从 stub 变成真正的 GPU upload（GigaVoxel）。单线程下 S3 �
 ## 1. 三线程模型 + bypass 宏
 
 ```
-main 线程:     glfw + 窗口 + input 处理 → 投递 input 给 gameplay
+frame 线程 (main): glfw + 窗口 + 玩家输入控制器（每帧求值 action、驱动本地玩家/相机）
+              → 投递动作事件（PlayerActionEvents）给 gameplay（typed SPSC ring）+ 相机快照给 render
 gameplay 线程: 固定 60 Hz（统一速率；多速率以后再加）, S0→S1→S2→boundary→S4, 纯 host 计算
 render 线程:   自由 FPS, drain gameplay 命令 + GigaVoxel 自主 streaming/LOD + RenderFrame + AdvanceFrame
 ```
 
-- glfw 必须在创建 window 的线程（main），无法移走。
+- glfw 必须在创建 window 的线程（frame 线程），无法移走。
 - gameplay 和 render 各自独立循环，靠命令队列通信，无锁等待（除队列本身的并发原语）。
-- **`MACROMC_BYPASS_RENDER_THREAD`**（CMake 宏，调试用）：开启时三线程合并成单线程——main 线程串行跑 glfw + gameplay tick + render（就是现在的样子）。调试渲染 bug 时回归单线程，避免并发干扰。
+- **`MACROMC_BYPASS_RENDER_THREAD`**（CMake 宏，调试用）：开启时三线程合并成单线程——frame 线程串行跑 glfw + gameplay tick + render（就是现在的样子）。调试渲染 bug 时回归单线程，避免并发干扰。
 
 > 参考：UE 的 GameThread / RenderThread 分离，以及 `ENQUEUE_RENDER_COMMAND` 的命令 marshaling 模式。
+
+### 1.1 本地玩家的权威归属（2026-11-02）
+
+本地玩家（相机实体）由 **frame 线程权威模拟**，不把同一个玩家再交给 gameplay 线程做第二套积分：
+
+- **朝向**：每渲染帧应用鼠标增量（`PlayerEntity::ApplyLook`），不等 tick。
+- **位置**：frame 线程上的固定 60 Hz client tick（`TickLocalPlayer`）积分；每帧最多补 10 步，掉帧时移动速度仍按墙钟走。
+- **渲染**：相机位置在上一 / 当前 client tick 之间按 accumulator 的 alpha 插值；朝向直接用当前值（与 MC 的 `Entity.turn` + partial-tick 相机同构）。
+- **gameplay 线程**：只接收 `PlayerActionEvents`（动作边沿 + scroll），**不**接收 held 状态或玩家姿态；不得对本地玩家做移动积分。位置通过 `GetStreamPosition()` 的发布快照读取。
+- 以后接服务器时按 MC 的客户端权威模型：客户端发 pose + input，服务器校验并接受，不重算本地玩家移动。
 
 ## 2. 两套完全独立的 streaming（核心洞察）
 
@@ -57,7 +68,9 @@ gameplay 的 chunk streaming 和 GigaVoxel 的 LOD streaming 是**两套独立�
 ## 4. gameplay → render 通信：命令队列
 
 - **SPSC 命令队列**（gameplay 单生产者，render 单消费者）。
-- payload 是 `std::variant`：`UploadChunkMesh`、`DestroyChunkMesh`、`UpdateCamera` 等。
+- payload 是 `std::variant`：`UploadChunkMesh`、`DestroyChunkMesh` 等。相机不走命令队列，
+  改用 frame 线程发布的 latest-wins 快照（`RenderThreadContext::PublishView`），
+  这样 gameplay tick 变慢时视角不会冻结。
 - **移交语义**：gameplay 把 meshing 产出移交给 render，之后不再持有。render 是该数据的唯一持有者（GPU buffer + CPU mirror）。
 - `ExecuteOnRenderThread(lambda)` 作为 escape hatch（任意 lambda 排队到 render 线程执行）。
 - render 命令按序处理，保证最终一致。render 画"稍微旧一点"的状态完全可接受（最多差一帧）。
@@ -111,7 +124,7 @@ TICK_PACING 的 stage 契约（S0→S1→S2→S3→boundary→S4）在分离后�
 ## 8. 实现顺序建议
 
 1. **本文档**（固化决策）✓
-2. **marshaling 骨架**：命令队列 + ExecuteOnRenderThread + bypass 宏 + 三线程启动。命令 payload 先放最小集（UpdateCamera + UploadChunkMesh），不依赖 GigaVoxel 具体结构。
+2. **marshaling 骨架**：命令队列 + ExecuteOnRenderThread + bypass 宏 + 三线程启动。命令 payload 先放最小集（UploadChunkMesh 等），不依赖 GigaVoxel 具体结构；相机走独立的快照通道。
 3. **把 S3 从 gameplay 移到 render**：StageS3 的逻辑（drain pending）变成 render 线程 drain 命令队列。
 4. **GigaVoxel renderable**：实现 render 侧的 GigaVoxel renderable（shell = 1 个），接收 UploadChunkMesh 命令，建 GPU 资源。此时才确定 §7 的数据入口问题。
 5. **GigaVoxel 自主 LOD streaming**：render 委托 worker stream 远处 TFC/LFC。

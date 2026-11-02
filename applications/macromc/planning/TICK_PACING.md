@@ -59,6 +59,11 @@ _hineven, 26.6.16_
 
 **排干语义**:S2 每 tick 把 dirty set 处理完,不跨 tick 积压(除非 dirty 量 burst)。这是保证 S4 永远读到一份"上一 tick 完整 derivation 结果"的前提。
 
+**tick 节拍契约**:
+- game logic 每个 tick 固定推进 T = 1/60 s。tick 超时后立即开始下一个 tick,游戏整体变慢;tick 不跳过,也不按墙钟补跑一串。
+- 物理步长取 tick 的实际间隔并夹到 [T, 2T],防止超长步长导致模拟爆炸。`r.physics.strict_tick 1` 将上限收紧到 T。
+- **本地玩家例外**:本地玩家由 frame 线程的固定 60 Hz client tick 驱动,每帧最多补 10 步(掉帧时保持墙钟移动速度),渲染位置按 partial tick 插值;朝向仍按帧更新。世界观 tick 仍遵守上面的"不补跑"策略,两者互不替代。详见 `THREAD_MODEL.md` §1.1。
+
 ### 3.2 Pacing Grid
 
 行 = 数据,列 = stage,格 = R/W。`—` = 不接触(隔离)。

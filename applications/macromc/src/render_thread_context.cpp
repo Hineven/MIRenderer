@@ -32,7 +32,7 @@ void RenderThreadContext::Initialize(mi::RHI& rhi, mi::Scene * scene,
     }
     // The shell registry owns the GigaVoxel assets on the render side. It is
     // driven by command dispatch from ApplyCommand (shell-level commands route
-    // here; camera is handled inline).
+    // here; the view is published separately via PublishView).
     shell_registry_ = std::make_unique<GigaVoxelShellRegistry>(scene);
 }
 
@@ -68,16 +68,20 @@ void RenderThreadContext::DrainCommands() {
     }
 }
 
+void RenderThreadContext::PublishView(const RenderCameraSnapshot& view) {
+    std::lock_guard<std::mutex> lock(view_mutex_);
+    view_ = view;
+}
+
+RenderCameraSnapshot RenderThreadContext::GetView() const {
+    std::lock_guard<std::mutex> lock(view_mutex_);
+    return view_;
+}
+
 void RenderThreadContext::ApplyCommand(RenderCommand& cmd) {
     std::visit([this](auto& c) {
         using T = std::decay_t<decltype(c)>;
-        if constexpr (std::is_same_v<T, UpdateCameraCmd>) {
-            // Camera is owned by the RTC itself (it's per-view, not per-shell).
-            camera_.position = c.position;
-            camera_.forward = c.forward;
-            camera_.up = c.up;
-            camera_.fov_y_rad = c.fov_y_rad;
-        } else if constexpr (std::is_same_v<T, CreateGigaVoxelShellCmd>) {
+        if constexpr (std::is_same_v<T, CreateGigaVoxelShellCmd>) {
             if (shell_registry_) shell_registry_->HandleCommand(c);
         } else if constexpr (std::is_same_v<T, DestroyGigaVoxelShellCmd>) {
             if (shell_registry_) shell_registry_->HandleCommand(c);
@@ -90,7 +94,7 @@ void RenderThreadContext::ApplyCommand(RenderCommand& cmd) {
 }
 
 void RenderThreadContext::TickRender() {
-    // 1. Apply any queued gameplay commands (camera, chunk uploads, etc.).
+    // 1. Apply any queued gameplay commands (chunk uploads, shell lifecycle).
     //    In bypass mode the queue is empty (commands were applied inline by
     //    EnqueueCommand), but DrainCommands is still cheap (one failed Pop).
     DrainCommands();

@@ -8,11 +8,10 @@ target_include_directories(macromc_public_headers INTERFACE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
 
-# Gameplay/render thread split toggle (THREAD_MODEL.md). ON = single-threaded
-# (debug-friendly; all RHI asserts see one thread). OFF = real three-thread
-# split (main/gameplay/render). Default ON so the skeleton is exercised in its
-# safest mode first; flip to OFF once the render thread path is validated.
-option(MACROMC_BYPASS_RENDER_THREAD "Run MacroMC single-threaded (merge gameplay/render)" ON)
+# Gameplay/render thread split toggle (THREAD_MODEL.md). OFF = real three-thread
+# split (main/gameplay/render), the default development mode. ON = single-
+# threaded bypass for debugging (all RHI asserts see one thread).
+option(MACROMC_BYPASS_RENDER_THREAD "Run MacroMC single-threaded (merge gameplay/render)" OFF)
 if(MACROMC_BYPASS_RENDER_THREAD)
     set(MACROMC_BYPASS_RENDER_THREAD_DEFINE MACROMC_BYPASS_RENDER_THREAD=1)
     message(STATUS "MacroMC: render thread BYPASSED (single-threaded debug mode)")
@@ -28,6 +27,7 @@ add_subdirectory(registry)
 add_subdirectory(world)
 add_subdirectory(worldgen)
 add_subdirectory(meshing)
+add_subdirectory(gigavoxel_bridge)
 add_subdirectory(input)
 add_subdirectory(gameplay)
 add_subdirectory(ui)

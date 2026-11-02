@@ -1,5 +1,5 @@
 # macromc_gameplay: gameplay-side entity state and behavior.
-# Pure host code (no RHI); reads semantic input actions.
+# Pure host code (no RHI); consumes PlayerIntent produced by the frame thread.
 cmake_minimum_required(VERSION 3.27)
 
 add_library(macromc_gameplay STATIC
@@ -11,7 +11,6 @@ target_include_directories(macromc_gameplay PUBLIC
 )
 
 target_link_libraries(macromc_gameplay PUBLIC
-    macromc_input
     macromc_public_headers
     core
     glm::glm

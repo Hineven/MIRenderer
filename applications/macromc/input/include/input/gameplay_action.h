@@ -20,16 +20,8 @@ MACROMC_NAMESPACE_BEGIN
 namespace input {
 
 // =============================================================================
-// Gameplay action layer.
-//
-// Gameplay code reads semantic actions (Move / Jump / Attack ...) and never a
-// physical key. The mapping lives in ActionMap and is fully replaceable at
-// runtime, which is what a rebinding UI edits.
-//
-// This is a deliberately small subset of Unreal's Enhanced Input: semantic
-// actions + an editable binding table. No mapping contexts / priorities (the
-// UI gate in InputAdapter already arbitrates), no modifier or trigger chains.
-// Add those only when a concrete feature needs them.
+// Semantic actions + a rebindable binding table. Gameplay code reads actions;
+// ActionMap maps them to physical inputs and a rebinding UI edits it.
 // =============================================================================
 
 // Append new actions at the end: the numeric value indexes the per-action state
@@ -88,8 +80,8 @@ struct ActionBinding {
 };
 
 // =============================================================================
-// ActionMap: the rebindable table. Bindings are grouped per action so a UI can
-// list/replace one slot at a time.
+// ActionMap: the rebindable table, grouped per action so a UI can edit one
+// slot at a time.
 // =============================================================================
 class ActionMap {
 public:
@@ -124,10 +116,8 @@ private:
 };
 
 // =============================================================================
-// ActionState: one evaluation per gameplay tick.
-//
-// Call Update() with the exact GameplayInput snapshot the tick consumed, right
-// after InputAdapter::ConsumeGameplay(). Edges are only valid for that tick.
+// ActionState: one evaluation per frame (or tick). Update() with the exact
+// input snapshot; edges are valid only for that call.
 // =============================================================================
 class ActionState {
 public:

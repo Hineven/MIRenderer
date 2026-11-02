@@ -33,23 +33,29 @@ void PlayerEntity::SetViewAngles(float yaw, float pitch) {
     pitch_ = std::clamp(pitch, -config_.max_pitch, config_.max_pitch);
 }
 
-void PlayerEntity::Update(const input::ActionState& actions, glm::vec2 look_pixels, float dt) {
-    ApplyLook(look_pixels);
+void PlayerEntity::ApplyIntent(const PlayerIntent& intent, float dt) {
+    previous_position_ = position_;
 
-    const glm::vec2 move = actions.GetAxis(input::GameplayAction::kMove);
-    const float vertical =
-        (actions.IsDown(input::GameplayAction::kJump) ? 1.0f : 0.0f) -
-        (actions.IsDown(input::GameplayAction::kSneak) ? 1.0f : 0.0f);
-
-    glm::vec3 direction = GetForward() * move.y + GetRight() * move.x;
-    direction.y += vertical;
+    glm::vec3 direction =
+        GetForward() * intent.held.move.y + GetRight() * intent.held.move.x;
+    direction.y += intent.held.vertical;
     if (glm::dot(direction, direction) < 1e-12f) return;
 
     direction = glm::normalize(direction);
-    const bool sprint = actions.IsDown(input::GameplayAction::kSprint);
-    const float speed = config_.fly_speed * (sprint ? config_.sprint_multiplier : 1.0f);
+    const float speed =
+        config_.fly_speed * (intent.held.sprint ? config_.sprint_multiplier : 1.0f);
     const float clamped_dt = std::clamp(dt, 0.0f, kMaxUpdateDt);
     position_ += glm::dvec3(direction) * static_cast<double>(speed * clamped_dt);
+}
+
+void PlayerEntity::SnapTo(const glm::dvec3& position) {
+    position_ = position;
+    previous_position_ = position;
+}
+
+glm::dvec3 PlayerEntity::GetInterpolatedPosition(float alpha) const {
+    const double t = std::clamp(static_cast<double>(alpha), 0.0, 1.0);
+    return previous_position_ + (position_ - previous_position_) * t;
 }
 
 } // namespace gameplay

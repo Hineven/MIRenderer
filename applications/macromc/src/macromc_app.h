@@ -9,6 +9,7 @@
 #include <atomic>
 #include <memory>
 #include <future>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -18,6 +19,7 @@
 #include "renderer/mi_renderer.h"
 #include "rdg/rdg.h"
 #include "core/task.h"
+#include "core/util/queue.h"
 
 #include "world/chunk_registry.h"
 #include "world/event_bus.h"
@@ -35,6 +37,9 @@
 #include "input/input_adapter.h"
 #include "input/gameplay_action.h"
 #include "gameplay/player_entity.h"
+#include "gameplay/player_intent.h"
+#include "macromc/fixed_step_accumulator.h"
+#include "macromc/thread_command_queue.h"
 #include "ui/ui_host.h"
 
 struct GLFWwindow;
@@ -81,13 +86,24 @@ public:
     bool IsConsoleVisible() const;
     void SetConsoleVisible(bool visible);
 
-    // --- Fly-camera player (bypass mode; see gameplay/player_entity.h) ---
+    // --- Fly-camera player (see gameplay/player_entity.h) ---
     gameplay::PlayerEntity* GetPlayer() const { return player_.get(); }
-    // Push the player's position/orientation into the render camera. Called
-    // after every player update and after console commands that move it.
-    void SyncCameraFromPlayer();
-    bool IsMouseCaptured() const;
-    void SetMouseCaptured(bool captured);
+    // Publish the player's pose to the render thread (latest-wins view snapshot)
+    // and to the streaming position read by S0/S2. Safe from the frame thread.
+    void PublishPlayerView();
+
+    // --- Menu placeholder (Esc toggles) ---
+    bool IsMenuOpen() const { return menu_open_; }
+    // Open: cursor released, player input disconnected. Closed: mouse
+    // captured, player input connected.
+    void SetMenuOpen(bool open);
+    void ToggleMenu();
+
+    // Cross-thread commands (see ThreadCommandQueue). Use these for discrete
+    // actions, not per-frame state; camera/input snapshots stay latest-wins.
+    // Returns false when the target queue is full.
+    bool PostToGameplayThread(ThreadCommandQueue::Command command);
+    bool PostToMainThread(ThreadCommandQueue::Command command);
 
 private:
     // --- Window / RHI setup helpers (extracted from ViewerApp) ---
@@ -101,7 +117,9 @@ private:
     // TickGameplay runs the simulation stages on the gameplay thread (or main,
     // in bypass mode): S0→S1→S2→boundary→S4. S3 (render upload) is NOT here —
     // it's driven by the render thread via RenderThreadContext.
-    void TickGameplay();
+    // physics_dt: physics step for this tick, clamped to [T, 2T] (or [T, T]
+    // with r.physics.strict_tick). Game logic always advances exactly T.
+    void TickGameplay(float physics_dt);
 
     // S0: chunk load/unload, registry Advance, active-set update. Single-thread.
     void StageS0_Registry();
@@ -122,13 +140,31 @@ private:
     // --- Rendering (consume S3 output) ---
     void RenderFrame();
 
+    // Frame-rate player input controller: consumes input, applies look, and
+    // publishes action events for the gameplay thread. Movement is integrated
+    // separately by TickLocalPlayer at the fixed tick rate.
+    void UpdatePlayerInput();
+
+    // Fixed-rate client tick for the local player. The frame thread is
+    // authoritative for the local player's movement (look stays frame-rate).
+    void TickLocalPlayer();
+
+    // Gameplay-thread side: merge the action events received since the last
+    // tick. The local player's pose is never simulated here.
+    void DrainPlayerActions();
+
+    // Latest player position for chunk streaming (S0/S2). Written by the frame
+    // thread, read by the gameplay thread when the split model is active.
+    glm::dvec3 GetStreamPosition() const;
+
+    // Physics step for a tick that started `elapsed_seconds` after the
+    // previous one: clamped to [T, 2T], or [T, T] when r.physics.strict_tick.
+    float ComputePhysicsDeltaTime(double elapsed_seconds) const;
+
     // --- Thread entry points ---
     void RunSingleThreaded();   // bypass: glfw + TickGameplay + render TickRender, serial
     void RunMultiThreaded();    // main only does glfw+input; gameplay+render are separate threads
     void GameplayThreadLoop();  // the gameplay thread body
-
-    // Build a UpdateCameraCmd from the current view_->camera_ (gameplay side).
-    UpdateCameraCmd MakeCameraCommand() const;
 
     // --- UI (bypass mode only) ---
     ui::UiStatus MakeUiStatus() const;
@@ -158,20 +194,50 @@ private:
     float ui_frame_ms_ = 0.0f;
     uint64_t tick_index_ = 0;
 
-    // Unified input adapter (main thread collects; gameplay thread consumes).
-    // Look input is consumed per rendered frame by the camera controller, not
-    // here, so it is not part of the gameplay tick.
+    // Unified input adapter. The frame thread consumes view deltas and player
+    // input; gameplay receives PlayerIntent.
     std::unique_ptr<input::InputAdapter> input_;
-    // Gameplay input drained at the start of S1. Player/physics reads this.
-    input::GameplayInput last_gameplay_input_;
-    // Rebinding table + its per-tick evaluation. Gameplay reads actions, never
-    // physical keys; a rebinding UI edits action_map_ directly.
+    // Player input controller state (frame thread).
+    input::GameplayInput player_input_;
     input::ActionMap action_map_ = input::ActionMap::CreateDefault();
-    input::ActionState action_state_;
+    input::ActionState player_action_state_;
 
-    // Fly-camera player. Frame-rate driven on the main thread in bypass mode;
-    // a future simulated player will move this state into the tick.
+    // Frame -> gameplay action stream (typed SPSC). Carries action events only;
+    // the local player's held state and pose never cross this queue.
+    using PlayerActionQueue = mi::TLockFreeQueue<
+        gameplay::PlayerActionEvents,
+        mi::LockFreeQueueUserType::kOne,
+        mi::LockFreeQueueUserType::kOne,
+        256>;
+    PlayerActionQueue player_actions_;
+    // Action events not yet accepted by the queue. Kept (not dropped) so a
+    // transient full queue cannot lose a press or accumulated scroll.
+    gameplay::PlayerActionEvents unsent_actions_;
+    // Gameplay-thread view of this tick's action events. No player pose.
+    gameplay::PlayerActionEvents tick_player_actions_;
+    bool intent_queue_full_warned_ = false;
+
+    // Latest frame-sampled intent, applied to the local player by TickLocalPlayer.
+    gameplay::PlayerIntent client_player_intent_;
+    // Frame-thread client tick. Catches up a bounded number of steps so movement
+    // keeps wall-clock speed when the render rate drops below 60 Hz.
+    FixedStepAccumulator client_tick_accumulator_ {kFixedTickDt};
+
+    // Menu placeholder state. Starts open (cursor free); Esc toggles.
+    bool menu_open_ = false;
+
+    // Fly-camera player. Frame thread only: view + movement are both owned and
+    // integrated here; gameplay and render threads only read published snapshots.
     std::unique_ptr<gameplay::PlayerEntity> player_;
+    float view_fov_y_rad_ = glm::radians(kDefaultViewFovYDegrees);
+    mutable std::mutex stream_position_mutex_;
+    glm::dvec3 stream_position_ {};
+
+    // Cross-thread command channels. main_to_gameplay is drained at the start
+    // of every TickGameplay (gameplay thread, or main in bypass);
+    // gameplay_to_main is drained once per main-loop frame.
+    ThreadCommandQueue main_to_gameplay_;
+    ThreadCommandQueue gameplay_to_main_;
 
     // --- MacroMC world subsystems ---
     // WorldData is the sole owner of ChunkData (each shell holds owning
@@ -226,18 +292,19 @@ private:
     ChunkGeneratorFn terrain_gen_fn_;
     ChunkGeneratorFn empty_gen_fn_;
 
-    // Fixed-rate gameplay tick. ONE rate for everything for now (entities,
-    // physics, block updates). Split into per-system rates later if the main
-    // simulation or the wire budget demands it (see TICK_PACING.md §3).
+    // Game logic advances by exactly kFixedTickDt per tick. Physics uses
+    // ComputePhysicsDeltaTime (up to two ticks). Split rates later if needed.
     static constexpr int kGameplayTicksPerSecond = 60;
     static constexpr double kFixedTickDt = 1.0 / static_cast<double>(kGameplayTicksPerSecond);
-    // Upper bound on catch-up ticks after a stall. Beyond this the world runs
-    // slower for a moment instead of spiraling.
-    static constexpr int kMaxCatchUpTicks = 5;
+    // Upper bound on client ticks per rendered frame. Beyond this the surplus is
+    // dropped and the local player slows, matching the world-tick policy.
+    static constexpr int kMaxClientTicksPerFrame = 10;
+    // Physics step for the current tick (set by TickGameplay).
+    float physics_delta_time_ = static_cast<float>(kFixedTickDt);
 
-    // Fixed-timestep accumulator (bypass loop only; the gameplay thread paces
+    // World-tick accumulator (bypass loop only; the gameplay thread paces
     // against wall-clock deadlines).
-    double tick_accumulator_ = 0.0;
+    FixedStepAccumulator world_tick_accumulator_ {kFixedTickDt};
 
     uint64_t render_frame_count_ = 0;
 };
