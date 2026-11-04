@@ -227,11 +227,11 @@ float PerlinWorleyPeriodic (float3 p, float3 cells, uint seed) {
                 float3 corner = cell + float3(i, j, k);
                 float3 feature = 0.0f;
                 float best_sq = 1e30f;
-                [unroll]
+                [loop]
                 for (int dz = -1; dz <= 1; dz++) {
-                    [unroll]
+                    [loop]
                     for (int dy = -1; dy <= 1; dy++) {
-                        [unroll]
+                        [loop]
                         for (int dx = -1; dx <= 1; dx++) {
                             float3 wcell = cell + float3(i + dx, j + dy, k + dz);
                             float3 wrapped = wcell - floor(wcell / cells) * cells;

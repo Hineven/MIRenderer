@@ -10,6 +10,7 @@
 #include <directx-dxc/dxcapi.h>
 #else
 #include <dlfcn.h>
+#include <unistd.h>
 #include "dxc_linux.h"  // 处理Linux上的DXC接口
 #endif
 
@@ -20,6 +21,9 @@
 #include <locale>
 #include <filesystem>
 #include <atomic>
+#include <chrono>
+#include <fstream>
+#include <format>
 
 #include "infra_impl/infra.h"
 // 不再需要包含ShaderIncludeCollector
@@ -390,6 +394,182 @@ static uint64_t GetHashForOptionsAndDefines(
     return hash_value;
 }
 
+namespace {
+
+constexpr uint64_t kShaderCacheMagic = 0x4953505643484531ull; // "ISPVCHE1"
+constexpr uint32_t kShaderCacheFormatVersion = 1;
+constexpr uint32_t kSpirvMagic = 0x07230203;
+
+struct ShaderCacheHeader {
+    uint64_t magic;
+    uint32_t format_version;
+    uint32_t header_size;
+    uint64_t key;
+    uint64_t payload_size;
+    uint64_t payload_hash;
+};
+
+void MixShaderCacheKey(uint64_t& hash, const void* data, size_t size) {
+    const uint64_t part = XXH64(data, size, 0);
+    hash = XXH64(&part, sizeof(part), hash);
+}
+
+void MixShaderCacheKey(uint64_t& hash, const std::string& value) {
+    MixShaderCacheKey(hash, value.data(), value.size());
+}
+
+std::string GetDxcVersionSalt(IDxcCompiler3* compiler) {
+    IDxcVersionInfo* version_info = nullptr;
+#ifdef _WIN32
+    IDxcPdbUtils2* pdb_utils = nullptr;
+    if (SUCCEEDED(DxcCreateInstance(CLSID_DxcPdbUtils, IID_PPV_ARGS(&pdb_utils)))) {
+        pdb_utils->GetVersionInfo(&version_info);
+        pdb_utils->Release();
+    }
+#endif
+    if (!version_info) {
+        compiler->QueryInterface(IID_PPV_ARGS(&version_info));
+    }
+    if (!version_info) {
+        return "unknown";
+    }
+    UINT32 major = 0, minor = 0, flags = 0;
+    version_info->GetVersion(&major, &minor);
+    version_info->GetFlags(&flags);
+    std::string salt = std::format("{}.{}.{}", major, minor, flags);
+
+#ifdef _WIN32
+    IDxcVersionInfo2* version_info2 = nullptr;
+    if (SUCCEEDED(version_info->QueryInterface(IID_PPV_ARGS(&version_info2)))) {
+        UINT32 commit_count = 0;
+        char* commit_hash = nullptr;
+        if (SUCCEEDED(version_info2->GetCommitInfo(&commit_count, &commit_hash))) {
+            salt += std::format(".{}.{}", commit_count, commit_hash ? commit_hash : "");
+            CoTaskMemFree(commit_hash);
+        }
+        version_info2->Release();
+    }
+#endif
+    version_info->Release();
+    return salt;
+}
+
+uint64_t MakeShaderCacheKey(
+        uint64_t source_hash,
+        const std::string& entry_point,
+        const std::string& target_profile,
+        const std::vector<std::wstring>& actual_options,
+        IDxcCompiler3* compiler) {
+    uint64_t key = source_hash;
+    MixShaderCacheKey(key, entry_point);
+    MixShaderCacheKey(key, target_profile);
+    for (const auto& option : actual_options) {
+        MixShaderCacheKey(key, WideToUtf8(option));
+    }
+    static const std::string dxc_version_salt = GetDxcVersionSalt(compiler);
+    MixShaderCacheKey(key, dxc_version_salt);
+    const uint32_t format_version = kShaderCacheFormatVersion;
+    MixShaderCacheKey(key, &format_version, sizeof(format_version));
+    return key;
+}
+
+std::filesystem::path GetShaderCachePath(
+        const std::filesystem::path& cache_directory,
+        uint64_t key) {
+    return cache_directory / std::format("{:016x}.spv", key);
+}
+
+std::vector<uint32_t> ReadShaderCache(
+        const std::filesystem::path& path,
+        uint64_t key) {
+    std::error_code ec;
+    const uintmax_t file_size = std::filesystem::file_size(path, ec);
+    if (ec) {
+        return {};
+    }
+    if (file_size < sizeof(ShaderCacheHeader)) {
+        std::filesystem::remove(path, ec);
+        return {};
+    }
+
+    std::ifstream stream(path, std::ios::binary);
+    ShaderCacheHeader header{};
+    stream.read(reinterpret_cast<char*>(&header), sizeof(header));
+    if (!stream || header.magic != kShaderCacheMagic ||
+        header.format_version != kShaderCacheFormatVersion ||
+        header.header_size != sizeof(ShaderCacheHeader) || header.key != key ||
+        header.payload_size == 0 || header.payload_size % sizeof(uint32_t) != 0 ||
+        file_size != sizeof(ShaderCacheHeader) + header.payload_size) {
+        stream.close();
+        std::filesystem::remove(path, ec);
+        return {};
+    }
+
+    std::vector<uint32_t> spirv(header.payload_size / sizeof(uint32_t));
+    stream.read(reinterpret_cast<char*>(spirv.data()), static_cast<std::streamsize>(header.payload_size));
+    if (!stream || spirv.front() != kSpirvMagic ||
+        XXH64(spirv.data(), header.payload_size, 0) != header.payload_hash) {
+        stream.close();
+        std::filesystem::remove(path, ec);
+        return {};
+    }
+    return spirv;
+}
+
+void WriteShaderCache(
+        const std::filesystem::path& cache_directory,
+        uint64_t key,
+        const std::vector<uint32_t>& spirv) {
+    if (spirv.empty()) return;
+    std::error_code ec;
+    std::filesystem::create_directories(cache_directory, ec);
+    if (ec) return;
+
+    ShaderCacheHeader header{
+        .magic = kShaderCacheMagic,
+        .format_version = kShaderCacheFormatVersion,
+        .header_size = sizeof(ShaderCacheHeader),
+        .key = key,
+        .payload_size = spirv.size() * sizeof(uint32_t),
+        .payload_hash = XXH64(spirv.data(), spirv.size() * sizeof(uint32_t), 0),
+    };
+    const auto final_path = GetShaderCachePath(cache_directory, key);
+    static std::atomic<uint64_t> temporary_file_counter = 0;
+    const auto unique = std::chrono::steady_clock::now().time_since_epoch().count() ^
+                        static_cast<int64_t>(std::hash<std::thread::id>{}(std::this_thread::get_id())) ^
+                        static_cast<int64_t>(temporary_file_counter.fetch_add(1));
+#ifdef _WIN32
+    const uint64_t process_id = GetCurrentProcessId();
+#else
+    const uint64_t process_id = static_cast<uint64_t>(getpid());
+#endif
+    const auto temporary_path = cache_directory / std::format("{:016x}.{}.{:016x}.tmp", key, process_id, unique);
+    {
+        std::ofstream stream(temporary_path, std::ios::binary | std::ios::trunc);
+        stream.write(reinterpret_cast<const char*>(&header), sizeof(header));
+        stream.write(reinterpret_cast<const char*>(spirv.data()),
+                     static_cast<std::streamsize>(header.payload_size));
+        stream.flush();
+        if (!stream) {
+            stream.close();
+            std::filesystem::remove(temporary_path, ec);
+            return;
+        }
+    }
+
+    if (std::filesystem::exists(final_path, ec)) {
+        std::filesystem::remove(temporary_path, ec);
+        return;
+    }
+    std::filesystem::rename(temporary_path, final_path, ec);
+    if (ec) {
+        // Another process may have published the same content first.
+        std::filesystem::remove(temporary_path, ec);
+    }
+}
+
+} // namespace
+
 std::vector<uint32_t>
 MyInfra::CompileHLSLToSPIRV(
         const wchar_t * shader_path,
@@ -452,9 +632,11 @@ MyInfra::CompileHLSLToSPIRV(
         hlsl_blob->GetBufferSize(),
         DXC_CP_UTF8
     };
+    uint64_t shader_cache_key = 0;
+    bool shader_cache_enabled = out_shader_xxhash64 && shader_path && *shader_path;
     if (out_shader_xxhash64) {
         // 计算预处理后代码的哈希值
-        *out_shader_xxhash64 ^= PreprocessAndComputeHash(
+        const uint64_t preprocessed_hash = PreprocessAndComputeHash(
             dxc_compiler,
             dxc_lib,
             ctx->include_handler,
@@ -466,6 +648,20 @@ MyInfra::CompileHLSLToSPIRV(
             prep_options_cstr,
             (uint32_t)prep_options_cstr.size()
         );
+        *out_shader_xxhash64 ^= preprocessed_hash;
+        if (shader_cache_enabled && preprocessed_hash != 0) {
+            shader_cache_key = MakeShaderCacheKey(
+                *out_shader_xxhash64, entry_point, target_profile, w_options, dxc_compiler);
+            auto cached_spirv = ReadShaderCache(
+                GetShaderCachePath(GetTempDirectory() / "shader_cache", shader_cache_key),
+                shader_cache_key);
+            if (!cached_spirv.empty()) {
+                hlsl_blob->Release();
+                return cached_spirv;
+            }
+        } else {
+            shader_cache_enabled = false;
+        }
     }
 
     // 进行实际编译
@@ -503,6 +699,9 @@ MyInfra::CompileHLSLToSPIRV(
             compile_result->GetResult(&spirv_blob);
             std::vector<uint32_t> spirv(spirv_blob->GetBufferSize() / sizeof(uint32_t));
             memcpy(spirv.data(), spirv_blob->GetBufferPointer(), spirv_blob->GetBufferSize());
+            if (shader_cache_enabled) {
+                WriteShaderCache(GetTempDirectory() / "shader_cache", shader_cache_key, spirv);
+            }
 
             spirv_blob->Release();
             compile_result->Release();
