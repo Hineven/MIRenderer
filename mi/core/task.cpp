@@ -5,6 +5,7 @@
  */
 #include "core/task.h"
 #include <chrono>
+#include <unordered_set>
 
 MI_NAMESPACE_BEGIN
 
@@ -87,6 +88,21 @@ TaskRef TaskInitializer::Done(bool fire_immediately) {
     return result;
 }
 
+void Task::CancelLocked() {
+    const TaskStateType state = state_.load(std::memory_order_acquire);
+    if (state == TaskStateType::kFinished || state == TaskStateType::kRunning) {
+        return;
+    }
+    cancelled_.store(true, std::memory_order_release);
+    state_.store(TaskStateType::kCancelled, std::memory_order_release);
+    try {
+        promise_.set_exception(
+            std::make_exception_ptr(std::future_error(std::future_errc::broken_promise)));
+    } catch (...) {
+        // Already satisfied (e.g. cancellation raced with completion).
+    }
+}
+
 void Task::Fire() {
     // The task must be created and fired in the same thread.
     assert(std::this_thread::get_id() == created_thread_id_);
@@ -95,9 +111,17 @@ void Task::Fire() {
     std::lock_guard<std::mutex> lock(state_mutex_);
     // If cancelled before firing, don't enqueue (promise was already broken by Cancel())
     if (cancelled_.load(std::memory_order_acquire)) return;
+    if (TaskGraph::Get().shutdown_.load(std::memory_order_acquire)) {
+        // The graph will never run this task; release any waiter now.
+        CancelLocked();
+        return;
+    }
     state_ = TaskStateType::kReady;
     if (num_unfinished_precedents_ == 0) {
-        TaskGraph::Get().OnTaskReadyToRun(this);
+        if (!TaskGraph::Get().OnTaskReadyToRun(this)) {
+            // Shutdown won the race after the check above.
+            CancelLocked();
+        }
     }
 }
 
@@ -105,7 +129,11 @@ void Task::OnPrecedentFinished() {
     if (--num_unfinished_precedents_ == 0) {
         std::lock_guard<std::mutex> lock(state_mutex_);
         if (state_ == TaskStateType::kReady) {
-            TaskGraph::Get().OnTaskReadyToRun(this);
+            if (TaskGraph::Get().shutdown_.load(std::memory_order_acquire)) {
+                CancelLocked();
+            } else if (!TaskGraph::Get().OnTaskReadyToRun(this)) {
+                CancelLocked();
+            }
         }
     }
 }
@@ -113,6 +141,8 @@ void Task::OnPrecedentFinished() {
 void Task::Run() {
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
+        // Cancellation may win after the worker's optimistic check.
+        if (cancelled_.load(std::memory_order_acquire)) return;
         state_ = TaskStateType::kRunning;
     }
 
@@ -145,58 +175,45 @@ bool Task::AddSuccessor(TaskRef successor) {
         return true;
     }
 
-    std::lock_guard<std::mutex> lock(state_mutex_);
-    if (state_ == TaskStateType::kFinished || state_ == TaskStateType::kCancelled) return false;
-    successors_.push_back(successor);
-    return true;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (state_ == TaskStateType::kFinished) return false;
+        if (state_ != TaskStateType::kCancelled) {
+            successors_.push_back(successor);
+            return true;
+        }
+    }
+
+    // A cancelled precedent can never satisfy a newly attached dependency.
+    successor->Cancel();
+    return false;
 }
 
 void Task::Cancel() {
-    // Try to atomically claim the cancellation.
-    // Only one thread wins the CAS — prevents double-cancel and cascade duplication.
-    //
-    // Promise cleanup responsibility:
-    // - kUninitialized: Cancel() handles it (task never enters the set)
-    // - kReady (CAS success): Cancel() handles it (task was never enqueued)
-    // - kPending (CAS success): HandleCancelledTask handles it (task IS in the set,
-    //   worker will dequeue and call HandleCancelledTask)
-    TaskStateType expected = state_.load(std::memory_order_acquire);
-    while (true) {
-        if (expected == TaskStateType::kFinished || expected == TaskStateType::kCancelled) {
-            return; // Already terminal — nothing to do
-        }
-        if (expected == TaskStateType::kUninitialized) {
-            // Task not yet fired — set cancelled flag so Fire() will skip enqueue
-            cancelled_.store(true, std::memory_order_release);
-            state_ = TaskStateType::kCancelled;
-            // Break promise so future waiters are released (task won't enter the set)
-            try {
-                promise_.set_exception(
-                    std::make_exception_ptr(std::future_error(std::future_errc::broken_promise)));
-            } catch (...) {}
+    {
+        // Serialize with Fire() and Run(), so cancellation cannot cross the
+        // transition into kRunning and a running task can still finish normally.
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        const TaskStateType state = state_.load(std::memory_order_acquire);
+        if (state == TaskStateType::kFinished || state == TaskStateType::kCancelled ||
+            state == TaskStateType::kRunning) {
             return;
         }
-        // Try to transition from kReady or kPending to kCancelled
-        TaskStateType prev = expected;
-        if (state_.compare_exchange_strong(expected, TaskStateType::kCancelled,
-                                            std::memory_order_acq_rel)) {
-            cancelled_.store(true, std::memory_order_release);
-            if (prev == TaskStateType::kReady) {
-                // Task was fired but NOT yet enqueued (OnTaskReadyToRun hasn't run or
-                // was blocked on state_mutex_ and will see cancelled_ and return early).
-                // HandleCancelledTask will NOT be called for this task, so we must
-                // break the promise here.
-                try {
-                    promise_.set_exception(
-                        std::make_exception_ptr(std::future_error(std::future_errc::broken_promise)));
-                } catch (...) {}
-            }
-            // If prev == kPending: task IS in the priority set. A worker will dequeue it,
-            // see IsCancelled() == true, and call HandleCancelledTask which sets the promise
-            // and notifies successors.
-            return;
+        cancelled_.store(true, std::memory_order_release);
+        state_.store(TaskStateType::kCancelled, std::memory_order_release);
+        try {
+            promise_.set_exception(
+                std::make_exception_ptr(std::future_error(std::future_errc::broken_promise)));
+        } catch (...) {
+            // The promise may already have been satisfied during shutdown.
         }
-        // CAS failed — expected was updated, retry with the new value
+    }
+
+    // A cancelled precedent can never complete its successors. Propagate from
+    // this task rather than relying on a worker to dequeue it: cancelled tasks
+    // still queued may be discarded directly by the scheduler.
+    for (auto& successor : successors_) {
+        successor->Cancel();
     }
 }
 
@@ -282,22 +299,23 @@ TaskGraph::~TaskGraph() {
     Shutdown();
 }
 
-void TaskGraph::OnTaskReadyToRun(Task* task) {
-    if (shutdown_) return; // Don't accept new tasks if shutting down
+bool TaskGraph::OnTaskReadyToRun(Task* task) {
+    if (shutdown_.load(std::memory_order_acquire)) return false;
 
     task->IncRef(); // Initialize reference count for task graph management
     {
         std::lock_guard<std::mutex> lock(task_queue_mutex_);
-        if (!shutdown_) { // Double-check after acquiring lock
+        if (!shutdown_.load(std::memory_order_acquire)) { // Double-check after acquiring lock
             task->state_ = TaskStateType::kPending;
             task_set_.insert(task);
             pending_task_count_++;
         } else {
             task->DecRef();
-            return;
+            return false;
         }
     }
     task_available_cv_.notify_one();
+    return true;
 }
 
 void TaskGraph::OnTaskFinished([[maybe_unused]] Task *task) {
@@ -306,26 +324,10 @@ void TaskGraph::OnTaskFinished([[maybe_unused]] Task *task) {
 }
 
 void TaskGraph::HandleCancelledTask(Task* task) {
-    {
-        std::lock_guard<std::mutex> lock(task->state_mutex_);
-        // State should already be kCancelled (set by Cancel() or detected by worker)
-        if (task->state_ != TaskStateType::kCancelled) {
-            task->state_ = TaskStateType::kCancelled;
-        }
-    }
-
-    // Set the future to broken_promise so waiters are released
-    try {
-        task->promise_.set_exception(
-            std::make_exception_ptr(std::future_error(std::future_errc::broken_promise)));
-    } catch (...) {
-        // Promise might already be satisfied — ignore
-    }
-
-    // Notify successors: decrement their precedent counts so they can proceed
-    for (auto& successor : task->successors_) {
-        successor->OnPrecedentFinished();
-    }
+    std::lock_guard<std::mutex> lock(task->state_mutex_);
+    // Cancel() has already released waiters and cancelled the successors. This
+    // covers a cancellation that won after the task was dequeued.
+    task->CancelLocked();
 }
 
 Task* TaskGraph::WaitAndGetNextTask([[maybe_unused]] WorkerThreadRunnable* worker) {
@@ -419,6 +421,39 @@ void TaskGraph::Shutdown() {
             high_perf_threads_[i]->join();
         }
     }
+
+    // No worker can dequeue or run tasks anymore. Cancel every remaining task
+    // (and its successors: they can never become runnable) so their promises
+    // break and waiters do not block forever.
+    std::vector<Task*> pending;
+    {
+        std::lock_guard<std::mutex> lock(task_queue_mutex_);
+        pending.assign(task_set_.begin(), task_set_.end());
+        task_set_.clear();
+        pending_task_count_ = 0;
+    }
+
+    std::unordered_set<Task*> visited;
+    std::vector<Task*> stack = pending;
+    while (!stack.empty()) {
+        Task *task = stack.back();
+        stack.pop_back();
+        if (!task || !visited.insert(task).second) continue;
+
+        std::lock_guard<std::mutex> lock(task->state_mutex_);
+        const TaskStateType state = task->state_.load(std::memory_order_acquire);
+        if (state != TaskStateType::kFinished && state != TaskStateType::kRunning) {
+            task->CancelLocked();
+        }
+        for (auto &successor : task->successors_) {
+            if (successor) stack.push_back(successor.Raw());
+        }
+    }
+
+    // Drop the queue's per-task references.
+    for (Task *task : pending) {
+        task->DecRef();
+    }
 }
 
 void TaskGraph::WaitForTask(TaskRef task) {
@@ -436,33 +471,6 @@ void TaskGraph::WaitForTasks(const std::vector<TaskRef>& tasks) {
 
 size_t TaskGraph::GetPendingTaskCount() const {
     return pending_task_count_;
-}
-
-void TaskGraph::BatchEnqueue(const std::vector<TaskRef>& tasks) {
-    // First, fire all tasks (sets state to kReady, no enqueue yet)
-    for (const auto& task : tasks) {
-        task->Fire();
-    }
-
-    // Then, enqueue all ready-to-run tasks under a single lock
-    std::lock_guard<std::mutex> lock(task_queue_mutex_);
-    if (shutdown_) return;
-
-    for (const auto& task : tasks) {
-        if (task->IsCancelled()) continue;
-        if (task->state_.load() != TaskStateType::kReady) continue;
-        if (task->num_unfinished_precedents_.load() > 0) continue;
-
-        task->IncRef();
-        task->state_ = TaskStateType::kPending;
-        task_set_.insert(task.Raw());
-        pending_task_count_++;
-    }
-
-    // Notify workers if we added any tasks
-    if (pending_task_count_ > 0) {
-        task_available_cv_.notify_all();
-    }
 }
 
 MI_NAMESPACE_END

@@ -98,6 +98,7 @@ void VulkanCommandExecutor::RHIBuildAccelerationStructure(RHICommandQueueBase *c
                 assert(triangles.vertex_format == RHIVertexAttributeFormatType::k3xFp32 &&
                        "Only float3 vertex format is supported for triangles.");
                 triangle_data.setVertexFormat(vk::Format::eR32G32B32Sfloat); // Only support float3
+                mi_check(triangles.vertex_count > 0, "Vertex count must be greater than 0 for triangle geometry.");
                 triangle_data.setMaxVertex(triangles.vertex_count - 1);
 
                 if (triangles.index_data.buffer) {

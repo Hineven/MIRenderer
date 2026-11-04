@@ -7,6 +7,7 @@
 #include "gigavoxel_bridge/gigavoxel_bridge.h"
 
 #include <array>
+#include <cassert>
 #include <cstddef>
 #include <ranges>
 #include <utility>
@@ -27,9 +28,6 @@ static_assert(MACROMC_MESHING_NAMESPACE::kAtlasTilesPerRow ==
 mi::GigaVoxelVertex ToGigaVoxelVertex(const MACROMC_MESHING_NAMESPACE::VoxelVertex & v) {
     mi::GigaVoxelVertex out;
     out.position = v.position;
-    out.normal = v.normal;
-    out.uv_base = v.uv_base;
-    out.texture_index = v.texture_index;
     return out;
 }
 
@@ -69,9 +67,11 @@ FlattenedChunkMesh FlattenChunkMesh(
         out.subchunk_vertex_offsets.push_back(static_cast<uint32_t>(out.vertices.size()));
         out.subchunk_index_offsets.push_back(static_cast<uint32_t>(out.indices.size()));
         out.subchunk_metadata.emplace_back(static_cast<uint32_t>(sy), sub.opaque);
-        const uint32_t base = static_cast<uint32_t>(out.vertices.size());
         for (const auto & v : sub.vertices) out.vertices.push_back(ToGigaVoxelVertex(v));
-        for (auto index : sub.indices) out.indices.push_back(index + base);
+        for (auto index : sub.indices) out.indices.push_back(index);
+        assert(sub.triangle_materials.size() == sub.indices.size() / 3
+               && "subchunk triangle material table must be parallel to its index buffer");
+        for (auto material : sub.triangle_materials) out.triangle_materials.push_back(material);
     }
     return out;
 }

@@ -15,6 +15,7 @@
 
 #include "co_wrapper.h"
 #include "viewer_console.h"
+#include "app_zmq_server.h"
 #include "infra_impl/infra.h"
 #include "renderer/mi_renderer.h"
 #include "renderer/mi_scene.h"
@@ -265,14 +266,10 @@ void Run3DViewer(std::unique_ptr<MIInfraInterface>&& infra, const MainLoopStartC
 // Maps viewer export names to RendererExports string IDs.
 // For tonemapped exports, the source_texture_id identifies the source RDG texture
 // that will be fed into the tonemapping pass.
-struct ViewerFrameExportBinding {
-    const char* export_id;
-    const char* source_texture_id; // for tonemapped exports: source texture in RendererExports
-    PixelFormatType format {PixelFormatType::kUnknown};
-    bool is_tonemapped {false};
-};
-const ViewerFrameExportBinding* FindViewerFrameExportBinding(std::string_view name) ;
-const std::vector<std::string>& GetSupportedViewerFrameExportNames() ;
+using ViewerFrameExportBinding = AppZmqExportBinding;
+const ViewerFrameExportBinding* FindViewerFrameExportBinding(std::string_view name);
+const std::vector<ViewerFrameExportBinding>& GetViewerFrameExportBindings();
+const std::vector<std::string>& GetSupportedViewerFrameExportNames();
 
 MI_NAMESPACE_END
 

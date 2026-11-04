@@ -55,9 +55,9 @@ struct ChunkMeshState {
 //
 // Threading contract (TICK_PACING):
 //   - All public mutating methods (RegisterChunk / UnregisterChunk / RequestMesh /
-//     UpdatePriorities) and GetResult are called ONLY from the render/main thread,
-//     during S2/S3 (after sync-gate B, when the voxel set is stable). The chunks_
-//     map is therefore single-threaded and needs no lock.
+//     UpdatePriorities) and GetResult are called ONLY from MacroMC's gameplay
+//     thread. Completed results are transferred to the render thread as opaque
+//     mesh commands; the render thread never accesses chunks_.
 //   - Mesh task bodies run on worker threads and only touch the TRef<ChunkData>
 //     snapshot captured at scheduling time (which extends the chunks' lifetime
 //     for the task's duration). Workers never touch chunks_ directly.
@@ -66,7 +66,7 @@ class ChunkMeshingContext : public mi::RefCounted<> {
 public:
     static mi::TRef<ChunkMeshingContext> Create(const MACROMC_REGISTRY_NAMESPACE::BlockRegistry& registry);
 
-    // ---- Render/main-thread API (S2/S3, single-threaded; no internal lock) ----
+    // ---- Gameplay-thread API (single-threaded; no internal lock) ----
 
     // Register a chunk as ready for meshing. Must be called after the chunk's
     // data is generated and stable (presence == kReady). Returns false if already
@@ -99,6 +99,9 @@ public:
     // The returned shared_ptr keeps the result alive independent of later re-mesh.
     std::shared_ptr<VoxelMeshJobResult> GetResult(MACROMC_WORLD_NAMESPACE::ChunkCoord coord) const;
 
+    // Stop all mesh work and wait for workers before destroying the mesher.
+    void CancelAndWaitAll();
+
     // ---- Accessors ----
     size_t GetRegisteredCount() const;
     const GreedyMesher& GetMesher() const { return *mesher_; }
@@ -117,8 +120,8 @@ private:
 public:
     // Per-chunk registry entry. Public so the worker-side ContextVoxelSource
     // (in the .cpp) can read the map to build its TRef snapshot. The map is only
-    // mutated from the render/main thread (see class contract); workers receive
-    // TRef copies and never touch the map themselves.
+    // mutated from the gameplay thread; workers receive TRef copies and never
+    // touch the map themselves.
     struct Entry {
         mi::TRef<MACROMC_WORLD_NAMESPACE::ChunkData> chunk;   // TRef lease; keeps chunk alive for meshing
         std::shared_ptr<VoxelMeshJobResult> result;

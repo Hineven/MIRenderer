@@ -79,23 +79,16 @@ FORCEINLINE glm::vec2 AtlasTileOriginUV(uint32_t tile_index) {
 // =============================================================================
 // VoxelVertex: greedy-meshed vertex format.
 //
-// Carries uv_base + texture_index so the shader can locate the block's atlas
-// tile; the per-pixel tiling coordinate is derived from `position` (chunk-local)
-// and `normal` instead of being stored per vertex.
-//
-// Extensibility: PBR channels (normal/ORM/emissive maps) and per-face tiles
-// can be added here without changing the greedy-meshing algorithm.
+// Position only: the normal comes from the triangle winding and the material
+// from VoxelMesh::triangle_materials, so a position welds into one vertex
+// regardless of how many quads/materials share it.
 // =============================================================================
 
 struct VoxelVertex {
     glm::vec3 position;        // chunk-local vertex position (meters; world = chunk world origin + position)
-    glm::vec3 normal;          // face normal (one of ±X/±Y/±Z)
-    glm::vec2 uv_base;         // atlas-space origin (bottom-left) of the block's tile
-    uint32_t  texture_index;   // per-face tile index (from BlockDefinition::GetFaceTexture)
 
     VoxelVertex() = default;
-    VoxelVertex(glm::vec3 pos, glm::vec3 nrm, glm::vec2 base, uint32_t tex)
-        : position(pos), normal(nrm), uv_base(base), texture_index(tex) {}
+    explicit VoxelVertex(glm::vec3 pos) : position(pos) {}
 };
 
 // VoxelMesh: output of greedy meshing for one meshing unit (per subchunk by default).
@@ -103,11 +96,16 @@ struct VoxelVertex {
 struct VoxelMesh {
     std::vector<VoxelVertex>  vertices;
     std::vector<uint32_t>     indices;
+    // One entry per triangle (indices.size() / 3), in the same order as the
+    // index buffer. Low 16 bits are the atlas tile index; high 16 bits are
+    // reserved for material flags.
+    std::vector<uint32_t>     triangle_materials;
     bool opaque {true}; // true if all quads are opaque (no alpha testing)
 
     void Clear() {
         vertices.clear();
         indices.clear();
+        triangle_materials.clear();
     }
 
     bool IsEmpty() const { return indices.empty(); }

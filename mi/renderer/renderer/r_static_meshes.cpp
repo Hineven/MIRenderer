@@ -184,6 +184,8 @@ public:
         SHADER_RESOURCE_PARAMETER(StructuredBuffer, GigaVoxelVertexBuffer)
         SHADER_RESOURCE_PARAMETER(StructuredBuffer, GigaVoxelIndexBuffer)
         SHADER_RESOURCE_PARAMETER(StructuredBuffer, GigaVoxelChunkHeaderBuffer)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, GigaVoxelChunkNonEmptySubchunkMetadataBuffer)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, GigaVoxelMaterialBuffer)
 
         SHADER_RESOURCE_PARAMETER(SamplerState, LinearWrapSampler)
         SHADER_RESOURCE_PARAMETER(SamplerState, PointWrapSampler)
@@ -251,11 +253,19 @@ void Renderer::Render_DrawDeferredStaticMeshes(RendererView *view, RenderGraphBu
                 for (int i = 0; i < (int)data.draw_indirect_commands.size(); i++) {
                     auto & hdr = data.draw_invocation_sorting_headers[i];
                     auto curr_cull_mode = hdr.cull_mode;
+                    bool should_flush_draw = false;
                     if (prev_cull_mode != curr_cull_mode) {
                         queue.SetCullMode(curr_cull_mode);
                         prev_cull_mode = curr_cull_mode;
+                        should_flush_draw = true;
                     }
-                    if (last_vertex_buffer != hdr.vertex_buffer || last_index_buffer != hdr.index_buffer) {
+                    bool vertex_or_index_changed = (
+                        last_vertex_buffer != hdr.vertex_buffer
+                        || last_index_buffer != hdr.index_buffer);
+                    should_flush_draw |= vertex_or_index_changed;
+                    if (
+                        should_flush_draw
+                    ) {
                         if (i > 0) {
                             auto first_cmd = (uint32_t)(cmd_span.offset / sizeof(RHIDrawIndexedIndirectCommand));
                             queue.DrawIndexedIndirect(
@@ -264,6 +274,8 @@ void Renderer::Render_DrawDeferredStaticMeshes(RendererView *view, RenderGraphBu
                             );
                             cmd_span.offset = i * sizeof(RHIDrawIndexedIndirectCommand);
                         }
+                    }
+                    if(vertex_or_index_changed) {
                         last_vertex_buffer = hdr.vertex_buffer;
                         last_index_buffer = hdr.index_buffer;
                         queue.BindVertexBuffer(0, hdr.vertex_buffer->GetSpan());
@@ -339,6 +351,9 @@ void Renderer::Render_DecodeVisibility(RendererView * view, RenderGraphBuilder &
         params->GigaVoxelVertexBuffer = builder.Import(GigaVoxel::GetGlobalGeometryHeap()->GetGPUVertexBuffer());
         params->GigaVoxelIndexBuffer = builder.Import(GigaVoxel::GetGlobalGeometryHeap()->GetGPUIndexBuffer());
         params->GigaVoxelChunkHeaderBuffer = builder.Import(GigaVoxel::GetGlobalGeometryHeap()->GetGPUChunkHeaderBuffer());
+        params->GigaVoxelChunkNonEmptySubchunkMetadataBuffer = builder.Import(
+            device_allocator_->GetGigaVoxelChunkNonEmptySubchunkMetadataBuffer()->GetRHI(0));
+        params->GigaVoxelMaterialBuffer = builder.Import(device_allocator_->GetGigaVoxelChunkMaterialBuffer()->GetRHI(0));
         params->LinearWrapSampler = RHI::Get().GetGlobalSamplers().linear_wrap;
         params->PointWrapSampler = RHI::Get().GetGlobalSamplers().point_wrap;
         params->RWAlbedo = view->g_buffer_->G_albedo_.Raw();

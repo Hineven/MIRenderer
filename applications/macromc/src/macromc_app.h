@@ -33,6 +33,7 @@
 #include "worldgen/empty_worldgen.h"
 #include "render_command.h"
 #include "render_thread_context.h"
+#include "macromc_zmq.h"
 #include "gigavoxel_shell_handle.h"
 #include "input/input_adapter.h"
 #include "input/gameplay_action.h"
@@ -53,6 +54,9 @@ struct MacroMCStartConfig {
     uint32_t window_height = 720;
     // Executed once after startup; set from MACROMC_STARTUP_COMMAND.
     std::string startup_command;
+    // Local pymi-compatible endpoint. Set MACROMC_ZMQ_ENDPOINT to override.
+    std::string zmq_endpoint = "tcp://127.0.0.1:25958";
+    bool zmq_enable = true;
 };
 
 // =============================================================================
@@ -65,6 +69,7 @@ struct MacroMCStartConfig {
 // ChunkMeshingContext to the renderer.
 // =============================================================================
 class MacroMCApp {
+    friend class MacroMCZmqServer;
 public:
     MacroMCApp() = default;
     ~MacroMCApp() = default;
@@ -91,6 +96,9 @@ public:
     // Publish the player's pose to the render thread (latest-wins view snapshot)
     // and to the streaming position read by S0/S2. Safe from the frame thread.
     void PublishPlayerView();
+    // Schedule diagnostics on the threads that own the streamed and render data.
+    // A positive delay counts down on gameplay ticks before scheduling both dumps.
+    void RequestDebugDump(uint32_t delay_ticks = 0);
 
     // --- Menu placeholder (Esc toggles) ---
     bool IsMenuOpen() const { return menu_open_; }
@@ -115,8 +123,8 @@ private:
 
     // --- Tick stages (TICK_PACING contract). ---
     // TickGameplay runs the simulation stages on the gameplay thread (or main,
-    // in bypass mode): S0→S1→S2→boundary→S4. S3 (render upload) is NOT here —
-    // it's driven by the render thread via RenderThreadContext.
+    // in bypass mode): S0→S1→S2→boundary→S4. The boundary transfers completed
+    // mesh commands to RenderThreadContext, whose command drain performs S3.
     // physics_dt: physics step for this tick, clamped to [T, 2T] (or [T, T]
     // with r.physics.strict_tick). Game logic always advances exactly T.
     void TickGameplay(float physics_dt);
@@ -127,17 +135,12 @@ private:
     void StageS1_Simulation();
     // S2: mesh rebuild + collision derivation. Parallel, drains dirty set.
     void StageS2_Derivation();
-    // boundary: gameplay→render command dispatch.
+    // boundary: transfer completed mesh commands to the render thread.
     void StageBoundary();
     // S4: loose physics, crosses into N+1. Stub.
     void StageS4_LoosePhysics();
 
-    // --- S3 (render thread side) ---
-    // Polls in-flight meshes, moves completed ones to pending_uploads_. Runs
-    // on the render thread (called from TickRender via the render callback).
-    void StageS3_Upload();
-
-    // --- Rendering (consume S3 output) ---
+    // --- Rendering ---
     void RenderFrame();
 
     // Frame-rate player input controller: consumes input, applies look, and
@@ -156,6 +159,7 @@ private:
     // Latest player position for chunk streaming (S0/S2). Written by the frame
     // thread, read by the gameplay thread when the split model is active.
     glm::dvec3 GetStreamPosition() const;
+    void DumpGameplayDebugInfo();
 
     // Physics step for a tick that started `elapsed_seconds` after the
     // previous one: clamped to [T, 2T], or [T, T] when r.physics.strict_tick.
@@ -184,6 +188,8 @@ private:
     std::thread gameplay_thread_;
     // Stop flag shared by main/gameplay/render for orderly shutdown.
     std::atomic<bool> stop_requested_{false};
+    std::atomic<bool> debug_dump_requested_{false};
+    std::atomic<uint32_t> debug_dump_delay_ticks_{0};
     // From MACROMC_BYPASS_RENDER_THREAD: true = single-threaded (debug),
     // false = real three-thread split. Set once at Initialize.
     bool bypass_render_thread_ = true;
@@ -259,15 +265,14 @@ private:
     // Profiler::GetGlobal() / MI_PROF_* macros without holding a ref.
     mi::TRef<Profiler> profiler_;
 
-    // --- S2→S3 mesh result pipeline ---
-    // S2 dispatches mesh tasks for dirty chunks and records their coords here;
-    // S3 polls GetResult on them. Completed meshes are flattened (VoxelVertex →
-    // GigaVoxelVertex) and uploaded into the GigaVoxel asset directly through
-    // the render-side shell registry (S3 runs on the render thread, so it
-    // bypasses the SPSC command queue — that queue is for game→render only).
+    // --- Gameplay-owned mesh result pipeline ---
+    // Dirty requests remain here until a worker task is actually dispatched.
+    // Completed results are flattened into self-contained commands and leave
+    // through RenderCommandQueue. The render thread never reads these containers
+    // or ChunkMeshingContext.
+    std::unordered_set<ChunkCoord, ChunkCoordHash> mesh_requests_;
     std::unordered_set<ChunkCoord, ChunkCoordHash> meshes_in_flight_;
-    std::unordered_map<ChunkCoord, std::shared_ptr<VoxelMeshJobResult>,
-                       ChunkCoordHash> pending_uploads_;
+    std::unordered_map<ChunkCoord, RenderCommand, ChunkCoordHash> pending_uploads_;
 
     // The block registry is a global singleton; we hold a convenience pointer.
     BlockRegistry* block_registry_ = nullptr;
@@ -307,6 +312,22 @@ private:
     FixedStepAccumulator world_tick_accumulator_ {kFixedTickDt};
 
     uint64_t render_frame_count_ = 0;
+
+    // Render-thread remote debugging. Suspension skips scene rendering while
+    // command polling and RHI frame advancement continue.
+    std::unique_ptr<MacroMCZmqServer> zmq_server_;
+    std::atomic<bool> render_suspended_{false};
+    std::atomic<bool> one_frame_rendering_requested_{false};
+    ui::LogBuffer remote_logs_;
+    std::vector<mi::AppZmqRDGNamedResourceMeta> rdg_named_resource_cache_;
+    std::vector<mi::AppZmqExportedRenderResult> exported_render_results_;
+    struct PendingRDGExportKeeper {
+        std::string out_name;
+        mi::TRef<mi::RDGResource> resource;
+        bool is_buffer = false;
+    };
+    std::vector<PendingRDGExportKeeper> pending_rdg_export_keepers_;
+    mi::TRef<mi::RDGTexture> tonemapped_color_export_;
 };
 
 // Register MacroMC console commands into the global mi::CommandRegistry.

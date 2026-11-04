@@ -44,10 +44,9 @@ MACROMC_MESHING_NAMESPACE_BEGIN
 //     concern; the app runs it in S0 after Tick().
 //
 // Threading contract:
-//   - All methods are called ONLY from the S0 single thread (render/main).
-//     The registry and meshing context are mutated through their own
-//     single-threaded APIs; the dirty set / envelope / pending_unloads are
-//     owned here and touched only by this thread.
+//   - All methods are called ONLY from MacroMC's gameplay thread (main in
+//     bypass mode). The registry and meshing context follow the same ownership;
+//     the dirty set / envelope / pending_unloads are owned here as well.
 // =============================================================================
 
 // Forward declaration of ChunkMeshingContext avoids a heavy include here.

@@ -16,6 +16,7 @@
 #include "vk_conversion.h"
 #include "vk_bindless.h"
 #include "core/util/debug_prof.h"
+#include <core/platform.h>
 
 MI_NAMESPACE_BEGIN
 
@@ -728,11 +729,20 @@ void VulkanCommandExecutor::RHIFrameEnd(RHICommandQueueBase *cmd, RHISyncPoint *
         ];
         auto result = device.acquireNextImageKHR(swapchain, C::kMaxFrameTimeoutNanoseconds, image_ready_sem, {}, &swapchain_image_index);
         if (result == vk::Result::eErrorOutOfDateKHR) {
+            // No resize/recreation path exists yet. Returning here would skip
+            // NotifySubmission and leave the render thread blocked forever in
+            // VulkanSyncPoint::Wait (submission_sem_.acquire has no timeout).
             MI_LOG(MIInfraLogType::kError, "Swapchain out of date");
-            return;
+            PlatformFatalAbort("Swapchain out of date; swapchain recreation is not supported yet.");
+        } else if (result == vk::Result::eSuboptimalKHR) {
+            // Still a usable image (suboptimal is a success code); present it and
+            // let the next acquire report a hard failure if the surface is gone.
+            MI_LOG(MIInfraLogType::kWarning, "Acquired a suboptimal swapchain image.");
         } else if (result != vk::Result::eSuccess) {
-            MI_LOG(MIInfraLogType::kError, "Failed to acquire swapchain image: {}", vk::to_string(result));
-            return;
+            const std::string message =
+                "Failed to acquire swapchain image: " + vk::to_string(result);
+            MI_LOG(MIInfraLogType::kError, "{}", message);
+            PlatformFatalAbort(message.c_str());
         }
         // 2. copy backbuffer to swapchain image
         state.BeginCmd();

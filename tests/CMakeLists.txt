@@ -13,6 +13,7 @@ add_test(NAME example COMMAND example_test)
 # Core - Task System Test
 add_executable(core_task_test core/test_task_system.cpp)
 target_link_libraries(core_task_test core infra ${GTEST_LIBRARIES})
+mi_apply_app_manifest(core_task_test)
 add_test(NAME core_task COMMAND core_task_test)
 
 # Core - Command Line Test
@@ -23,6 +24,7 @@ add_test(NAME core_command_line COMMAND core_command_line_test)
 # Core - SizeClassAllocator Test
 add_executable(core_size_class_allocator_test core/test_size_class_allocator.cpp)
 target_link_libraries(core_size_class_allocator_test core ${GTEST_LIBRARIES})
+mi_apply_app_manifest(core_size_class_allocator_test)
 add_test(NAME core_size_class_allocator COMMAND core_size_class_allocator_test)
 
 # Infra

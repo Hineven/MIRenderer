@@ -77,13 +77,12 @@ void ChunkRegistry::LaunchGeneration(Entry& entry, const ChunkCoord& coord,
         done_flag->store(true, std::memory_order_release);
     };
 
-    // Build, attach to the group, then enqueue. Done(false) + BatchEnqueue
-    // follows the BatchEnqueue contract ("tasks must not have been fired yet").
+    // Attach the task to its group before firing.
     auto task = mi::TaskGraph::Get().CreateTask(std::move(body))
                     .SetPriority(priority)
                     .Done(false);
     entry.gen_task_group->Add(task);
-    mi::TaskGraph::Get().BatchEnqueue({task});
+    task->Fire();
 }
 
 void ChunkRegistry::RequestLoad(const ChunkCoord& coord, ShellCategory category,
@@ -185,6 +184,15 @@ std::vector<ChunkCoord> ChunkRegistry::Advance() {
         MI_PROF_INCREMENT(worldgen_chunks_ready, newly_ready.size());
     }
     return newly_ready;
+}
+
+void ChunkRegistry::CancelAndWaitAll() {
+    for (auto& [coord, entry] : chunks_) {
+        if (entry.gen_task_group) entry.gen_task_group->CancelAll();
+    }
+    for (auto& [coord, entry] : chunks_) {
+        if (entry.gen_task_group) entry.gen_task_group->WaitAll();
+    }
 }
 
 ChunkData* ChunkRegistry::Find(const ChunkCoord& coord) const {

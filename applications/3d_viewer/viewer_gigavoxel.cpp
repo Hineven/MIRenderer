@@ -101,7 +101,8 @@ mi::TRef<GigaVoxelInstance> CreateGigaVoxelBringUp(
             std::move(flat.subchunk_index_offsets),
             std::move(flat.subchunk_metadata),
             std::move(flat.vertices),
-            std::move(flat.indices)
+            std::move(flat.indices),
+            std::move(flat.triangle_materials)
         );
     }
 

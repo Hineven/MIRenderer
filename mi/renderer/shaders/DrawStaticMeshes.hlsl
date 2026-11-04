@@ -180,12 +180,10 @@ void DecodeVisibility (uint2 DispatchID : SV_DispatchThreadID) {
             RenderableIndex, DescriptorRank, PrimitiveIndex, Barycentrics, 0);
         LocalPosition = Intersection.LocalPosition;
     } else if (RenderableType == MI_RENDERABLE_TYPE_GigaVoxel) {
-        // GigaVoxel VC payload (per DrawGigaVoxel.hlsl PS encoding):
-        //   y      = GlobalChunkIndex
-        //   z[15:0]= PrimitiveIndex (chunk-local), z[31:16] = f16(Bary.y)
-        //   w[15:0]= f16(Bary.z), w[31:16] = 0 (reserved; NaN sentinel for LFC)
-        // Bary.x = 1 - Bary.y - Bary.z (derived).
+        // GigaVoxel VC payload layout: see the DrawGigaVoxel.hlsl header
+        // (Bary.x = 1 - Bary.y - Bary.z is derived).
         uint GlobalChunkIndex = Visibility.y;
+        uint SubchunkIndex = Visibility.w >> 16;
         uint PrimitiveIndex = Visibility.z & 0xFFFFu;
         float BaryY = f16tof32(Visibility.z >> 16);
         float BaryZ = f16tof32(Visibility.w & 0xFFFFu);
@@ -194,7 +192,7 @@ void DecodeVisibility (uint2 DispatchID : SV_DispatchThreadID) {
         // the chunk header's ChunkOrigin (a pure translation; the raster path has
         // no ObjectToWorld3x4() builtin).
         Intersection = EvaluateGigaVoxelVisibilityIntersectionMaterial(
-            RenderableIndex, GlobalChunkIndex, PrimitiveIndex, Barycentrics);
+            RenderableIndex, GlobalChunkIndex, SubchunkIndex, PrimitiveIndex, Barycentrics);
         LocalPosition = Intersection.LocalPosition;
     } else {
         // Unknown / deprecated type: leave empty.

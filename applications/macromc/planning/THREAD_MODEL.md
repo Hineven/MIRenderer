@@ -107,7 +107,7 @@ TICK_PACING 的 stage 契约（S0→S1→S2→S3→boundary→S4）在分离后�
 
 - **命令队列积压**：gameplay 60 TPS × 每次 N 条命令，render 60 FPS drain。如果 render 帧率掉到 gameplay 以下，队列积压。需要监控（profiler gauge）+ 可能的限流。SPSC ring 满了要处理（丢/等/动态扩容）。
 - **bypass 宏的覆盖度**：所有跨线程代码路径都要被 bypass 短路。漏一处，bypass 模式下仍并发 = 失去调试意义。需要一个清晰的抽象（命令队列本身在 bypass 下变成直接执行）。
-- ~~**GigaVoxel 的数据入口**~~ **[已确认 2026-06-17]**：mesh 数据移交（路径 A）。`UploadChunkMeshCmd` 携带扁平化后的 `{vector<GigaVoxelVertex>, vector<uint32_t>}`，indices chunk-local。`GigaVoxelVertex` 作为跨层数据契约（renderer 层类型对 game 层可见，符合 mirenderer "下层对上层可见"的分层约定）。LFC/TFC 需要的"表面块 + 颜色旁路"是 macromc mesher 的另一个输出，以后作为另一条命令（非同一 payload）。flatten + 转换在 **render thread** 做（因为 meshing result 只能在 render/main thread 读，`ChunkMeshingContext::chunks_` 单线程），StageS3 直接调 GigaVoxelShellRegistry（不经 SPSC 队列，那是 game→render 专用）。
+- ~~**GigaVoxel 的数据入口**~~ **[已确认 2026-06-17]**：mesh 数据移交（路径 A）。`UploadChunkMeshCmd` 携带扁平化后的 `{vector<GigaVoxelVertex>, vector<uint32_t>}`，indices chunk-local。`GigaVoxelVertex` 作为跨层数据契约（renderer 层类型对 game 层可见，符合 mirenderer "下层对上层可见"的分层约定）。LFC/TFC 需要的"表面块 + 颜色旁路"是 macromc mesher 的另一个输出，以后作为另一条命令（非同一 payload）。gameplay 线程完成任务簿记、领取 meshing result 并 flatten，随后经 SPSC 队列移交完整命令。render 线程只调用 `GigaVoxelShellRegistry` 执行上传，不读取 `ChunkMeshingContext` 或 `ChunkRegistry`；GigaVoxel 接收后自主管理驻留和流送。
 
 ### 7.1 已实现的结论（2026-06-17 第一轮 GigaVoxel 接入）
 

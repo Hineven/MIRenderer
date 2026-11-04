@@ -32,6 +32,10 @@ StructuredBuffer<GigaVoxelInstanceRTHeader> GigaVoxelInstanceRTHeaderBuffer;
 // offset/count of its subchunks in this buffer.
 StructuredBuffer<GigaVoxelChunkNonEmptySubchunkMetadata> GigaVoxelChunkNonEmptySubchunkMetadataBuffer;
 
+// Per-triangle material table (one uint per triangle, chunk index-buffer order).
+// Low 16 bits: atlas tile index. High 16 bits: reserved material flags.
+StructuredBuffer<uint> GigaVoxelMaterialBuffer;
+
 // =============================================================================
 // Decode a GigaVoxel RT instance_custom_index into (RTHeaderIndex, ChunkIndex).
 //
@@ -83,6 +87,13 @@ float2 GigaVoxelFaceTileUV(float3 ChunkLocalPosition, float3 FaceNormal) {
                        : float2(-ChunkLocalPosition.x, ChunkLocalPosition.y);
 }
 
+// Map a tile index to the atlas-space origin (bottom-left) of the tile.
+float2 GigaVoxelAtlasTileOriginUV(uint TileIndex) {
+    uint2 TileXY = uint2(TileIndex % GIGA_VOXEL_ATLAS_TILES_PER_ROW,
+                         TileIndex / GIGA_VOXEL_ATLAS_TILES_PER_ROW);
+    return float2(TileXY) * GIGA_VOXEL_ATLAS_TILE_UV_EXTENT;
+}
+
 // Map a tile-local coordinate (block units, one tile per unit) into the atlas
 // tile whose origin is UvBase. frac() keeps the sample inside the tile.
 float2 GigaVoxelAtlasUV(float2 TileUV, float2 UvBase) {
@@ -106,22 +117,11 @@ float4 SampleGigaVoxelBlockAtlas(
 // =============================================================================
 // Evaluate a GigaVoxel RT hit into an IntersectionMaterial.
 //
-// `InstanceCustomIndex` is the raw InstanceID() value (NOT pre-masked): it
+// `InstanceCustomIndex` is the raw InstanceID() value (not pre-masked): it
 // encodes [RTHeaderIndex:8][chunk_header_index:16] (see
-// DecodeGigaVoxelInstanceCustomIndex). The helper:
-//   1. Resolves the asset via RenderableIndex -> RenderableHeader -> GigaVoxel
-//      -> per-asset GigaVoxelHeader (carries the global atlas bindless index).
-//   2. Resolves the chunk geometry via ChunkIndex -> GigaVoxelChunkHeaderBuffer
-//      -> {vertex_offset, index_offset} in the global uber buffers.
-//   3. Reads the chunk-local triangle (PrimitiveIndex is 0-based per BLAS) and
-//      barycentrically interpolates, then samples the block atlas.
-//
-// `PrimitiveIndex` is the RT builtin (chunk-local, 0-based). Vertices are in
-// CHUNK-LOCAL space; the per-chunk TLAS instance transform (set in
-// GigaVoxelInstance::RebuildCachedInstances = the chunk world origin) maps them
-// to world space. The caller passes ObjectToWorld3x4() / WorldToObject3x4()
-// (RT builtins, valid only at the hit-shader entry point). Atlas UV is derived
-// per block from the chunk-local position + face normal (GigaVoxelFaceTileUV).
+// DecodeGigaVoxelInstanceCustomIndex). `PrimitiveIndex` is the RT builtin
+// (geometry-local, 0-based). The caller passes ObjectToWorld3x4() /
+// WorldToObject3x4() (RT builtins, valid only at the hit-shader entry point).
 // =============================================================================
 IntersectionMaterial EvaluateGigaVoxelRenderableIntersectionMaterial (
     uint InstanceCustomIndex, // raw InstanceID() (encodes RenderableIndex + ChunkIndex)
@@ -151,14 +151,21 @@ IntersectionMaterial EvaluateGigaVoxelRenderableIntersectionMaterial (
     UnpackNonEmptySubchunkMetadataListOffset_Count(
         CH.NonEmptySubchunkMetadataListOffset_Count, ChunkSubchunkMetadataOffset, ChunkSubchunkMetadataCount
     );
-    uint SubchunkIndexOffset = GigaVoxelChunkNonEmptySubchunkMetadataBuffer[ChunkSubchunkMetadataOffset + GeometryIndex].SubchunkIndexOffset;
+    GigaVoxelChunkNonEmptySubchunkMetadata Subchunk =
+        GigaVoxelChunkNonEmptySubchunkMetadataBuffer[ChunkSubchunkMetadataOffset + GeometryIndex];
+    uint SubchunkIndexOffset = Subchunk.SubchunkIndexOffset;
     uint SubchunkPrimitiveIndex = PrimitiveIndex;
+    // PrimitiveIndex is geometry-local; the material table is in chunk
+    // index-slot order.
+    uint MaterialEntry = GigaVoxelMaterialBuffer[
+        CH.MaterialTableOffset + SubchunkIndexOffset / 3 + PrimitiveIndex];
+    uint TileIndex = MaterialEntry & 0xFFFFu;
     uint IndexOffset = CH.IndexOffset + SubchunkIndexOffset + SubchunkPrimitiveIndex * 3;
-    // Within the index buffer, the 3 indices are relative to the chunk's vertex span (CH.VertexOffset).
-    // No extra subchunk vertex offset is needed (currently).
-    uint IA = CH.VertexOffset + GigaVoxelIndexBuffer[IndexOffset + 0];
-    uint IB = CH.VertexOffset + GigaVoxelIndexBuffer[IndexOffset + 1];
-    uint IC = CH.VertexOffset + GigaVoxelIndexBuffer[IndexOffset + 2];
+    // Index values are subchunk-local; add both vertex bases.
+    uint VertexBase = CH.VertexOffset + Subchunk.SubchunkVertexOffset;
+    uint IA = VertexBase + GigaVoxelIndexBuffer[IndexOffset + 0];
+    uint IB = VertexBase + GigaVoxelIndexBuffer[IndexOffset + 1];
+    uint IC = VertexBase + GigaVoxelIndexBuffer[IndexOffset + 2];
 
 
     GigaVoxelVertex VA = GigaVoxelVertexBuffer[IA];
@@ -178,17 +185,17 @@ IntersectionMaterial EvaluateGigaVoxelRenderableIntersectionMaterial (
     // LocalPosition is chunk local. And ObejctToWorld is Chunk->World transform (not RenderableTransform(shell->world))
     Intersection.WorldPosition = TransformPoint(ObjectToWorld, LocalPosition);
 
-    // Geometry normal from the face (axis-aligned face normal from greedy mesh).
-    // Transform to world via the caller-supplied normal basis (a pure
-    // translation leaves the normal unchanged).
+    // Geometry normal from the triangle winding (axis-aligned faces -> exact
+    // flat normal). This is also the shading normal: with a per-triangle
+    // material there is no per-vertex normal to interpolate.
     float3 LocalGeoNormal = normalize(cross(VB.position - VA.position, VC.position - VA.position));
     Intersection.GeometryNormal = normalize(TransformVector(NormalTransform, LocalGeoNormal));
-    float3 LocalShadingNormal = normalize(VA.normal * w0 + VB.normal * w1 + VC.normal * w2);
-    Intersection.ShadingNormal = normalize(TransformVector(NormalTransform, LocalShadingNormal));
+    Intersection.ShadingNormal  = Intersection.GeometryNormal;
 
     // One atlas tile per block, derived from the chunk-local position and face
-    // normal; uv_base selects the tile.
-    float4 AlbedoOpacity = SampleGigaVoxelBlockAtlas(GV, LocalPosition, VA.normal, VA.uv_base);
+    // normal; the tile index comes from the per-triangle material table.
+    float4 AlbedoOpacity = SampleGigaVoxelBlockAtlas(
+        GV, LocalPosition, LocalGeoNormal, GigaVoxelAtlasTileOriginUV(TileIndex));
     Intersection.Albedo = AlbedoOpacity.rgb;
     Intersection.Opacity = AlbedoOpacity.a;
 
@@ -226,14 +233,21 @@ IntersectionMaterial EvaluateGigaVoxelRenderableIntersectionMaterial (
     UnpackNonEmptySubchunkMetadataListOffset_Count(
         CH.NonEmptySubchunkMetadataListOffset_Count, ChunkSubchunkMetadataOffset, ChunkSubchunkMetadataCount
     );
-    uint SubchunkIndexOffset = GigaVoxelChunkNonEmptySubchunkMetadataBuffer[ChunkSubchunkMetadataOffset + GeometryIndex].SubchunkIndexOffset;
+    GigaVoxelChunkNonEmptySubchunkMetadata Subchunk =
+        GigaVoxelChunkNonEmptySubchunkMetadataBuffer[ChunkSubchunkMetadataOffset + GeometryIndex];
+    uint SubchunkIndexOffset = Subchunk.SubchunkIndexOffset;
     uint SubchunkPrimitiveIndex = PrimitiveIndex;
+    // PrimitiveIndex is geometry-local; the material table is in chunk
+    // index-slot order.
+    uint MaterialEntry = GigaVoxelMaterialBuffer[
+        CH.MaterialTableOffset + SubchunkIndexOffset / 3 + PrimitiveIndex];
+    uint TileIndex = MaterialEntry & 0xFFFFu;
     uint IndexOffset = CH.IndexOffset + SubchunkIndexOffset + SubchunkPrimitiveIndex * 3;
-    // Within the index buffer, the 3 indices are relative to the chunk's vertex span (CH.VertexOffset).
-    // No extra subchunk vertex offset is needed (currently).
-    uint IA = CH.VertexOffset + GigaVoxelIndexBuffer[IndexOffset + 0];
-    uint IB = CH.VertexOffset + GigaVoxelIndexBuffer[IndexOffset + 1];
-    uint IC = CH.VertexOffset + GigaVoxelIndexBuffer[IndexOffset + 2];
+    // Index values are subchunk-local; add both vertex bases.
+    uint VertexBase = CH.VertexOffset + Subchunk.SubchunkVertexOffset;
+    uint IA = VertexBase + GigaVoxelIndexBuffer[IndexOffset + 0];
+    uint IB = VertexBase + GigaVoxelIndexBuffer[IndexOffset + 1];
+    uint IC = VertexBase + GigaVoxelIndexBuffer[IndexOffset + 2];
 
     GigaVoxelVertex VA = GigaVoxelVertexBuffer[IA];
     GigaVoxelVertex VB = GigaVoxelVertexBuffer[IB];
@@ -251,18 +265,15 @@ IntersectionMaterial EvaluateGigaVoxelRenderableIntersectionMaterial (
     float3x4 ShellToWorld = RenderableTransformBuffer[RT.RenderableIndex];
     Intersection.WorldPosition = TransformPoint(ShellToWorld, Intersection.LocalPosition);
 
-    // Geometry normal from the face (axis-aligned face normal from greedy mesh).
-    // Transform to world via the caller-supplied normal basis (a pure
-    // translation leaves the normal unchanged).
-    float3x3 NormalTransform = transpose(RenderableNormalTransformBuffer[RT.RenderableIndex]);
+    // Geometry normal from the triangle winding; also the shading normal.
+    float3x3 NormalTransform = RenderableNormalTransformBuffer[RT.RenderableIndex];
     float3 LocalGeoNormal = normalize(cross(VB.position - VA.position, VC.position - VA.position));
-    float3 LocalShadingNormal   = normalize(VA.normal * w0 + VB.normal * w1 + VC.normal * w2);
     Intersection.GeometryNormal = normalize(TransformVector(NormalTransform, LocalGeoNormal));
-    Intersection.ShadingNormal  = normalize(TransformVector(NormalTransform, LocalShadingNormal));
+    Intersection.ShadingNormal  = Intersection.GeometryNormal;
 
-    // One atlas tile per block, derived from the chunk-local position and face
-    // normal; uv_base selects the tile.
-    float4 AlbedoOpacity = SampleGigaVoxelBlockAtlas(GV, LocalPosition, VA.normal, VA.uv_base);
+    // One atlas tile per block; the tile index comes from the per-triangle table.
+    float4 AlbedoOpacity = SampleGigaVoxelBlockAtlas(
+        GV, LocalPosition, LocalGeoNormal, GigaVoxelAtlasTileOriginUV(TileIndex));
     Intersection.Albedo = AlbedoOpacity.rgb;
     Intersection.Opacity = AlbedoOpacity.a;
 
@@ -281,8 +292,8 @@ IntersectionMaterial EvaluateGigaVoxelRenderableIntersectionMaterial (
 // Visibility payload (GigaVoxel VC, per gigavoxel_visibility_buffer.md §3.2):
 //   x[19:0]  RenderableIndex, x[31:20] RenderableType (= kGigaVoxel)
 //   y        GlobalChunkIndex
-//   z[15:0]  ChunkPrimitiveIndex (chunk-local), z[31:16] reserved
-//   w        Barycentrics.z (f32, NON-NaN -> VC branch; NaN would mean LFC)
+//   z[15:0]  ChunkPrimitiveIndex (subchunk-local), z[31:16] = f16(Bary.y)
+//   w[15:0]  f16(Bary.z), w[31:16] = SubchunkIndex
 //
 // Bary.x = 1 - Bary.y - Bary.z (derived). This mirrors the RT path but resolves
 // the chunk from the payload's GlobalChunkIndex instead of InstanceID().
@@ -291,7 +302,8 @@ IntersectionMaterial EvaluateGigaVoxelRenderableIntersectionMaterial (
 IntersectionMaterial EvaluateGigaVoxelVisibilityIntersectionMaterial (
     uint RenderableIndex,
     uint GlobalChunkIndex,
-    uint ChunkPrimitiveIndex,
+    uint SubchunkIndex,
+    uint ChunkPrimitiveIndex, // subchunk-local
     float2 Barycentrics    // (.y, .z); .x derived
 ) {
     IntersectionMaterial Intersection = (IntersectionMaterial)0;
@@ -303,11 +315,27 @@ IntersectionMaterial EvaluateGigaVoxelVisibilityIntersectionMaterial (
     // Chunk-level: geometry span in the global uber buffers.
     GigaVoxelChunkHeader CH = GigaVoxelChunkHeaderBuffer[GlobalChunkIndex];
 
-    // Resolve the triangle's 3 indices (ChunkPrimitiveIndex is chunk-local, 0-based).
-    uint IndexOffset = CH.IndexOffset + ChunkPrimitiveIndex * 3;
-    uint IA = CH.VertexOffset + GigaVoxelIndexBuffer[IndexOffset + 0];
-    uint IB = CH.VertexOffset + GigaVoxelIndexBuffer[IndexOffset + 1];
-    uint IC = CH.VertexOffset + GigaVoxelIndexBuffer[IndexOffset + 2];
+    // Resolve this subchunk's metadata. The raster path draws one subchunk at a
+    // time, so the payload's primitive index is subchunk-local.
+    uint ChunkSubchunkMetadataOffset, ChunkSubchunkMetadataCount;
+    UnpackNonEmptySubchunkMetadataListOffset_Count(
+        CH.NonEmptySubchunkMetadataListOffset_Count, ChunkSubchunkMetadataOffset, ChunkSubchunkMetadataCount
+    );
+    GigaVoxelChunkNonEmptySubchunkMetadata Subchunk =
+        GigaVoxelChunkNonEmptySubchunkMetadataBuffer[ChunkSubchunkMetadataOffset + SubchunkIndex];
+
+    // Per-triangle material. The table is stored in chunk index-slot order.
+    uint MaterialEntry = GigaVoxelMaterialBuffer[
+        CH.MaterialTableOffset + Subchunk.SubchunkIndexOffset / 3 + ChunkPrimitiveIndex];
+    uint TileIndex = MaterialEntry & 0xFFFFu;
+
+    // Resolve the triangle's 3 indices. Index values are subchunk-local; add
+    // both the chunk and subchunk vertex bases.
+    uint IndexOffset = CH.IndexOffset + Subchunk.SubchunkIndexOffset + ChunkPrimitiveIndex * 3;
+    uint VertexBase = CH.VertexOffset + Subchunk.SubchunkVertexOffset;
+    uint IA = VertexBase + GigaVoxelIndexBuffer[IndexOffset + 0];
+    uint IB = VertexBase + GigaVoxelIndexBuffer[IndexOffset + 1];
+    uint IC = VertexBase + GigaVoxelIndexBuffer[IndexOffset + 2];
 
     GigaVoxelVertex VA = GigaVoxelVertexBuffer[IA];
     GigaVoxelVertex VB = GigaVoxelVertexBuffer[IB];
@@ -322,20 +350,19 @@ IntersectionMaterial EvaluateGigaVoxelVisibilityIntersectionMaterial (
     float3 LocalPosition = VA.position * w0 + VB.position * w1 + VC.position * w2;
     // Local position in the intersection is relative to the renderable
     Intersection.LocalPosition = LocalPosition + CH.ChunkOrigin;
-    // Translate to world space by 1.translate to shell-space (+ChunkOrigin). 2.translate to world-space (RenderableTransform).
+    // world = RenderableTransform * (chunk-local + ChunkOrigin).
     float3x4 ShellToWorldTransform = RenderableTransformBuffer[RenderableIndex];
     Intersection.WorldPosition = TransformPoint(ShellToWorldTransform, Intersection.LocalPosition);
 
-    float3 GeometryNormal = cross(VB.position - VA.position, VC.position - VA.position);
-    float3 ShadingNormal = normalize(VA.normal * w0 + VB.normal * w1 + VC.normal * w2);
+    float3 LocalGeoNormal = normalize(cross(VB.position - VA.position, VC.position - VA.position));
     // Transform to world space.
-    float3x3 NormalTransform = transpose(RenderableNormalTransformBuffer[RenderableIndex]);
-    ShadingNormal  = normalize(TransformVector(NormalTransform, ShadingNormal));
-    GeometryNormal = normalize(TransformVector(NormalTransform, GeometryNormal));
+    float3x3 NormalTransform = RenderableNormalTransformBuffer[RenderableIndex];
+    float3 GeometryNormal = normalize(TransformVector(NormalTransform, LocalGeoNormal));
     Intersection.GeometryNormal = GeometryNormal;
-    Intersection.ShadingNormal  = ShadingNormal;
+    Intersection.ShadingNormal  = GeometryNormal;
 
-    float4 AlbedoOpacity = SampleGigaVoxelBlockAtlas(GV, LocalPosition, VA.normal, VA.uv_base);
+    float4 AlbedoOpacity = SampleGigaVoxelBlockAtlas(
+        GV, LocalPosition, LocalGeoNormal, GigaVoxelAtlasTileOriginUV(TileIndex));
     Intersection.Albedo = AlbedoOpacity.rgb;
     Intersection.Opacity = AlbedoOpacity.a;
 

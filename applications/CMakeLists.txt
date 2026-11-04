@@ -1,3 +1,5 @@
+add_subdirectory(app_zmq)
+
 add_subdirectory(3d_viewer)
 
 add_subdirectory(min_capture_test)

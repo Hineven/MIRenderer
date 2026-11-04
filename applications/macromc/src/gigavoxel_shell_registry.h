@@ -45,11 +45,15 @@ public:
     // unknown shell is a no-op.
     void HandleCommand(const CreateGigaVoxelShellCmd & cmd);
     void HandleCommand(const DestroyGigaVoxelShellCmd & cmd);
-    void HandleCommand(UploadChunkMeshCmd & cmd);  // moves the mesh payload
+    // Returns false only when the upload should be retried with the same payload.
+    // Missing shells and malformed commands are terminal for that command.
+    bool HandleCommand(UploadChunkMeshCmd & cmd, bool log_failure = true);
+    void HandleCommand(UpdateSubchunkMeshCmd & cmd);
     void HandleCommand(const DestroyChunkMeshCmd & cmd);
 
     bool Has(ShellId shell) const { return shells_.count(shell) > 0; }
     size_t GetShellCount() const { return shells_.size(); }
+    void DumpDebugInfo() const;
 
 private:
     // Stable, injective 2D key; the renderer only uses it as an opaque map key.

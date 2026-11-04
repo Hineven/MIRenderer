@@ -91,14 +91,13 @@ struct GigaVoxelSubchunkMetadata {
 // projection) owns a TRef<GigaVoxel> back-pointer. 1:N is supported (each
 // instance contributes its own N per-chunk BLAS instances to the TLAS/PTLAS).
 //
-// Chunk geometry is managed by a GigaVoxelGeometryHeap (size-class allocator):
-// each chunk gets a stable {vertex_offset, index_offset} and can be added /
-// removed / updated independently in O(1) (plus an incremental GPU upload of
-// just that chunk's range). CPU is the source of truth for offsets; the GPU
+// Chunk geometry is managed by a GigaVoxelGeometryHeap (layout contract on its
+// class): a chunk's {vertex_offset, index_offset} stays stable while its
+// residency does not change. CPU is the source of truth for offsets; the GPU
 // buffers mirror them.
 //
-// Per-chunk BLAS: one BLAS per uploaded chunk, owned here. Indices stay
-// chunk-local (0-based); each chunk's BLAS references its own vertex/index span
+// Per-chunk BLAS: one BLAS per uploaded chunk, owned here. Indices are
+// subchunk-local; each chunk's BLAS references its own vertex/index span
 // (offset+count from the handle). Built lazily in BuildDirtyChunkBLAS_Async,
 // driven from GigaVoxelInstance::Update via an RDG pass. TLAS/PTLAS wiring is a
 // later phase — until then these BLASes are build-verified but not traced.
@@ -113,6 +112,30 @@ struct GigaVoxelSubchunkMetadata {
 // defines the encoding.
 using GigaVoxelChunkId = uint64_t;
 static constexpr GigaVoxelChunkId kInvalidGigaVoxelChunkId = UINT64_MAX;
+
+// Result of a whole-chunk or subchunk upload.
+enum class GigaVoxelUpdateResult : uint8_t {
+    kSuccess,
+    // The fixed hot region cannot hold this update. Eviction of the oldest hot
+    // chunks has started; retry after the delayed-destruction window reclaims
+    // their ranges.
+    kHotPressure,
+    // Cold buffer growth or a per-chunk metadata/material allocation failed.
+    kOutOfMemory,
+    // Malformed upload data or an unknown chunk id.
+    kInvalidArgument,
+};
+
+// One raster draw range for a non-empty subchunk. Offsets are relative to the
+// chunk handle's vertex/index bases. `subchunk_index` indexes the GPU subchunk
+// metadata list (and is carried in the visibility payload for decode).
+struct GigaVoxelSubchunkDrawRange {
+    uint32_t vertex_offset {};
+    uint32_t vertex_count {};
+    uint32_t index_offset {};
+    uint32_t index_count {};
+    uint32_t subchunk_index {};
+};
 
 // (Chunk layout convention: size constants, GigaVoxelChunkCoord, and the
 //  GigaVoxelChunkWorldOrigin / GigaVoxelChunkLocalAABB helpers are defined in
@@ -147,6 +170,8 @@ public:
 
     // Chunk non-empty subchunk metadata buffer (per-chunk).
     static DeviceUberBufferArrayInterface * GetChunkNonEmptySubchunkMetadataBuffer ();
+    // Chunk per-triangle material table buffer (per-chunk).
+    static DeviceUberBufferArrayInterface * GetChunkMaterialBuffer ();
 
     // ---- TLAS instance gathering (per-chunk BLAS → N instances) ----
     // shellIndex is the dense index of this asset in its GigaVoxelShellRegistry
@@ -159,34 +184,45 @@ public:
     // cached_instances_ from and lazily rebuilds when this differs. Mirrors the
     // global_instances_dirty_ scheme on StaticMeshInstance.
     FORCEINLINE uint64_t GetInstancesRevision() const { return instances_revision_; }
+    size_t GetChunkCount() const { return chunk_handles_.size(); }
 
     // ---- Chunk geometry (heap-backed; O(1) alloc/free + incremental upload) ----
-    // Add a new chunk. Allocates ranges, marks the chunk's BLAS dirty. Returns the handle;
-    // valid==false on any failure (caller may CompactChunks() and retry).
-    // If `id` is already live, it is replaced (old range + old BLAS freed first).
-    // `coord` is the chunk's 2D grid coordinate within the GigaVoxel map
-    // The data passed in should be per-subchunk packed.
-    // `subchunk_vertex_offsets`, `subchunk_index_offsets` specifies the indexing offset into the verices & indices array.
-    // `subchunk_meta` specifies the ith subchunk's metadata, including the subchunk's y-index and opaque flags.
-    // when `ctx` is specified, the device data upload is delayed to ctx->Fire() with better performance.
-    GigaVoxelChunkHandle UploadChunk_Async(
+    // Add or replace a chunk; failure semantics on GigaVoxelUpdateResult
+    // (nothing is destroyed on failure). On success the old version is retired
+    // through the delayed geometry keeper and the chunk's BLAS is marked dirty.
+    // The data is per-subchunk packed; indices are subchunk-local. `subchunk_meta`
+    // supplies each subchunk's y-index and opaque flag; `triangle_materials` is
+    // the per-triangle material table (see GigaVoxelChunkHeader.MaterialTableOffset).
+    // Uploads are recorded directly on the graphics queue: BatchedUploadContext
+    // spans capture an absolute destination offset, which would go stale if the
+    // cold buffer grew before the batch fired.
+    GigaVoxelUpdateResult UploadChunk_Async(
         GigaVoxelChunkId id,
         GigaVoxelChunkCoord coord,
-         std::vector<uint32_t> subchunk_vertex_offsets,
-         std::vector<uint32_t> subchunk_index_offsets,
-         std::vector<GigaVoxelSubchunkMetadata> subchunk_meta,
+        const std::vector<uint32_t>& subchunk_vertex_offsets,
+        const std::vector<uint32_t>& subchunk_index_offsets,
+        const std::vector<GigaVoxelSubchunkMetadata>& subchunk_meta,
+        const std::vector<GigaVoxelVertex>& vertices,
+        const std::vector<uint32_t>& indices,
+        const std::vector<uint32_t>& triangle_materials,
+        GigaVoxelChunkResidency residency = GigaVoxelChunkResidency::kCold);
+
+    // Apply one subchunk update. Indices are subchunk-local. A cold chunk is
+    // rebuilt directly in the hot layout; a hot chunk updates in place when its
+    // reserved slot fits and rebuilds otherwise. On failure the chunk keeps its
+    // previous contents (see GigaVoxelUpdateResult).
+    GigaVoxelUpdateResult UpdateSubchunk_Async(
+        GigaVoxelChunkId id,
+        uint32_t subchunk_y,
+        bool opaque,
         std::vector<GigaVoxelVertex> vertices,
         std::vector<uint32_t> indices,
-        BatchedUploadContext * ctx = nullptr);
+        std::vector<uint32_t> triangle_materials);
 
     // Remove a chunk and free its ranges + BLAS. No-op if unknown.
     void RemoveChunk(GigaVoxelChunkId id);
     // Remove all chunks.
     void ClearAllChunks();
-    // Defragment the geometry heap (low-frequency fallback). Re-uploads moved
-    // chunks and invalidates their BLAS (rebuilt on next dirty build). The
-    // chunk id->handle map is updated in place.
-    void CompactChunks();
 
     // TODO add batched update commands for UploadChunk & UpdateChunk & RemoveChunk
     // AABB maintenance can be faster.
@@ -204,6 +240,14 @@ public:
     // vertex/index span + global chunk-header index in the global heap).
     const std::unordered_map<GigaVoxelChunkId, GigaVoxelChunkHandle> & GetChunkHandles() const {
         return chunk_handles_;
+    }
+
+    // Per-subchunk raster ranges for a chunk, in GPU metadata order. Returns
+    // nullptr when the chunk has no live subchunk metadata.
+    const std::vector<GigaVoxelSubchunkDrawRange> * GetChunkSubchunkDrawRanges(
+        GigaVoxelChunkId id) const {
+        auto it = chunk_subchunks_.find(id);
+        return it == chunk_subchunks_.end() ? nullptr : &it->second.draw_ranges;
     }
 
     // True if any chunk's BLAS needs (re)building. Polled by
@@ -239,11 +283,32 @@ protected:
     // GigaVoxelInstances know to lazily rebuild their cached_instances_.
     void BumpInstancesRevision();
 
-    // Per-asset slot (customIndex high 16 bits) + global partition id lifecycle.
-    // Acquire: assign a fresh/recycled slot + allocate a partition (if allocator
-    // set). Release: recycle the slot + free the partition.
-    void AcquireChunkSlotAndPartition(GigaVoxelChunkId id);
-    void ReleaseChunkSlotAndPartition(GigaVoxelChunkId id);
+    // Per-chunk partition lifecycle. The partition id is released through a
+    // delayed keeper so RT instances from the previous frames stay valid.
+    void AcquireChunkPartition(GigaVoxelChunkId id);
+
+    // Residency transitions. Synchronous render-thread operations that record GPU
+    // copies; the old range is retired through its delayed keeper. Demotion moves
+    // a hot chunk into the cold tail and is also the eviction primitive.
+    bool DemoteChunkToCold(GigaVoxelChunkId id);
+    // Rebuild a chunk in the hot layout, inserting/replacing one subchunk.
+    // Existing subchunks are copied on the GPU from whichever region currently
+    // holds them; the new/updated subchunk uses the supplied CPU data. Relative
+    // subchunk order is preserved. Returns kHotPressure (chunk untouched) when
+    // the hot budget cannot hold the new layout.
+    GigaVoxelUpdateResult RebuildHotChunk(GigaVoxelChunkId id,
+                                          uint32_t subchunk_y,
+                                          bool opaque,
+                                          std::vector<GigaVoxelVertex> vertices,
+                                          std::vector<uint32_t> indices,
+                                          std::vector<uint32_t> triangle_materials);
+    // Demote up to `max_count` oldest hot chunks (excluding `pinned`). Eviction
+    // initiates the copy immediately; the released hot ranges become reusable
+    // only after the delayed-destruction window.
+    void EvictHotChunks(GigaVoxelChunkId pinned, size_t max_count);
+    // Local idle + high-watermark cooling. Global VRAM pressure coordination is a
+    // later system; this keeps the fixed hot budget from filling up.
+    void TickChunkResidency();
 
     TRef<DeviceGigaVoxel> device_giga_voxel_;
     // NOTE: geometry heap is now global (GetGlobalGeometryHeap). Kept here only
@@ -259,18 +324,32 @@ protected:
         struct ChunkNonEmptySubchunkMetadata { // Non-empty subchunks
             uint32_t subchunk_vertex_offset;
             uint32_t subchunk_vertex_count;
+            uint32_t subchunk_vertex_capacity;
             uint32_t subchunk_index_offset;
             uint32_t subchunk_index_count;
+            uint32_t subchunk_index_capacity;
             uint32_t subchunk_y : 31;
             uint32_t opaque : 1;
         };
         std::vector<ChunkNonEmptySubchunkMetadata> subchunks;
+        std::vector<GigaVoxelSubchunkDrawRange> draw_ranges;
         TRef<DeviceUberBufferArrayAllocation> subchunks_device;
+        // Per-triangle material table for the whole chunk (one uint per triangle,
+        // in chunk index-buffer order). Kept alive with the subchunk list.
+        TRef<DeviceUberBufferArrayAllocation> materials_device;
+        uint64_t last_update_frame {};
     };
+    void UploadSubchunkMetadata(ChunkNonEmptySubchunkMetadataList & meta_list,
+                                RHICommandQueueGraphics & queue);
     std::unordered_map<GigaVoxelChunkId, ChunkNonEmptySubchunkMetadataList> chunk_subchunks_;
-    // chunk id -> partition id (one partition per chunk). Allocated from the
-    // renderer's PartitionAllocator; freed on chunk removal.
-    std::unordered_map<GigaVoxelChunkId, uint32_t> chunk_partitions_;
+    // chunk id -> partition id (one partition per chunk). The keeper delays the
+    // id release until the GPU has finished the frames that can still gather the
+    // chunk's RT instance.
+    struct ChunkPartition {
+        uint32_t id {};
+        TRef<DelayedDestructionResource> keeper;
+    };
+    std::unordered_map<GigaVoxelChunkId, ChunkPartition> chunk_partitions_;
     // chunk id -> chunk-local AABB (the chunk's geometry bounds in chunk-local
     // space, i.e. local origin = the chunk's world corner). Maintained for
     // incremental aabb updates and per-chunk world AABB derivation (local AABB
@@ -279,14 +358,11 @@ protected:
     // chunk id -> 2D grid coordinate. Drives the per-chunk world placement
     // (chunk-local vertices -> world via GigaVoxelChunkWorldOrigin(coord)).
     std::unordered_map<GigaVoxelChunkId, GigaVoxelChunkCoord> chunk_coords_;
-    // chunk id -> per-asset dense slot (0..65535, used in customIndex high bits).
-    // A monotonic counter + free list keeps slots dense and reusable.
-    std::unordered_map<GigaVoxelChunkId, uint16_t> chunk_slots_;
-    SlotAllocator chunk_slots_allocator_;
     // Monotonic revision. Bumped whenever the cached per-chunk BLAS instance
     // list would change. Attached GigaVoxelInstances compare against their last
     // seen revision and lazily rebuild.
     uint64_t instances_revision_ {0};
+    uint64_t last_residency_tick_frame_ {static_cast<uint64_t>(-1)};
     // Dense index of this asset in its GigaVoxelShellRegistry (low 8 bits of
     // instance customIndex). Set by the registry.
     uint8_t shell_index_ {0};
@@ -296,12 +372,12 @@ protected:
     // the RHI singleton). Access via GetGlobalGeometryHeap()/GetGlobalAtlasBindlessIndex(),
     // which delegate to Renderer::Get().GetDeviceAllocator().
 
-    AABB aabb_ {}; // World-space AABB (union of per-chunk world AABBs)
+    // Asset-space AABB (union of chunk-local bounds translated by chunk origins).
+    // GigaVoxelInstance exposes this as its renderable-local bound.
+    AABB aabb_ {};
     bool dirty_ {true};
     bool ray_traced_ {true};
     DirtyTracker<GigaVoxel> * tracker_ {};
-
-    constexpr static auto kMaxNumChunkSlots = 65536;
 };
 
 // -----------------------------------------------------------------------------
@@ -352,7 +428,8 @@ protected:
     // RenderableIndex + the chunk's global header index; transform = the chunk's
     // world placement from its coord, since vertices are chunk-local; partition
     // from the allocator). Chunks without a built BLAS yet are skipped. Also
-    // recomputes this instance's world AABB. Accesses asset privates via friend.
+    // recomputes this instance's renderable-local AABB. Accesses asset privates
+    // via friend.
     void RebuildCachedInstances();
 
     // Owning. Keeps the asset alive for the instance's lifetime.

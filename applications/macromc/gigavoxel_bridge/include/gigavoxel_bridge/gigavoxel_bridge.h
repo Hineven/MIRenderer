@@ -24,14 +24,17 @@ MACROMC_NAMESPACE_BEGIN
 // placeholder atlas exist once.
 // =============================================================================
 
-// A whole chunk's meshes merged into one vertex/index pair, with indices
-// rebased into the merged vertex range.
+// A whole chunk's meshes merged into one vertex/index pair. Indices stay
+// subchunk-local: the renderer adds the subchunk vertex base, so a cold/hot
+// relocation never rewrites index data. Vertices are position-only;
+// triangle_materials concatenates the per-subchunk tables in triangle order.
 struct FlattenedChunkMesh {
     std::vector<uint32_t> subchunk_vertex_offsets;
     std::vector<uint32_t> subchunk_index_offsets;
     std::vector<mi::GigaVoxelSubchunkMetadata> subchunk_metadata;
     std::vector<mi::GigaVoxelVertex> vertices;
     std::vector<uint32_t> indices;
+    std::vector<uint32_t> triangle_materials;
 };
 
 FlattenedChunkMesh FlattenChunkMesh(

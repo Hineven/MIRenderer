@@ -7,7 +7,9 @@
 #ifndef MACROMC_GIGAVOXEL_SHELL_HANDLE_H
 #define MACROMC_GIGAVOXEL_SHELL_HANDLE_H
 
+#include <type_traits>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "renderer/mi_giga_voxel.h"
@@ -47,19 +49,34 @@ public:
         Push(std::move(cmd));
     }
 
-    // Upload/refresh one chunk's mesh (flattened + converted on the render
-    // thread in the current architecture, since meshing results are only
-    // readable there). Indices must be chunk-local (0-based).
-    void UploadChunk(ChunkCoord coord,
-                     std::vector<mi::GigaVoxelVertex> vertices,
-                     std::vector<uint32_t> indices) {
+    // Transfer one completed chunk mesh to the render thread. The command and
+    // its payload remain intact when the queue is full, allowing the producer
+    // to retry the same command on a later tick. Indices are subchunk-local.
+    bool UploadChunk(RenderCommand& command) {
+        if (!queue_) return false;
+        auto* cmd = std::get_if<UploadChunkMeshCmd>(&command);
+        if (!cmd) return false;
+        cmd->shell = shell_;
+        const ChunkCoord coord = cmd->coord;
+        if (!Push(std::move(command))) return false;
+        uploaded_.insert(coord);
+        return true;
+    }
+
+    // Apply one subchunk edit. Indices are subchunk-local.
+    void UpdateSubchunk(ChunkCoord coord, uint32_t subchunk_y, bool opaque,
+                        std::vector<mi::GigaVoxelVertex> vertices,
+                        std::vector<uint32_t> indices,
+                        std::vector<uint32_t> triangle_materials) {
         if (!queue_) return;
-        UploadChunkMeshCmd cmd;
+        UpdateSubchunkMeshCmd cmd;
         cmd.shell = shell_;
         cmd.coord = coord;
+        cmd.subchunk_y = subchunk_y;
+        cmd.opaque = opaque;
         cmd.vertices = std::move(vertices);
         cmd.indices = std::move(indices);
-        uploaded_.insert(coord);
+        cmd.triangle_materials = std::move(triangle_materials);
         Push(std::move(cmd));
     }
 
@@ -91,8 +108,13 @@ public:
     ShellId GetShellId() const { return shell_; }
 
 private:
-    void Push(RenderCommand cmd) {
-        queue_->Push(std::move(cmd));
+    template<typename T>
+    bool Push(T&& cmd) {
+        if constexpr (std::is_same_v<std::remove_cvref_t<T>, RenderCommand>) {
+            return queue_->Push(std::forward<T>(cmd));
+        } else {
+            return queue_->Push(RenderCommand(std::forward<T>(cmd)));
+        }
     }
 
     ShellId shell_ = kInvalidShellId;

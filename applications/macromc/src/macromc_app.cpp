@@ -23,6 +23,7 @@
 #include "renderer/mi_resource_allocator.h"
 #include "renderer/mi_scene.h"
 #include "renderer/mi_renderer_view.h"
+#include "renderer/mi_renderer_export.h"
 #include "renderer/mi_cvar.h"
 #include "rdg/rdg_pool.h"
 #include "rdg/rdg_shader.h"
@@ -303,7 +304,7 @@ void MacroMCApp::Initialize(std::unique_ptr<MIInfraInterface> infra, const Macro
     scene_->directional_light_.intensity = 1.0f;
 
     // Wire the render-thread context. The render callback is bound to this app
-    // (it calls RenderFrame + StageS3_Upload). bypass_render_thread_ comes from
+    // and calls RenderFrame. bypass_render_thread_ comes from the
     // the MACROMC_BYPASS_RENDER_THREAD CMake define.
 #ifdef MACROMC_BYPASS_RENDER_THREAD
     bypass_render_thread_ = true;
@@ -312,8 +313,7 @@ void MacroMCApp::Initialize(std::unique_ptr<MIInfraInterface> infra, const Macro
 #endif
     render_ctx_ = std::make_unique<RenderThreadContext>();
     render_ctx_->Initialize(rhi, scene_.get(), [this] {
-        StageS3_Upload();   // poll completed meshes into pending_uploads_
-        RenderFrame();      // paint
+        RenderFrame();
     }, bypass_render_thread_);
 
     // Publish the initial view for the render thread and the streaming position
@@ -343,6 +343,23 @@ void MacroMCApp::Initialize(std::unique_ptr<MIInfraInterface> infra, const Macro
     }
 
     RegisterMacroMCCommands(*this);
+
+    // Keep the UI console and remote log RPC on the same infra stream. The
+    // callback is installed after UiHost, which otherwise replaces it.
+    GetInfra().SetLogCallback(
+        [this](MIInfraLogType type, const std::string& message, const std::string& location) {
+            ui::UiLogLevel level = ui::UiLogLevel::kInfo;
+            if (type == MIInfraLogType::kWarning) level = ui::UiLogLevel::kWarning;
+            if (type == MIInfraLogType::kError) level = ui::UiLogLevel::kError;
+            remote_logs_.Push(level, message, location);
+            if (ui_) ui_->Logs().Push(level, message, location);
+        }
+    );
+    MacroMCZmqServer::Config zmq_config;
+    zmq_config.bind_endpoint = cfg.zmq_endpoint;
+    zmq_config.enable = cfg.zmq_enable;
+    zmq_server_ = std::make_unique<MacroMCZmqServer>(this, zmq_config);
+    zmq_server_->Initialize();
 
     if (!cfg.startup_command.empty()) {
         MI_INFO("MacroMC: executing startup command: {}", cfg.startup_command);
@@ -377,7 +394,15 @@ void MacroMCApp::Destroy() {
     if (gameplay_thread_.joinable()) gameplay_thread_.join();
     if (render_ctx_) render_ctx_->Stop();
 
+    zmq_server_.reset();
+    GetInfra().SetLogCallback({});
+
     rhi.WaitForIdle();
+
+    // Workers capture the app's worldgen and mesher by pointer. Keep those
+    // objects and the global profiler alive until every task has finished.
+    if (chunk_registry_) chunk_registry_->CancelAndWaitAll();
+    if (meshing_context_) meshing_context_->CancelAndWaitAll();
 
     streamer_ = nullptr;  // release first: it holds raw ptrs to the below.
     Profiler::SetGlobal(nullptr);  // workers must not reach a dangling profiler.
@@ -458,11 +483,17 @@ void MacroMCApp::TickGameplay(float physics_dt) {
     StageS0_Registry();
     StageS1_Simulation();
     StageS2_Derivation();
-    // NOTE: S3 (Upload) is NOT here — it runs on the render thread via
-    // RenderThreadContext::TickRender (the render callback calls StageS3_Upload
-    // + RenderFrame). In bypass mode TickRender is called inline right after
-    // TickGameplay by RunSingleThreaded, so S3 ordering is preserved.
-    StageBoundary();   // gameplay→render command dispatch
+    StageBoundary();   // transfer completed meshes to the render command queue
+    uint32_t dump_delay = debug_dump_delay_ticks_.load(std::memory_order_acquire);
+    if (dump_delay > 0 &&
+        debug_dump_delay_ticks_.compare_exchange_strong(dump_delay, dump_delay - 1,
+                                                        std::memory_order_acq_rel) &&
+        dump_delay == 1) {
+        RequestDebugDump();
+    }
+    if (debug_dump_requested_.exchange(false, std::memory_order_acq_rel)) {
+        DumpGameplayDebugInfo();
+    }
     StageS4_LoosePhysics();
 
     // Frame-end profiler merge point. All workers are idle now, so it's safe
@@ -525,15 +556,44 @@ void MacroMCApp::StageS1_Simulation() {
 
 void MacroMCApp::StageS2_Derivation() {
     auto stage_scope = profiler_ ? profiler_->Scope("stage.S2_derivation") : Profiler::ScopeHandle{};
-    // Parallel mesh rebuild over the dirty set (produced by the streamer in S0).
-    // For each dirty chunk: ensure it is registered with the meshing context,
-    // then request a (re-)mesh. The mesh task captures TRef snapshots of the
-    // centre + 8 neighbours and runs on a worker (see chunk_meshing_context.h).
-    // Single-threaded dispatch here (S2 is on the render/main thread); only the
-    // mesh compute is parallel.
     if (!chunk_registry_ || !meshing_context_ || !streamer_) return;
+
+    // Keep dirty requests until dispatch succeeds. A chunk can become dirty
+    // again while its previous mesh is running; that newer request must survive
+    // completion of the old task so the final voxel state is eventually meshed.
     auto dirty = streamer_->ConsumeDirtySet();
-    if (dirty.empty()) return;
+    mesh_requests_.insert(dirty.begin(), dirty.end());
+
+    // Result bookkeeping is gameplay-thread-only. Once GetResult returns, the
+    // worker no longer writes the result and it can be flattened into a command.
+    for (auto it = meshes_in_flight_.begin(); it != meshes_in_flight_.end();) {
+        const ChunkCoord coord = *it;
+        if (!chunk_registry_->Find(coord)) {
+            mesh_requests_.erase(coord);
+            it = meshes_in_flight_.erase(it);
+            continue;
+        }
+        auto result = meshing_context_->GetResult(coord);
+        if (!result) {
+            ++it;
+            continue;
+        }
+
+        auto flat = FlattenChunkMesh(result);
+        UploadChunkMeshCmd cmd;
+        cmd.shell = primary_terrain_shell_;
+        cmd.coord = coord;
+        cmd.subchunk_vertex_offsets = std::move(flat.subchunk_vertex_offsets);
+        cmd.subchunk_index_offsets = std::move(flat.subchunk_index_offsets);
+        cmd.subchunk_metadata = std::move(flat.subchunk_metadata);
+        cmd.vertices = std::move(flat.vertices);
+        cmd.indices = std::move(flat.indices);
+        cmd.triangle_materials = std::move(flat.triangle_materials);
+        // Empty meshes are commands too: they replace stale geometry in the
+        // renderer when a remesh removes every visible face.
+        pending_uploads_[coord] = RenderCommand(std::move(cmd));
+        it = meshes_in_flight_.erase(it);
+    }
 
     ChunkCoord cam_chunk;
     {
@@ -541,88 +601,55 @@ void MacroMCApp::StageS2_Derivation() {
         cam_chunk = BlockWorldToChunkCoord(cam_block);
     }
 
-    for (const auto& coord : dirty) {
-        // Find() returns a non-owning presence check (the registry does not own
-        // chunk data). For meshing we need an owning TRef lease — get it from
-        // the owning container (WorldShellData) so neighbour snapshots stay
-        // valid for the mesh worker's lifetime.
-        if (!chunk_registry_->Find(coord)) continue;  // became unloaded; skip.
+    for (auto it = mesh_requests_.begin(); it != mesh_requests_.end();) {
+        const ChunkCoord coord = *it;
+        if (!chunk_registry_->Find(coord)) {
+            it = mesh_requests_.erase(it);
+            continue;
+        }
+        if (meshes_in_flight_.contains(coord)) {
+            ++it;
+            continue;
+        }
+
         mi::TRef<ChunkData> chunk;
         if (world_data_ && primary_terrain_shell_ != kInvalidShellId) {
             auto shell = world_data_->GetShell(primary_terrain_shell_);
             if (shell) chunk = shell->GetChunk(coord);
         }
-        if (!chunk) continue;
-        // Register first (no-op if already registered). Registering on ready
-        // gives the meshing context a TRef lease so neighbour snapshots can
-        // include this chunk.
-        meshing_context_->RegisterChunk(coord, chunk);
-        meshing_context_->RequestMesh(coord, cam_chunk);
-        // Track for S3: poll GetResult on this coord until the mesh completes.
-        meshes_in_flight_.insert(coord);
-    }
-}
+        if (!chunk) {
+            it = mesh_requests_.erase(it);
+            continue;
+        }
 
-void MacroMCApp::StageS3_Upload() {
-    auto stage_scope = profiler_ ? profiler_->Scope("stage.S3_upload") : Profiler::ScopeHandle{};
-    // Poll in-flight meshes; move completed ones into the pending-upload queue.
-    // GetResult returns null until the worker sets the done flag; null ones stay
-    // in-flight for next tick. This is non-blocking — S3 never waits.
-    if (meshing_context_) {
-        for (auto it = meshes_in_flight_.begin(); it != meshes_in_flight_.end();) {
-            auto result = meshing_context_->GetResult(*it);
-            if (result) {
-                pending_uploads_[*it] = std::move(result);
-                it = meshes_in_flight_.erase(it);
-            } else {
-                ++it;
-            }
-        }
-    }
-    // Flatten + upload completed meshes into the GigaVoxel asset. This runs on
-    // the render thread (StageS3 is called from the render callback), so we go
-    // directly through the shell registry rather than the SPSC command queue
-    // (the queue is for game→render; render-side data stays render-side).
-    // Meshing results are only readable on the render/main thread (the meshing
-    // context's chunks_ map is single-threaded), so flattening happens here.
-    if (!pending_uploads_.empty() && render_ctx_ && primary_terrain_shell_ != kInvalidShellId) {
-        auto & registry = render_ctx_->ShellRegistry();
-        // Bound the per-frame geometry/BLAS churn; the rest stays queued.
-        constexpr size_t kMaxUploadsPerFrame = 32;
-        size_t uploads_this_frame = 0;
-        for (auto it = pending_uploads_.begin(); it != pending_uploads_.end();) {
-            if (uploads_this_frame >= kMaxUploadsPerFrame) break;
-            const ChunkCoord & coord = it->first;
-            auto flat = FlattenChunkMesh(it->second);
-            it = pending_uploads_.erase(it);
-            if (flat.vertices.empty() || flat.indices.empty()) continue;
-            ++uploads_this_frame;
-            UploadChunkMeshCmd cmd;
-            cmd.shell = primary_terrain_shell_;
-            cmd.coord = coord;
-            cmd.subchunk_vertex_offsets = std::move(flat.subchunk_vertex_offsets);
-            cmd.subchunk_index_offsets = std::move(flat.subchunk_index_offsets);
-            cmd.subchunk_metadata = std::move(flat.subchunk_metadata);
-            cmd.vertices = std::move(flat.vertices);
-            cmd.indices = std::move(flat.indices);
-            registry.HandleCommand(cmd);
-        }
-    }
-    // Drop entries for chunks that were unloaded (grace-flushed in S0) so the
-    // in-flight/pending sets don't leak stale coords.
-    if (chunk_registry_) {
-        for (auto it = meshes_in_flight_.begin(); it != meshes_in_flight_.end();) {
-            if (!chunk_registry_->Find(*it)) it = meshes_in_flight_.erase(it);
-            else ++it;
+        meshing_context_->RegisterChunk(coord, chunk);
+        if (meshing_context_->RequestMesh(coord, cam_chunk)) {
+            // A completed command from an older revision is superseded now.
+            pending_uploads_.erase(coord);
+            meshes_in_flight_.insert(coord);
+            it = mesh_requests_.erase(it);
+        } else {
+            ++it;
         }
     }
 }
 
 void MacroMCApp::StageBoundary() {
     auto stage_scope = profiler_ ? profiler_->Scope("stage.boundary") : Profiler::ScopeHandle{};
-    // Tick boundary marker. Camera view state is published per frame from the
-    // frame thread (RenderThreadContext::PublishView); chunk/shell commands
-    // leave through their own queue paths.
+    if (pending_uploads_.empty() || primary_terrain_shell_ == kInvalidShellId) return;
+    auto shell_it = shell_handles_.find(primary_terrain_shell_);
+    if (shell_it == shell_handles_.end()) return;
+
+    // The queue takes ownership only on a successful push. A full queue leaves
+    // both the current command and the remaining commands intact for next tick.
+    constexpr size_t kMaxUploadsPerTick = 32;
+    size_t uploads_this_tick = 0;
+    for (auto it = pending_uploads_.begin(); it != pending_uploads_.end();) {
+        if (uploads_this_tick >= kMaxUploadsPerTick) break;
+        if (!shell_it->second.UploadChunk(it->second)) break;
+        it = pending_uploads_.erase(it);
+        ++uploads_this_tick;
+    }
 }
 
 void MacroMCApp::StageS4_LoosePhysics() {
@@ -636,32 +663,192 @@ void MacroMCApp::RenderFrame() {
     if (!view_ || !scene_ || !render_ctx_) return;
     ++render_frame_count_;
 
-    // Apply the latest view snapshot published by the frame thread. The camera
-    // keeps responding while the gameplay thread is behind.
     const RenderCameraSnapshot snap = render_ctx_->GetView();
     view_->camera_.position = snap.position;
     view_->camera_.direction = snap.forward;
     view_->camera_.up = snap.up;
     view_->camera_.fov_Y = snap.fov_y_rad;
 
+    std::vector<std::string> frame_export_requests;
+    if (zmq_server_) frame_export_requests = zmq_server_->PollEvents();
+    if (zmq_server_ && zmq_server_->ConsumeReloadShadersRequest()) {
+        RHI::Get().WaitForIdle();
+        RDGShaderLibrary::Get().RecompileUpdatedCachedShaders();
+        std::vector<AppZmqServer::ShaderReloadError> errors;
+        for (const auto& info : RDGShaderLibrary::Get().GetLastCompileErrors()) {
+            errors.push_back({info.shader_name, info.source_location, info.error_message});
+        }
+        const bool reload_ok = errors.empty();
+        zmq_server_->ReplyReloadShaders(reload_ok, std::move(errors));
+    }
+    const bool should_render_scene = !render_suspended_.load(std::memory_order_acquire)
+        || one_frame_rendering_requested_.exchange(false, std::memory_order_acq_rel);
+
     RenderGraphBuilder builder;
     auto backbuffer = builder.Import(RHI::Get().GetBackBuffer());
-    // Clear backbuffer.
     builder.AddPass("ClearBackBuffer", RDGPassType::kGeneric, {}, {}, {}, {},
-        [bf = backbuffer]([[maybe_unused]] RDGPass * pass, RHICommandQueueGraphics & queue) {
+        [bf = backbuffer]([[maybe_unused]] RDGPass* pass, RHICommandQueueGraphics& queue) {
             queue.ClearTexture(bf->GetRHI(), {0, 0, 0, 1});
         })->AddTextureH(backbuffer, RDGTextureUsageType::kTransferWrite);
 
-    // Render the scene (adds the GigaVoxel per-chunk BLAS build pass + the
-    // standard deferred/ray-tracing passes into the builder).
-    Renderer::Get().Render(view_.get(), builder);
+    TRef<RendererExports> exports;
+    if (should_render_scene) exports = Renderer::Get().Render(view_.get(), builder);
 
-    if (ui_) {
-        ui_->RenderTo(builder, backbuffer);
+    auto find_binding = [](const std::string& name) -> const AppZmqExportBinding* {
+        for (const auto& binding : GetMacroMCFrameExportBindings()) {
+            if (name == binding.name) return &binding;
+        }
+        return nullptr;
+    };
+
+    bool any_export_requests_pending = false;
+    tonemapped_color_export_ = {};
+    if (exports && !frame_export_requests.empty()) {
+        const bool wants_color = std::ranges::any_of(frame_export_requests, [](const std::string& name) {
+            return name == "color";
+        });
+        if (wants_color) {
+            if (auto* radiance = exports->GetTexture("radiance")) {
+                tonemapped_color_export_ = builder.CreateTexture2D(
+                    view_->film_width_, view_->film_height_, PixelFormatType::kB8G8R8A8_SRGB,
+                    RHITextureUsageFlagBits::kRenderTarget | RHITextureUsageFlagBits::kShaderResource
+                        | RHITextureUsageFlagBits::kTransfer
+                );
+                tonemapped_color_export_->SetName("MacroMCTonemappedColorExport");
+                tonemapped_color_export_->SetExport();
+                PostProcessingFlags flags = PostProcessingFlagBits::eNone;
+                if (auto* taa = CVarRegistry::GetInstance().GetCVar<bool>("r.postprocessing.enable_taa");
+                    taa && taa->Get()) {
+                    flags = flags | PostProcessingFlagBits::eEnableTAA;
+                }
+                auto& renderer = Renderer::Get();
+                renderer.DrawTextureToOutput(
+                    view_.get(), builder, radiance, Renderer::DrawToOutputMappingType::eRadianceToSRGB,
+                    flags, tonemapped_color_export_.Raw(), RHILoadOpType::kClear
+                );
+                renderer.DrawTextureToOutput(
+                    view_.get(), builder, view_->overlay_.Raw(),
+                    Renderer::DrawToOutputMappingType::eLinearToSRGB, PostProcessingFlagBits::eNone,
+                    tonemapped_color_export_.Raw(), RHILoadOpType::kLoad
+                );
+            }
+        }
+
+        for (const auto& name : frame_export_requests) {
+            if (name.rfind("rdg:", 0) == 0) continue;
+            const auto* binding = find_binding(name);
+            if (!binding) continue;
+            if (binding->is_tonemapped) {
+                if (tonemapped_color_export_) {
+                    tonemapped_color_export_->SetExport();
+                    any_export_requests_pending = true;
+                }
+            } else {
+                any_export_requests_pending |= exports->RequestExport(binding->export_id);
+            }
+        }
     }
 
+    if (should_render_scene) {
+        rdg_named_resource_cache_.clear();
+        for (const auto& info : builder.EnumerateNamedResources()) {
+            AppZmqRDGNamedResourceMeta meta;
+            meta.name = info.name;
+            meta.is_buffer = info.is_buffer;
+            if (info.is_buffer) {
+                meta.size_bytes = static_cast<RDGBuffer*>(info.resource.Raw())->GetAllocationSize();
+            } else {
+                const auto desc = static_cast<RDGTexture*>(info.resource.Raw())->GetDesc();
+                meta.format = desc.format;
+                meta.width = desc.dimensions.width;
+                meta.height = desc.dimensions.height;
+            }
+            rdg_named_resource_cache_.push_back(std::move(meta));
+        }
+    }
+
+    pending_rdg_export_keepers_.clear();
+    for (const auto& name : frame_export_requests) {
+        if (name.rfind("rdg:", 0) != 0) continue;
+        const std::string rdg_name = name.substr(4);
+        auto matches = builder.FindResourcesByName(rdg_name);
+        if (matches.empty()) {
+            pending_rdg_export_keepers_.push_back({name, {}, false});
+            any_export_requests_pending = true;
+            continue;
+        }
+        int occurrence = 0;
+        for (auto& match : matches) {
+            std::string out_name = name;
+            if (occurrence > 0) out_name += "#" + std::to_string(occurrence + 1);
+            ++occurrence;
+            match.resource->SetExport();
+            if (!match.is_buffer) {
+                auto* texture = static_cast<RDGTexture*>(match.resource.Raw());
+                if (!texture->IsAllocated()) texture->EnsureUsage(RHITextureUsageFlagBits::kTransferSrc);
+            }
+            pending_rdg_export_keepers_.push_back({std::move(out_name), match.resource, match.is_buffer});
+            any_export_requests_pending = true;
+        }
+    }
+
+    if (ui_) ui_->RenderTo(builder, backbuffer);
     auto graph = builder.Compile("MacroMCFrame");
     graph->Execute(pool_.Raw());
+
+    if (any_export_requests_pending && exports) {
+        RHI::Get().WaitForIdle();
+        exported_render_results_.clear();
+        std::vector<std::string> skipped_exports;
+        for (const auto& name : frame_export_requests) {
+            if (name.rfind("rdg:", 0) == 0) continue;
+            const auto* binding = find_binding(name);
+            RDGTexture* texture = nullptr;
+            PixelFormatType format = PixelFormatType::kUnknown;
+            if (binding && binding->is_tonemapped) {
+                texture = tonemapped_color_export_.Raw();
+                format = PixelFormatType::kB8G8R8A8_SRGB;
+            } else if (binding) {
+                texture = exports->GetTexture(binding->export_id);
+                if (texture) format = texture->GetDesc().format;
+            }
+            AppZmqExportedRenderResult result;
+            result.name = name;
+            if (texture && ReadbackRDGTextureToBytes(
+                texture, format, result.bytes, result.width, result.height)) {
+                result.format = format;
+                exported_render_results_.push_back(std::move(result));
+            } else {
+                skipped_exports.push_back(name);
+            }
+        }
+        for (auto& keeper : pending_rdg_export_keepers_) {
+            auto* resource = keeper.resource.Raw();
+            if (!resource) {
+                skipped_exports.push_back(keeper.out_name);
+                continue;
+            }
+            AppZmqExportedRenderResult result;
+            result.name = keeper.out_name;
+            result.is_buffer = keeper.is_buffer;
+            bool ok = false;
+            if (keeper.is_buffer) {
+                ok = ReadbackRDGBufferToBytes(static_cast<RDGBuffer*>(resource), result.bytes);
+            } else {
+                auto* texture = static_cast<RDGTexture*>(resource);
+                result.format = texture->GetDesc().format;
+                ok = ReadbackRDGTextureToBytes(
+                    texture, result.format, result.bytes, result.width, result.height
+                );
+            }
+            if (ok) exported_render_results_.push_back(std::move(result));
+            else skipped_exports.push_back(keeper.out_name);
+        }
+        pending_rdg_export_keepers_.clear();
+        if (zmq_server_) zmq_server_->ReplyExportedFrame(std::move(skipped_exports));
+    } else if (!frame_export_requests.empty() && zmq_server_) {
+        zmq_server_->ReplyExportedFrame(frame_export_requests);
+    }
 }
 
 // =============================================================================
@@ -898,6 +1085,30 @@ void MacroMCApp::PublishPlayerView() {
 glm::dvec3 MacroMCApp::GetStreamPosition() const {
     std::lock_guard<std::mutex> lock(stream_position_mutex_);
     return stream_position_;
+}
+
+void MacroMCApp::RequestDebugDump(uint32_t delay_ticks) {
+    if (delay_ticks > 0) {
+        debug_dump_delay_ticks_.store(delay_ticks, std::memory_order_release);
+        return;
+    }
+    debug_dump_delay_ticks_.store(0, std::memory_order_release);
+    debug_dump_requested_.store(true, std::memory_order_release);
+    if (render_ctx_) render_ctx_->RequestDebugDump();
+}
+
+void MacroMCApp::DumpGameplayDebugInfo() {
+    const glm::dvec3 position = GetStreamPosition();
+    const glm::ivec3 block = glm::ivec3(glm::floor(position));
+    const ChunkCoord chunk = BlockWorldToChunkCoord(block);
+    MI_LOG(MIInfraLogType::kInfo,
+           "MacroMC gameplay stream_position=({:.3f}, {:.3f}, {:.3f}) chunk=({}, {}) "
+           "registry={} envelope={} dirty={} mesh_requests={} in_flight={} pending_uploads={}",
+           position.x, position.y, position.z, chunk.x, chunk.z,
+           chunk_registry_ ? chunk_registry_->GetEntryCount() : 0,
+           streamer_ ? streamer_->GetEnvelopeSize() : 0,
+           streamer_ ? streamer_->GetDirtySetSize() : 0,
+           mesh_requests_.size(), meshes_in_flight_.size(), pending_uploads_.size());
 }
 
 void MacroMCApp::SetMenuOpen(bool open) {

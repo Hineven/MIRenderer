@@ -13,6 +13,39 @@
 #include <renderer/mi_buffer_heap.h>
 
 MI_NAMESPACE_BEGIN
+
+bool GrowRHIBufferGPU(TRef<RHIBuffer> & buffer, size_t new_size,
+                      RHIBufferUsageFlags usage,
+                      RHICommandQueueGraphics & queue,
+                      const char * name) {
+    mi_check(buffer, "GrowRHIBufferGPU requires an existing buffer.");
+    const size_t old_size = buffer->GetBufferSize();
+    if (new_size <= old_size) return true;
+
+    auto new_buffer = RHI::Get().CreateBuffer(new_size, usage);
+    if (!new_buffer) return false;
+    if (name && name[0] != '\0') {
+        new_buffer->SetName(name);
+    } else if (const char * old_name = buffer->GetName(); old_name && old_name[0] != '\0') {
+        new_buffer->SetName(old_name);
+    }
+
+    queue.BufferBarrier(
+        buffer->GetSpan(), RHIPipelineStageFlagBits::kAll, RHIPipelineStageFlagBits::kTransfer,
+        RHIGPUAccessFlagBits::kWrite, RHIGPUAccessFlagBits::kTransferRead
+    );
+    queue.CopyBuffer(
+        RHIBufferSpan{buffer.Raw(), 0, old_size},
+        RHIBufferSpan{new_buffer.Raw(), 0, old_size}
+    );
+    queue.BufferBarrier(
+        new_buffer->GetSpan(), RHIPipelineStageFlagBits::kTransfer, RHIPipelineStageFlagBits::kAll,
+        RHIGPUAccessFlagBits::kTransferWrite, RHIGPUAccessFlagBits::kAll
+    );
+    buffer = std::move(new_buffer);
+    return true;
+}
+
 DeviceBufferHeapBuffer::~DeviceBufferHeapBuffer() {
     heap->Free(buffer);
 }
@@ -230,36 +263,18 @@ std::pair<size_t, bool> SimpleDeviceUberBuffer::Allocate(uint32_t size, bool all
     auto offset = segments_.Allocate(size);
     if (offset == SIZE_MAX) {
         if (allow_expansion) {
-            // Expand and duplicate the buffer
-            auto new_uber_buffer = RHI::Get().CreateBuffer(
-                std::max((size_t)(uber_buffer_->GetBufferSize() * 1.5), uber_buffer_->GetBufferSize() + size),
-                usage_
+            const size_t new_size = std::max(
+                static_cast<size_t>(uber_buffer_->GetBufferSize() * 1.5),
+                uber_buffer_->GetBufferSize() + size
             );
-            if (!new_uber_buffer) {
+            if (!GrowRHIBufferGPU(uber_buffer_, new_size, usage_,
+                                  RHI::Get().GetGraphicsCommandQueue())) {
                 MI_WARN("SimpleDeviceUberBuffer: Failed to expand the buffer. Allocation failed.");
-                return {TRef<DeviceUberBufferAllocation>(), false};
+                return {SIZE_MAX, false};
             }
-            auto & queue = RHI::Get().GetGraphicsCommandQueue();
-            // Add barriers for transfer read
-            queue.BufferBarrier(
-                uber_buffer_->GetSpan(), RHIPipelineStageFlagBits::kAll, RHIPipelineStageFlagBits::kTransfer,
-                RHIGPUAccessFlagBits::kWrite, RHIGPUAccessFlagBits::kTransferRead
-            );
-            // Copy the old data to the new buffer
-            queue.CopyBuffer(
-                RHIBufferSpan{uber_buffer_.Raw(), 0, uber_buffer_->GetBufferSize()},
-                RHIBufferSpan{new_uber_buffer.Raw(), 0, uber_buffer_->GetBufferSize()}
-            );
-            // Add barriers for transfer write
-            queue.BufferBarrier(
-                new_uber_buffer->GetSpan(), RHIPipelineStageFlagBits::kTransfer, RHIPipelineStageFlagBits::kAll,
-                RHIGPUAccessFlagBits::kTransferWrite, RHIGPUAccessFlagBits::kAll
-            );
-            // Replace the old buffer with the new one
-            uber_buffer_ = new_uber_buffer;
-            // Update the segment manager
-            segments_.ExpandTo(new_uber_buffer->GetBufferSize());
-            // Allocate the segment again
+            // Update the segment manager.
+            segments_.ExpandTo(new_size);
+            // Allocate the segment again.
             offset = segments_.Allocate(size);
             if (offset != SIZE_MAX) [[likely]] {
                 // Allocation succeeded
@@ -327,32 +342,25 @@ SimpleDeviceUberBufferArray::~SimpleDeviceUberBufferArray() {
     }
 }
 
-void SimpleDeviceUberBufferArray::ResizeBuffers(uint32_t new_num_elements) {
+bool SimpleDeviceUberBufferArray::ResizeBuffers(uint32_t new_num_elements) {
     auto & queue = RHI::Get().GetGraphicsCommandQueue();
     for (auto & stream : buffers_) {
-        size_t old_size = stream.buffer->GetBufferSize();
-        auto new_buffer = RHI::Get().CreateBuffer(size_t(new_num_elements) * stream.desc.element_size, stream.desc.usage);
+        std::string stream_name;
+        const char * name = nullptr;
         if (!name_.empty()) {
-            std::string stream_name = name_ + " Stream " + std::to_string(&stream - buffers_.data());
-            new_buffer->SetName(stream_name);
+            stream_name = name_ + " Stream " + std::to_string(&stream - buffers_.data());
+            name = stream_name.c_str();
         } else if (stream.desc.name && stream.desc.name[0] != '\0') {
-            new_buffer->SetName(stream.desc.name);
+            name = stream.desc.name;
         }
-        queue.BufferBarrier(
-            stream.buffer->GetSpan(), RHIPipelineStageFlagBits::kAll, RHIPipelineStageFlagBits::kTransfer,
-            RHIGPUAccessFlagBits::kWrite, RHIGPUAccessFlagBits::kTransferRead
-        );
-        queue.CopyBuffer(
-            RHIBufferSpan{stream.buffer.Raw(), 0, old_size},
-            RHIBufferSpan{new_buffer.Raw(), 0, old_size}
-        );
-        queue.BufferBarrier(
-            new_buffer->GetSpan(), RHIPipelineStageFlagBits::kTransfer, RHIPipelineStageFlagBits::kAll,
-            RHIGPUAccessFlagBits::kTransferWrite, RHIGPUAccessFlagBits::kAll
-        );
-        stream.buffer = new_buffer;
+        const size_t new_size = size_t(new_num_elements) * stream.desc.element_size;
+        if (!GrowRHIBufferGPU(stream.buffer, new_size, stream.desc.usage, queue, name)) {
+            MI_WARN("SimpleDeviceUberBufferArray: failed to grow a stream buffer.");
+            return false;
+        }
     }
     segments_.ExpandTo(new_num_elements);
+    return true;
 }
 
 std::pair<uint32_t, bool> SimpleDeviceUberBufferArray::Allocate(uint32_t element_count, bool allow_expansion) {
@@ -370,7 +378,9 @@ std::pair<uint32_t, bool> SimpleDeviceUberBufferArray::Allocate(uint32_t element
         uint32_t(std::max<size_t>(size_t(current_num_elements * 3) / 2, size_t(current_num_elements) + element_count)),
         current_num_elements + element_count
     );
-    ResizeBuffers(new_num_elements);
+    if (!ResizeBuffers(new_num_elements)) {
+        return {UINT32_MAX, false};
+    }
 
     offset = segments_.Allocate(element_count);
     mi_assert(offset != SIZE_MAX, "SimpleDeviceUberBufferArray: Allocation should succeed after expansion.");

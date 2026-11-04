@@ -69,6 +69,18 @@ protected:
     std::map<std::string, TRef<RDGResource>> exportable_resources_;
 };
 
+// Read back a two-dimensional RDG texture or buffer after graph execution.
+// The caller marks resources for export before compilation so their storage
+// remains dedicated and alive through these synchronous readbacks.
+bool ReadbackRDGTextureToBytes(
+    RDGTexture* texture,
+    PixelFormatType format,
+    std::vector<std::byte>& out_bytes,
+    uint32_t& out_width,
+    uint32_t& out_height
+);
+bool ReadbackRDGBufferToBytes(RDGBuffer* buffer, std::vector<std::byte>& out_bytes);
+
 MI_NAMESPACE_END
 
 #endif //MI_MI_RENDERER_EXPORT_H

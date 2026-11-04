@@ -52,10 +52,8 @@ struct DestroyGigaVoxelShellCmd {
 };
 
 // Upload / refresh a chunk's mesh data into the shell's GigaVoxel asset. The
-// mesh data (already flattened + converted to GigaVoxelVertex on the render
-// thread side, since meshing results only become readable there) is handed off:
-// after this command executes, the producer no longer holds it. Indices are
-// chunk-local (0-based).
+// completed result is flattened and converted on the gameplay thread, then this
+// command transfers ownership to the render thread. Indices are subchunk-local.
 struct UploadChunkMeshCmd {
     ShellId shell = kInvalidShellId;
     ChunkCoord coord {};
@@ -65,6 +63,22 @@ struct UploadChunkMeshCmd {
     std::vector<mi::GigaVoxelSubchunkMetadata> subchunk_metadata;
     std::vector<mi::GigaVoxelVertex> vertices;
     std::vector<uint32_t> indices;
+    // One entry per triangle (indices.size() / 3), chunk index-buffer order.
+    std::vector<uint32_t> triangle_materials;
+    // Streaming/worldgen chunks go cold; actively edited chunks go hot.
+    mi::GigaVoxelChunkResidency residency = mi::GigaVoxelChunkResidency::kCold;
+};
+
+// Apply one subchunk edit to an existing chunk; a cold chunk is promoted to
+// hot. Indices are subchunk-local.
+struct UpdateSubchunkMeshCmd {
+    ShellId shell = kInvalidShellId;
+    ChunkCoord coord {};
+    uint32_t subchunk_y = 0;
+    bool opaque = true;
+    std::vector<mi::GigaVoxelVertex> vertices;
+    std::vector<uint32_t> indices;
+    std::vector<uint32_t> triangle_materials;
 };
 
 // Destroy a chunk's GPU-side mesh data (the per-chunk BLAS + heap range). Sent
@@ -79,6 +93,7 @@ using RenderCommand = std::variant<
     CreateGigaVoxelShellCmd,
     DestroyGigaVoxelShellCmd,
     UploadChunkMeshCmd,
+    UpdateSubchunkMeshCmd,
     DestroyChunkMeshCmd>;
 
 // SPSC lock-free ring. gameplay = single producer, render = single consumer.

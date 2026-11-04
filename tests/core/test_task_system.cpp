@@ -594,10 +594,10 @@ TEST_F(TaskSystemTest, TaskGroupWaitAll) {
 }
 
 // ============================================================================
-// New tests: BatchEnqueue
+// New tests: TaskBatch deferred submission
 // ============================================================================
 
-TEST_F(TaskSystemTest, BatchEnqueueBasic) {
+TEST_F(TaskSystemTest, TaskBatchBasic) {
     std::atomic<int> counter{0};
 
     TaskBatch batch;
@@ -621,7 +621,7 @@ TEST_F(TaskSystemTest, BatchEnqueueBasic) {
     }
 }
 
-TEST_F(TaskSystemTest, BatchEnqueueWithDependencies) {
+TEST_F(TaskSystemTest, TaskBatchWithDependencies) {
     std::atomic<int> step{0};
 
     // Create first task normally
@@ -629,7 +629,7 @@ TEST_F(TaskSystemTest, BatchEnqueueWithDependencies) {
         step.store(1);
     });
 
-    // Batch enqueue dependent tasks
+    // Batch-submit dependent tasks
     TaskBatch batch;
     std::vector<TaskRef> batch_tasks;
 

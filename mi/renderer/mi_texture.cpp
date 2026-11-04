@@ -221,20 +221,27 @@ void Texture::UpdateOnDevice_Async(RHICommandQueueGraphics& queue)
     if (!dirty_ && device_texture_) {
         return;
     }
-    
-    RHITextureDesc desc;
-    desc.type = type_;
-    desc.array_layers = layers_;
-    if (desc.type == RHITextureType::kCube) {
-        assert(desc.array_layers == 6);
+    // TODO make bindless resource updatable
+    if(IsBindless()) {
+        MI_WARN("Texture::UpdateOnDevice_Async(): Updating a bindless texture is not supported. Texture name: {}", GetName());
+        return;
     }
-    desc.dimensions = {width_, height_, 1};
-    desc.mip_levels = mip_levels_;
-    desc.array_layers = layers_;
-    desc.format = format_;
-    desc.usage = RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kTransferDst | extra_device_usage_;
 
-    device_texture_ = RHI::Get().CreateTexture(desc);
+    if(!device_texture_) {
+        RHITextureDesc desc;
+        desc.type = type_;
+        desc.array_layers = layers_;
+        if (desc.type == RHITextureType::kCube) {
+            mi_check(desc.array_layers == 6, "Cube texture must have 6 array layers.");
+        }
+        desc.dimensions = {width_, height_, 1};
+        desc.mip_levels = mip_levels_;
+        desc.array_layers = layers_;
+        desc.format = format_;
+        desc.usage = RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kTransferDst | extra_device_usage_;
+
+        device_texture_ = RHI::Get().CreateTexture(desc);
+    }
 
     // Always upload the CPU mirror (zero-filled until filled by a loader /
     // procedural generator). GPU-only textures (e.g. env cubemap filled by a

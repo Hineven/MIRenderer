@@ -133,7 +133,7 @@ public:
 
     // Cancel the task. Thread-safe.
     // A cancelled task is skipped by worker threads and its future is set to broken_promise.
-    // Cascades to successors unless they have other unfinished precedents.
+    // Cancellation also propagates to all successors, including tasks with other precedents.
     void Cancel();
 
     inline bool IsCancelled() const {
@@ -166,6 +166,10 @@ protected:
     void DeleteSelf() const ;
 
     void OnPrecedentFinished () ;
+
+    // Mark this task cancelled and break its promise. Caller must hold
+    // state_mutex_, or the task graph must be quiescent during shutdown.
+    void CancelLocked () ;
 
     void Run () ;
 
@@ -207,8 +211,12 @@ struct TaskComparator {
         if (lhs->GetPriority() != rhs->GetPriority()) {
             return lhs->GetPriority() < rhs->GetPriority();
         }
-        // For same priority, earlier created tasks have higher priority (FIFO)
-        return lhs->GetCreationTime() > rhs->GetCreationTime();
+        // For same priority, earlier created tasks have higher priority (FIFO).
+        // Equal timestamps still need distinct keys or std::set drops tasks.
+        if (lhs->GetCreationTime() != rhs->GetCreationTime()) {
+            return lhs->GetCreationTime() > rhs->GetCreationTime();
+        }
+        return std::less<const Task*>{}(lhs, rhs);
     }
 };
 
@@ -371,11 +379,6 @@ public:
     // Get number of pending tasks (includes cancelled tasks still in the set)
     size_t GetPendingTaskCount() const;
 
-    // Batch enqueue multiple tasks. All tasks are fired and enqueued under a single lock,
-    // reducing lock contention compared to individual Done() calls.
-    // Tasks must not have been fired yet (state must be kUninitialized).
-    void BatchEnqueue(const std::vector<TaskRef>& tasks);
-
     // Shortcut for simple parallization
     template<typename T, typename F>
     inline std::vector<TaskRef> ForEach(T & iteratable, F runnable) {
@@ -411,7 +414,10 @@ protected:
 
     inline ~TaskGraph();
 
-    inline void OnTaskReadyToRun (Task * task);
+    // Enqueue a ready task. Returns false when the graph is shutting down and
+    // cannot accept it; the caller (holding the task's state_mutex_) is then
+    // responsible for breaking the task's promise.
+    bool OnTaskReadyToRun (Task * task);
 
     // Wait and get the next task to run. Returns nullptr if no task is available.
     // Invoked by the worker threads. Thread safe.
@@ -421,8 +427,8 @@ protected:
     // Called when a task finishes execution
     void OnTaskFinished(Task* task);
 
-    // Handle a cancelled task: set state, break promise, notify successors.
-    // Called by worker thread after dequeuing a cancelled task.
+    // Complete cancellation after a worker dequeues an already cancelled task.
+    // Cancel() itself releases waiters and propagates cancellation to successors.
     void HandleCancelledTask(Task* task);
 
     // Use raw allocation - constructor/destructor not called by allocator
@@ -451,8 +457,8 @@ private:
     static TaskGraph * instance_;
 };
 
-// Helper for batch task submission. Collects unfired tasks and submits them
-// to the TaskGraph under a single lock for minimal contention.
+// Helper for deferred task submission. Collects unfired tasks so dependencies
+// can be attached, then fires them all in Submit().
 //
 // Usage:
 //   TaskBatch batch;
@@ -472,19 +478,19 @@ public:
     TaskBatch(const TaskBatch&) = delete;
     TaskBatch& operator=(const TaskBatch&) = delete;
 
-    // Fire the task (via Done()) and add to batch. Returns the fired TaskRef.
+    // Collect the task without firing it; Submit() fires the batch.
     TaskRef Add(TaskInitializer&& init) {
-        TaskRef task = init.Done(true);
+        TaskRef task = init.Done(false);
         tasks_.push_back(task);
         return task;
     }
 
-    // Submit all collected tasks to the TaskGraph with a single lock acquisition.
+    // Fire all collected tasks.
     void Submit() {
-        if (!tasks_.empty()) {
-            TaskGraph::Get().BatchEnqueue(tasks_);
-            tasks_.clear();
+        for (auto &task : tasks_) {
+            task->Fire();
         }
+        tasks_.clear();
     }
 
     size_t Size() const { return tasks_.size(); }

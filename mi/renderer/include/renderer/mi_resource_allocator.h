@@ -238,6 +238,13 @@ public:
         return giga_voxel_chunk_non_empty_subchunk_metadata_buffer_.Raw();
     }
 
+    // ---- GigaVoxel per-chunk per-triangle material table ----
+    // One uint per triangle, in chunk index-buffer order. Indexed by
+    // GigaVoxelChunkHeader.MaterialTableOffset + triangle index.
+    FORCEINLINE DeviceUberBufferArrayInterface * GetGigaVoxelChunkMaterialBuffer() const {
+        return giga_voxel_chunk_material_buffer_.Raw();
+    }
+
     // ---- Global GigaVoxel geometry heap + block atlas ----
     // These are process-global GigaVoxel resources that previously lived as
     // class-statics on GigaVoxel (mi_giga_voxel.h). Owning them here guarantees
@@ -315,6 +322,8 @@ protected:
     TRef<RHIBuffer> giga_voxel_instance_rt_header_buffer_;
     // Per-chunk subchunk metadata buffer. Allocated per-chunk with non-uniform sizes.
     TRef<DeviceUberBufferArrayInterface> giga_voxel_chunk_non_empty_subchunk_metadata_buffer_;
+    // Per-chunk per-triangle material table (uint per triangle).
+    TRef<DeviceUberBufferArrayInterface> giga_voxel_chunk_material_buffer_;
 
     // Global GigaVoxel geometry heap (shared vertex/index/chunk-header GPU buffers
     // for all GigaVoxel assets) + global block atlas. Owned here so they die before

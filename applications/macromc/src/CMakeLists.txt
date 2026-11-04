@@ -4,6 +4,8 @@ set(SOURCES
     macromc_app.cpp
     macromc_app.h
     macromc_app_commands.cpp
+    macromc_zmq.cpp
+    macromc_zmq.h
     render_thread_context.cpp
     render_thread_context.h
     render_command.h
@@ -22,7 +24,7 @@ mi_apply_app_manifest(macromc_app)
 find_package(cpptrace CONFIG REQUIRED)
 
 target_link_libraries(macromc_app PUBLIC
-    infra core rhi rdg renderer util glfw
+    infra core rhi rdg renderer util glfw app_zmq
     macromc_registry macromc_world macromc_worldgen macromc_meshing
     macromc_gigavoxel_bridge
     macromc_input

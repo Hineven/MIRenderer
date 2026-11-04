@@ -196,6 +196,19 @@ volume_grid_slots_(kMaxNumVolumeGrids){
         );
         giga_voxel_chunk_non_empty_subchunk_metadata_buffer_->SetName("GigaVoxelChunkNonEmptySubchunkMetadataBuffer");
     }
+    {
+        auto desc = DeviceUberBufferArrayDesc {
+            RHIBufferUsageFlagBits::kStorage | RHIBufferUsageFlagBits::kTransferSrc,
+            sizeof(uint32_t),
+            "GigaVoxelChunkMaterialBuffer"
+        };
+        giga_voxel_chunk_material_buffer_ = Create<DefaultDeviceUberBufferArray>(
+            std::vector{desc},
+            1, 1024,
+            this
+        );
+        giga_voxel_chunk_material_buffer_->SetName("GigaVoxelChunkMaterialBuffer");
+    }
 
     partition_allocator_ = Create<PartitionAllocator>();
 }
@@ -207,6 +220,12 @@ DeviceBindlessResourceAllocator::~DeviceBindlessResourceAllocator() {
     // here implicitly; RHI is still alive at this point in the shutdown sequence.
 }
 
+// Initial cold headroom on top of the fixed hot prefixes; avoids a
+// full-buffer copy on the very first cold chunk (the heap grows the cold
+// region on demand).
+static constexpr size_t kGigaVoxelColdInitialVertexElements = 1u << 20; // ~1M verts
+static constexpr size_t kGigaVoxelColdInitialIndexElements  = 1u << 21; // ~2M indices
+
 GigaVoxelGeometryHeap * DeviceBindlessResourceAllocator::GetGigaVoxelGeometryHeap() {
     if (!giga_voxel_geometry_heap_) {
         // GPU usage flags: vertex/index + storage + AS build input + shader device
@@ -215,7 +234,11 @@ GigaVoxelGeometryHeap * DeviceBindlessResourceAllocator::GetGigaVoxelGeometryHea
                    | RHIBufferUsageFlagBits::kStorage
                    | RHIBufferUsageFlagBits::kAccelerationStructureBuildInput
                    | RHIBufferUsageFlagBits::kShaderDeviceAddress;
-        giga_voxel_geometry_heap_ = new GigaVoxelGeometryHeap(usage, usage);
+        giga_voxel_geometry_heap_ = new GigaVoxelGeometryHeap(
+            usage, usage,
+            kGigaVoxelHotVertexElements + kGigaVoxelColdInitialVertexElements,
+            kGigaVoxelHotIndexElements + kGigaVoxelColdInitialIndexElements,
+            this);
     }
     return giga_voxel_geometry_heap_.Raw();
 }

@@ -8,6 +8,7 @@
 #define MACROMC_RENDER_THREAD_CONTEXT_H
 
 #include <atomic>
+#include <deque>
 #include <future>
 #include <functional>
 #include <memory>
@@ -72,9 +73,7 @@ public:
     void Initialize(mi::RHI& rhi, mi::Scene * scene,
                     std::function<void()> render_frame_fn, bool bypass);
 
-    // Access the shell registry (render-thread side). Used by the app's render
-    // callback to push mesh data produced on the render thread directly (e.g.
-    // flattening meshing results), bypassing the SPSC queue.
+    // Access the shell registry for render-thread diagnostics and upload dispatch.
     GigaVoxelShellRegistry& ShellRegistry() { return *shell_registry_; }
 
     // Start the render thread (no-op in bypass mode). Call after Initialize.
@@ -108,10 +107,15 @@ public:
     RenderCameraSnapshot GetView() const;
 
     RenderCommandQueue& Queue() { return command_queue_; }
+    size_t GetDeferredChunkUploadCount() const { return deferred_chunk_uploads_.size(); }
+    void RequestDebugDump() { debug_dump_requested_.store(true, std::memory_order_release); }
 
 private:
     void RenderThreadLoop();
-    void ApplyCommand(RenderCommand& cmd);  // moves mesh payloads
+    void DumpDebugInfo();
+    void ApplyCommand(RenderCommand& cmd);
+    void CancelDeferredChunkUpload(ShellId shell, ChunkCoord coord);
+    void CancelDeferredShellUploads(ShellId shell);
 
     mi::RHI* rhi_ = nullptr;
     mi::Scene* scene_ = nullptr;
@@ -126,6 +130,10 @@ private:
     // Render-thread-side GigaVoxel asset owner. Driven by RenderCommand dispatch
     // (ApplyCommand routes shell-level commands here; camera is handled inline).
     std::unique_ptr<GigaVoxelShellRegistry> shell_registry_;
+    // Render-side retry queue for transient GigaVoxel allocation pressure. Newer
+    // uploads and shell/chunk destruction cancel matching entries.
+    std::deque<UploadChunkMeshCmd> deferred_chunk_uploads_;
+    std::atomic<bool> debug_dump_requested_{false};
 
     // Frame overlap (owned exclusively by the render side).
     std::future<void> previous_frame_future_;

@@ -76,65 +76,40 @@ static ViewerZmqServer::ShaderReloadError MakeShaderReloadError(
     return out;
 }
 
-static bool ReadbackRDGTextureToBytes(
-    RDGTexture* rdg_tex,
-    PixelFormatType fmt,
-    std::vector<std::byte>& out_bytes,
-    uint32_t& out_w,
-    uint32_t& out_h
-);
-
-static bool ReadbackRDGBufferToBytes(
-    RDGBuffer* rdg_buf,
-    std::vector<std::byte>& out_bytes
-);
-
+const std::vector<ViewerFrameExportBinding>& GetViewerFrameExportBindings() {
+    static const std::vector<ViewerFrameExportBinding> bindings = {
+        {"radiance", "radiance", nullptr, PixelFormatType::kUnknown, false},
+        {"color", "tonemapped_color", "radiance", PixelFormatType::kB8G8R8A8_SRGB, true},
+        {"overlay", "overlay", nullptr, PixelFormatType::kUnknown, false},
+        {"depth", "depth", nullptr, PixelFormatType::kUnknown, false},
+        {"transmittance", "transmittance", nullptr, PixelFormatType::kUnknown, false},
+        {"visibility", "visibility", nullptr, PixelFormatType::kUnknown, false},
+        {"normal", "normal", nullptr, PixelFormatType::kUnknown, false},
+        {"geometry_normal", "geometry_normal", nullptr, PixelFormatType::kUnknown, false},
+        {"albedo", "albedo", nullptr, PixelFormatType::kUnknown, false},
+        {"diffuse_direct", "diffuse_direct", nullptr, PixelFormatType::kUnknown, false},
+        {"diffuse_indirect", "diffuse_indirect", nullptr, PixelFormatType::kUnknown, false},
+        {"denoised_diffuse_direct", "denoised_diffuse_direct", nullptr, PixelFormatType::kUnknown, false},
+        {"denoised_diffuse_indirect", "denoised_diffuse_indirect", nullptr, PixelFormatType::kUnknown, false},
+        {"cloud_radiance", "cloud_radiance", nullptr, PixelFormatType::kUnknown, false},
+        {"motion_vector", "motion_vector", nullptr, PixelFormatType::kUnknown, false},
+        {"pathtracing", "path_tracing_film", nullptr, PixelFormatType::kUnknown, false},
+        {"tonemapped_pathtracing", "tonemapped_path_tracing", "path_tracing_film", PixelFormatType::kB8G8R8A8_SRGB, true},
+    };
+    return bindings;
+}
 
 const ViewerFrameExportBinding* FindViewerFrameExportBinding(std::string_view name) {
-    static const std::unordered_map<std::string_view, ViewerFrameExportBinding> kBindings = {
-        {"radiance",                {"radiance", nullptr, PixelFormatType::kUnknown, false}},
-        {"color",                   {"tonemapped_color", "radiance", PixelFormatType::kB8G8R8A8_SRGB, true}},
-        {"overlay",                 {"overlay", nullptr, PixelFormatType::kUnknown, false}},
-        {"depth",                   {"depth", nullptr, PixelFormatType::kUnknown, false}},
-        {"transmittance",           {"transmittance", nullptr, PixelFormatType::kUnknown, false}},
-        {"visibility",              {"visibility", nullptr, PixelFormatType::kUnknown, false}},
-        {"normal",                  {"normal", nullptr, PixelFormatType::kUnknown, false}},
-        {"geometry_normal",         {"geometry_normal", nullptr, PixelFormatType::kUnknown, false}},
-        {"albedo",                  {"albedo", nullptr, PixelFormatType::kUnknown, false}},
-        {"diffuse_direct",          {"diffuse_direct", nullptr, PixelFormatType::kUnknown, false}},
-        {"diffuse_indirect",        {"diffuse_indirect", nullptr, PixelFormatType::kUnknown, false}},
-        {"denoised_diffuse_direct", {"denoised_diffuse_direct", nullptr, PixelFormatType::kUnknown, false}},
-        {"denoised_diffuse_indirect", {"denoised_diffuse_indirect", nullptr, PixelFormatType::kUnknown, false}},
-        {"cloud_radiance",          {"cloud_radiance", nullptr, PixelFormatType::kUnknown, false}},
-        {"motion_vector",           {"motion_vector", nullptr, PixelFormatType::kUnknown, false}},
-        {"pathtracing",             {"path_tracing_film", nullptr, PixelFormatType::kUnknown, false}},
-        {"tonemapped_pathtracing",  {"tonemapped_path_tracing", "path_tracing_film", PixelFormatType::kB8G8R8A8_SRGB, true}},
-    };
-    auto it = kBindings.find(name);
-    return it != kBindings.end() ? &it->second : nullptr;
+    for (const auto& binding : GetViewerFrameExportBindings()) {
+        if (binding.name == name) return &binding;
+    }
+    return nullptr;
 }
 
 const std::vector<std::string>& GetSupportedViewerFrameExportNames() {
     static const std::vector<std::string> names = [] {
         std::vector<std::string> result;
-        result.reserve(18);
-        result.emplace_back("radiance");
-        result.emplace_back("color");
-        result.emplace_back("overlay");
-        result.emplace_back("depth");
-        result.emplace_back("transmittance");
-        result.emplace_back("visibility");
-        result.emplace_back("normal");
-        result.emplace_back("geometry_normal");
-        result.emplace_back("albedo");
-        result.emplace_back("diffuse_direct");
-        result.emplace_back("diffuse_indirect");
-        result.emplace_back("denoised_diffuse_direct");
-        result.emplace_back("denoised_diffuse_indirect");
-        result.emplace_back("cloud_radiance");
-        result.emplace_back("motion_vector");
-        result.emplace_back("pathtracing");
-        result.emplace_back("tonemapped_pathtracing");
+        for (const auto& binding : GetViewerFrameExportBindings()) result.emplace_back(binding.name);
         return result;
     }();
     return names;
@@ -325,108 +300,6 @@ static bool PackRequestedFrameExport(
 }
 
 } // namespace
-
-// Generic helper: read back an RDG texture into CPU bytes.
-// Returns true on success and fills out parameters.
-static bool ReadbackRDGTextureToBytes(
-    RDGTexture* rdg_tex,
-    PixelFormatType fmt,
-    std::vector<std::byte>& out_bytes,
-    uint32_t& out_w,
-    uint32_t& out_h
-) {
-    if (!rdg_tex) return false;
-    auto tex = rdg_tex->GetRHI();
-    if (!tex) return false;
-    if (!(tex->GetUsage() & RHITextureUsageFlagBits::kTransferSrc)) {
-        MI_WARN("ReadbackRDGTextureToBytes: texture does not have kTransferSrc usage, cannot read back.");
-        return false;
-    }
-
-    auto& rhi = RHI::Get();
-    auto& queue = rhi.GetGraphicsCommandQueue();
-
-    // 3D texture readback is not supported yet: the readback buffer below only covers
-    // w*h texels while CopyTextureToBuffer copies the full depth extent, which would
-    // overflow the buffer. 2DArray textures are fine (depth == 1, only layer 0 is
-    // copied). mi_check (not mi_assert) so the guard also fires under NDEBUG builds.
-    mi_check(tex->GetDepth() == 1,
-        "ReadbackRDGTextureToBytes: 3D texture readback is not supported yet "
-        "(texture '{}' has depth {}).", rdg_tex->GetName(), tex->GetDepth());
-
-    const uint32_t w = tex->GetWidth();
-    const uint32_t h = tex->GetHeight();
-    const size_t bpp = GetPixelFormatBytesPerPixel(fmt);
-    const size_t byte_size = size_t(w) * size_t(h) * bpp;
-
-    auto readback = rhi.CreateBuffer(byte_size, RHIBufferUsageFlagBits::kReadback);
-
-    queue.MemoryBarrier();
-    queue.TextureBarrier(tex, RHITextureLayoutType::kTransferSrcOptimal,
-        RHIPipelineStageFlagBits::kAll, RHIPipelineStageFlagBits::kAll,
-        RHIGPUAccessFlagBits::kNone, RHIGPUAccessFlagBits::kRead);
-    queue.CopyTextureToBuffer(tex, readback.Raw());
-
-    // Mark usage for RDG lifetime/alias tracking as in existing patterns
-    rdg_tex->Use(
-        RHIPipelineStageFlagBits::kTransfer,
-        RHIGPUAccessFlagBits::kTransferRead,
-        RHITextureLayoutType::kTransferSrcOptimal
-    );
-
-    queue.MemoryBarrier();
-    queue.WaitForIdle("Readback RDGTexture");
-
-    out_bytes.resize(byte_size);
-    void* ptr = readback->Map();
-    if (ptr && byte_size > 0) {
-        std::memcpy(out_bytes.data(), ptr, byte_size);
-    }
-    readback->Unmap();
-
-    out_w = w;
-    out_h = h;
-    return true;
-}
-
-// Generic helper: read back an RDG buffer into CPU bytes.
-// Storage buffers carry transfer-src usage in the Vulkan backend, so no
-// pre-marking is required; SetExport is still needed for lifetime/aliasing.
-static bool ReadbackRDGBufferToBytes(
-    RDGBuffer* rdg_buf,
-    std::vector<std::byte>& out_bytes
-) {
-    if (!rdg_buf) return false;
-    auto span = rdg_buf->GetRHI();
-    if (!span.IsValid()) return false;
-
-    // Copy the logical (user requested) size; the RHI span may be padded for pooling.
-    size_t byte_size = rdg_buf->GetAllocationSize();
-    if (byte_size == 0 || byte_size > span.size) byte_size = span.size;
-    if (byte_size == 0) return false;
-
-    auto& rhi = RHI::Get();
-    auto& queue = rhi.GetGraphicsCommandQueue();
-
-    auto readback = rhi.CreateBuffer(byte_size, RHIBufferUsageFlagBits::kReadback);
-
-    queue.MemoryBarrier();
-    queue.CopyBuffer(span, RHIBufferSpan{readback.Raw(), 0, byte_size});
-
-    // Mark usage for RDG lifetime/alias tracking as in existing patterns
-    rdg_buf->Use(RHIPipelineStageFlagBits::kTransfer, RHIGPUAccessFlagBits::kTransferRead);
-
-    queue.MemoryBarrier();
-    queue.WaitForIdle("Readback RDGBuffer");
-
-    out_bytes.resize(byte_size);
-    void* ptr = readback->Map();
-    if (ptr && byte_size > 0) {
-        std::memcpy(out_bytes.data(), ptr, byte_size);
-    }
-    readback->Unmap();
-    return true;
-}
 
 static std::string GetCurrentDateTimeString();
 static std::string GenerateRandomString(uint32_t len = 4);

@@ -10,6 +10,10 @@
 #include <core/common.h>
 MI_NAMESPACE_BEGIN
 
+// Preferred allocators for slot/index management: allocation results are
+// usually the authoritative slot numbering. Prefer them over bespoke free-lists
+// or indices derived from container sizes.
+
 // A simple slot allocator that allows allocation and deallocation of slot indices.
 struct SlotAllocator {
     uint32_t max_num_slots_;

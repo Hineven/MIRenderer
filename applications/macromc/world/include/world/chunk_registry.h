@@ -131,6 +131,9 @@ public:
     // kReady this tick (callers use it to mark dirty for S2 derivation).
     std::vector<ChunkCoord> Advance();
 
+    // Cancel generation and wait for workers before generator teardown.
+    void CancelAndWaitAll();
+
     // --- Queries (any stage reader; safe after sync-gate A) ---
 
     // Returns the chunk's non-owning pointer if presence == kReady, else nullptr.

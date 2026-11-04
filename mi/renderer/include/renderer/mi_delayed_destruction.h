@@ -13,6 +13,7 @@
 #include <vector>
 
 #include <core/base.h>
+#include <core/infra.h>
 
 MI_NAMESPACE_BEGIN
 
@@ -137,28 +138,43 @@ public:
     // Call once per frame, at a point where frame N-1 has completed on GPU.
     void Tick() {
         // Advance ring and drop objects that reached their retirement bucket.
+        // Deleting an object may run side effects that Enqueue() more objects
+        // (e.g. a Renderable owns a slot keeper that queues itself when the
+        // renderable dies). Swap the bucket out first: the range we iterate is
+        // then private, and cascaded enqueues land in ring_[write_index_] and
+        // get their own full delay instead of being deleted with their parent.
         write_index_ = (write_index_ + 1) % ring_.size();
-        auto &bucket = ring_[write_index_];
-        for (auto *e : bucket) {
-            delete e;
+        pending_.swap(ring_[write_index_]);
+        for (size_t i = 0; i < pending_.size(); ++i) {
+            delete pending_[i];
         }
-        bucket.clear();
+        pending_.clear();
     }
 
     void ClearAllNow() {
-        for (auto &bucket : ring_) {
-            // Note: it is important NOT TO USE "for (auto *ptr : bucket)" here, because deleting ptr may cause side effects that modify the bucket (e.g. enqueue more objects).
-            for (uint32_t i = 0; i < bucket.size(); i++) {
-                auto ptr = bucket[i];
-                delete ptr;
+        // Deleting an object may enqueue more objects (e.g. a slot keeper owned
+        // by the object being deleted). Keep draining until every bucket is
+        // empty, including buckets already visited in this pass.
+        for (;;) {
+            bool any = false;
+            for (auto &bucket : ring_) {
+                if (bucket.empty()) continue;
+                any = true;
+                pending_.swap(bucket);
+                for (size_t i = 0; i < pending_.size(); ++i) {
+                    delete pending_[i];
+                }
+                pending_.clear();
             }
-            bucket.clear();
+            if (!any) break;
         }
     }
 
 private:
     uint32_t delay_frames_;
     std::vector<std::vector<T*>> ring_;
+    // Scratch storage used while draining a bucket.
+    std::vector<T*> pending_;
     size_t write_index_ = 0;
 };
 

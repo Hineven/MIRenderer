@@ -103,12 +103,14 @@ protected:
         RHIDrawIndexedIndirectCommand indirect_command;
     };
 
-    // Per-chunk draw header for GigaVoxel VC raster. Each non-empty chunk across
-    // all visible GigaVoxelInstance renderables becomes one draw; the renderer
-    // uploads (renderable_index, global_chunk_index) per draw for the VS.
+    // Per-subchunk draw header for GigaVoxel VC raster. Each non-empty subchunk
+    // across all visible GigaVoxelInstance renderables becomes one draw; the
+    // renderer uploads (renderable_index, global_chunk_index, subchunk_index)
+    // per draw for the VS and the visibility payload.
     struct GigaVoxelDrawHeader {
         uint32_t renderable_index;
         uint32_t global_chunk_index;
+        uint32_t subchunk_index;
         RHIDrawIndexedIndirectCommand indirect_command;
     };
 

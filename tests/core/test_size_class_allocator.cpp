@@ -25,32 +25,35 @@ TEST(SizeClassAllocator, AllocatesAndTracksLiveCount) {
     EXPECT_EQ(a.GetLiveCount(), 0u);
 }
 
-TEST(SizeClassAllocator, RoundsUpToClassSize) {
-    // A request of 33 falls into the 64 class; the slot size is 64.
+TEST(SizeClassAllocator, RoundsUpToGranularity) {
+    // A request of 33 is rounded up to the allocator's granule size and served
+    // from a split block; the logical size is still 33.
     SizeClassAllocator a(4096, kClasses);
     size_t off = a.Allocate(33);
     EXPECT_NE(off, SizeClassAllocator::kInvalidOffset);
-    // carve_cursor should have advanced by the slot size (64).
     a.Free(off, 33);
 }
 
-TEST(SizeClassAllocator, FreeListReuseIsLIFO) {
-    // Allocate several same-class chunks, free them, re-allocate: offsets
-    // should be recycled (free-list LIFO) rather than carving fresh space.
+TEST(SizeClassAllocator, FreedBlocksAreReused) {
+    // Free blocks coalesce and are reused; the allocator is not a LIFO cache,
+    // so only assert that the freed range is reused without growing.
     SizeClassAllocator a(1 << 16, kClasses);
     std::vector<size_t> offs;
-    for (int i = 0; i < 10; ++i) offs.push_back(a.Allocate(64)); // class 64
+    for (int i = 0; i < 10; ++i) offs.push_back(a.Allocate(64));
     size_t cursor_before = a.GetHighWatermark();
-    // Free all.
     for (size_t o : offs) a.Free(o, 64);
-    // Re-allocate: should come from the free-list, no new carving.
+
     size_t o1 = a.Allocate(64);
     size_t o2 = a.Allocate(64);
-    // LIFO: the last-freed offset is reused first; second reuse is the prior.
-    EXPECT_EQ(o1, offs.back());
-    EXPECT_EQ(o2, offs[offs.size() - 2]);
+    EXPECT_NE(o1, SizeClassAllocator::kInvalidOffset);
+    EXPECT_NE(o2, SizeClassAllocator::kInvalidOffset);
+    EXPECT_NE(o1, o2);
+    EXPECT_LT(o1, cursor_before);
+    EXPECT_LT(o2, cursor_before);
     size_t cursor_after = a.GetHighWatermark();
     EXPECT_EQ(cursor_after, cursor_before); // no growth
+    a.Free(o1, 64);
+    a.Free(o2, 64);
 }
 
 TEST(SizeClassAllocator, DifferentSizesGetDistinctSlots) {
@@ -71,6 +74,47 @@ TEST(SizeClassAllocator, BigBlockFallback) {
     EXPECT_NE(off, SizeClassAllocator::kInvalidOffset);
     a.Free(off, 1000);
     EXPECT_EQ(a.GetLiveCount(), 0u);
+}
+
+TEST(SizeClassAllocator, BigBlockReservesSpace) {
+    // A big block must consume range space; a class allocation can only use
+    // what is left. This catches the two independent allocation views handing
+    // out the same offsets.
+    SizeClassAllocator a(1024, kClasses);
+    size_t big = a.Allocate(1000);
+    ASSERT_NE(big, SizeClassAllocator::kInvalidOffset);
+    EXPECT_EQ(a.Allocate(64), SizeClassAllocator::kInvalidOffset);
+    a.Free(big, 1000);
+    size_t small = a.Allocate(64);
+    EXPECT_NE(small, SizeClassAllocator::kInvalidOffset);
+    a.Free(small, 64);
+}
+
+TEST(SizeClassAllocator, BigBlockDoesNotOverlapClassSlot) {
+    SizeClassAllocator a(1 << 16, kClasses);
+    size_t small = a.Allocate(64);
+    ASSERT_NE(small, SizeClassAllocator::kInvalidOffset);
+    size_t big = a.Allocate(1000);
+    ASSERT_NE(big, SizeClassAllocator::kInvalidOffset);
+    // The big block must be placed after the already-reserved class slot.
+    EXPECT_GE(big, small + 64);
+    a.Free(big, 1000);
+    a.Free(small, 64);
+}
+
+TEST(SizeClassAllocator, CompactReportsLogicalSize) {
+    // Relocation sizes are caller-visible sizes, not padded class slot sizes.
+    SizeClassAllocator a(1 << 16, kClasses);
+    size_t first = a.Allocate(33);   // class 64
+    size_t second = a.Allocate(100); // class 128
+    ASSERT_NE(first, SizeClassAllocator::kInvalidOffset);
+    ASSERT_NE(second, SizeClassAllocator::kInvalidOffset);
+    a.Free(first, 33);
+    auto relocs = a.Compact();
+    ASSERT_EQ(relocs.size(), 1u);
+    EXPECT_EQ(relocs[0].old_offset, second);
+    EXPECT_EQ(relocs[0].size, 100u);
+    a.Free(relocs[0].new_offset, 100);
 }
 
 TEST(SizeClassAllocator, FailureWhenFull) {

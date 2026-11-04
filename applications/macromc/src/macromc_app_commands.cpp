@@ -185,6 +185,28 @@ void RegisterMacroMCCommands(MacroMCApp& app) {
         "Set the player view angles in degrees (pitch clamped): mc.player.face <yaw_deg> <pitch_deg>.");
 
     mi::CommandRegistry::Get().MakeAndRegisterWithResult(
+        "mc.debug.dump",
+        {mi::CommandTokenSpec::KeywordSet({"mc"}),
+         mi::CommandTokenSpec::KeywordSet({"debug"}),
+         mi::CommandTokenSpec::KeywordSet({"dump"}),
+         mi::CommandTokenSpec::Free("0", "delay_ticks")},
+        [&app](const mi::CommandMatchResult& match) -> mi::CommandExecuteResult {
+            uint32_t delay_ticks = 0;
+            try {
+                delay_ticks = static_cast<uint32_t>(std::stoul(match.args[3]));
+            } catch (const std::exception&) {
+                return {false, "usage: mc debug dump [delay_ticks]", {}};
+            }
+            app.RequestDebugDump(delay_ticks);
+            return {true,
+                    delay_ticks > 0
+                        ? std::format("scheduled diagnostics after {} gameplay ticks", delay_ticks)
+                        : "scheduled gameplay and render diagnostics",
+                    {}};
+        },
+        "Print camera, streaming, shell transform, AABB, and upload diagnostics after an optional gameplay-tick delay.");
+
+    mi::CommandRegistry::Get().MakeAndRegisterWithResult(
         "mc.menu",
         {mi::CommandTokenSpec::KeywordSet({"mc"}),
          mi::CommandTokenSpec::KeywordSet({"menu"}),

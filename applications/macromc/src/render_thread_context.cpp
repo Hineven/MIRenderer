@@ -6,6 +6,7 @@
 
 #include "render_thread_context.h"
 
+#include <algorithm>
 #include <chrono>
 #include <utility>
 
@@ -66,6 +67,17 @@ void RenderThreadContext::DrainCommands() {
     while (command_queue_.Pop(cmd)) {
         ApplyCommand(cmd);
     }
+
+    // Retry each deferred command at most once per frame. New commands above
+    // have already cancelled stale versions or commands for destroyed shells.
+    const size_t attempts = std::min(deferred_chunk_uploads_.size(), size_t(32));
+    for (size_t i = 0; i < attempts; ++i) {
+        auto upload = std::move(deferred_chunk_uploads_.front());
+        deferred_chunk_uploads_.pop_front();
+        if (!shell_registry_->HandleCommand(upload, false)) {
+            deferred_chunk_uploads_.push_back(std::move(upload));
+        }
+    }
 }
 
 void RenderThreadContext::PublishView(const RenderCameraSnapshot& view) {
@@ -78,26 +90,59 @@ RenderCameraSnapshot RenderThreadContext::GetView() const {
     return view_;
 }
 
+void RenderThreadContext::CancelDeferredChunkUpload(ShellId shell, ChunkCoord coord) {
+    std::erase_if(deferred_chunk_uploads_, [&](const UploadChunkMeshCmd& cmd) {
+        return cmd.shell == shell && cmd.coord == coord;
+    });
+}
+
+void RenderThreadContext::CancelDeferredShellUploads(ShellId shell) {
+    std::erase_if(deferred_chunk_uploads_, [&](const UploadChunkMeshCmd& cmd) {
+        return cmd.shell == shell;
+    });
+}
+
 void RenderThreadContext::ApplyCommand(RenderCommand& cmd) {
     std::visit([this](auto& c) {
         using T = std::decay_t<decltype(c)>;
         if constexpr (std::is_same_v<T, CreateGigaVoxelShellCmd>) {
+            CancelDeferredShellUploads(c.shell);
             if (shell_registry_) shell_registry_->HandleCommand(c);
         } else if constexpr (std::is_same_v<T, DestroyGigaVoxelShellCmd>) {
+            CancelDeferredShellUploads(c.shell);
             if (shell_registry_) shell_registry_->HandleCommand(c);
         } else if constexpr (std::is_same_v<T, UploadChunkMeshCmd>) {
+            CancelDeferredChunkUpload(c.shell, c.coord);
+            if (shell_registry_ && !shell_registry_->HandleCommand(c)) {
+                deferred_chunk_uploads_.push_back(std::move(c));
+            }
+        } else if constexpr (std::is_same_v<T, UpdateSubchunkMeshCmd>) {
             if (shell_registry_) shell_registry_->HandleCommand(c);
         } else if constexpr (std::is_same_v<T, DestroyChunkMeshCmd>) {
+            CancelDeferredChunkUpload(c.shell, c.coord);
             if (shell_registry_) shell_registry_->HandleCommand(c);
         }
     }, cmd);
 }
 
+void RenderThreadContext::DumpDebugInfo() {
+    const RenderCameraSnapshot camera = GetView();
+    MI_LOG(mi::MIInfraLogType::kInfo,
+           "MacroMC render camera=({:.3f}, {:.3f}, {:.3f}) forward=({:.3f}, {:.3f}, {:.3f}) "
+           "deferred_uploads={}",
+           camera.position.x, camera.position.y, camera.position.z,
+           camera.forward.x, camera.forward.y, camera.forward.z,
+           deferred_chunk_uploads_.size());
+    if (shell_registry_) shell_registry_->DumpDebugInfo();
+}
+
 void RenderThreadContext::TickRender() {
-    // 1. Apply any queued gameplay commands (chunk uploads, shell lifecycle).
-    //    In bypass mode the queue is empty (commands were applied inline by
-    //    EnqueueCommand), but DrainCommands is still cheap (one failed Pop).
+    // 1. Apply queued gameplay commands (chunk uploads, shell lifecycle).
+    //    Bypass mode drains the same queue on the main thread.
     DrainCommands();
+    if (debug_dump_requested_.exchange(false, std::memory_order_acq_rel)) {
+        DumpDebugInfo();
+    }
 
     // 2. Paint. The callback is bound by the app to its RendererView/Renderer.
     if (render_frame_fn_) render_frame_fn_();

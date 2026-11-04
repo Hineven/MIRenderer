@@ -36,10 +36,13 @@ public:
         SHADER_RESOURCE_PARAMETER(StructuredBuffer, RenderableIndexAndChunkIndexBuffer)
         // Per-chunk header (the VS reads ChunkOrigin to place chunk-local verts).
         SHADER_RESOURCE_PARAMETER(StructuredBuffer, GigaVoxelChunkHeaderBuffer)
+        // Per-GigaVoxelInstance transform (renderable-local -> world). The VS
+        // must apply it exactly like DecodeVisibility and the RT path do.
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, RenderableTransformBuffer)
 
         // GigaVoxelVertex position attribute only (VS reads position directly;
-        // normal/uv_base are resolved at decode time from the global
-        // vertex/index buffers).
+        // the material/tile and face normal are resolved at decode time from
+        // the per-triangle table and the triangle winding).
         SHADER_VERTEX_BUFFER(sizeof(GigaVoxelVertex), VertexBuffer)
         SHADER_VERTEX_ATTRIBUTE(0, offsetof(GigaVoxelVertex, position),
                                 RHIVertexAttributeFormatType::k3xFp32, position)
@@ -62,12 +65,11 @@ IMPLEMENT_RDG_GRAPHICS_SHADER(DrawGigaVoxelVCShader,
     "mi/renderer/shaders/DrawGigaVoxel.hlsl", "DrawGigaVoxelVCVS", "DrawGigaVoxelVCPS");
 
 // =============================================================================
-// Render_PrepareGigaVoxel — build per-chunk indirect draw commands.
+// Render_PrepareGigaVoxel — build per-subchunk indirect draw commands.
 //
-// One draw per non-empty chunk across all visible GigaVoxelInstance renderables.
-// Each draw references the global vertex/index uber buffer with the chunk's own
-// {vertex_offset, index_offset} span (chunk-local indices, 0-based). A companion
-// buffer stores (RenderableIndex, GlobalChunkIndex) per draw for the VS.
+// One draw per non-empty subchunk across all visible GigaVoxelInstance
+// renderables; a companion GigaVoxelDrawHeader is written per draw for the VS
+// and the visibility payload.
 // =============================================================================
 void Renderer::Render_PrepareGigaVoxel(RendererView * view, [[maybe_unused]] RenderGraphBuilder & builder) {
     auto & data = ctx.giga_voxel_vc;
@@ -82,23 +84,27 @@ void Renderer::Render_PrepareGigaVoxel(RendererView * view, [[maybe_unused]] Ren
             if (!gv) continue;
             uint32_t renderable_index = e->GetIndex();
             for (const auto & [id, h] : gv->GetChunkHandles()) {
-                (void)id;
                 if (!h.valid || h.IsEmpty()) continue;
-                RHIDrawIndexedIndirectCommand cmd {};
-                cmd.first_instance = 0; // filled after sorting
-                // Index/vertex offsets are the chunk's span in the GLOBAL uber
-                // buffers (element units). first_index is relative to the bound
-                // index buffer start (== the global index uber buffer base).
-                cmd.first_index = h.index_offset;
-                cmd.vertex_offset = static_cast<int32_t>(h.vertex_offset);
-                cmd.instance_count = 1;
-                cmd.index_count = h.index_count;
+                const auto * subchunks = gv->GetChunkSubchunkDrawRanges(id);
+                if (!subchunks) continue;
+                for (const auto & subchunk : *subchunks) {
+                    if (subchunk.index_count == 0 || subchunk.vertex_count == 0) {
+                        continue; // never draw an empty / non-existent subchunk
+                    }
+                    RHIDrawIndexedIndirectCommand cmd {};
+                    cmd.first_instance = 0; // filled after sorting
+                    cmd.first_index = h.index_offset + subchunk.index_offset;
+                    cmd.vertex_offset = static_cast<int32_t>(h.vertex_offset + subchunk.vertex_offset);
+                    cmd.instance_count = 1;
+                    cmd.index_count = subchunk.index_count;
 
-                GigaVoxelDrawHeader hdr {};
-                hdr.renderable_index = renderable_index;
-                hdr.global_chunk_index = h.chunk_header_index;
-                hdr.indirect_command = cmd;
-                data.draw_invocation_sorting_headers.push_back(hdr);
+                    GigaVoxelDrawHeader hdr {};
+                    hdr.renderable_index = renderable_index;
+                    hdr.global_chunk_index = h.chunk_header_index;
+                    hdr.subchunk_index = subchunk.subchunk_index;
+                    hdr.indirect_command = cmd;
+                    data.draw_invocation_sorting_headers.push_back(hdr);
+                }
             }
         }
     };
@@ -119,23 +125,25 @@ void Renderer::Render_PrepareGigaVoxel(RendererView * view, [[maybe_unused]] Ren
     data.d_draw_commands->SetName("GigaVoxelVCDrawCommandsBuffer");
     data.d_renderable_chunk_indices = RDGBuffer::Create(
         RHIBufferUsageFlagBits::kStorage,
-        sizeof(uint32_t) * 2 * data.draw_invocation_sorting_headers.size());
+        sizeof(uint32_t) * 4 * data.draw_invocation_sorting_headers.size());
     data.d_renderable_chunk_indices->SetName("GigaVoxelVCRenderableChunkIndexBuffer");
 
     {
         data.draw_indirect_commands.reserve(data.draw_invocation_sorting_headers.size());
         auto * renderable_chunk = (uint32_t *)view->temp_allocator_.Allocate(
-            data.draw_invocation_sorting_headers.size() * sizeof(uint32_t) * 2);
+            data.draw_invocation_sorting_headers.size() * sizeof(uint32_t) * 4);
         for (auto [i, h] : std::views::enumerate(data.draw_invocation_sorting_headers)) {
             h.indirect_command.first_instance = (uint32_t)i;
             data.draw_indirect_commands.push_back(h.indirect_command);
-            renderable_chunk[i * 2] = h.renderable_index;
-            renderable_chunk[i * 2 + 1] = h.global_chunk_index;
+            renderable_chunk[i * 4] = h.renderable_index;
+            renderable_chunk[i * 4 + 1] = h.global_chunk_index;
+            renderable_chunk[i * 4 + 2] = h.subchunk_index;
+            renderable_chunk[i * 4 + 3] = 0;
         }
         auto size = sizeof(RHIDrawIndexedIndirectCommand) * data.draw_indirect_commands.size();
         view->upload_context_.Add(data.d_draw_commands.Raw(), data.draw_indirect_commands.data(), size);
         view->upload_context_.Add(data.d_renderable_chunk_indices.Raw(),
-            renderable_chunk, data.draw_indirect_commands.size() * sizeof(uint32_t) * 2);
+            renderable_chunk, data.draw_indirect_commands.size() * sizeof(uint32_t) * 4);
         // Even if there are zero bytes to upload, register a prior write to satisfy ordering
         // and prevent debug read-before-write warnings when the buffers are later bound for indirect draws.
         view->upload_context_.AddExtraBarrier(data.d_draw_commands.Raw());
@@ -162,9 +170,11 @@ void Renderer::Render_DrawGigaVoxelVC(RendererView * view, RenderGraphBuilder & 
     auto params = builder.Allocate<DrawGigaVoxelVCShader::Params>();
     params->View = view->view_common_params_;
     params->RenderableIndexAndChunkIndexBuffer = data.d_renderable_chunk_indices.Raw();
-    // Per-chunk header: the VS reads ChunkOrigin to translate chunk-local
-    // vertices into world space (no ObjectToWorld3x4() in the raster path).
+    // Per-chunk header + per-GigaVoxelInstance transform: bound here, contract
+    // documented on the DrawGigaVoxelVC parameter struct above.
     params->GigaVoxelChunkHeaderBuffer = builder.Import(heap->GetGPUChunkHeaderBuffer());
+    params->RenderableTransformBuffer = builder.Import(
+        view->scene_->GetDeviceScene()->d_renderable_transforms_.Raw());
 
     // Shared visibility + depth targets (kLoad, layered on the static-mesh pass).
     params->Visibility = view->g_buffer_->G_visibility_.Raw();

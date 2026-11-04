@@ -28,7 +28,7 @@ MACROMC_MESHING_NAMESPACE_BEGIN
 class ContextVoxelSource : public VoxelSource {
 public:
     // A snapshot of {coord -> TRef<ChunkData>} for the center + 8 neighbours.
-    // Built by RequestMesh on the render/main thread; moved into the task body.
+    // Built by RequestMesh on the gameplay thread; moved into the task body.
     using Snapshot = std::unordered_map<MACROMC_WORLD_NAMESPACE::ChunkCoord,
                                         mi::TRef<MACROMC_WORLD_NAMESPACE::ChunkData>,
                                         MACROMC_WORLD_NAMESPACE::ChunkCoordHash>;
@@ -74,7 +74,7 @@ uint32_t ChunkMeshingContext::ComputePriority(ChunkCoord a, ChunkCoord b, uint32
 }
 
 bool ChunkMeshingContext::RegisterChunk(ChunkCoord coord, mi::TRef<ChunkData> chunk) {
-    // Single-threaded (render/main, S2/S3): no lock. See class contract.
+    // Single-threaded (gameplay, S2 + result collection): no lock.
     if (chunks_.find(coord) != chunks_.end()) return false;
     if (!chunk) return false;
     Entry e;
@@ -178,7 +178,7 @@ mi::TaskRef ChunkMeshingContext::RequestMesh(ChunkCoord coord, ChunkCoord camera
 
     auto task = mi::TaskGraph::Get().CreateTask(std::move(body))
                    .SetPriority(static_cast<mi::TaskPriority>(priority))
-                   .Done(false);  // do NOT fire yet — BatchEnqueue fires per its contract
+                   .Done(false);  // attach to the group first; Fire() below
 
     // Attach the task to the chunk's group (single-threaded: no lock).
     it = chunks_.find(coord);
@@ -187,8 +187,7 @@ mi::TaskRef ChunkMeshingContext::RequestMesh(ChunkCoord coord, ChunkCoord camera
         if (it->second.task_group) it->second.task_group->Add(task);
     }
 
-    // Fire + enqueue once, via BatchEnqueue (contract: tasks must not be fired yet).
-    mi::TaskGraph::Get().BatchEnqueue({task});
+    task->Fire();
     MI_PROF_INCREMENT(mesh_dispatched, 1);  // counter: meshes dispatched this frame
     return task;
 }
@@ -209,6 +208,15 @@ std::shared_ptr<VoxelMeshJobResult> ChunkMeshingContext::GetResult(ChunkCoord co
     if (it == chunks_.end()) return nullptr;
     if (!it->second.done->load(std::memory_order_acquire)) return nullptr;
     return it->second.result;
+}
+
+void ChunkMeshingContext::CancelAndWaitAll() {
+    for (auto& [coord, entry] : chunks_) {
+        if (entry.task_group) entry.task_group->CancelAll();
+    }
+    for (auto& [coord, entry] : chunks_) {
+        if (entry.task_group) entry.task_group->WaitAll();
+    }
 }
 
 size_t ChunkMeshingContext::GetRegisteredCount() const {

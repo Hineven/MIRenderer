@@ -19,6 +19,18 @@
 
 MI_NAMESPACE_BEGIN
 
+class RHICommandQueueGraphics;
+class RHIBuffer;
+
+// Replace `buffer` with a larger RHI buffer, copying the old contents on the GPU.
+// The copy is recorded on `queue`; the old buffer is retired by RHI delayed
+// destruction. The new buffer keeps the old name unless `name` is provided.
+// Returns false when the larger buffer could not be created.
+bool GrowRHIBufferGPU(TRef<RHIBuffer> & buffer, size_t new_size,
+                      RHIBufferUsageFlags usage,
+                      RHICommandQueueGraphics & queue,
+                      const char * name = nullptr);
+
 // Interface for resource level buffer allocator. The buffer heap is a collection of buffer blocks
 // that can allocate buffer spans and free them.
 class DeviceBufferHeapInterface : public NonMovable, public NonCopyable, public RefCounted<> {
@@ -57,6 +69,8 @@ protected:
 class DeviceUberBufferInterface;
 class DeviceUberBufferArrayInterface;
 
+// A sub-allocation in an uber buffer. Release is routed through the optional
+// owning DeviceBindlessResourceAllocator
 class DeviceUberBufferAllocation : public DelayedDestructionResource {
 public:
     friend class DeviceUberBufferInterface;
@@ -134,7 +148,11 @@ public:
     virtual std::pair<size_t, bool> Allocate (uint32_t size, bool allow_expansion = true) = 0;
     std::pair<TRef<DeviceUberBufferAllocation>, bool> AllocateRefCounted (uint32_t size, bool allow_expansion = true) {
         auto result = Allocate(size, allow_expansion);
-        if (result.first != SIZE_MAX) return {CreateAllocation(result.first, size), true};
+        // Check both fields: a failure must never be turned into an allocation
+        // at offset 0 by an implicit pointer->bool->size_t conversion.
+        if (result.second && result.first != SIZE_MAX) {
+            return {CreateAllocation(result.first, size), true};
+        }
         return {};
     }
     template<typename T>
@@ -192,7 +210,11 @@ public:
     // Return .second == true if successful
     FORCEINLINE std::pair<TRef<DeviceUberBufferArrayAllocation>, bool> AllocateRefCounted(uint32_t element_count, bool allow_expansion = true) {
         auto result = Allocate(element_count, allow_expansion);
-        if (result.first != UINT32_MAX) return {CreateAllocation(result.first, element_count), result.second};
+        // The success flag is authoritative; never derive success from the
+        // offset alone.
+        if (result.second && result.first != UINT32_MAX) {
+            return {CreateAllocation(result.first, element_count), true};
+        }
         return {};
     }
 
@@ -295,7 +317,9 @@ protected:
     std::mutex mutex_;
 };
 
-// A very simple uber buffer implementation.
+// A very simple uber buffer implementation. It grows by allocating a new RHI
+// buffer and GPU-copying the old contents; sub-allocations are served from a
+// segment allocator.
 class SimpleDeviceUberBuffer : public DeviceUberBufferInterface {
 public:
     SimpleDeviceUberBuffer (RHIBufferUsageFlags usage, uint32_t allocation_alignment, size_t initial_size = 256 * 1024 * 1024,
@@ -355,7 +379,7 @@ protected:
         TRef<RHIBuffer> buffer;
     };
 
-    void ResizeBuffers(uint32_t new_num_elements);
+    bool ResizeBuffers(uint32_t new_num_elements);
 
     std::vector<StreamBuffer> buffers_;
     SegmentAllocator segments_;

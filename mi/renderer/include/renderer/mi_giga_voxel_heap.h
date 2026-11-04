@@ -8,6 +8,7 @@
 #define MI_GIGA_VOXEL_HEAP_H
 
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <vector>
 
@@ -15,9 +16,10 @@
 
 #include <core/base.h>
 #include <core/refcounted.h>
-#include <core/util/size_class_allocator.h>
 #include <core/util/slot_allocator.h>
 #include <renderer/mi_aabb.h>
+#include <renderer/mi_delayed_destruction.h>
+#include <renderer/mi_giga_voxel_region_arena.h>
 #include <rhi/rhi_desc.h>
 #include <rhi/rhi_types.h>
 
@@ -26,6 +28,8 @@
 MI_NAMESPACE_BEGIN
 
 class RHICommandQueueGraphics;
+class DeviceBindlessResourceAllocator;
+class GigaVoxelGeometryRangeKeeper;
 
 // =============================================================================
 // Chunk layout convention (renderer-layer knowledge).
@@ -81,31 +85,72 @@ FORCEINLINE AABB GigaVoxelChunkLocalAABB() {
     );
 }
 
+// Cold: compact, long-lived, rarely updated. Hot: active working set with
+// per-subchunk slack. Layout contract: see GigaVoxelGeometryHeap below.
+enum class GigaVoxelChunkResidency : uint8_t {
+    kCold,
+    kHot,
+};
+
+// Fixed hot-region budgets. They are process-lifetime constants: resizing the
+// hot region would move cold data, which the layout deliberately avoids.
+inline static constexpr size_t kGigaVoxelHotVertexBytes = 64ull * 1024 * 1024;
+inline static constexpr size_t kGigaVoxelHotIndexBytes = 32ull * 1024 * 1024;
+inline static constexpr size_t kGigaVoxelHotVertexElements =
+    kGigaVoxelHotVertexBytes / sizeof(GigaVoxelVertex);
+inline static constexpr size_t kGigaVoxelHotIndexElements =
+    kGigaVoxelHotIndexBytes / sizeof(uint32_t);
+
+// Current pressure view used by the asset-side cooling / eviction policy.
+// Capacities and offsets are in elements. Hot usage is checked against the fixed
+// hot budget; cold usage grows with the backing buffer.
+struct GigaVoxelHeapPressure {
+    size_t vertex_total_capacity {};
+    size_t index_total_capacity {};
+    size_t vertex_hot_capacity {};
+    size_t index_hot_capacity {};
+    size_t vertex_hot_used {};
+    size_t index_hot_used {};
+    size_t vertex_cold_capacity {};
+    size_t index_cold_capacity {};
+    size_t vertex_cold_used {};
+    size_t index_cold_used {};
+    size_t vertex_cold_top {};
+    size_t index_cold_top {};
+};
+
 // =============================================================================
 // GigaVoxelGeometryHeap
 // -----------------------------------------------------------------------------
-// A paired vertex/index heap for GigaVoxel chunk geometry, built on
-// SizeClassAllocator. CPU is the single source of truth for layout: the
-// allocator decides every chunk's {vertex_offset, index_offset}, and the GPU
-// buffers passively mirror the same offsets (uploaded incrementally).
+// Paired vertex/index arenas for GigaVoxel chunk geometry.
 //
-// Design goals (vs. the flat-vector arrangement it replaces):
-//   - Allocating / freeing / updating ONE chunk is O(1) (free-list hit) plus an
-//     upload of just that chunk's range — no whole-heap rewrite.
-//   - CPU and GPU offsets are identical by construction (CPU decides), so no
-//     offset translation table is needed.
-//   - A Compact() fallback reclaims tail fragmentation when Allocate fails.
+// Each uber buffer is split into two regions:
+//   [0, hot_capacity)                 fixed hot region
+//   [hot_capacity, total_capacity)    cold region, grows upward
+// Hot allocations come from the fixed prefix; cold allocations come from the
+// growable tail. Growing the cold side replaces the RHI buffer and copies the
+// old contents at the same offsets. Nothing moves, so hot and cold offsets are
+// stable for as long as their chunk keeps the same residency.
 //
-// BLAS scope is intentionally NOT handled here — the heap only owns the
-// vertex/index data. The caller (GigaVoxel) reads Get*HighWatermark() to bound
-// its BLAS build.
+// A hot allocation never grows the buffer: the hot budget is a hard cap. The
+// heap exposes CanAllocateHot so the asset can start eviction and return a
+// retryable status before destroying or moving anything.
+//
+// The heap owns only range metadata and the GPU buffers. It does NOT own vertex
+// or index contents, and it does not know the subchunk layout inside a chunk.
+// The asset keeps the per-chunk metadata and records the data uploads/copies.
+//
+// Per-chunk header rows live in a fixed 16-bit-indexed buffer (kMaxNumChunkHeaderSlots).
+// The chunk header slot and geometry ranges are retired through delayed keepers,
+// because the GPU may still read the old header row / range for a few frames.
 // =============================================================================
 
 // Identity of one chunk's geometry inside the heap (element units).
 // `chunk_header_index` is a stable global index (0..N) into the per-chunk
 // header buffer (GigaVoxelChunkHeaderBuffer). It is assigned once at
-// AllocateChunk and freed at FreeChunk, and lets a visibility-buffer pixel /
-// RT hit recover this chunk's vertex/index span from the GPU side.
+// AllocateChunk and released by the handle's header_slot_keeper when the handle
+// is dropped, and lets a visibility-buffer pixel / RT hit recover this chunk's
+// vertex/index span from the GPU side.
 // `coord` is the chunk's 2D grid coordinate; the heap writes the derived world
 // origin (GigaVoxelChunkWorldOrigin) into the chunk header so the raster /
 // visibility path can place chunk-local vertices into world space.
@@ -116,7 +161,12 @@ struct GigaVoxelChunkHandle {
     uint32_t index_count   {};
     uint32_t chunk_header_index {0xFFFFFFFFu};  // index into GigaVoxelChunkHeaderBuffer
     GigaVoxelChunkCoord coord {};               // 2D grid coord -> world origin
+    GigaVoxelChunkResidency residency {GigaVoxelChunkResidency::kCold};
     bool     valid         {false};
+    // Keep the header slot / geometry ranges alive until the GPU has finished
+    // the frames that can still read them (delayed-destruction keepers).
+    TRef<DelayedDestructionResource> header_slot_keeper;
+    TRef<DelayedDestructionResource> geometry_range_keeper;
 
     FORCEINLINE bool IsEmpty() const { return vertex_count == 0 || index_count == 0; }
 };
@@ -126,120 +176,124 @@ public:
     using VertexT = GigaVoxelVertex;
     using IndexT  = uint32_t;
 
-    // One relocation produced by Compact(): the chunk formerly at old_h now
-    // lives at new_h (same counts). The caller must fix up any per-chunk BLAS /
-    // handle bookkeeping.
-    struct ChunkRelocation {
-        GigaVoxelChunkHandle old_h;
-        GigaVoxelChunkHandle new_h;
-    };
+    // The RT InstanceCustomIndex carries a 16-bit chunk header index
+    // (GIGA_VOXEL_RT_CHUNK_INDEX_MASK); this caps the header buffer's rows.
+    static constexpr uint32_t kMaxNumChunkHeaderSlots = 1u << 16;
 
-    // `vertex_usage`/`index_usage` are applied to the GPU buffers (include
-    // kVertex/kIndex plus whatever else is needed, e.g. AS build input /
-    // shader device address). The size classes are tuned for greedy-meshed
-    // subchunk geometry.
+    // `vertex_capacity` / `index_capacity` are total element capacities and must
+    // cover the fixed hot prefixes (kGigaVoxelHot*Elements); the remainder is the
+    // initial cold capacity.
     GigaVoxelGeometryHeap(RHIBufferUsageFlags vertex_usage,
                           RHIBufferUsageFlags index_usage,
-                          size_t initial_vertex_capacity = 1u << 20, // ~1M verts
-                          size_t initial_index_capacity  = 1u << 21); // ~2M indices
+                          size_t vertex_capacity,
+                          size_t index_capacity,
+                          DeviceBindlessResourceAllocator * allocator);
+    ~GigaVoxelGeometryHeap() override;
 
-    // Allocate ranges for a chunk. O(1) on the size-class path. Returns a handle
-    // with valid==false if either allocator failed (caller should Compact() or
-    // the heap auto-expands on UpdateChunk).
-    GigaVoxelChunkHandle AllocateChunk(uint32_t vertex_count, uint32_t index_count);
+    // True when both requested ranges fit in the CURRENT fixed hot region. The
+    // asset checks this before destroying or moving anything; a false result
+    // means it should start eviction and return a retryable hot-pressure status.
+    bool CanAllocateHot(uint32_t vertex_count, uint32_t index_count) const;
 
-    // Write a chunk's data into its allocated range (CPU mirror + GPU upload of
-    // just that range). If `queue` and `ctx` is null, only the CPU mirror is updated
-    // (useful for tests / offline). The handle must come from AllocateChunk and
-    // the spans must match its counts.
-    // if `ctx` is specified, the upload is batched and delayed to ctx->Fire() with
-    // better performance.
+    // Allocate a header slot and a cold/hot range for a new chunk. A hot request
+    // never grows the buffer; valid==false means the hot region or the header
+    // slot pool is exhausted. A cold request grows the backing buffer on demand.
+    GigaVoxelChunkHandle AllocateChunk(uint32_t vertex_count, uint32_t index_count,
+                                       GigaVoxelChunkResidency residency);
+
+    // Allocate only the vertex/index ranges. Used when a chunk already owns a
+    // header slot (for example a cold/hot transition). The returned handle has
+    // chunk_header_index == 0xFFFFFFFF and no header_slot_keeper; the caller
+    // assigns both from the old handle.
+    GigaVoxelChunkHandle AllocateChunkGeometry(uint32_t vertex_count, uint32_t index_count,
+                                               GigaVoxelChunkResidency residency);
+
+    // Upload a chunk's whole-chunk data into its allocated range. `queue` may be
+    // null, in which case the global graphics queue is used. If `ctx` is
+    // specified, the upload is batched and delayed to ctx->Fire(). A batched
+    // span captures an absolute destination offset: do not grow the heap between
+    // recording and Fire().
     void UpdateChunk_Async(const GigaVoxelChunkHandle & handle,
                      std::span<const VertexT> vertices,
                      std::span<const IndexT>  indices,
                      RHICommandQueueGraphics * queue = nullptr,
                      BatchedUploadContext * ctx = nullptr);
 
-    // Free a chunk's ranges. CPU recycles immediately; the GPU buffer region
-    // becomes reusable for the next allocation (no per-region delayed free —
-    // the caller must ensure the GPU is no longer reading this chunk, e.g. via
-    // the GigaVoxel frame barrier). O(1).
-    void FreeChunk(const GigaVoxelChunkHandle & handle);
-
-    // Defragment both heaps. Relocated chunks are re-uploaded to their new GPU
-    // ranges (if queue != null). Returns the list of relocations so the caller
-    // can update per-chunk handles / BLAS.
-    std::vector<ChunkRelocation> Compact(RHICommandQueueGraphics * queue = nullptr);
+    // Queue the chunk's geometry range and header slot for delayed release
+    // through their keepers. O(1).
+    void FreeChunk(GigaVoxelChunkHandle & handle);
 
     // ---- GPU access (for BLAS build / visibility buffer binding) ----
     RHIBuffer * GetGPUVertexBuffer() const { return gpu_vertex_buffer_.Raw(); }
     RHIBuffer * GetGPUIndexBuffer()  const { return gpu_index_buffer_.Raw(); }
-    // Per-chunk geometry header buffer (GigaVoxelChunkHeader rows, indexed by
-    // GigaVoxelChunkHandle::chunk_header_index). Bound by the renderer as
-    // GigaVoxelChunkHeaderBuffer SRV for visibility-buffer decode + RT hits.
+    // Per-chunk geometry header buffer (GigaVoxelChunkHeader rows), bound as
+    // the GigaVoxelChunkHeaderBuffer SRV for visibility decode + RT hits.
     RHIBuffer * GetGPUChunkHeaderBuffer() const { return gpu_chunk_header_buffer_.Raw(); }
-    // Highest occupied offset+1 (element units). Use to bound BLAS builds.
-    size_t GetVertexHighWatermark() const { return vertex_allocator_.GetHighWatermark(); }
-    size_t GetIndexHighWatermark()  const { return index_allocator_.GetHighWatermark(); }
+    // Highest reachable offset+1 (element units). Growth preserves offsets and
+    // only extends capacity, so this stays a useful upper bound for debug
+    // tooling.
+    size_t GetVertexHighWatermark() const;
+    size_t GetIndexHighWatermark() const;
+    GigaVoxelHeapPressure GetPressure() const;
 
     // ---- Per-chunk header update ----
-    // Write one chunk's header row (CPU mirror + GPU upload of just that row).
-    // No-op if chunk_header_index is invalid. Called by GigaVoxel after a
-    // chunk's geometry is uploaded/updated.
-    // If neither `queue` or `ctx` is specified, the update will not take effect.
-    // If `ctx` is specified, the upload is batched and delayed to ctx->Fire()
-    // with better performance.
+    // Write one chunk's header row. No-op if chunk_header_index is invalid.
+    // `material_table_allocation` may be null (empty chunk); its element offset
+    // is stored in the header. `queue` / `ctx` semantics as in UpdateChunk_Async.
     void UpdateChunkHeader(
         const GigaVoxelChunkHandle & handle,
         DeviceUberBufferArrayAllocation * non_empty_subchunk_metadata,
+        DeviceUberBufferArrayAllocation * material_table_allocation,
         RHICommandQueueGraphics * queue = nullptr,
         BatchedUploadContext * ctx = nullptr
     );
 
-    // ---- CPU mirror (read-only, for tests / debugging) ----
-    std::span<const VertexT> GetCPUVertices() const { return cpu_vertices_; }
-    std::span<const IndexT>  GetCPUIndices()  const { return cpu_indices_; }
-
 private:
-    void EnsureGPUVertexCapacity(size_t needed_elements, RHICommandQueueGraphics * queue);
-    void EnsureGPUIndexCapacity (size_t needed_elements, RHICommandQueueGraphics * queue);
-    void EnsureGPUChunkHeaderCapacity(size_t needed_rows, RHICommandQueueGraphics * queue);
-
-    // Allocate / free a global chunk-header index (slot into the per-chunk
-    // header buffer). Thin wrappers over chunk_header_slot_allocator_ that also
-    // keep cpu_chunk_headers_ sized to the issued slot and clear a row on free.
+    // Allocate / free a global chunk-header index (slot into the fixed per-chunk
+    // header buffer). chunk_header_slot_allocator_ is the sole authority on slot
+    // numbering; AllocateSlot returns UINT32_MAX when the 16-bit space is full.
     uint32_t AllocateChunkHeaderSlot();
-    void FreeChunkHeaderSlot(uint32_t slot);
+    // Actual slot release, invoked by the delayed-destruction keeper after the
+    // GPU has finished every frame that can still read the header row.
+    void ReleaseChunkHeaderSlot(uint32_t slot);
+    // TDelayedReleaseKeeper release thunk (owner = DeviceBindlessResourceAllocator).
+    static void ReleaseHeaderSlot(DeviceBindlessResourceAllocator * owner, uint32_t slot);
+    // Create the delayed-destruction keeper for a freshly allocated header slot.
+    void AttachHeaderSlotKeeper(GigaVoxelChunkHandle & handle);
+
+    // Actual range release, invoked by GigaVoxelGeometryRangeKeeper after the GPU
+    // has finished every frame that can still read the chunk's header row.
+    friend class GigaVoxelGeometryRangeKeeper;
+    void ReleaseChunkGeometryRange(const GigaVoxelRegionArena::Allocation &vertex,
+                                   const GigaVoxelRegionArena::Allocation &index);
+
+    // Grow the backing RHI buffer and the COLD region. Hot offsets are untouched:
+    // the old contents are copied at the same offsets and the cold frontier can
+    // advance into the new tail. `required_cold` is a local cold element offset.
+    // Returns false when the growth cap would be exceeded.
+    bool GrowVertexCapacity(size_t required_cold);
+    bool GrowIndexCapacity(size_t required_cold);
 
     RHIBufferUsageFlags vertex_usage_;
     RHIBufferUsageFlags index_usage_;
+    // Allocator that owns the delayed-destruction queue used by the keepers.
+    // Non-owning; the heap is owned by the allocator.
+    DeviceBindlessResourceAllocator * allocator_ {};
 
-    SizeClassAllocator vertex_allocator_;
-    SizeClassAllocator index_allocator_;
-
-    std::vector<VertexT> cpu_vertices_;  // mirror, indexed by allocator offset
-    std::vector<IndexT>  cpu_indices_;
+    // Fixed hot prefix + growable cold tail, per stream.
+    std::unique_ptr<GigaVoxelRegionArena> hot_vertex_arena_;
+    std::unique_ptr<GigaVoxelRegionArena> cold_vertex_arena_;
+    std::unique_ptr<GigaVoxelRegionArena> hot_index_arena_;
+    std::unique_ptr<GigaVoxelRegionArena> cold_index_arena_;
 
     TRef<RHIBuffer> gpu_vertex_buffer_;
     TRef<RHIBuffer> gpu_index_buffer_;
-    size_t gpu_vertex_capacity_ {};
-    size_t gpu_index_capacity_  {};
 
-    // Per-chunk geometry header buffer (GigaVoxelChunkHeader rows).
-    // cpu_chunk_headers_ is indexed by chunk_header_index; the GPU buffer is a
-    // 1:1 mirror. Capacity grows on demand (see EnsureGPUChunkHeaderCapacity).
-    // The slot allocator is the sole authority on chunk_header_index values --
-    // it is deliberately decoupled from cpu_chunk_headers_.size() so that a
-    // pre-sized CPU mirror does not perturb slot numbering (a previous hand-
-    // rolled free-list conflated the two and made the first real chunk land at
-    // index 4096, past the 12-bit RT custom-index ceiling).
-    std::vector<GigaVoxelChunkHeader> cpu_chunk_headers_;
+    // Per-chunk geometry header buffer (GigaVoxelChunkHeader rows), written
+    // individually by UpdateChunkHeader.
     TRef<RHIBuffer> gpu_chunk_header_buffer_;
-    size_t gpu_chunk_header_capacity_ {};
-    // Allocates / recycles chunk-header slot indices independently of the CPU
-    // mirror's size. AllocateSlot() reuses freed slots first, else issues the
-    // next monotonic index.
-    ExtendableSlotAllocator chunk_header_slot_allocator_;
+    // Chunk header slot numbering authority; capped at kMaxNumChunkHeaderSlots.
+    SlotAllocator chunk_header_slot_allocator_ {kMaxNumChunkHeaderSlots};
 };
 
 MI_NAMESPACE_END

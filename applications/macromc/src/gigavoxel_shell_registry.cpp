@@ -6,6 +6,7 @@
 
 #include "gigavoxel_shell_registry.h"
 
+#include <core/infra.h>
 #include <utility>
 
 #include "renderer/mi_scene.h"
@@ -53,24 +54,68 @@ void GigaVoxelShellRegistry::HandleCommand(const DestroyGigaVoxelShellCmd & cmd)
     }
 }
 
-void GigaVoxelShellRegistry::HandleCommand(UploadChunkMeshCmd & cmd) {
+bool GigaVoxelShellRegistry::HandleCommand(UploadChunkMeshCmd & cmd, bool log_failure) {
     auto it = shells_.find(cmd.shell);
-    if (it == shells_.end()) return;  // shell not created yet / already destroyed
+    if (it == shells_.end()) return true;
     auto chunk_id = EncodeChunkId(cmd.coord);
     mi::GigaVoxelChunkCoord gv_coord{cmd.coord.x, cmd.coord.z};
-    it->second->GetGigaVoxel()->UploadChunk_Async(
+    const auto result = it->second->GetGigaVoxel()->UploadChunk_Async(
         chunk_id, gv_coord,
-        std::move(cmd.subchunk_vertex_offsets),
-        std::move(cmd.subchunk_index_offsets),
-        std::move(cmd.subchunk_metadata),
-        std::move(cmd.vertices),
-        std::move(cmd.indices));
+        cmd.subchunk_vertex_offsets,
+        cmd.subchunk_index_offsets,
+        cmd.subchunk_metadata,
+        cmd.vertices,
+        cmd.indices,
+        cmd.triangle_materials,
+        cmd.residency);
+    if (result == mi::GigaVoxelUpdateResult::kSuccess) return true;
+
+    if (log_failure) {
+        MI_WARN("GigaVoxel upload failed: shell={} chunk=({}, {}) result={}",
+                (uint32_t)cmd.shell, cmd.coord.x, cmd.coord.z, (int)result);
+    }
+    return result == mi::GigaVoxelUpdateResult::kInvalidArgument;
+}
+
+void GigaVoxelShellRegistry::HandleCommand(UpdateSubchunkMeshCmd & cmd) {
+    auto it = shells_.find(cmd.shell);
+    if (it == shells_.end()) return;
+    const auto result = it->second->GetGigaVoxel()->UpdateSubchunk_Async(
+        EncodeChunkId(cmd.coord), cmd.subchunk_y, cmd.opaque,
+        std::move(cmd.vertices), std::move(cmd.indices),
+        std::move(cmd.triangle_materials));
+    if (result != mi::GigaVoxelUpdateResult::kSuccess) {
+        MI_WARN("GigaVoxel subchunk update failed: shell={} chunk=({}, {}) y={} result={}",
+                (uint32_t)cmd.shell, cmd.coord.x, cmd.coord.z, cmd.subchunk_y, (int)result);
+    }
 }
 
 void GigaVoxelShellRegistry::HandleCommand(const DestroyChunkMeshCmd & cmd) {
     auto it = shells_.find(cmd.shell);
     if (it == shells_.end()) return;
     it->second->GetGigaVoxel()->RemoveChunk(EncodeChunkId(cmd.coord));
+}
+
+void GigaVoxelShellRegistry::DumpDebugInfo() const {
+    for (const auto& [shell, instance] : shells_) {
+        if (!instance) continue;
+        const auto* asset = instance->GetGigaVoxel();
+        const auto& transform = instance->GetTransform();
+        const mi::AABB local = instance->GetAABB();
+        const mi::AABB world = local.IsValid() ? local.Transformed(transform) : mi::AABB::Empty();
+        MI_LOG(mi::MIInfraLogType::kInfo,
+               "MacroMC render shell={} chunks={} position=({:.3f}, {:.3f}, {:.3f}) "
+               "rotation=({:.3f}, {:.3f}, {:.3f}) scale=({:.3f}, {:.3f}, {:.3f})",
+               (uint32_t)shell, asset ? asset->GetChunkCount() : 0,
+               transform.position.x, transform.position.y, transform.position.z,
+               transform.rotation.x, transform.rotation.y, transform.rotation.z,
+               transform.scale.x, transform.scale.y, transform.scale.z);
+        MI_LOG(mi::MIInfraLogType::kInfo,
+               "  local_aabb=({:.3f}, {:.3f}, {:.3f})..({:.3f}, {:.3f}, {:.3f}) "
+               "world_aabb=({:.3f}, {:.3f}, {:.3f})..({:.3f}, {:.3f}, {:.3f})",
+               local.min.x, local.min.y, local.min.z, local.max.x, local.max.y, local.max.z,
+               world.min.x, world.min.y, world.min.z, world.max.x, world.max.y, world.max.z);
+    }
 }
 
 MACROMC_NAMESPACE_END

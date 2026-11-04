@@ -43,6 +43,12 @@ int main(int argc, char** argv) {
     if (const char* startup_command = std::getenv("MACROMC_STARTUP_COMMAND")) {
         cfg.startup_command = startup_command;
     }
+    if (const char* endpoint = std::getenv("MACROMC_ZMQ_ENDPOINT")) {
+        cfg.zmq_endpoint = endpoint;
+    }
+    if (const char* enable = std::getenv("MACROMC_ZMQ_ENABLE")) {
+        cfg.zmq_enable = std::string_view(enable) != "0";
+    }
 
 #if MI_ENABLE_SHADER_DEBUGGING
     auto infra = std::make_unique<MyInfra>(false, MI_PROJECT_ROOT);

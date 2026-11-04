@@ -5,6 +5,7 @@
  */
 
 #include "rdg/rdg_ray_tracing_registry.h"
+#include <core/infra.h>
 #include <cassert>
 #include <cstring>
 
@@ -66,7 +67,7 @@ uint32_t RayTracedRenderableClassRegistry::RegisterClass(const char* name, const
             return i; // Return existing index
         }
     }
-    assert(g_class_count < kMaxRayTracingHitGroups);
+    mi_check(g_class_count < kMaxRayTracingHitGroups, "Exceeded maximum number of ray-traced renderable classes.");
     uint32_t index = g_class_count;
     g_class_info_storage[index] = {name, hlsl_name};
     g_class_count = index + 1;

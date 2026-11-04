@@ -1,0 +1,238 @@
+/*
+ * Created: 2026/11/04
+ * Author:  hineven
+ * See LICENSE for licensing.
+ */
+
+#include "macromc_zmq.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+
+#include <glm/geometric.hpp>
+
+#include "macromc_app.h"
+
+MACROMC_NAMESPACE_BEGIN
+
+namespace {
+
+nlohmann::json Vec3ToJson(const glm::vec3& value) {
+    return {value.x, value.y, value.z};
+}
+
+nlohmann::json DirectionalLightToJson(const mi::DirectionalLight& light) {
+    return {
+        {"enabled", light.enabled},
+        {"direction", Vec3ToJson(light.direction)},
+        {"color", Vec3ToJson(light.color)},
+        {"intensity", light.intensity}
+    };
+}
+
+const char* ToRemoteLogType(ui::UiLogLevel level) {
+    switch (level) {
+        case ui::UiLogLevel::kInfo: return "info";
+        case ui::UiLogLevel::kWarning: return "warning";
+        case ui::UiLogLevel::kError: return "error";
+        case ui::UiLogLevel::kCommand: return "raw";
+        default: return "raw";
+    }
+}
+
+bool ParseVec3(const nlohmann::json& value, glm::vec3& out) {
+    if (!value.is_array() || value.size() != 3) return false;
+    try {
+        out = glm::vec3(value[0].get<float>(), value[1].get<float>(), value[2].get<float>());
+    } catch (...) {
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
+MacroMCZmqServer::MacroMCZmqServer(MacroMCApp* app, const Config& cfg)
+    : AppZmqServer(cfg), app_(app) {}
+
+nlohmann::json MacroMCZmqServer::GetStatusJson() {
+    const RenderCameraSnapshot snapshot = app_->render_ctx_->GetView();
+    return {
+        {"frame_index", app_->render_frame_count_},
+        {"is_suspended", app_->render_suspended_.load(std::memory_order_relaxed)},
+        {"camera", {
+            {"position", Vec3ToJson(snapshot.position)},
+            {"direction", Vec3ToJson(snapshot.forward)},
+            {"up", Vec3ToJson(snapshot.up)},
+            {"fov_y", snapshot.fov_y_rad},
+            {"near_plane", app_->view_->camera_.near_plane},
+            {"far_plane", app_->view_->camera_.far_plane}
+        }}
+    };
+}
+
+nlohmann::json MacroMCZmqServer::GetRecentLogsJson(size_t max_count) {
+    using namespace std::chrono;
+    nlohmann::json logs = nlohmann::json::array();
+    for (const auto& entry : app_->remote_logs_.Snapshot(max_count)) {
+        logs.push_back({
+            {"text", entry.text},
+            {"location", entry.location},
+            {"type", ToRemoteLogType(entry.level)},
+            {"count", entry.count},
+            {"timestamp_ms", duration_cast<milliseconds>(entry.timestamp.time_since_epoch()).count()}
+        });
+    }
+    return logs;
+}
+
+const std::vector<mi::AppZmqExportBinding>& GetMacroMCFrameExportBindings() {
+    using mi::PixelFormatType;
+    static const std::vector<mi::AppZmqExportBinding> bindings = {
+        {"radiance", "radiance", nullptr, PixelFormatType::kUnknown, false},
+        {"color", "tonemapped_color", "radiance", PixelFormatType::kB8G8R8A8_SRGB, true},
+        {"overlay", "overlay", nullptr, PixelFormatType::kUnknown, false},
+        {"depth", "depth", nullptr, PixelFormatType::kUnknown, false},
+        {"transmittance", "transmittance", nullptr, PixelFormatType::kUnknown, false},
+        {"visibility", "visibility", nullptr, PixelFormatType::kUnknown, false},
+        {"normal", "normal", nullptr, PixelFormatType::kUnknown, false},
+        {"geometry_normal", "geometry_normal", nullptr, PixelFormatType::kUnknown, false},
+        {"albedo", "albedo", nullptr, PixelFormatType::kUnknown, false},
+        {"diffuse_direct", "diffuse_direct", nullptr, PixelFormatType::kUnknown, false},
+        {"diffuse_indirect", "diffuse_indirect", nullptr, PixelFormatType::kUnknown, false},
+        {"denoised_diffuse_direct", "denoised_diffuse_direct", nullptr, PixelFormatType::kUnknown, false},
+        {"denoised_diffuse_indirect", "denoised_diffuse_indirect", nullptr, PixelFormatType::kUnknown, false},
+        {"cloud_radiance", "cloud_radiance", nullptr, PixelFormatType::kUnknown, false},
+        {"motion_vector", "motion_vector", nullptr, PixelFormatType::kUnknown, false},
+    };
+    return bindings;
+}
+
+const std::vector<mi::AppZmqExportBinding>& MacroMCZmqServer::GetExportBindings() const {
+    return GetMacroMCFrameExportBindings();
+}
+
+const std::vector<mi::AppZmqRDGNamedResourceMeta>& MacroMCZmqServer::GetRDGNamedResources() {
+    return app_->rdg_named_resource_cache_;
+}
+
+std::vector<mi::AppZmqExportedRenderResult> MacroMCZmqServer::TakeExportedResults() {
+    std::vector<mi::AppZmqExportedRenderResult> results;
+    results.swap(app_->exported_render_results_);
+    return results;
+}
+
+void MacroMCZmqServer::SetSuspended(bool value) {
+    app_->render_suspended_.store(value, std::memory_order_release);
+}
+
+void MacroMCZmqServer::RequestOneFrameRendering() {
+    app_->one_frame_rendering_requested_.store(true, std::memory_order_release);
+}
+
+void MacroMCZmqServer::AppendApplicationRpcHandlers(std::vector<RpcHandler>& table) {
+    using nlohmann::json;
+
+    table.push_back({
+        "get_directional_light", "Get the MacroMC scene directional light.", "no params",
+        [this](const json&) -> RpcOutcome {
+            if (!app_->scene_) return RpcOutcome::Err("scene_not_ready", "scene_not_ready");
+            return RpcOutcome::Ok({{"directional_light", DirectionalLightToJson(app_->scene_->directional_light_)}});
+        }
+    });
+    table.push_back({
+        "set_directional_light",
+        "Set any subset of the MacroMC directional light. direction is the normalized travel direction.",
+        "enabled?: bool; direction?: [x,y,z]; color?: [r,g,b]; intensity?: float",
+        [this](const json& args) -> RpcOutcome {
+            if (!app_->scene_) return RpcOutcome::Err("scene_not_ready", "scene_not_ready");
+            auto& light = app_->scene_->directional_light_;
+            glm::vec3 value;
+            if (auto it = args.find("enabled"); it != args.end()) {
+                if (!it->is_boolean()) return RpcOutcome::Err("invalid_param", "enabled must be a bool");
+                light.enabled = it->get<bool>();
+            }
+            if (auto it = args.find("direction"); it != args.end()) {
+                if (!ParseVec3(*it, value)) return RpcOutcome::Err("invalid_param", "direction must be [x,y,z]");
+                const float length = glm::length(value);
+                if (length <= 1e-6f) return RpcOutcome::Err("invalid_param", "direction length is too small");
+                light.direction = value / length;
+            }
+            if (auto it = args.find("color"); it != args.end()) {
+                if (!ParseVec3(*it, value)) return RpcOutcome::Err("invalid_param", "color must be [r,g,b]");
+                light.color = value;
+            }
+            if (auto it = args.find("intensity"); it != args.end()) {
+                float intensity;
+                try { intensity = it->get<float>(); } catch (...) {
+                    return RpcOutcome::Err("invalid_param", "intensity must be a number");
+                }
+                light.intensity = std::max(0.0f, intensity);
+            }
+            return RpcOutcome::Ok({{"directional_light", DirectionalLightToJson(light)}});
+        }
+    });
+    table.push_back({
+        "set_camera",
+        "Queue a player camera update on the main thread. Supports position, direction, up=(0,1,0), fov_y, near_plane and far_plane.",
+        "position?: [x,y,z]; direction?: [x,y,z]; up?: [0,1,0]; fov_y?: float; near_plane?: float; far_plane?: float",
+        [this](const json& args) -> RpcOutcome {
+            std::optional<glm::dvec3> position;
+            std::optional<float> yaw;
+            std::optional<float> pitch;
+            std::optional<float> fov_y;
+            glm::vec3 value;
+            if (auto it = args.find("position"); it != args.end()) {
+                if (!ParseVec3(*it, value)) return RpcOutcome::Err("invalid_param", "position must be [x,y,z]");
+                position = glm::dvec3(value);
+            }
+            if (auto it = args.find("direction"); it != args.end()) {
+                if (!ParseVec3(*it, value)) return RpcOutcome::Err("invalid_param", "direction must be [x,y,z]");
+                const float length = glm::length(value);
+                if (length <= 1e-6f) return RpcOutcome::Err("invalid_param", "direction length is too small");
+                value /= length;
+                yaw = std::atan2(value.x, -value.z);
+                pitch = std::asin(std::clamp(value.y, -1.0f, 1.0f));
+            }
+            if (auto it = args.find("up"); it != args.end()) {
+                if (!ParseVec3(*it, value) || glm::length(value - glm::vec3(0, 1, 0)) > 1e-4f) {
+                    return RpcOutcome::Err("invalid_param", "MacroMC currently requires up=[0,1,0]");
+                }
+            }
+            if (auto it = args.find("fov_y"); it != args.end()) {
+                const float f = it->get<float>();
+                if (!(f > 0.001f && f < 3.13f)) return RpcOutcome::Err("invalid_param", "fov_y must be in (0,pi)");
+                fov_y = f;
+            }
+            if (auto it = args.find("near_plane"); it != args.end()) {
+                const float f = it->get<float>();
+                if (!(f > 0.0f)) return RpcOutcome::Err("invalid_param", "near_plane must be > 0");
+                app_->view_->camera_.near_plane = f;
+            }
+            if (auto it = args.find("far_plane"); it != args.end()) {
+                const float f = it->get<float>();
+                if (!(f > 0.0f)) return RpcOutcome::Err("invalid_param", "far_plane must be > 0");
+                app_->view_->camera_.far_plane = f;
+            }
+            const bool queued = app_->PostToMainThread(
+                [app = app_, position, yaw, pitch, fov_y]() mutable {
+                    if (!app->player_) return;
+                    if (position) app->player_->SnapTo(*position);
+                    if (yaw || pitch) {
+                        app->player_->SetViewAngles(
+                            yaw.value_or(app->player_->GetYaw()),
+                            pitch.value_or(app->player_->GetPitch())
+                        );
+                    }
+                    if (fov_y) app->view_fov_y_rad_ = *fov_y;
+                    app->PublishPlayerView();
+                }
+            );
+            if (!queued) return RpcOutcome::Err("command_queue_full", "main-thread command queue is full");
+            return RpcOutcome::Ok({{"queued", true}});
+        }
+    });
+}
+
+MACROMC_NAMESPACE_END

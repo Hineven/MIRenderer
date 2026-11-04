@@ -7,7 +7,9 @@
 #include "meshing/greedy_mesher.h"
 
 #include <array>
+#include <cassert>
 #include <cstring>
+#include <vector>
 
 MACROMC_MESHING_NAMESPACE_BEGIN
 
@@ -54,77 +56,109 @@ bool GreedyMesher::IsRenderable(BlockId block_id) const {
     return def->render;
 }
 
+namespace {
+// Per-direction mask values: which block type owns a visible face (or 0 = none).
+// We reuse BlockId directly; kAirBlockId (0) sentinel = no face.
+struct MaskEntry {
+    BlockId owner = kAirBlockId;
+};
+
+// Pack a chunk-local block corner into a weld key. x/z lie in [0,16]
+// (positive face planes at 16), y in [0,4096].
+FORCEINLINE uint32_t PackWeldKey(const glm::ivec3 & p) {
+    return (static_cast<uint32_t>(p.y) << 10)
+         | (static_cast<uint32_t>(p.x) << 5)
+         |  static_cast<uint32_t>(p.z);
+}
+} // namespace
+
 void GreedyMesher::MeshSubChunk(const ChunkData& chunk,
                                 const ChunkCoord& chunk_coord,
                                 uint8_t subchunk_index,
                                 const VoxelSource& source,
                                 VoxelMesh& out_mesh) const {
+    (void) chunk_coord; // Neighbor lookup uses chunk.GetCoord(); kept for API symmetry.
+    out_mesh.Clear();
+    out_mesh.opaque = true;
 
-    // Mesh the 6 face directions. For each axis d (0=X,1=Y,2=Z) we sweep the
-    // positive face (+) and negative face (-).
-    //
-    // For each direction we operate on a 16x16 transverse plane (u,v) and a
-    // single layer of voxels at depth `d_layer` along the sweep axis.
-    //
-    // A face at sweep-layer L (0..16) is the boundary between voxel layer L-1
-    // and voxel layer L. Visibility:
-    //   - The block at the back side (the solid voxel that "owns" the face)
-    //     must be renderable.
-    //   - The block at the front side (across the face) must NOT be face-solid
-    //     on the opposite face (so it does not occlude).
-    //
-    // We emit faces for sweep layers 0..kSubChunkSize (inclusive), where layer
-    // 0 is the subchunk's negative boundary and layer kSubChunkSize is the
-    // positive boundary. This lets boundary faces against neighbors be culled
-    // or kept naturally via `source`.
+    constexpr int kUnit = static_cast<int>(kSubChunkSize);
+    const int y0 = static_cast<int>(subchunk_index) * kUnit;
 
-    // Helper: axis orderings for (sweep d, transverse u, transverse v).
+    // Axis orderings for (sweep d, transverse u, transverse v).
     struct Axis { int d, u, v; };
     constexpr std::array<Axis, 3> kAxes = {{
         {0, 1, 2}, // sweep X, transverse (Y,Z)
         {1, 0, 2}, // sweep Y, transverse (X,Z)
         {2, 0, 1}, // sweep Z, transverse (X,Y)
     }};
-    // Opaque is the initial state for the subchunk mesh. If any block featuring textures with
-    // alpha masks is found, the subchunk mesh will be marked as non-opaque.
-    out_mesh.opaque = true;
+
+    std::unordered_map<uint32_t, uint32_t> weld_map;
     for (const auto& ax : kAxes) {
-        // Positive face (+d): owner voxel is at layer L-1, front neighbor at layer L.
-        MeshFaceDirection(chunk, source, subchunk_index, ax.d, ax.u, ax.v, +1, out_mesh);
-        // Negative face (-d): owner voxel is at layer L, front neighbor at layer L-1.
-        MeshFaceDirection(chunk, source, subchunk_index, ax.d, ax.u, ax.v, -1, out_mesh);
+        const int sweep_base = (ax.d == 1) ? y0 : 0;
+        const int u_base = (ax.u == 1) ? y0 : 0;
+        const int v_base = (ax.v == 1) ? y0 : 0;
+        MeshFaceDirection(chunk, source, ax.d, ax.u, ax.v,
+                          u_base, kUnit, v_base, kUnit, sweep_base, kUnit,
+                          +1, weld_map, out_mesh);
+        MeshFaceDirection(chunk, source, ax.d, ax.u, ax.v,
+                          u_base, kUnit, v_base, kUnit, sweep_base, kUnit,
+                          -1, weld_map, out_mesh);
     }
+
+    assert(out_mesh.triangle_materials.size() == out_mesh.indices.size() / 3
+           && "triangle material table must be parallel to the index buffer");
 }
 
-// Per-direction mask values: which block type owns a visible face (or 0 = none).
-// We reuse BlockId directly; kAirBlockId (0) sentinel = no face.
-namespace {
-struct MaskEntry {
-    BlockId owner = kAirBlockId;   // the renderable block owning the face (kAirBlockId = no face)
-};
+void GreedyMesher::MeshChunk(const ChunkData& chunk,
+                             const ChunkCoord& chunk_coord,
+                             const VoxelSource& source,
+                             VoxelMesh& out_mesh) const {
+    (void) chunk_coord;
+    out_mesh.Clear();
+    out_mesh.opaque = true;
+
+    struct Axis { int d, u, v; };
+    constexpr std::array<Axis, 3> kAxes = {{
+        {0, 1, 2}, // sweep X, transverse (Y,Z)
+        {1, 0, 2}, // sweep Y, transverse (X,Z)
+        {2, 0, 1}, // sweep Z, transverse (X,Y)
+    }};
+
+    std::unordered_map<uint32_t, uint32_t> weld_map;
+    for (const auto& ax : kAxes) {
+        const int sweep_count = (ax.d == 1) ? static_cast<int>(kChunkSizeY) : static_cast<int>(kSubChunkSize);
+        const int u_count = (ax.u == 1) ? static_cast<int>(kChunkSizeY) : static_cast<int>(kSubChunkSize);
+        const int v_count = (ax.v == 1) ? static_cast<int>(kChunkSizeY) : static_cast<int>(kSubChunkSize);
+        MeshFaceDirection(chunk, source, ax.d, ax.u, ax.v,
+                          0, u_count, 0, v_count, 0, sweep_count,
+                          +1, weld_map, out_mesh);
+        MeshFaceDirection(chunk, source, ax.d, ax.u, ax.v,
+                          0, u_count, 0, v_count, 0, sweep_count,
+                          -1, weld_map, out_mesh);
+    }
+
+    assert(out_mesh.triangle_materials.size() == out_mesh.indices.size() / 3
+           && "triangle material table must be parallel to the index buffer");
 }
 
 void GreedyMesher::MeshFaceDirection(const ChunkData& chunk,
                                      const VoxelSource& source,
-                                     uint32_t subchunk_index,
                                      int d, int u, int v,
+                                     int u_base, int u_count,
+                                     int v_base, int v_count,
+                                     int sweep_base, int sweep_count,
                                      int8_t normal_sign,
+                                     std::unordered_map<uint32_t, uint32_t>& weld_map,
                                      VoxelMesh& out_mesh) const {
-    // We evaluate one sweep layer at a time over the 16x16 transverse (u,v) plane.
-    // For each voxel at local depth L (0..15) along axis d, it "owns" two faces:
-    //   - its +d face (normal_sign = +1), fronted by the voxel at depth L+1
-    //   - its -d face (normal_sign = -1), fronted by the voxel at depth L-1
-    // A face is visible iff the owner is renderable + renders that face, and
-    // the front neighbor is NOT solid on the opposing face. Boundary front
-    // neighbors (depth outside [0,16)) are resolved via `source`.
+    // One sweep layer at a time over the (u,v) transverse plane; visibility
+    // rule as documented on the class. Within-chunk neighbors (including
+    // across subchunk boundaries) query the chunk; out-of-chunk neighbors go
+    // through the VoxelSource.
+    const int n_u = u_count;
+    const int n_v = v_count;
+    const size_t cell_count = static_cast<size_t>(n_u) * static_cast<size_t>(n_v);
+    std::vector<MaskEntry> mask(cell_count);
 
-    constexpr int N = static_cast<int>(kSubChunkSize); // 16
-    std::array<MaskEntry, N * N> mask{};
-
-    // The face we are emitting belongs to the OWNER block and points along
-    // normal_sign * axis[d]. The neighbour across it exposes the OPPOSITE face
-    // toward us, and that is the face whose solidity decides occlusion.
-    // BlockFace order: kPosX=0,kNegX=1,kPosY=2,kNegY=3,kPosZ=4,kNegZ=5 (Pos=even, Neg=odd).
     using F = BlockFace;
     F owner_face;
     if (d == 0) {
@@ -134,90 +168,76 @@ void GreedyMesher::MeshFaceDirection(const ChunkData& chunk,
     } else {
         owner_face = (normal_sign > 0) ? F::kPosZ : F::kNegZ;
     }
-    F neighbor_face = OppositeFace(owner_face);
+    const F neighbor_face = OppositeFace(owner_face);
 
-    // Chunks span full height, so block_origin.y is already the absolute local y
-    // of the subchunk's (0,0,0) corner within the chunk.
-    const int chunk_local_y_base = subchunk_index * static_cast<int>(kSubChunkSize);
-    glm::ivec3 subchunk_world_origin(
-        static_cast<int>(chunk.GetCoord().x) * static_cast<int>(kChunkSizeX),
-        chunk_local_y_base,
-        static_cast<int>(chunk.GetCoord().z) * static_cast<int>(kChunkSizeZ));
+    const glm::ivec3 chunk_origin = ChunkCoordToBlockOrigin(chunk.GetCoord());
 
-    for (int L = 0; L < N; ++L) {
-        // Build the visibility mask for this sweep layer.
-        for (int iu = 0; iu < N; ++iu) {
-            for (int iv = 0; iv < N; ++iv) {
-                glm::ivec3 subchunk_local_position(0);
-                subchunk_local_position[d] = L;
-                subchunk_local_position[u] = iu;
-                subchunk_local_position[v] = iv;
+    for (int L = 0; L < sweep_count; ++L) {
+        for (int iu = 0; iu < n_u; ++iu) {
+            for (int iv = 0; iv < n_v; ++iv) {
+                glm::ivec3 local(0);
+                local[d] = sweep_base + L;
+                local[u] = u_base + iu;
+                local[v] = v_base + iv;
 
-                BlockId owner = chunk.GetBlockId(
-                    static_cast<uint32_t>(subchunk_local_position.x),
-                    static_cast<uint32_t>(chunk_local_y_base + subchunk_local_position.y),
-                    static_cast<uint32_t>(subchunk_local_position.z));
+                const BlockId owner = chunk.GetBlockId(
+                    static_cast<uint32_t>(local.x),
+                    static_cast<uint32_t>(local.y),
+                    static_cast<uint32_t>(local.z));
 
-                MaskEntry& me = mask[iu * N + iv];
+                MaskEntry& me = mask[static_cast<size_t>(iu) * n_v + iv];
                 me.owner = kAirBlockId;
 
                 if (!IsRenderable(owner)) continue;
-                // Does the block actually render this face?
                 const BlockDefinition* odef = registry_.GetDefinition(owner);
                 if (!odef || !odef->IsFaceRendered(owner_face)) continue;
 
-                // Front neighbor: voxel at local depth L + normal_sign.
-                glm::ivec3 nlp = subchunk_local_position;
-                nlp[d] = L + normal_sign;
+                glm::ivec3 nlp = local;
+                nlp[d] += normal_sign;
 
                 BlockId front_id;
-                if (nlp[d] >= 0 && nlp[d] < N) {
-                    // Inside this subchunk -> query chunk directly.
+                if (nlp.x >= 0 && nlp.x < static_cast<int>(kChunkSizeX) &&
+                    nlp.y >= 0 && nlp.y < static_cast<int>(kChunkSizeY) &&
+                    nlp.z >= 0 && nlp.z < static_cast<int>(kChunkSizeZ)) {
                     front_id = chunk.GetBlockId(
                         static_cast<uint32_t>(nlp.x),
-                        static_cast<uint32_t>(chunk_local_y_base + nlp.y),
+                        static_cast<uint32_t>(nlp.y),
                         static_cast<uint32_t>(nlp.z));
                 } else {
-                    // Boundary -> query neighbor via source (world coords).
-                    glm::ivec3 neighbor_world_position = subchunk_world_origin + subchunk_local_position;
-                    // step across the face by one block along d
-                    neighbor_world_position[d] += normal_sign;
-                    front_id = source.GetBlockIdAtWorld(neighbor_world_position.x, neighbor_world_position.y, neighbor_world_position.z);
+                    const glm::ivec3 world = chunk_origin + nlp;
+                    front_id = source.GetBlockIdAtWorld(world.x, world.y, world.z);
                 }
 
-                // Face is visible iff the neighbour's facing side is NOT solid.
-                if (IsFaceSolid(front_id, neighbor_face)) {
-                    continue; // culled
-                }
+                if (IsFaceSolid(front_id, neighbor_face)) continue;
                 me.owner = owner;
             }
         }
 
         // Greedy merge of the mask: merge contiguous same-owner cells into quads.
-        // Standard 2D greedy rectangle merge over the (u,v) plane.
-        std::array<bool, N * N> merged{};
-        for (int iu = 0; iu < N; ++iu) {
-            for (int iv = 0; iv < N; ++iv) {
-                if (merged[iu * N + iv]) continue;
-                BlockId owner = mask[iu * N + iv].owner;
+        std::vector<uint8_t> merged(cell_count, 0);
+        for (int iu = 0; iu < n_u; ++iu) {
+            for (int iv = 0; iv < n_v; ++iv) {
+                const size_t cell = static_cast<size_t>(iu) * n_v + iv;
+                if (merged[cell]) continue;
+                const BlockId owner = mask[cell].owner;
                 if (owner == kAirBlockId) continue;
-                if (!GetGlobalBlockRegistry().IsBlockOpaque(owner, owner_face)) {
+                if (!registry_.IsBlockOpaque(owner, owner_face)) {
                     out_mesh.opaque = false;
                 }
 
-                // Compute width (along u) and height (along v) of this quad.
                 int w = 1;
-                while (iv + w < N && !merged[iu * N + iv + w]
-                       && mask[iu * N + iv + w].owner == owner) {
+                while (iv + w < n_v) {
+                    const size_t c2 = static_cast<size_t>(iu) * n_v + iv + w;
+                    if (merged[c2] || mask[c2].owner != owner) break;
                     ++w;
                 }
                 int h = 1;
                 bool done = false;
                 while (!done) {
-                    if (iu + h >= N) break;
+                    if (iu + h >= n_u) break;
                     for (int k = 0; k < w; ++k) {
-                        if (merged[(iu + h) * N + iv + k]
-                            || mask[(iu + h) * N + iv + k].owner != owner) {
+                        const size_t c2 = static_cast<size_t>(iu + h) * n_v + iv + k;
+                        if (merged[c2] || mask[c2].owner != owner) {
                             done = true;
                             break;
                         }
@@ -225,79 +245,51 @@ void GreedyMesher::MeshFaceDirection(const ChunkData& chunk,
                     if (!done) ++h;
                 }
 
-                // Mark merged cells.
                 for (int a = 0; a < h; ++a)
                     for (int b = 0; b < w; ++b)
-                        merged[(iu + a) * N + iv + b] = true;
+                        merged[static_cast<size_t>(iu + a) * n_v + iv + b] = 1;
 
-                // Emit a quad. The face is located at sweep depth:
-                //   positive face (+): at local depth L+1 along d
-                //   negative face (-): at local depth L along d
-                float depth_f = static_cast<float>((normal_sign > 0) ? (L + 1) : L);
+                const int depth = sweep_base + L + (normal_sign > 0 ? 1 : 0);
+                glm::ivec3 p00(0), p10(0), p11(0), p01(0);
+                p00[d] = depth; p10[d] = depth; p11[d] = depth; p01[d] = depth;
+                p00[u] = u_base + iu;       p00[v] = v_base + iv;
+                p10[u] = u_base + iu + h;   p10[v] = v_base + iv;
+                p11[u] = u_base + iu + h;   p11[v] = v_base + iv + w;
+                p01[u] = u_base + iu;       p01[v] = v_base + iv + w;
 
-                // Corner (in subchunk-local coords) for (iu, iv) -> (iu+h, iv+w).
-                glm::vec3 corner0(0.0f), corner1(0.0f);
-                corner0[d] = depth_f;
-                corner1[d] = depth_f;
-                corner0[u] = static_cast<float>(iu);
-                corner0[v] = static_cast<float>(iv);
-                corner1[u] = static_cast<float>(iu + h);
-                corner1[v] = static_cast<float>(iv + w);
+                const uint32_t tex = GetTextureIndex(owner, owner_face);
 
-                // Per-face texture: resolve the atlas tile of the owner's face
-                // that points along the emission direction.
-                uint32_t tex = GetTextureIndex(owner, owner_face);
-                glm::vec2 uv_base = AtlasTileOriginUV(tex);
+                auto weld = [&](const glm::ivec3& p) -> uint32_t {
+                    const uint32_t key = PackWeldKey(p);
+                    auto it = weld_map.find(key);
+                    if (it != weld_map.end()) return it->second;
+                    const uint32_t idx = static_cast<uint32_t>(out_mesh.vertices.size());
+                    out_mesh.vertices.emplace_back(glm::vec3(p));
+                    weld_map.emplace(key, idx);
+                    return idx;
+                };
+                const uint32_t i00 = weld(p00);
+                const uint32_t i10 = weld(p10);
+                const uint32_t i11 = weld(p11);
+                const uint32_t i01 = weld(p01);
 
-                // Normal.
-                glm::vec3 normal(0.0f);
-                normal[d] = static_cast<float>(normal_sign);
-
-                glm::vec3 subchunk_chunk_local_base = glm::vec3(0.f, chunk_local_y_base, 0.f);
-
-                // Emit 4 vertices + 2 triangles. chunk local.
-                // Quad corners (in (u,v) local):
-                //   p00 = corner0           (u=iu,    v=iv)
-                //   p10 = corner0 + u*h     (u=iu+h,  v=iv)
-                //   p11 = corner1           (u=iu+h,  v=iv+w)
-                //   p01 = corner0 + v*w     (u=iu,    v=iv+w)
-                glm::vec3 p00 = subchunk_chunk_local_base + corner0;
-                glm::vec3 p10 = subchunk_chunk_local_base + corner0; p10[u] += static_cast<float>(h);
-                glm::vec3 p11 = subchunk_chunk_local_base + corner1;
-                glm::vec3 p01 = subchunk_chunk_local_base + corner0; p01[v] += static_cast<float>(w);
-
-                uint32_t base = static_cast<uint32_t>(out_mesh.vertices.size());
-                out_mesh.vertices.emplace_back(p00, normal, uv_base, tex);
-                out_mesh.vertices.emplace_back(p10, normal, uv_base, tex);
-                out_mesh.vertices.emplace_back(p11, normal, uv_base, tex);
-                out_mesh.vertices.emplace_back(p01, normal, uv_base, tex);
-
-                // Winding: ensure CCW when viewed from the front (normal side),
-                // so backface culling / front-face determination is correct.
-                //
-                // The base winding (0,1,2),(0,2,3) [tri0 = p00,p10,p11] has a
-                // geometric normal that depends on the (d,u,v) axis layout's
-                // handedness: for d in {X,Z} it points +axis[d], but for d == Y
-                // it points -axis[d]. We want the geometric normal to equal the
-                // stored face normal (normal_sign * axis[d]); flip the two
-                // triangles' first two indices when the base winding disagrees.
-                //   d in {X,Z}: base normal = +axis[d] -> flip iff sign < 0.
-                //   d == Y   : base normal = -axis[d] -> flip iff sign > 0.
+                // CCW from the front: the base winding (0,1,2),(0,2,3)
+                // [p00,p10,p11] points +axis[d] for d in {X,Z} and -axis[d] for
+                // d == Y; flip when it disagrees with the face normal
+                // (normal_sign * axis[d]).
                 const bool flip_winding = (d == 1) ? (normal_sign > 0) : (normal_sign < 0);
+                auto emit = [&](uint32_t a, uint32_t b, uint32_t c) {
+                    out_mesh.indices.push_back(a);
+                    out_mesh.indices.push_back(b);
+                    out_mesh.indices.push_back(c);
+                    out_mesh.triangle_materials.push_back(tex);
+                };
                 if (!flip_winding) {
-                    out_mesh.indices.push_back(base + 0);
-                    out_mesh.indices.push_back(base + 1);
-                    out_mesh.indices.push_back(base + 2);
-                    out_mesh.indices.push_back(base + 0);
-                    out_mesh.indices.push_back(base + 2);
-                    out_mesh.indices.push_back(base + 3);
+                    emit(i00, i10, i11);
+                    emit(i00, i11, i01);
                 } else {
-                    out_mesh.indices.push_back(base + 0);
-                    out_mesh.indices.push_back(base + 2);
-                    out_mesh.indices.push_back(base + 1);
-                    out_mesh.indices.push_back(base + 0);
-                    out_mesh.indices.push_back(base + 3);
-                    out_mesh.indices.push_back(base + 2);
+                    emit(i00, i11, i10);
+                    emit(i00, i01, i11);
                 }
             }
         }

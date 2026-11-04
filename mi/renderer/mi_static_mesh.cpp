@@ -800,6 +800,7 @@ TRef<StaticMeshInstance> StaticMeshInstance::Create(Scene *scene, StaticMesh * s
     return {};
 }
 RenderableHeader StaticMeshInstance::GetDeviceRenderableHeader() const {
+    mi_check(static_mesh_ && static_mesh_->GetDeviceStaticMesh(), "StaticMeshInstance has no valid static mesh or device static mesh.");
     return std::bit_cast<RenderableHeader>(StaticMeshInstanceHeader{
         GetStaticMesh()->GetDeviceStaticMesh()->GetIndex(), 0, 0,
         GetRenderableFlags()

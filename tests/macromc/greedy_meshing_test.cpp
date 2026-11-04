@@ -39,6 +39,37 @@ protected:
 // Helper: count triangles in a mesh.
 static uint32_t TriCount(const VoxelMesh& m) { return static_cast<uint32_t>(m.indices.size()) / 3; }
 
+// Validate the mesh's structural contracts: indices in range, the per-triangle
+// material table parallel to the index buffer, and no degenerate triangles.
+static void ValidateMesh(const VoxelMesh& m) {
+    EXPECT_EQ(m.triangle_materials.size(), m.indices.size() / 3)
+        << "material table must be one entry per triangle";
+    for (auto index : m.indices) {
+        ASSERT_LT(index, m.vertices.size()) << "index out of vertex range";
+    }
+    for (size_t i = 0; i + 2 < m.indices.size(); i += 3) {
+        const glm::vec3& a = m.vertices[m.indices[i + 0]].position;
+        const glm::vec3& b = m.vertices[m.indices[i + 1]].position;
+        const glm::vec3& c = m.vertices[m.indices[i + 2]].position;
+        const glm::vec3 n = glm::cross(b - a, c - a);
+        EXPECT_GT(glm::length(n), 1e-6f) << "degenerate triangle";
+    }
+}
+
+// Count triangles whose geometric normal points along `n` (axis-aligned faces).
+static uint32_t CountTrianglesWithNormal(const VoxelMesh& m, const glm::vec3& n) {
+    uint32_t count = 0;
+    for (size_t i = 0; i + 2 < m.indices.size(); i += 3) {
+        const glm::vec3& a = m.vertices[m.indices[i + 0]].position;
+        const glm::vec3& b = m.vertices[m.indices[i + 1]].position;
+        const glm::vec3& c = m.vertices[m.indices[i + 2]].position;
+        const glm::vec3 tri_n = glm::cross(b - a, c - a);
+        const float len = glm::length(tri_n);
+        if (len > 1e-6f && glm::dot(tri_n, n) > 0.5f * len) ++count;
+    }
+    return count;
+}
+
 // ============================================================================
 // Atlas model
 // ============================================================================
@@ -64,18 +95,17 @@ TEST_F(GreedyMeshingTest, SingleStoneBlockProducesSixFaces) {
     SingleChunkVoxelSource source(*chunk, ChunkCoord{0, 0});
 
     VoxelMesh mesh;
-    glm::ivec3 origin(0, 0, 0); // subchunk 0 world origin
-    mesher_->MeshSubChunk(*chunk, ChunkCoord{0, 0}, 0, source, origin, mesh);
+    mesher_->MeshSubChunk(*chunk, ChunkCoord{0, 0}, 0, source, mesh);
 
-    // 6 faces * 2 triangles = 12 triangles.
+    // 6 faces * 2 triangles = 12 triangles; welded cuboid has 8 vertices.
     EXPECT_EQ(TriCount(mesh), 12u);
+    EXPECT_EQ(mesh.vertices.size(), 8u);
+    ValidateMesh(mesh);
 }
 
 // ============================================================================
 // Face culling: two adjacent stone blocks along X should cull the shared face.
-// A 2x1x1 bar of stone merges into one cuboid: 6 faces => 12 triangles
-// (fewer than 2 isolated blocks = 12 tris, but here the 4 long faces are each
-// a single 2-wide merged quad rather than 2 separate quads, so still 6 quads).
+// A 2x1x1 bar of stone merges into one cuboid: 6 faces => 12 triangles.
 // ============================================================================
 TEST_F(GreedyMeshingTest, AdjacentBlocksCullSharedFaces) {
     // 2 blocks along X within subchunk 0.
@@ -85,18 +115,14 @@ TEST_F(GreedyMeshingTest, AdjacentBlocksCullSharedFaces) {
 
     SingleChunkVoxelSource source(*chunk, ChunkCoord{0, 0});
     VoxelMesh mesh;
-    mesher_->MeshSubChunk(*chunk, ChunkCoord{0, 0}, 0, source, glm::ivec3(0,0,0), mesh);
+    mesher_->MeshSubChunk(*chunk, ChunkCoord{0, 0}, 0, source, mesh);
 
     // The bar is one cuboid (2x1x1): 6 faces, each greedily merged into 1 quad.
     // The shared internal X-face between the two blocks is culled.
     EXPECT_EQ(TriCount(mesh), 12u);
-
-    // The +Y top face should be a single merged quad spanning 2 blocks (uv_scale.x=2).
-    bool found_2wide_top = false;
-    for (const auto& v : mesh.vertices) {
-        if (v.normal.y > 0.5f && v.uv_scale.x > 1.5f) { found_2wide_top = true; break; }
-    }
-    EXPECT_TRUE(found_2wide_top) << "+Y face should merge into a 2-wide quad";
+    // All six faces share the same eight cuboid corners.
+    EXPECT_EQ(mesh.vertices.size(), 8u);
+    ValidateMesh(mesh);
 }
 
 // ============================================================================
@@ -112,21 +138,13 @@ TEST_F(GreedyMeshingTest, FlatFloorMergesIntoSingleQuadPerFace) {
 
     SingleChunkVoxelSource source(*chunk, ChunkCoord{0, 0});
     VoxelMesh mesh;
-    mesher_->MeshSubChunk(*chunk, ChunkCoord{0, 0}, 0, source, glm::ivec3(0,0,0), mesh);
+    mesher_->MeshSubChunk(*chunk, ChunkCoord{0, 0}, 0, source, mesh);
 
     // 6 merged quads (one per cuboid face of the 16x1x16 slab) = 12 triangles.
     EXPECT_EQ(TriCount(mesh), 12u);
-
-    // The top (+Y) quad should have uv_scale of (16,16) (spans 16 tiles each way)
-    // Find a vertex with +Y normal and check its uv_scale.
-    bool found_big_quad = false;
-    for (const auto& v : mesh.vertices) {
-        if (v.normal.y > 0.5f && v.uv_scale.x > 15.5f && v.uv_scale.y > 15.5f) {
-            found_big_quad = true;
-            break;
-        }
-    }
-    EXPECT_TRUE(found_big_quad) << "Expected a 16x16 merged top face quad";
+    // The slab's six faces all share the same eight corners.
+    EXPECT_EQ(mesh.vertices.size(), 8u);
+    ValidateMesh(mesh);
 }
 
 // ============================================================================
@@ -136,15 +154,15 @@ TEST_F(GreedyMeshingTest, EmptySubChunkProducesNothing) {
     auto chunk = mi::Create<ChunkData>(ChunkCoord{0, 0}); // all air
     SingleChunkVoxelSource source(*chunk, ChunkCoord{0, 0});
     VoxelMesh mesh;
-    mesher_->MeshSubChunk(*chunk, ChunkCoord{0, 0}, 0, source, glm::ivec3(0,0,0), mesh);
+    mesher_->MeshSubChunk(*chunk, ChunkCoord{0, 0}, 0, source, mesh);
     EXPECT_EQ(TriCount(mesh), 0u);
     EXPECT_TRUE(mesh.vertices.empty());
+    EXPECT_TRUE(mesh.triangle_materials.empty());
 }
 
 // ============================================================================
 // Neighbor boundary: with only the center chunk known (SingleChunkVoxelSource,
-// neighbors treated as air), the +X boundary face at x=15 is kept conservatively.
-// Full cross-chunk neighbor culling is exercised in the scheduler test below.
+// neighbors treated as air), the +X boundary face at x=16 is kept conservatively.
 // ============================================================================
 TEST_F(GreedyMeshingTest, ConservativeBoundaryFaceKeptWhenNeighborUnknown) {
     auto chunk_a = mi::Create<ChunkData>(ChunkCoord{0, 0});
@@ -154,14 +172,11 @@ TEST_F(GreedyMeshingTest, ConservativeBoundaryFaceKeptWhenNeighborUnknown) {
 
     SingleChunkVoxelSource src_a(*chunk_a, ChunkCoord{0,0});
     VoxelMesh ma;
-    mesher_->MeshSubChunk(*chunk_a, ChunkCoord{0,0}, 0, src_a, glm::ivec3(0,0,0), ma);
+    mesher_->MeshSubChunk(*chunk_a, ChunkCoord{0,0}, 0, src_a, ma);
 
-    // A's +X face at x=15 should be KEPT (neighbor unknown => conservative air).
-    uint32_t posx_tris = 0;
-    for (size_t i = 0; i < ma.indices.size(); i += 3) {
-        if (ma.vertices[ma.indices[i]].normal.x > 0.5f) ++posx_tris;
-    }
-    EXPECT_GT(posx_tris, 0u) << "Conservative: A's +X boundary face kept when neighbor unknown";
+    // A's +X face at x=16 should be KEPT (neighbor unknown => conservative air).
+    EXPECT_GT(CountTrianglesWithNormal(ma, glm::vec3(1, 0, 0)), 0u);
+    ValidateMesh(ma);
 }
 
 // ============================================================================
@@ -234,14 +249,11 @@ TEST_F(MeshingSchedulerTest, NeighborSharingCullsBoundaryFaces) {
     auto result_a = ctx_->GetResult(ChunkCoord{0,0});
     ASSERT_NE(result_a, nullptr);
 
-    // Count +X boundary faces in A's subchunk-0 mesh. With B present (solid),
-    // A's +X face at x=15 should be CULLED => zero +X faces in that subchunk.
+    // A's +X seam face at x=16 should be CULLED (B is solid) -> no +X triangles.
     const VoxelMesh& sc0 = result_a->subchunk_meshes[0];
-    uint32_t posx_tris = 0;
-    for (size_t i = 0; i < sc0.indices.size(); i += 3) {
-        if (sc0.vertices[sc0.indices[i]].normal.x > 0.5f) ++posx_tris;
-    }
-    EXPECT_EQ(posx_tris, 0u) << "A's +X seam face must be culled when B (solid) is present";
+    EXPECT_EQ(CountTrianglesWithNormal(sc0, glm::vec3(1, 0, 0)), 0u)
+        << "A's +X seam face must be culled when B (solid) is present";
+    ValidateMesh(sc0);
 }
 
 // Distance priority: nearer chunks should be meshed first. We schedule 3 chunks

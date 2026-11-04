@@ -8,6 +8,7 @@
 #define MACROMC_MESHING_GREEDY_MESHER_H
 
 #include <cstdint>
+#include <unordered_map>
 
 #include "meshing/common.h"
 #include "meshing/types.h"
@@ -61,18 +62,20 @@ private:
     glm::ivec3 origin_;   // world-space block origin of the chunk
 };
 
-// GreedyMesher: stateless greedy meshing over a 16x16x16 subchunk.
+// GreedyMesher: stateless greedy meshing over a 16x16x16 subchunk or a whole
+// chunk.
 //
 // Algorithm (per the design in gigavoxel_lod_definition.md §3.1 / §7.3):
 //   - Iterate the 6 face directions independently.
-//   - For each direction, build a 16x16 mask of "visible face" flags: a face
-//     on block B is visible iff B is renderable AND the neighbor across that
-//     face is not face-solid (air, water, glass, ...).
+//   - For each direction, build a mask of "visible face" flags: a face on block
+//     B is visible iff B is renderable AND the neighbor across that face is not
+//     face-solid (air, water, glass, ...).
 //   - Greedily merge contiguous same-block-type visible faces into quads.
-//   - Each merged quad emits 4 VoxelVertex carrying the atlas tile origin
-//     (uv_base) + tile index. No per-vertex UV: the shader derives the
-//     per-block tiling coordinate from the chunk-local position and the face
-//     normal, so the pattern phase is independent of how quads were merged.
+//   - Vertices are position-only and welded by chunk-local position within the
+//     mesh unit; each triangle records its atlas tile in
+//     VoxelMesh::triangle_materials. The shader derives the face normal and
+//     per-block tiling coordinate from the positions, so the pattern phase is
+//     independent of how quads were merged.
 //
 // The mesher is constructed with the BlockRegistry (to resolve per-face
 // solid/render flags + texture indices) and reused across many subchunks.
@@ -90,6 +93,14 @@ public:
                       const VoxelSource& source,
                       VoxelMesh& out_mesh) const;
 
+    // Mesh the whole chunk as one mesh (cross-subchunk merging + welding), for
+    // far-chunk modes without per-subchunk culling. The VC path uses
+    // MeshSubChunk.
+    void MeshChunk(const MACROMC_WORLD_NAMESPACE::ChunkData& chunk,
+                   const MACROMC_WORLD_NAMESPACE::ChunkCoord& chunk_coord,
+                   const VoxelSource& source,
+                   VoxelMesh& out_mesh) const;
+
 private:
     const MACROMC_REGISTRY_NAMESPACE::BlockRegistry& registry_;
 
@@ -103,14 +114,22 @@ private:
     // Should this block be rendered at all?
     bool IsRenderable(MACROMC_REGISTRY_NAMESPACE::BlockId block_id) const;
 
-    // Meshing primitive for one axis direction. See MeshSubChunk for param meaning.
+    // Meshing primitive for one axis direction.
     // d            : axis index 0=X, 1=Y, 2=Z (sweep along this axis).
     // u, v         : the two transverse axes.
+    // u_base/count, v_base/count : transverse ranges in chunk-local block coords.
+    // sweep_base/count : sweep range along d, in chunk-local block coords.
+    // normal_sign  : +1 (positive face) or -1 (negative face).
+    // weld_map     : packed chunk-local position -> welded vertex index.
+    //                Key = (y << 10) | (x << 5) | z (x/z <= 16, y <= 4096).
     void MeshFaceDirection(const MACROMC_WORLD_NAMESPACE::ChunkData& chunk,
                            const VoxelSource& source,
-                           uint32_t subchunk_index,
                            int d, int u, int v,
-                           int8_t normal_sign,   // +1 (positive face) or -1 (negative face)
+                           int u_base, int u_count,
+                           int v_base, int v_count,
+                           int sweep_base, int sweep_count,
+                           int8_t normal_sign,
+                           std::unordered_map<uint32_t, uint32_t>& weld_map,
                            VoxelMesh& out_mesh) const;
 };
 

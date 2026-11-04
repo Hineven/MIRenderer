@@ -5,116 +5,293 @@
  */
 
 #include <renderer/mi_giga_voxel_heap.h>
+#include <renderer/mi_giga_voxel_region_arena.h>
 
 #include <algorithm>
-#include <cstring>
+#include <limits>
 #include <unordered_map>
+#include <utility>
 
 #include <rdg/rdg_helper.h>
 #include <rhi/rhi.h>
 #include <rhi/rhi_buffer.h>
 
-#include "renderer/mi_buffer_heap.h"
-#include "renderer/mi_renderer_view.h"
+#include <renderer/mi_buffer_heap.h>
+#include <renderer/mi_renderer_view.h>
+#include <renderer/mi_resource_allocator.h>
 
 MI_NAMESPACE_BEGIN
-    // Size classes tuned for greedy-meshed subchunk geometry.
-// Vertex: a 16^3 subchunk greedy-meshes to tens..low-hundreds of verts; 4096
-// covers an extreme fully-distinct subchunk.
-static constexpr std::initializer_list<uint32_t> kVertexClasses = {
-    32u, 64u, 128u, 256u, 512u, 1024u, 2048u, 4096u
+
+
+// Cold chunks are compact and fixed-size while resident; hot chunks carry
+// per-subchunk slack, but the arena slot is the whole chunk range, so a 4x
+// class ratio would dominate that slack and waste most of the fixed hot budget.
+// Both sides use 2x classes; anything above the largest class goes through the
+// exact-size free map.
+static constexpr std::initializer_list<uint32_t> kColdVertexClasses = {
+    32u, 64u, 128u, 256u, 512u, 1024u, 2048u, 4096u, 8192u,
+    16384u, 32768u, 65536u, 131072u, 262144u, 524288u, 1048576u
 };
-// Index count ~= 1.5x vertex count; double the class ceiling to stay safe.
-static constexpr std::initializer_list<uint32_t> kIndexClasses = {
-    64u, 128u, 256u, 512u, 1024u, 2048u, 4096u, 8192u
+static constexpr std::initializer_list<uint32_t> kColdIndexClasses = {
+    64u, 128u, 256u, 512u, 1024u, 2048u, 4096u, 8192u,
+    16384u, 32768u, 65536u, 131072u, 262144u, 524288u, 1048576u, 2097152u
 };
-// Initial capacity of the per-chunk header buffer (rows). Grows on demand.
-// ~3000 active chunks per the streaming budget, so 4096 is a comfortable start.
-static constexpr size_t kInitialChunkHeaderCapacity = 4096;
+static constexpr std::initializer_list<uint32_t> kHotVertexClasses = {
+    256u, 512u, 1024u, 2048u, 4096u, 8192u, 16384u, 32768u,
+    65536u, 131072u, 262144u, 524288u, 1048576u, 2097152u, 4194304u
+};
+static constexpr std::initializer_list<uint32_t> kHotIndexClasses = {
+    512u, 1024u, 2048u, 4096u, 8192u, 16384u, 32768u, 65536u,
+    131072u, 262144u, 524288u, 1048576u, 2097152u, 4194304u
+};
+
+// Grow by 1/2 of the current capacity. Above 2 GB, a single growth is capped at
+// 512 MB; a request beyond that cap fails instead of jumping arbitrarily.
+static size_t NextGigaVoxelCapacity(size_t current, size_t required, size_t element_size) {
+    constexpr size_t kTwoGB = 2ull * 1024 * 1024 * 1024;
+    constexpr size_t kMaxExpandBytes = 512ull * 1024 * 1024;
+    // Element offsets are uint32 in the handles and shader payload.
+    constexpr size_t kMaxElements = std::numeric_limits<uint32_t>::max();
+    size_t next = current + current / 2;
+    if (next < required) next = required;
+    if (current > kTwoGB / element_size) {
+        const size_t max_next = current + kMaxExpandBytes / element_size;
+        if (next > max_next) next = max_next;
+    }
+    if (next > kMaxElements) next = kMaxElements;
+    return next >= required ? next : 0;
+}
+
+// Delays releasing a chunk's geometry ranges until the GPU can no longer read
+// them; queues itself through the owning DeviceBindlessResourceAllocator when
+// the last handle reference drops.
+class GigaVoxelGeometryRangeKeeper final : public DelayedDestructionResource {
+public:
+    GigaVoxelGeometryRangeKeeper(DeviceBindlessResourceAllocator * owner,
+                                 GigaVoxelGeometryHeap * heap,
+                                 GigaVoxelRegionArena::Allocation vertex,
+                                 GigaVoxelRegionArena::Allocation index)
+        : owner_(owner), heap_(heap),
+          vertex_(vertex), index_(index) {
+        mi_check(owner_ != nullptr, "GigaVoxelGeometryRangeKeeper requires an owner.");
+        mi_check(heap_ != nullptr, "GigaVoxelGeometryRangeKeeper requires a heap.");
+    }
+
+    void QueueForDestruction() const override {
+        owner_->EnqueueForDelayedDestruction(const_cast<GigaVoxelGeometryRangeKeeper *>(this));
+    }
+
+protected:
+    ~GigaVoxelGeometryRangeKeeper() override {
+        heap_->ReleaseChunkGeometryRange(vertex_, index_);
+    }
+
+private:
+    DeviceBindlessResourceAllocator * owner_ {};
+    GigaVoxelGeometryHeap * heap_ {};
+    GigaVoxelRegionArena::Allocation vertex_ {};
+    GigaVoxelRegionArena::Allocation index_ {};
+};
 
 GigaVoxelGeometryHeap::GigaVoxelGeometryHeap(RHIBufferUsageFlags vertex_usage,
                                              RHIBufferUsageFlags index_usage,
-                                             size_t initial_vertex_capacity,
-                                             size_t initial_index_capacity)
+                                             size_t vertex_capacity,
+                                             size_t index_capacity,
+                                             DeviceBindlessResourceAllocator * allocator)
     : vertex_usage_(vertex_usage),
       index_usage_(index_usage),
-      vertex_allocator_(initial_vertex_capacity, kVertexClasses),
-      index_allocator_(initial_index_capacity, kIndexClasses),
-      gpu_vertex_capacity_(initial_vertex_capacity),
-      gpu_index_capacity_(initial_index_capacity),
-      gpu_chunk_header_capacity_(kInitialChunkHeaderCapacity) {
-    cpu_vertices_.resize(initial_vertex_capacity);
-    cpu_indices_.resize(initial_index_capacity);
+      allocator_(allocator) {
+    mi_check(vertex_capacity >= kGigaVoxelHotVertexElements,
+             "GigaVoxel vertex capacity must cover the fixed hot prefix.");
+    mi_check(index_capacity >= kGigaVoxelHotIndexElements,
+             "GigaVoxel index capacity must cover the fixed hot prefix.");
+    hot_vertex_arena_ = std::make_unique<GigaVoxelRegionArena>(
+        0, kGigaVoxelHotVertexElements,
+        std::vector<uint32_t>(kHotVertexClasses), false);
+    cold_vertex_arena_ = std::make_unique<GigaVoxelRegionArena>(
+        kGigaVoxelHotVertexElements, vertex_capacity - kGigaVoxelHotVertexElements,
+        std::vector<uint32_t>(kColdVertexClasses), true);
+    hot_index_arena_ = std::make_unique<GigaVoxelRegionArena>(
+        0, kGigaVoxelHotIndexElements,
+        std::vector<uint32_t>(kHotIndexClasses), false);
+    cold_index_arena_ = std::make_unique<GigaVoxelRegionArena>(
+        kGigaVoxelHotIndexElements, index_capacity - kGigaVoxelHotIndexElements,
+        std::vector<uint32_t>(kColdIndexClasses), true);
     gpu_vertex_buffer_ = RHI::Get().CreateBuffer(
-        initial_vertex_capacity * sizeof(VertexT), vertex_usage_);
+        vertex_capacity * sizeof(VertexT), vertex_usage_);
+    gpu_vertex_buffer_->SetName("GigaVoxelGeometryVertexBuffer");
     gpu_index_buffer_ = RHI::Get().CreateBuffer(
-        initial_index_capacity * sizeof(IndexT), index_usage_);
-    // Per-chunk header buffer (SRV-bound). Grows on demand.
-    // cpu_chunk_headers_ is sized to the initial capacity but slot numbering is
-    // owned solely by chunk_header_slot_allocator_ (ExtendableSlotAllocator),
-    // which starts from 0 and is decoupled from this vector's size -- so the
-    // first allocated chunk correctly lands at index 0.
-    cpu_chunk_headers_.resize(kInitialChunkHeaderCapacity);
+        index_capacity * sizeof(IndexT), index_usage_);
+    gpu_index_buffer_->SetName("GigaVoxelGeometryIndexBuffer");
+    // Fixed per-chunk header buffer (rows capped by the 16-bit RT custom index;
+    // see kMaxNumChunkHeaderSlots).
     gpu_chunk_header_buffer_ = RHI::Get().CreateBuffer(
-        {kInitialChunkHeaderCapacity * sizeof(GigaVoxelChunkHeader),
+        {kMaxNumChunkHeaderSlots * sizeof(GigaVoxelChunkHeader),
          RHIBufferUsageFlagBits::kStorage});
+    gpu_chunk_header_buffer_->SetName("GigaVoxelGeometryChunkHeaderBuffer");
+    mi_check(gpu_vertex_buffer_ && gpu_index_buffer_ && gpu_chunk_header_buffer_,
+             "GigaVoxelGeometryHeap: failed to create the backing buffers.");
+}
+
+GigaVoxelGeometryHeap::~GigaVoxelGeometryHeap() = default;
+
+// Growth replaces the RHI buffer and copies the old contents at the same
+// offsets, so no offset rewrite follows. The copy and its destination barrier
+// are recorded back-to-back inside GrowRHIBufferGPU; no offset-consuming
+// command is recorded between them.
+bool GigaVoxelGeometryHeap::GrowVertexCapacity(size_t required_cold) {
+    constexpr size_t kHot = kGigaVoxelHotVertexElements;
+    const size_t current_total = cold_vertex_arena_->GetEnd();
+    const size_t required_total = kHot + required_cold;
+    if (required_total <= current_total) return true;
+    const size_t next_total = NextGigaVoxelCapacity(
+        current_total, required_total, sizeof(VertexT));
+    if (next_total == 0) return false;
+    if (!GrowRHIBufferGPU(gpu_vertex_buffer_, next_total * sizeof(VertexT), vertex_usage_,
+                          RHI::Get().GetGraphicsCommandQueue(),
+                          "GigaVoxelGeometryVertexBuffer")) {
+        return false;
+    }
+    cold_vertex_arena_->GrowCapacity(next_total - kHot);
+    return true;
+}
+
+bool GigaVoxelGeometryHeap::GrowIndexCapacity(size_t required_cold) {
+    constexpr size_t kHot = kGigaVoxelHotIndexElements;
+    const size_t current_total = cold_index_arena_->GetEnd();
+    const size_t required_total = kHot + required_cold;
+    if (required_total <= current_total) return true;
+    const size_t next_total = NextGigaVoxelCapacity(
+        current_total, required_total, sizeof(IndexT));
+    if (next_total == 0) return false;
+    if (!GrowRHIBufferGPU(gpu_index_buffer_, next_total * sizeof(IndexT), index_usage_,
+                          RHI::Get().GetGraphicsCommandQueue(),
+                          "GigaVoxelGeometryIndexBuffer")) {
+        return false;
+    }
+    cold_index_arena_->GrowCapacity(next_total - kHot);
+    return true;
+}
+
+bool GigaVoxelGeometryHeap::CanAllocateHot(uint32_t vertex_count,
+                                           uint32_t index_count) const {
+    // Empty chunks take no range; AllocateChunkGeometry returns a valid empty
+    // handle for them regardless of hot pressure.
+    if (vertex_count == 0 || index_count == 0) return true;
+    return hot_vertex_arena_->CanAllocate(vertex_count) &&
+           hot_index_arena_->CanAllocate(index_count);
 }
 
 uint32_t GigaVoxelGeometryHeap::AllocateChunkHeaderSlot() {
-    uint32_t slot = chunk_header_slot_allocator_.AllocateSlot();
-    if (slot == UINT32_MAX) return 0xFFFFFFFFu;
-    // Keep the CPU mirror at least as large as the issued slot so indexed
-    // writes in UpdateChunkHeader stay in bounds. The allocator is the sole
-    // authority on slot numbering; this resize is purely capacity, never
-    // affecting which slot the next allocation gets.
-    if (cpu_chunk_headers_.size() <= slot) cpu_chunk_headers_.resize(slot + 1);
-    return slot;
+    return chunk_header_slot_allocator_.AllocateSlot();
 }
 
-void GigaVoxelGeometryHeap::FreeChunkHeaderSlot(uint32_t slot) {
+void GigaVoxelGeometryHeap::ReleaseChunkHeaderSlot(uint32_t slot) {
     if (slot == 0xFFFFFFFFu) return;
-    // Clear the row so a stale GPU read returns an empty (zero) chunk rather
-    // than the freed chunk's geometry span. (The slot recycler itself does not
-    // touch storage.)
-    if (slot < cpu_chunk_headers_.size()) {
-        cpu_chunk_headers_[slot] = GigaVoxelChunkHeader{};
-    }
     chunk_header_slot_allocator_.FreeSlot(slot);
 }
 
-GigaVoxelChunkHandle GigaVoxelGeometryHeap::AllocateChunk(uint32_t vertex_count, uint32_t index_count) {
-    GigaVoxelChunkHandle h{};
-    // A chunk header slot is allocated even for empty chunks so the handle has
-    // a valid chunk_header_index the caller can uniformly track; the row just
-    // stores zero counts.
-    h.chunk_header_index = AllocateChunkHeaderSlot();
+void GigaVoxelGeometryHeap::ReleaseHeaderSlot(DeviceBindlessResourceAllocator * owner, uint32_t slot) {
+    // owner is the allocator that owns this heap; it outlives every keeper.
+    if (auto * heap = owner->GetGigaVoxelGeometryHeap()) {
+        heap->ReleaseChunkHeaderSlot(slot);
+    }
+}
+
+void GigaVoxelGeometryHeap::AttachHeaderSlotKeeper(GigaVoxelChunkHandle & handle) {
+    mi_check(allocator_ != nullptr, "GigaVoxelGeometryHeap requires an owning allocator.");
+    handle.header_slot_keeper = TRef<DelayedDestructionResource>(
+        new TDelayedReleaseKeeper<DeviceBindlessResourceAllocator>(
+            allocator_, handle.chunk_header_index, &GigaVoxelGeometryHeap::ReleaseHeaderSlot));
+}
+
+GigaVoxelChunkHandle GigaVoxelGeometryHeap::AllocateChunkGeometry(
+    uint32_t vertex_count, uint32_t index_count, GigaVoxelChunkResidency residency) {
+    GigaVoxelChunkHandle h {};
+    h.residency = residency;
     if (vertex_count == 0 || index_count == 0) {
         // Empty chunk: valid handle, zero-range geometry.
         h.valid = true;
         return h;
     }
-    size_t v_off = vertex_allocator_.Allocate(vertex_count);
-    size_t i_off = index_allocator_.Allocate(index_count);
-    if (v_off == SizeClassAllocator::kInvalidOffset || i_off == SizeClassAllocator::kInvalidOffset) {
-        if (v_off != SizeClassAllocator::kInvalidOffset) vertex_allocator_.Free(v_off, vertex_count);
-        if (i_off != SizeClassAllocator::kInvalidOffset) index_allocator_.Free(i_off, index_count);
-        FreeChunkHeaderSlot(h.chunk_header_index);
-        h.chunk_header_index = 0xFFFFFFFFu;
-        return h; // valid == false
+
+    const bool hot = residency == GigaVoxelChunkResidency::kHot;
+    GigaVoxelRegionArena * vertex_arena =
+        hot ? hot_vertex_arena_.get() : cold_vertex_arena_.get();
+    GigaVoxelRegionArena * index_arena =
+        hot ? hot_index_arena_.get() : cold_index_arena_.get();
+
+    GigaVoxelRegionArena::Allocation vertex_allocation = vertex_arena->Allocate(vertex_count);
+    if (!vertex_allocation.valid) {
+        // The hot budget is fixed: a failure is a retryable pressure condition
+        // and must never trigger a buffer replacement. Cold grows on demand.
+        if (hot) return h;
+        const size_t required_cold =
+            (cold_vertex_arena_->GetTop() - kGigaVoxelHotVertexElements) +
+            cold_vertex_arena_->GetSlotSize(vertex_count);
+        if (!GrowVertexCapacity(required_cold)) return h;
+        vertex_allocation = cold_vertex_arena_->Allocate(vertex_count);
+        if (!vertex_allocation.valid) return h;
     }
-    h.vertex_offset = static_cast<uint32_t>(v_off);
-    h.vertex_count  = vertex_count;
-    h.index_offset  = static_cast<uint32_t>(i_off);
-    h.index_count   = index_count;
+    GigaVoxelRegionArena::Allocation index_allocation = index_arena->Allocate(index_count);
+    if (!index_allocation.valid) {
+        if (hot) {
+            vertex_arena->Free(vertex_allocation);
+            return h;
+        }
+        const size_t required_cold =
+            (cold_index_arena_->GetTop() - kGigaVoxelHotIndexElements) +
+            cold_index_arena_->GetSlotSize(index_count);
+        if (!GrowIndexCapacity(required_cold)) {
+            vertex_arena->Free(vertex_allocation);
+            return h;
+        }
+        index_allocation = cold_index_arena_->Allocate(index_count);
+        if (!index_allocation.valid) {
+            vertex_arena->Free(vertex_allocation);
+            return h;
+        }
+    }
+    if (vertex_allocation.offset > UINT32_MAX || index_allocation.offset > UINT32_MAX) {
+        vertex_arena->Free(vertex_allocation);
+        index_arena->Free(index_allocation);
+        return h;
+    }
+    h.vertex_offset = static_cast<uint32_t>(vertex_allocation.offset);
+    h.vertex_count = vertex_count;
+    h.index_offset = static_cast<uint32_t>(index_allocation.offset);
+    h.index_count = index_count;
+    h.geometry_range_keeper = TRef<DelayedDestructionResource>(
+        new GigaVoxelGeometryRangeKeeper(
+            allocator_, this, vertex_allocation, index_allocation));
     h.valid = true;
     return h;
 }
 
+GigaVoxelChunkHandle GigaVoxelGeometryHeap::AllocateChunk(
+    uint32_t vertex_count, uint32_t index_count, GigaVoxelChunkResidency residency) {
+    GigaVoxelChunkHandle h = AllocateChunkGeometry(vertex_count, index_count, residency);
+    if (!h.valid) return h;
+    // A chunk header slot is allocated even for empty chunks so the handle has
+    // a valid chunk_header_index the caller can uniformly track; the row just
+    // stores zero counts.
+    h.chunk_header_index = AllocateChunkHeaderSlot();
+    if (h.chunk_header_index == 0xFFFFFFFFu) {
+        // 16-bit header slots exhausted. Drop the range keeper; the ranges are
+        // released after the delayed-destruction delay.
+        h.geometry_range_keeper = {};
+        h.valid = false;
+        return h;
+    }
+    AttachHeaderSlotKeeper(h);
+    return h;
+}
+
 void GigaVoxelGeometryHeap::UpdateChunk_Async(const GigaVoxelChunkHandle & handle,
-                                        std::span<const VertexT> vertices,
-                                        std::span<const IndexT> indices,
-                                        RHICommandQueueGraphics * queue,
-                                        BatchedUploadContext * ctx) {
+                                              std::span<const VertexT> vertices,
+                                              std::span<const IndexT> indices,
+                                              RHICommandQueueGraphics * queue,
+                                              BatchedUploadContext * ctx) {
     mi_assert(handle.valid, "UpdateChunk on invalid handle.");
     if (handle.IsEmpty()) {
         mi_assert(vertices.empty() && indices.empty(), "Empty handle but non-empty data.");
@@ -123,227 +300,137 @@ void GigaVoxelGeometryHeap::UpdateChunk_Async(const GigaVoxelChunkHandle & handl
     mi_assert(vertices.size() == handle.vertex_count, "Vertex span size mismatch.");
     mi_assert(indices.size() == handle.index_count, "Index span size mismatch.");
 
-    // Grow CPU mirror if the allocator carved beyond the vector size.
-    if (cpu_vertices_.size() < handle.vertex_offset + handle.vertex_count) {
-        cpu_vertices_.resize(handle.vertex_offset + handle.vertex_count);
-    }
-    if (cpu_indices_.size() < handle.index_offset + handle.index_count) {
-        cpu_indices_.resize(handle.index_offset + handle.index_count);
-    }
-
-    // CPU mirror.
-    std::memcpy(cpu_vertices_.data() + handle.vertex_offset, vertices.data(),
-                vertices.size_bytes());
-    std::memcpy(cpu_indices_.data() + handle.index_offset, indices.data(),
-                indices.size_bytes());
-
-    // GPU incremental upload.
-    EnsureGPUVertexCapacity(handle.vertex_offset + handle.vertex_count, queue);
-    EnsureGPUIndexCapacity(handle.index_offset + handle.index_count, queue);
+    // null queue means "use the global graphics queue".
+    if (!queue) queue = &RHI::Get().GetGraphicsCommandQueue();
 
     if (ctx) {
-        // Barrier all stages (shaders, as build)
-        ctx->AddWithBarrier(RHIBufferSpan{gpu_vertex_buffer_.Raw(), handle.vertex_offset * sizeof(VertexT),
+        ctx->AddWithBarrier(
+            RHIBufferSpan{gpu_vertex_buffer_.Raw(),
+                          handle.vertex_offset * sizeof(VertexT),
                           vertices.size_bytes()},
             vertices.data(), vertices.size_bytes());
-        ctx->AddWithBarrier(RHIBufferSpan{gpu_index_buffer_.Raw(), handle.index_offset * sizeof(IndexT),
+        ctx->AddWithBarrier(
+            RHIBufferSpan{gpu_index_buffer_.Raw(),
+                          handle.index_offset * sizeof(IndexT),
                           indices.size_bytes()},
             indices.data(), indices.size_bytes());
-    } else if (queue) {
+    } else {
         Helpers::Upload_Async(*queue,
-            RHIBufferSpan{gpu_vertex_buffer_.Raw(), handle.vertex_offset * sizeof(VertexT),
+            RHIBufferSpan{gpu_vertex_buffer_.Raw(),
+                          handle.vertex_offset * sizeof(VertexT),
                           vertices.size_bytes()},
             vertices.data(), vertices.size_bytes());
         Helpers::Upload_Async(*queue,
-            RHIBufferSpan{gpu_index_buffer_.Raw(), handle.index_offset * sizeof(IndexT),
+            RHIBufferSpan{gpu_index_buffer_.Raw(),
+                          handle.index_offset * sizeof(IndexT),
                           indices.size_bytes()},
             indices.data(), indices.size_bytes());
     }
 }
 
-void GigaVoxelGeometryHeap::FreeChunk(const GigaVoxelChunkHandle & handle) {
-    if (!handle.valid) {
-        // Even invalid handles may carry an allocated header slot (allocate
-        // succeeded but geometry allocate failed and was already freed). Best
-        // effort: recycle the slot if present.
-        if (handle.chunk_header_index != 0xFFFFFFFFu) FreeChunkHeaderSlot(handle.chunk_header_index);
-        return;
+void GigaVoxelGeometryHeap::FreeChunk(GigaVoxelChunkHandle & handle) {
+    if (!handle.valid) return;
+    // Drop the range keeper (delayed free); the header slot follows when the
+    // handle itself is destroyed.
+    handle.geometry_range_keeper = {};
+    handle.valid = false;
+}
+
+void GigaVoxelGeometryHeap::ReleaseChunkGeometryRange(
+    const GigaVoxelRegionArena::Allocation &vertex,
+    const GigaVoxelRegionArena::Allocation &index) {
+    // Residency is implied by the region an offset falls into. Both regions are
+    // fixed / append-only, so this stays valid across cold growth.
+    if (vertex.offset < kGigaVoxelHotVertexElements) {
+        hot_vertex_arena_->Free(vertex);
+    } else {
+        cold_vertex_arena_->Free(vertex);
     }
-    if (!handle.IsEmpty()) {
-        vertex_allocator_.Free(handle.vertex_offset, handle.vertex_count);
-        index_allocator_.Free(handle.index_offset, handle.index_count);
+    if (index.offset < kGigaVoxelHotIndexElements) {
+        hot_index_arena_->Free(index);
+    } else {
+        cold_index_arena_->Free(index);
     }
-    if (handle.chunk_header_index != 0xFFFFFFFFu) FreeChunkHeaderSlot(handle.chunk_header_index);
+}
+
+size_t GigaVoxelGeometryHeap::GetVertexHighWatermark() const {
+    return std::max(hot_vertex_arena_->GetHighWatermark(),
+                    cold_vertex_arena_->GetHighWatermark());
+}
+
+size_t GigaVoxelGeometryHeap::GetIndexHighWatermark() const {
+    return std::max(hot_index_arena_->GetHighWatermark(),
+                    cold_index_arena_->GetHighWatermark());
+}
+
+GigaVoxelHeapPressure GigaVoxelGeometryHeap::GetPressure() const {
+    GigaVoxelHeapPressure pressure {};
+    pressure.vertex_total_capacity = cold_vertex_arena_->GetEnd();
+    pressure.index_total_capacity = cold_index_arena_->GetEnd();
+    pressure.vertex_hot_capacity = hot_vertex_arena_->GetCapacity();
+    pressure.index_hot_capacity = hot_index_arena_->GetCapacity();
+    pressure.vertex_hot_used = hot_vertex_arena_->GetAllocated();
+    pressure.index_hot_used = hot_index_arena_->GetAllocated();
+    pressure.vertex_cold_capacity = cold_vertex_arena_->GetCapacity();
+    pressure.index_cold_capacity = cold_index_arena_->GetCapacity();
+    pressure.vertex_cold_used = cold_vertex_arena_->GetAllocated();
+    pressure.index_cold_used = cold_index_arena_->GetAllocated();
+    pressure.vertex_cold_top = cold_vertex_arena_->GetTop();
+    pressure.index_cold_top = cold_index_arena_->GetTop();
+    return pressure;
 }
 
 void GigaVoxelGeometryHeap::UpdateChunkHeader(
     const GigaVoxelChunkHandle & handle,
     DeviceUberBufferArrayAllocation * non_empty_subchunk_metadata_allocation,
+    DeviceUberBufferArrayAllocation * material_table_allocation,
     RHICommandQueueGraphics * queue,
     BatchedUploadContext * ctx) {
     if (!handle.valid || handle.chunk_header_index == 0xFFFFFFFFu) return;
-    if (handle.chunk_header_index >= cpu_chunk_headers_.size()) return;
-    GigaVoxelChunkHeader row{};
+    mi_check(handle.chunk_header_index < kMaxNumChunkHeaderSlots,
+             "GigaVoxel chunk header index exceeds the 16-bit header buffer.");
+    // null queue means "use the global graphics queue".
+    if (!queue) queue = &RHI::Get().GetGraphicsCommandQueue();
+    GigaVoxelChunkHeader row {};
     row.VertexOffset = handle.vertex_offset;
-    row.IndexOffset  = handle.index_offset;
-    row.VertexCount  = handle.vertex_count;
-    row.IndexCount   = handle.index_count;
+    row.IndexOffset = handle.index_offset;
+    row.VertexCount = handle.vertex_count;
+    row.IndexCount = handle.index_count;
     // Chunk-local -> world translation. Vertices are chunk-local; the raster /
     // visibility path reads this to place them into world space. (The RT path
     // gets the same placement via the per-chunk TLAS instance transform.)
     row.ChunkOrigin = GigaVoxelChunkWorldOrigin(handle.coord);
     // Referring to non-empty subchunk metadata. Useful for raytracing shader decode.
-    row.NonEmptySubchunkMetadataListOffset_Count = PackNonEmptySubchunkMetadataListOffset_Count(
-        non_empty_subchunk_metadata_allocation->GetElementOffset(), non_empty_subchunk_metadata_allocation->GetElementCount()
-    );
-    cpu_chunk_headers_[handle.chunk_header_index] = row;
-    EnsureGPUChunkHeaderCapacity(handle.chunk_header_index + 1, queue);
+    // An empty chunk has no metadata allocation; store a 0/0 reference (the
+    // chunk is never rasterized or traced, so the reference is never read).
+    uint32_t subchunk_meta_offset = 0;
+    uint32_t subchunk_meta_count = 0;
+    if (non_empty_subchunk_metadata_allocation) {
+        subchunk_meta_offset = non_empty_subchunk_metadata_allocation->GetElementOffset();
+        subchunk_meta_count = non_empty_subchunk_metadata_allocation->GetElementCount();
+    }
+    mi_check(subchunk_meta_offset <= 0x7FFFFFu,
+             "GigaVoxel subchunk metadata offset exceeds the 23-bit header field.");
+    mi_check(subchunk_meta_count <= GIGA_VOXEL_MAX_SUBCHUNKS_PER_CHUNK,
+             "GigaVoxel subchunk count exceeds the 256-subchunk chunk height.");
+    row.NonEmptySubchunkMetadataListOffset_Count =
+        PackNonEmptySubchunkMetadataListOffset_Count(subchunk_meta_offset, subchunk_meta_count);
+    // Per-triangle material table (chunk index-buffer order). Null for empty
+    // chunks; the row then points at element 0, which is never read.
+    row.MaterialTableOffset = material_table_allocation
+        ? material_table_allocation->GetElementOffset() : 0;
     if (ctx) {
-        ctx->AddWithBarrier(RHIBufferSpan{gpu_chunk_header_buffer_.Raw(),
+        ctx->AddWithBarrier(
+            RHIBufferSpan{gpu_chunk_header_buffer_.Raw(),
                           handle.chunk_header_index * sizeof(GigaVoxelChunkHeader),
                           sizeof(GigaVoxelChunkHeader)},
             &row, sizeof(row), RHIPipelineStageFlagBits::kAllShader);
-    } else if (queue) {
+    } else {
         Helpers::Upload_Async(*queue,
             RHIBufferSpan{gpu_chunk_header_buffer_.Raw(),
                           handle.chunk_header_index * sizeof(GigaVoxelChunkHeader),
                           sizeof(GigaVoxelChunkHeader)},
             &row, sizeof(row));
-    }
-}
-
-std::vector<GigaVoxelGeometryHeap::ChunkRelocation>
-GigaVoxelGeometryHeap::Compact(RHICommandQueueGraphics * queue) {
-    // Snapshot the vertex/index CPU data BEFORE the allocator moves offsets,
-    // so we can replay into the new locations.
-    std::vector<VertexT> old_vertices = cpu_vertices_;
-    std::vector<IndexT>  old_indices  = cpu_indices_;
-
-    auto v_relocs = vertex_allocator_.Compact();
-    auto i_relocs = index_allocator_.Compact();
-
-    // The two allocators move independently; we pair relocations by matching
-    // the chunks they belong to via their old offsets. To keep this simple and
-    // correct, we drive both compactions as a unit at the GigaVoxel level
-    // (which owns chunk handles). Here we apply the data moves for whichever
-    // side relocated, keyed on old offset, and emit combined relocations.
-    //
-    // Build lookup of index relocations by old index_offset for pairing.
-    std::unordered_map<size_t, SizeClassAllocator::Relocation *> i_by_old;
-    for (auto & r : i_relocs) i_by_old[r.old_offset] = &r;
-
-    std::vector<ChunkRelocation> out;
-    // We cannot pair vertex/index relocations reliably from inside the heap
-    // (it does not know chunk grouping). Instead emit per-side data moves now
-    // and return the union of relocations; the caller pairs them by chunk.
-    // Apply vertex data moves.
-    for (auto & r : v_relocs) {
-        if (r.new_offset != r.old_offset) {
-            std::memcpy(cpu_vertices_.data() + r.new_offset,
-                        old_vertices.data() + r.old_offset,
-                        r.size * sizeof(VertexT));
-        }
-    }
-    for (auto & r : i_relocs) {
-        if (r.new_offset != r.old_offset) {
-            std::memcpy(cpu_indices_.data() + r.new_offset,
-                        old_indices.data() + r.old_offset,
-                        r.size * sizeof(IndexT));
-        }
-    }
-
-    // Re-upload everything that moved (chunk-granular upload would need chunk
-    // grouping; for the low-frequency compaction path a single full re-upload
-    // of the live range is acceptable).
-    if (queue) {
-        EnsureGPUVertexCapacity(vertex_allocator_.GetHighWatermark(), queue);
-        EnsureGPUIndexCapacity(index_allocator_.GetHighWatermark(), queue);
-        size_t v_bytes = vertex_allocator_.GetHighWatermark() * sizeof(VertexT);
-        size_t i_bytes = index_allocator_.GetHighWatermark() * sizeof(IndexT);
-        if (v_bytes) {
-            Helpers::Upload_Async(*queue,
-                RHIBufferSpan{gpu_vertex_buffer_.Raw(), 0, v_bytes},
-                cpu_vertices_.data(), v_bytes);
-        }
-        if (i_bytes) {
-            Helpers::Upload_Async(*queue,
-                RHIBufferSpan{gpu_index_buffer_.Raw(), 0, i_bytes},
-                cpu_indices_.data(), i_bytes);
-        }
-    }
-
-    // Emit combined relocations: pair vertex relocs with their index relocs by
-    // position (both allocators were compacted identically in order, but their
-    // grouping is unknown here — return vertex relocs with index_offset=0 and
-    // let the caller reconcile via its chunk map). For correctness of the
-    // common single-heap caller we return vertex-side relocations carrying the
-    // matching index relocation when findable.
-    for (auto & vr : v_relocs) {
-        ChunkRelocation cr{};
-        cr.old_h.vertex_offset = static_cast<uint32_t>(vr.old_offset);
-        cr.old_h.vertex_count  = static_cast<uint32_t>(vr.size);
-        cr.new_h.vertex_offset = static_cast<uint32_t>(vr.new_offset);
-        cr.new_h.vertex_count  = static_cast<uint32_t>(vr.size);
-        cr.old_h.valid = cr.new_h.valid = true;
-        out.push_back(cr);
-    }
-    (void)i_by_old; // pairing deferred to caller (GigaVoxel owns chunk grouping)
-    return out;
-}
-
-void GigaVoxelGeometryHeap::EnsureGPUVertexCapacity(size_t needed_elements, RHICommandQueueGraphics * queue) {
-    if (needed_elements <= gpu_vertex_capacity_) return;
-    size_t new_cap = gpu_vertex_capacity_;
-    while (new_cap < needed_elements) new_cap *= 2;
-    // Grow the CPU allocator range to match.
-    vertex_allocator_.ExpandTo(new_cap);
-    if (cpu_vertices_.size() < new_cap) cpu_vertices_.resize(new_cap);
-    // Recreate GPU buffer and re-upload the whole live mirror.
-    gpu_vertex_buffer_ = RHI::Get().CreateBuffer(new_cap * sizeof(VertexT), vertex_usage_);
-    gpu_vertex_capacity_ = new_cap;
-    if (queue) {
-        size_t bytes = vertex_allocator_.GetHighWatermark() * sizeof(VertexT);
-        if (bytes) {
-            Helpers::Upload_Async(*queue,
-                RHIBufferSpan{gpu_vertex_buffer_.Raw(), 0, bytes},
-                cpu_vertices_.data(), bytes);
-        }
-    }
-}
-
-void GigaVoxelGeometryHeap::EnsureGPUIndexCapacity(size_t needed_elements, RHICommandQueueGraphics * queue) {
-    if (needed_elements <= gpu_index_capacity_) return;
-    size_t new_cap = gpu_index_capacity_;
-    while (new_cap < needed_elements) new_cap *= 2;
-    index_allocator_.ExpandTo(new_cap);
-    if (cpu_indices_.size() < new_cap) cpu_indices_.resize(new_cap);
-    gpu_index_buffer_ = RHI::Get().CreateBuffer(new_cap * sizeof(IndexT), index_usage_);
-    gpu_index_capacity_ = new_cap;
-    if (queue) {
-        size_t bytes = index_allocator_.GetHighWatermark() * sizeof(IndexT);
-        if (bytes) {
-            Helpers::Upload_Async(*queue,
-                RHIBufferSpan{gpu_index_buffer_.Raw(), 0, bytes},
-                cpu_indices_.data(), bytes);
-        }
-    }
-}
-
-void GigaVoxelGeometryHeap::EnsureGPUChunkHeaderCapacity(size_t needed_rows, RHICommandQueueGraphics * queue) {
-    if (needed_rows <= gpu_chunk_header_capacity_) return;
-    size_t new_cap = gpu_chunk_header_capacity_;
-    while (new_cap < needed_rows) new_cap *= 2;
-    if (cpu_chunk_headers_.size() < new_cap) cpu_chunk_headers_.resize(new_cap);
-    gpu_chunk_header_buffer_ = RHI::Get().CreateBuffer(
-        {new_cap * sizeof(GigaVoxelChunkHeader), RHIBufferUsageFlagBits::kStorage});
-    gpu_chunk_header_capacity_ = new_cap;
-    if (queue) {
-        size_t bytes = cpu_chunk_headers_.size() * sizeof(GigaVoxelChunkHeader);
-        if (bytes) {
-            Helpers::Upload_Async(*queue,
-                RHIBufferSpan{gpu_chunk_header_buffer_.Raw(), 0, bytes},
-                cpu_chunk_headers_.data(), bytes);
-        }
     }
 }
 

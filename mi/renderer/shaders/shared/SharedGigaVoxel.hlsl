@@ -53,17 +53,29 @@ struct GigaVoxelChunkHeader {
     uint VertexCount;
     uint IndexCount;
     float3 ChunkOrigin;       // World position of the chunk's local-space origin
-    // Offset (in elements) into the per-chunk non-empty subchunk metadata list, and count of entries (24 + 8 bits)
+    // Offset (in elements) into the per-chunk non-empty subchunk metadata list,
+    // and count of entries (23 + 9 bits; a chunk has at most 256 subchunks).
     uint NonEmptySubchunkMetadataListOffset_Count;
+    // Offset (in elements) into the global per-triangle material table
+    // (GigaVoxelMaterialBuffer). Triangle i of this chunk reads entry
+    // MaterialTableOffset + i. The table lives in chunk index-buffer order, so
+    // the raster path uses MaterialTableOffset + PrimitiveIndex and the RT path
+    // uses MaterialTableOffset + SubchunkIndexOffset/3 + PrimitiveIndex.
+    uint MaterialTableOffset;
 };
 
+// Chunks span the full world height (4096 blocks) in 16-block subchunks, so a
+// chunk has at most 256 non-empty subchunks. The packed count field is 9 bits
+// so it can hold that maximum with room to spare.
+#define GIGA_VOXEL_MAX_SUBCHUNKS_PER_CHUNK 256u
+
 FORCEINLINE uint PackNonEmptySubchunkMetadataListOffset_Count(uint Offset, uint Count) {
-    return (Count << 24) | (Offset & 0xFFFFFFu);
+    return ((Count & 0x1FFu) << 23) | (Offset & 0x7FFFFFu);
 }
 #ifndef __cplusplus
 void UnpackNonEmptySubchunkMetadataListOffset_Count(uint Packed, out uint Offset, out uint Count) {
-    Offset = Packed & 0xFFFFFFu;
-    Count  = (Packed >> 24) & 0xFFu;
+    Offset = Packed & 0x7FFFFFu;
+    Count  = (Packed >> 23) & 0x1FFu;
 }
 #endif
 
@@ -78,29 +90,22 @@ void UnpackNonEmptySubchunkMetadataListOffset_Count(uint Packed, out uint Offset
 // =============================================================================
 // GigaVoxelVertex: GPU-friendly vertex format for VC (Vanilla Chunk) geometry.
 //
-// Mirrors macromc::meshing::VoxelVertex field-for-field but lives in the
-// renderer layer (no dependency on macromc). The macromc host code converts
-// VoxelVertex -> GigaVoxelVertex at upload time.
+// Position only: the normal comes from the triangle winding and the material
+// from the per-triangle table (GigaVoxelMaterialBuffer), so one spatial
+// position is one vertex shared by every triangle touching it.
 //
-// Positions are in CHUNK-LOCAL space: the origin is the chunk's min corner, so
-// a vertex at local (0,0,0) sits at the chunk's world placement
-// (GigaVoxelChunkHeader.ChunkOrigin). World position = ChunkOrigin + position.
-// The per-chunk world placement is carried by the TLAS instance transform
-// (ObjectToWorld3x4() in RT) and by GigaVoxelChunkHeader.ChunkOrigin in the
-// raster / visibility path.
+// Positions are chunk-local (origin = the chunk's min corner); world position
+// = ChunkOrigin + position, carried by the TLAS instance transform in RT and
+// by GigaVoxelChunkHeader.ChunkOrigin in the raster / visibility path.
 //
-// Atlas UV: the vertex carries no per-vertex UV. A greedy quad tiles exactly
-// one atlas tile per block, so the tile-local coordinate is recovered from the
-// CHUNK-LOCAL position and the face normal at shading time (see
-// GigaVoxelFaceTileUV in resources/GigaVoxelResources.hlsl). This keeps the
-// tiling phase identical no matter how blocks were merged into quads.
-// uv_base is the atlas-space origin (bottom-left) of the block's tile.
+// Atlas UV: the vertex carries no UV. A greedy quad tiles exactly one atlas
+// tile per block, so the tile-local coordinate is derived from the chunk-local
+// position and the face normal at shading time (GigaVoxelFaceTileUV); the tile
+// origin comes from the per-triangle material entry. This keeps the tiling
+// phase identical no matter how blocks were merged into quads.
 // =============================================================================
 struct GigaVoxelVertex {
     float3 position;        // chunk-local vertex position (meters; world = ChunkOrigin + position)
-    float3 normal;          // axis-aligned face normal (one of +-X/+-Y/+-Z)
-    float2 uv_base;         // atlas-space origin (bottom-left) of the block's tile
-    uint   texture_index;   // block tile index (== BlockDefinition::texture_index)
 };
 
 // =============================================================================

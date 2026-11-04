@@ -14,6 +14,9 @@
 
 MI_NAMESPACE_BEGIN
 
+// Bump allocator for transient host allocations that are released together.
+// Allocate carves from BlockSize blocks; Reset rewinds to the first block, and
+// Release frees every block. Not thread-safe.
 // 512k block by default
 template<size_t BlockSize = 512 * 1024, size_t Alignment = 16>
 class TOneTimeLinearAllocator : public NonCopyable, public NonMovable {
@@ -32,7 +35,7 @@ public:
     void * Allocate (size_t size) {
         if(size == 0) return nullptr; // Silently ignore zero size allocation
         size = RoundUp(size, Alignment);
-        mi_assert(size <= BlockSize, "Allocation size exceeds block size");
+        mi_check(size <= BlockSize, "Allocation size exceeds block size");
         if (!current_) [[unlikely]] {
             auto new_block = reinterpret_cast<Block*>(operator new (sizeof(Block), std::align_val_t(Alignment)));
             new_block->next = nullptr;

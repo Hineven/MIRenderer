@@ -42,7 +42,7 @@ class ChunkRegistry : public mi::RefCounted<> {
 
 ### 2.1 注册即步进 + tick Advance(双层驱动)
 
-- **注册即步进**:`RequestLoad` 内立即 kAbsent→kLoading,创建 `TaskGroup`,在 `TaskGraph` 上 launch worldgen task(`Done(false)` + `BatchEnqueue`,遵循 BatchEnqueue 契约)。task body 在 worker 上 `mi::Create<ChunkData>(coord)` → 调注入的 `ChunkGeneratorFn` 填充 → 写 `shared_ptr<TRef<ChunkData>>` 结果槽 + 置 `done_flag`。
+- **注册即步进**:`RequestLoad` 内立即 kAbsent→kLoading,创建 `TaskGroup`,在 `TaskGraph` 上 launch worldgen task(先 `Done(false)` 挂到 group,再 `Fire()`;Fire 是唯一入队入口)。task body 在 worker 上 `mi::Create<ChunkData>(coord)` → 调注入的 `ChunkGeneratorFn` 填充 → 写 `shared_ptr<TRef<ChunkData>>` 结果槽 + 置 `done_flag`。
 - **tick Advance**:每 tick S0 调一次,遍历所有 kLoading Entry,非阻塞检查 `done_flag`(acquire)。完成的:install ChunkData(TRef 装入 Entry)、kLoading→kReady、应用 pending_sim、加入新 ready 列表。
 
 ### 2.2 生成器注入(打破循环依赖)
