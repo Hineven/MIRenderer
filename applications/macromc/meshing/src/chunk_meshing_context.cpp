@@ -27,7 +27,7 @@ MACROMC_MESHING_NAMESPACE_BEGIN
 // ============================================================================
 class ContextVoxelSource : public VoxelSource {
 public:
-    // A snapshot of {coord -> TRef<ChunkData>} for the center + 26 neighbours.
+    // A snapshot of {coord -> TRef<ChunkData>} for the center + 6 face neighbors.
     // Built by RequestMesh on the gameplay thread; moved into the task body.
     using Snapshot = std::unordered_map<MACROMC_WORLD_NAMESPACE::ChunkCoord,
                                         mi::TRef<MACROMC_WORLD_NAMESPACE::ChunkData>,
@@ -120,18 +120,19 @@ mi::TaskRef ChunkMeshingContext::RequestMesh(ChunkCoord coord, ChunkCoord camera
 
     uint32_t priority = ComputePriority(coord, camera_chunk, max_priority_distance);
 
-    // Snapshot the center + 26 neighbours so the worker does not touch chunks_
-    // directly. Missing vertical neighbours are conservative air until loaded.
+    // Capture exactly the chunks that can cull a boundary face. Every in-world
+    // face neighbor must be ready before dispatch; treating a missing neighbor
+    // as air would bake temporary seam faces into the result. Chunks beyond the
+    // vertical world bounds are air by definition and need no registration.
     ContextVoxelSource::Snapshot snapshot;
-    for (int dy = -1; dy <= 1; ++dy)
-        for (int dz = -1; dz <= 1; ++dz)
-            for (int dx = -1; dx <= 1; ++dx) {
-                ChunkCoord nc{coord.x + dx, coord.y + dy, coord.z + dz};
-                auto nit = chunks_.find(nc);
-                if (nit != chunks_.end() && nit->second.chunk) {
-                    snapshot.emplace(nc, nit->second.chunk);
-                }
-            }
+    snapshot.emplace(coord, entry.chunk);
+    for (const auto& offset : kFaceNeighborChunkOffsets) {
+        const ChunkCoord nc{coord.x + offset.x, coord.y + offset.y, coord.z + offset.z};
+        if (nc.y < 0 || nc.y >= static_cast<int32_t>(kWorldChunkCountY)) continue;
+        auto nit = chunks_.find(nc);
+        if (nit == chunks_.end() || !nit->second.chunk) return nullptr;
+        snapshot.emplace(nc, nit->second.chunk);
+    }
 
     GreedyMesher* mesher_raw = mesher_.Raw();
     // The previous result may still be read by the render thread.

@@ -149,10 +149,10 @@ public:
     std::vector<ViewerImGuiConsole::ConsoleLogEntry> GetLatestUniqueLogs(size_t max_count) const;
     struct ExportedRenderResult {
         std::vector<std::byte> bytes;
-        uint32_t width, height;
+        uint32_t width, height, depth;
         PixelFormatType format;
         std::string name;
-        // False for textures (width/height/format valid); true for raw buffers (size only).
+        // False for textures (width/height/depth/format valid); true for raw buffers (size only).
         bool is_buffer {false};
     };
     std::vector<ExportedRenderResult> GetAndClearExportedFrameResults ();
@@ -164,7 +164,7 @@ public:
         bool is_buffer {false};
         // Textures only:
         PixelFormatType format {PixelFormatType::kUnknown};
-        uint32_t width {0}, height {0};
+        uint32_t width {0}, height {0}, depth {0};
         // Buffers only (requested allocation size in bytes):
         size_t size_bytes {0};
     };

@@ -37,6 +37,7 @@ struct AppZmqExportedRenderResult {
     std::vector<std::byte> bytes;
     uint32_t width = 0;
     uint32_t height = 0;
+    uint32_t depth = 0;
     PixelFormatType format = PixelFormatType::kUnknown;
     std::string name;
     bool is_buffer = false;
@@ -48,6 +49,7 @@ struct AppZmqRDGNamedResourceMeta {
     PixelFormatType format = PixelFormatType::kUnknown;
     uint32_t width = 0;
     uint32_t height = 0;
+    uint32_t depth = 0;
     size_t size_bytes = 0;
 };
 

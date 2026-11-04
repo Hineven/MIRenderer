@@ -30,10 +30,13 @@ MI_NAMESPACE_BEGIN
 namespace {
 
 // ---- Config for the bring-up terrain --------------------------------------
-// A small XZ grid with two vertical layers, enough to cover the simple
-// terrain generator's default 64 +/- 32m height range.
+// A small XZ grid with two rendered vertical layers, enough to cover the simple
+// terrain generator's default 64 +/- 32m height range. Generate a one-chunk halo
+// so every rendered chunk has the six face neighbors required for meshing.
 constexpr int kBringUpChunkRadius = 7;
 constexpr int kBringUpChunkCountY = 2;
+constexpr int kBringUpGenerationRadius = kBringUpChunkRadius + 1;
+constexpr int kBringUpGenerationCountY = kBringUpChunkCountY + 1;
 
 } // namespace
 
@@ -56,9 +59,9 @@ mi::TRef<GigaVoxelInstance> CreateGigaVoxelBringUp(
 
     SimpleTerrainWorldgen worldgen(1337u);
     ChunkCoord camera_chunk {0, 0, 0};
-    for (int cy = 0; cy < kBringUpChunkCountY; ++cy) {
-        for (int cz = -kBringUpChunkRadius; cz <= kBringUpChunkRadius; ++cz) {
-            for (int cx = -kBringUpChunkRadius; cx <= kBringUpChunkRadius; ++cx) {
+    for (int cy = 0; cy < kBringUpGenerationCountY; ++cy) {
+        for (int cz = -kBringUpGenerationRadius; cz <= kBringUpGenerationRadius; ++cz) {
+            for (int cx = -kBringUpGenerationRadius; cx <= kBringUpGenerationRadius; ++cx) {
                 ChunkCoord coord {cx, cy, cz};
                 auto chunk = mi::Create<ChunkData>(coord);
                 worldgen.GenerateChunk(shell.Raw(), coord, chunk.Raw());
@@ -76,6 +79,11 @@ mi::TRef<GigaVoxelInstance> CreateGigaVoxelBringUp(
         ctx->RegisterChunk(coord, chunk);
     }
     for (const auto & [coord, chunk] : shell->GetAllChunks()) {
+        if (coord.y >= kBringUpChunkCountY ||
+            coord.x < -kBringUpChunkRadius || coord.x > kBringUpChunkRadius ||
+            coord.z < -kBringUpChunkRadius || coord.z > kBringUpChunkRadius) {
+            continue;
+        }
         auto task = ctx->RequestMesh(coord, camera_chunk);
         if (task) mi::TaskGraph::Get().WaitForTask(task);
     }

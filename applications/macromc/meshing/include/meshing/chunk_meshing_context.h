@@ -43,10 +43,10 @@ struct ChunkMeshState {
 // Responsibilities:
 //   1. Neighbor sharing via TRef lease (NOT a lock): each Entry holds a
 //      TRef<ChunkData> for its center chunk. A mesh task snapshots TRef copies
-//      of the center + 26 neighbours at scheduling time (sync-gate B has already
-//      passed, so the voxel set is stable) and meshes against the snapshot
-//      lock-free. This realises TICK_PACING §3.3(II) — zero fine-grained locks
-//      on the hot path.
+//      of the center + 6 face neighbors at scheduling time (sync-gate B has
+//      already passed, so the voxel set is stable) and meshes against the
+//      snapshot lock-free. This realises TICK_PACING §3.3(II) — zero fine-grained
+//      locks on the hot path.
 //   2. Distance-based priority: RequestMesh() computes priority from the camera
 //      chunk; nearer chunks get higher priority so the world loads near->far.
 //   3. Per-chunk TaskGroup: each chunk's mesh job(s) live in a TaskGroup, so a
@@ -81,12 +81,13 @@ public:
 
     // Request (re-)meshing of a chunk. Schedules one greedy-mesh task that meshes
     // all subchunks into the chunk's VoxelMeshJobResult. The task captures TRef
-    // snapshots of the center + 26 neighbours (those currently registered) so it
-    // can read boundary voxels lock-free on the worker.
+    // snapshots of the center + 6 face neighbors so it can read boundary voxels
+    // lock-free on the worker. Every in-world face neighbor must be registered;
+    // vertical neighbors outside the world height are treated as air.
     //   camera_chunk : the chunk the camera is in, for distance-based priority.
     //   max_priority_distance : chunks farther than this get priority 0.
-    // Returns the task (so the caller can wait/cancel). Nullptr if the
-    // chunk isn't registered.
+    // Returns the task (so the caller can wait/cancel). Nullptr if the chunk or
+    // any required face neighbor isn't registered, or a mesh is already running.
     mi::TaskRef RequestMesh(MACROMC_WORLD_NAMESPACE::ChunkCoord coord,
                             MACROMC_WORLD_NAMESPACE::ChunkCoord camera_chunk,
                             uint32_t max_priority_distance = 128);

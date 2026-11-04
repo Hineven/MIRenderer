@@ -86,7 +86,7 @@ public:
     //      pending_unloads_ (grace).
     //   2. FlushGraceQueue() — unloads chunks whose grace expired.
     //   3. registry_->Advance() — harvests finished worldgen; newly-ready chunks
-    //      + their resident neighbours are added to the dirty set.
+    //      + their resident face neighbors are added to the dirty set.
     void Tick(ChunkCoord cam_chunk);
 
     // Drain and return the dirty set. Called by the app's S2 stage to decide

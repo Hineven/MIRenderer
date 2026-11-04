@@ -9,6 +9,7 @@
 
 #include "world/common.h"
 #include "world/types.h"
+#include <array>
 #include <glm/glm.hpp>
 
 MACROMC_WORLD_NAMESPACE_BEGIN
@@ -50,6 +51,14 @@ FORCEINLINE glm::ivec3 ChunkCoordToBlockOrigin(const ChunkCoord& chunk_coord) {
         chunk_coord.z * static_cast<int>(kChunkSizeZ)
     );
 }
+
+// The six chunks sharing a face with a chunk. Edge and corner neighbors do not
+// participate in boundary-face culling.
+static constexpr std::array<ChunkCoord, 6> kFaceNeighborChunkOffsets = {
+    ChunkCoord{1, 0, 0}, ChunkCoord{-1, 0, 0},
+    ChunkCoord{0, 1, 0}, ChunkCoord{0, -1, 0},
+    ChunkCoord{0, 0, 1}, ChunkCoord{0, 0, -1},
+};
 
 // Convert a local Y coordinate (0~63) to the Y section index (0~3).
 FORCEINLINE uint8_t LocalYToSubChunkIndex(uint32_t ly) {

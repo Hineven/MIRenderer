@@ -1,4 +1,5 @@
 #include "headers/RadiometryAndColorSpace.hlsl"
+#include "headers/FidelityFXLPM.hlsl"
 #include "resources/CommonSamplerResources.hlsl"
 
 struct DrawToOutputUB {
@@ -6,7 +7,8 @@ struct DrawToOutputUB {
     float  Exposure;
     uint   MappingType;
     uint   OverrideAlphaMaskTo1;
-    uint3  Padding;
+    uint   TonemapType;
+    uint2  Padding;
 };
 ConstantBuffer<DrawToOutputUB> UB;
 
@@ -34,7 +36,11 @@ float4 PS_Main (float4 Position : SV_POSITION) : SV_TARGET {
     float2 UV = Position.xy / UB.InTextureDimensions;
     float4 InValue = InTexture.SampleLevel(LinearEdgeSampler, UV, 0);
     float3 Mapped = 0;
-    if(UB.MappingType == 0) Mapped = ACEStonemap(InValue.rgb * exp(UB.Exposure));
+    if(UB.MappingType == 0) {
+        float3 Exposed = InValue.rgb * exp(UB.Exposure);
+        if(UB.TonemapType == 1) Mapped = LPMTonemap709(Exposed);
+        else Mapped = ACEStonemap(Exposed);
+    }
     else if(UB.MappingType == 1) Mapped = InValue.rgb; // Mapped automatically by specifying SRGB format on the output target
     float Alpha = UB.OverrideAlphaMaskTo1 == 1 ? 1.0f : InValue.a;
     return float4(Mapped, saturate(Alpha));

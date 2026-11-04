@@ -285,7 +285,8 @@ static bool PackRequestedFrameExport(
     std::vector<std::byte> bytes;
     uint32_t w = 0;
     uint32_t h = 0;
-    if (!ReadbackRDGTextureToBytes(texture, format, bytes, w, h)) {
+    uint32_t d = 0;
+    if (!ReadbackRDGTextureToBytes(texture, format, bytes, w, h, &d)) {
         return false;
     }
 
@@ -293,6 +294,7 @@ static bool PackRequestedFrameExport(
     res.bytes = std::move(bytes);
     res.width = w;
     res.height = h;
+    res.depth = d;
     res.format = format;
     res.name = name;
     app.exported_render_results_.push_back(std::move(res));
@@ -1288,6 +1290,7 @@ void ViewerApp::Run(std::unique_ptr<MIInfraInterface>&& infra, const MainLoopSta
                         meta.format = desc.format;
                         meta.width = desc.dimensions.width;
                         meta.height = desc.dimensions.height;
+                        meta.depth = desc.dimensions.depth;
                     }
                     rdg_named_resource_cache_.push_back(std::move(meta));
                 }
@@ -1365,12 +1368,14 @@ void ViewerApp::Run(std::unique_ptr<MIInfraInterface>&& infra, const MainLoopSta
                 res.is_buffer = keeper.is_buffer;
                 if (keeper.is_buffer) {
                     ok = ReadbackRDGBufferToBytes(static_cast<RDGBuffer*>(resource), res.bytes);
-                    res.width = 0; res.height = 0;
+                    res.width = 0; res.height = 0; res.depth = 0;
                     res.format = PixelFormatType::kUnknown;
                 } else {
                     auto * tex = static_cast<RDGTexture*>(resource);
                     res.format = tex->GetDesc().format;
-                    ok = ReadbackRDGTextureToBytes(tex, res.format, res.bytes, res.width, res.height);
+                    ok = ReadbackRDGTextureToBytes(
+                        tex, res.format, res.bytes, res.width, res.height, &res.depth
+                    );
                 }
                 if (ok) {
                     exported_render_results_.push_back(std::move(res));

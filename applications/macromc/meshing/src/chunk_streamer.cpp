@@ -6,6 +6,7 @@
 
 #include "meshing/chunk_streamer.h"
 #include "meshing/chunk_meshing_context.h"
+#include "world/chunk_coord.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -33,22 +34,16 @@ void ChunkStreamer::Tick(ChunkCoord cam_chunk) {
     FlushGraceQueue();
 
     // 3. Harvest finished async worldgen; mark newly-ready chunks + their
-    //    resident neighbours dirty so S2 will (re-)mesh them. The neighbour
-    //    marking eliminates conservative boundary faces that were kept while
-    //    the neighbour was still loading (neighbour-unknown => air).
+    //    resident face neighbors dirty so S2 will (re-)mesh them. Only face
+    //    neighbors share boundary faces with the completed chunk.
     auto newly_ready = registry_->Advance();
     for (const auto& coord : newly_ready) {
         dirty_set_.insert(coord);
-        for (int dy = -1; dy <= 1; ++dy) {
-            for (int dz = -1; dz <= 1; ++dz) {
-                for (int dx = -1; dx <= 1; ++dx) {
-                    if (dx == 0 && dy == 0 && dz == 0) continue;
-                    ChunkCoord nc{coord.x + dx, coord.y + dy, coord.z + dz};
-                    // Only neighbours already resident need a re-mesh; absent ones
-                    // will be meshed fresh when they load.
-                    if (registry_->Find(nc)) dirty_set_.insert(nc);
-                }
-            }
+        for (const auto& offset : kFaceNeighborChunkOffsets) {
+            const ChunkCoord nc{coord.x + offset.x, coord.y + offset.y, coord.z + offset.z};
+            // Only neighbors already resident need a re-mesh; absent ones will
+            // be meshed fresh after their own neighborhood becomes ready.
+            if (registry_->Find(nc)) dirty_set_.insert(nc);
         }
     }
 }

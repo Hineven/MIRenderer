@@ -89,7 +89,7 @@ const std::vector<AppZmqRDGNamedResourceMeta>& ViewerZmqServer::GetRDGNamedResou
     rdg_resource_cache_.reserve(viewer_->GetRDGNamedResourceCache().size());
     for (const auto& meta : viewer_->GetRDGNamedResourceCache()) {
         rdg_resource_cache_.push_back({
-            meta.name, meta.is_buffer, meta.format, meta.width, meta.height, meta.size_bytes
+            meta.name, meta.is_buffer, meta.format, meta.width, meta.height, meta.depth, meta.size_bytes
         });
     }
     return rdg_resource_cache_;
@@ -102,7 +102,7 @@ std::vector<AppZmqExportedRenderResult> ViewerZmqServer::TakeExportedResults() {
     results.reserve(viewer_results.size());
     for (auto& res : viewer_results) {
         results.push_back({
-            std::move(res.bytes), res.width, res.height, res.format, std::move(res.name), res.is_buffer
+            std::move(res.bytes), res.width, res.height, res.depth, res.format, std::move(res.name), res.is_buffer
         });
     }
     return results;

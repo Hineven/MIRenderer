@@ -498,7 +498,9 @@ void RendererView::InitFrame () {
 
     // Dynamic sky cubemaps: persistent, created once (see the member comment in
     // mi_renderer_view.h — the integrate/blur passes are camera-independent and rerun
-    // only on atmosphere state changes).
+    // only on atmosphere state changes). SetExport keeps their RDG allocations and
+    // contents alive during frames with no sky writer; transfer usage is part of the
+    // original descriptor so a later debug export cannot move them to another pool class.
     if (!dynamic_sky_.raw_skycube_) {
         dynamic_sky_.raw_skycube_ = RDGTexture::Create(
             RHITextureDesc {
@@ -506,18 +508,22 @@ void RendererView::InitFrame () {
                     kDynamicSkyResolution / 4, kDynamicSkyResolution / 4, 1
                 }, 1, 6, PixelFormatType::kR16G16B16A16_FLOAT,
                 RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kUnorderedAccess
+                    | RHITextureUsageFlagBits::kTransferSrc
             }
         );
         dynamic_sky_.raw_skycube_->SetName("RawDynamicSky");
+        dynamic_sky_.raw_skycube_->SetExport();
         dynamic_sky_.out_skycube_ = RDGTexture::Create(
             RHITextureDesc {
                 RHITextureType::kCube, RHITextureDimensions {
                     kDynamicSkyResolution / 4, kDynamicSkyResolution / 4, 1
                 }, 1, 6, PixelFormatType::kR16G16B16A16_FLOAT,
                 RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kUnorderedAccess
+                    | RHITextureUsageFlagBits::kTransferSrc
             }
         );
         dynamic_sky_.out_skycube_->SetName("DynamicSky");
+        dynamic_sky_.out_skycube_->SetExport();
     }
 
     // The sky / atmosphere persistent LUTs (transmittance LUT, multi-scatter LUTs, aerial

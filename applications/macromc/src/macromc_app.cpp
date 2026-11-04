@@ -601,6 +601,9 @@ void MacroMCApp::StageS2_Derivation() {
         cam_chunk = BlockWorldToChunkCoord(cam_block);
     }
 
+    // Register each ready chunk before requesting its mesh. RequestMesh rejects
+    // an incomplete six-face neighborhood, leaving the request queued until the
+    // missing neighbors become ready in this or a later tick.
     for (auto it = mesh_requests_.begin(); it != mesh_requests_.end();) {
         const ChunkCoord coord = *it;
         if (!chunk_registry_->Find(coord)) {
@@ -762,6 +765,7 @@ void MacroMCApp::RenderFrame() {
                 meta.format = desc.format;
                 meta.width = desc.dimensions.width;
                 meta.height = desc.dimensions.height;
+                meta.depth = desc.dimensions.depth;
             }
             rdg_named_resource_cache_.push_back(std::move(meta));
         }
@@ -815,7 +819,7 @@ void MacroMCApp::RenderFrame() {
             AppZmqExportedRenderResult result;
             result.name = name;
             if (texture && ReadbackRDGTextureToBytes(
-                texture, format, result.bytes, result.width, result.height)) {
+                texture, format, result.bytes, result.width, result.height, &result.depth)) {
                 result.format = format;
                 exported_render_results_.push_back(std::move(result));
             } else {
@@ -838,7 +842,7 @@ void MacroMCApp::RenderFrame() {
                 auto* texture = static_cast<RDGTexture*>(resource);
                 result.format = texture->GetDesc().format;
                 ok = ReadbackRDGTextureToBytes(
-                    texture, result.format, result.bytes, result.width, result.height
+                    texture, result.format, result.bytes, result.width, result.height, &result.depth
                 );
             }
             if (ok) exported_render_results_.push_back(std::move(result));

@@ -24,9 +24,15 @@
 MI_NAMESPACE_BEGIN
 static CVar<float> CVar_Exposure(
     "r.output.exposure",
-    "Exposure value for the final output. "
-    "This is used to adjust the brightness of the final image.",
-    0.0f
+    "Natural-log exposure for the final output. "
+    "Linear HDR color is multiplied by exp(value) before tone mapping.",
+    0.25f
+);
+
+static CVar<int> CVar_TonemapType(
+    "r.output.tonemap_type",
+    "Output tone mapper: 0 = ACES (Narkowicz fit), 1 = AMD FidelityFX LPM (Rec.709)",
+    1
 );
 
 static CVar<bool> CVar_EnableAccumulation(
@@ -195,7 +201,8 @@ public:
         float Exposure;
         uint  MappingType;
         uint  OverrideAlphaMaskTo1;
-        glm::uvec3 Padding;
+        uint  TonemapType;
+        glm::uvec2 Padding;
     };
     BEGIN_SHADER_PARAMETERS(Parameters)
         SHADER_UNIFORM_BUFFER(DrawToOutputUB, UB)
@@ -290,6 +297,7 @@ void Renderer::Render_DrawToOutput(
         params->UB->Exposure = CVar_Exposure.Get();
         params->UB->MappingType = static_cast<uint>(mapping_type);
         params->UB->OverrideAlphaMaskTo1 = (flags & PostProcessingFlagBits::eOverrideAlphaMaskTo1) ? 1 : 0;
+        params->UB->TonemapType = static_cast<uint>(std::clamp(CVar_TonemapType.Get(), 0, 1));
         params->Output = output;
         params->Output.load_op = output_load_op;
         params->Output.store_op = RHIStoreOpType::kStore;

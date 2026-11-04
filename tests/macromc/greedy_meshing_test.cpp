@@ -240,6 +240,14 @@ protected:
         mi::DestroyInfra();
     }
 
+    void RegisterMissingAirFaceNeighbors(ChunkCoord center) {
+        for (const auto& offset : kFaceNeighborChunkOffsets) {
+            const ChunkCoord coord{center.x + offset.x, center.y + offset.y, center.z + offset.z};
+            if (coord.y < 0 || coord.y >= static_cast<int>(kWorldChunkCountY)) continue;
+            ctx_->RegisterChunk(coord, mi::Create<ChunkData>(coord));
+        }
+    }
+
     mi::TRef<ChunkMeshingContext> ctx_;
 };
 
@@ -253,6 +261,7 @@ TEST_F(MeshingSchedulerTest, RequestMeshProducesResult) {
                 chunk->SetBlock(x, y, z, BuiltinBlocks::kStoneId);
 
     ctx_->RegisterChunk(ChunkCoord{0,0,0}, chunk);
+    RegisterMissingAirFaceNeighbors(ChunkCoord{0,0,0});
     auto task = ctx_->RequestMesh(ChunkCoord{0,0,0}, ChunkCoord{0,0,0});
     ASSERT_NE(task, nullptr);
 
@@ -279,6 +288,7 @@ TEST_F(MeshingSchedulerTest, NeighborSharingCullsBoundaryFaces) {
 
     ctx_->RegisterChunk(ChunkCoord{0,0,0}, chunk_a);
     ctx_->RegisterChunk(ChunkCoord{1,0,0}, chunk_b);
+    RegisterMissingAirFaceNeighbors(ChunkCoord{0,0,0});
 
     // Mesh A ALONE first (B registered but not yet meshed is fine -- B's data
     // is present in the context, so the seam face should be culled regardless).
@@ -306,6 +316,7 @@ TEST_F(MeshingSchedulerTest, VerticalNeighborSharingCullsBoundaryFaces) {
 
     ctx_->RegisterChunk(ChunkCoord{0,0,0}, lower);
     ctx_->RegisterChunk(ChunkCoord{0,1,0}, upper);
+    RegisterMissingAirFaceNeighbors(ChunkCoord{0,0,0});
     auto task = ctx_->RequestMesh(ChunkCoord{0,0,0}, ChunkCoord{0,0,0});
     mi::TaskGraph::Get().WaitForTask(task);
 
@@ -315,6 +326,51 @@ TEST_F(MeshingSchedulerTest, VerticalNeighborSharingCullsBoundaryFaces) {
     EXPECT_EQ(CountTrianglesWithNormal(top_section, glm::vec3(0, 1, 0)), 0u)
         << "the y=64 seam must be culled by the upper chunk";
     ValidateMesh(top_section);
+}
+
+TEST_F(MeshingSchedulerTest, RequestMeshWaitsForAllSixFaceNeighbors) {
+    const ChunkCoord center{0, 1, 0};
+    ctx_->RegisterChunk(center, mi::Create<ChunkData>(center));
+    EXPECT_EQ(ctx_->RequestMesh(center, center), nullptr);
+
+    int registered_neighbors = 0;
+    for (const auto& offset : kFaceNeighborChunkOffsets) {
+        const ChunkCoord coord{center.x + offset.x, center.y + offset.y, center.z + offset.z};
+        ctx_->RegisterChunk(coord, mi::Create<ChunkData>(coord));
+        ++registered_neighbors;
+        if (registered_neighbors < 6) {
+            EXPECT_EQ(ctx_->RequestMesh(center, center), nullptr);
+        }
+    }
+
+    // No edge or corner neighbors are registered; the six face neighbors are
+    // sufficient for every visibility query made by the greedy mesher.
+    auto task = ctx_->RequestMesh(center, center);
+    ASSERT_NE(task, nullptr);
+    mi::TaskGraph::Get().WaitForTask(task);
+    EXPECT_NE(ctx_->GetResult(center), nullptr);
+}
+
+TEST_F(MeshingSchedulerTest, SixSolidFaceNeighborsCullEveryChunkBoundary) {
+    const ChunkCoord center{-1, 1, -1};
+    auto center_chunk = mi::Create<ChunkData>(center);
+    center_chunk->Fill(BuiltinBlocks::kStoneId);
+    ctx_->RegisterChunk(center, center_chunk);
+
+    for (const auto& offset : kFaceNeighborChunkOffsets) {
+        const ChunkCoord coord{center.x + offset.x, center.y + offset.y, center.z + offset.z};
+        auto chunk = mi::Create<ChunkData>(coord);
+        chunk->Fill(BuiltinBlocks::kStoneId);
+        ctx_->RegisterChunk(coord, chunk);
+    }
+
+    auto task = ctx_->RequestMesh(center, center);
+    ASSERT_NE(task, nullptr);
+    mi::TaskGraph::Get().WaitForTask(task);
+    auto result = ctx_->GetResult(center);
+    ASSERT_NE(result, nullptr);
+    EXPECT_EQ(result->GetTotalTriangleCount(), 0u)
+        << "all six chunk boundaries are covered by solid neighbors";
 }
 
 // Distance priority: nearer chunks should be meshed first. We schedule 3 chunks
@@ -331,6 +387,9 @@ TEST_F(MeshingSchedulerTest, DistancePriorityMeshesNearestFirst) {
     ctx_->RegisterChunk(ChunkCoord{0,0,0}, c0);
     ctx_->RegisterChunk(ChunkCoord{1,0,0}, c1);
     ctx_->RegisterChunk(ChunkCoord{2,0,0}, c2);
+    RegisterMissingAirFaceNeighbors(ChunkCoord{0,0,0});
+    RegisterMissingAirFaceNeighbors(ChunkCoord{1,0,0});
+    RegisterMissingAirFaceNeighbors(ChunkCoord{2,0,0});
 
     // Camera at origin chunk (0,0,0). max distance 128.
     auto t0 = ctx_->RequestMesh(ChunkCoord{0,0,0}, ChunkCoord{0,0,0}, 128);

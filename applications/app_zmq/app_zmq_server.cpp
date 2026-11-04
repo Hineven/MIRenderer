@@ -281,6 +281,7 @@ std::vector<AppZmqServer::RpcHandler> AppZmqServer::BuildRpcTable() {
                     item["format"] = ToString(meta.format);
                     item["width"] = meta.width;
                     item["height"] = meta.height;
+                    item["depth"] = meta.depth;
                 }
                 resources.push_back(std::move(item));
             }
@@ -573,6 +574,7 @@ void AppZmqServer::ReplyExportedFrame(std::vector<std::string> skipped_channels)
             {"kind", res.is_buffer ? "buffer" : "texture"},
             {"width", res.width},
             {"height", res.height},
+            {"depth", res.depth},
             {"format", ToString(res.format)},
             {"size_bytes", res.bytes.size()}
         };

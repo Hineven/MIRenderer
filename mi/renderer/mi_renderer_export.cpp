@@ -41,7 +41,8 @@ bool ReadbackRDGTextureToBytes(
     PixelFormatType fmt,
     std::vector<std::byte>& out_bytes,
     uint32_t& out_w,
-    uint32_t& out_h
+    uint32_t& out_h,
+    uint32_t* out_d
 ) {
     if (!rdg_tex) return false;
     auto tex = rdg_tex->GetRHI();
@@ -53,14 +54,12 @@ bool ReadbackRDGTextureToBytes(
 
     auto& rhi = RHI::Get();
     auto& queue = rhi.GetGraphicsCommandQueue();
-    mi_check(tex->GetDepth() == 1,
-        "ReadbackRDGTextureToBytes: 3D texture readback is not supported yet "
-        "(texture '{}' has depth {}).", rdg_tex->GetName(), tex->GetDepth());
 
     const uint32_t w = tex->GetWidth();
     const uint32_t h = tex->GetHeight();
+    const uint32_t d = tex->GetDepth();
     const size_t bpp = GetPixelFormatBytesPerPixel(fmt);
-    const size_t byte_size = size_t(w) * size_t(h) * bpp;
+    const size_t byte_size = size_t(w) * size_t(h) * size_t(d) * bpp;
     auto readback = rhi.CreateBuffer(byte_size, RHIBufferUsageFlagBits::kReadback);
 
     queue.MemoryBarrier();
@@ -82,6 +81,7 @@ bool ReadbackRDGTextureToBytes(
     readback->Unmap();
     out_w = w;
     out_h = h;
+    if (out_d) *out_d = d;
     return true;
 }
 

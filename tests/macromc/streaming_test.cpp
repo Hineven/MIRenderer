@@ -421,14 +421,34 @@ TEST_F(StreamingStressTest, S3PollsCompletedMeshesFromS2) {
     // Find() returns a non-owning presence check; the owning TRef lease for the
     // meshing context comes from WorldShellData (the sole owner).
     std::unordered_set<ChunkCoord, ChunkCoordHash> in_flight;
+    std::vector<mi::TaskRef> mesh_tasks;
     auto shell = world_->GetShell(primary_terrain_shell_);
-    for (const auto& coord : dirty) {
-        if (!registry_->Find(coord)) continue;  // presence check
-        auto chunk = shell ? shell->GetChunk(coord) : nullptr;
-        if (!chunk) continue;
-        ctx_->RegisterChunk(coord, chunk);
-        ctx_->RequestMesh(coord, last_cam_);
-        in_flight.insert(coord);
+    // Match the app: register each ready chunk, then let RequestMesh defer it
+    // until all six in-world face neighbors are registered. Deferred requests
+    // persist into the next S2 pass rather than being dispatched with a partial
+    // neighborhood.
+    for (int pass = 0; pass < 2; ++pass) {
+        for (auto it = dirty.begin(); it != dirty.end();) {
+            const ChunkCoord coord = *it;
+            if (!registry_->Find(coord)) {
+                it = dirty.erase(it);
+                continue;
+            }
+            auto chunk = shell ? shell->GetChunk(coord) : nullptr;
+            if (!chunk) {
+                it = dirty.erase(it);
+                continue;
+            }
+            ctx_->RegisterChunk(coord, chunk);
+            auto task = ctx_->RequestMesh(coord, last_cam_);
+            if (!task) {
+                ++it;
+                continue;
+            }
+            mesh_tasks.push_back(task);
+            in_flight.insert(coord);
+            it = dirty.erase(it);
+        }
     }
     ASSERT_FALSE(in_flight.empty());
 
@@ -442,8 +462,9 @@ TEST_F(StreamingStressTest, S3PollsCompletedMeshesFromS2) {
         else { ++it; }
     }
 
-    // Drain the workers, then S3 again: everything should complete now.
-    WaitForPendingTasks();
+    // Wait for the actual mesh tasks. GetPendingTaskCount only tracks queued
+    // work and can reach zero while a worker is still writing its result.
+    mi::TaskGraph::Get().WaitForTasks(mesh_tasks);
     for (auto it = in_flight.begin(); it != in_flight.end();) {
         auto r = ctx_->GetResult(*it);
         if (r) { pending[*it] = std::move(r); it = in_flight.erase(it); }

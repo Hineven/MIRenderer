@@ -69,15 +69,18 @@ protected:
     std::map<std::string, TRef<RDGResource>> exportable_resources_;
 };
 
-// Read back a two-dimensional RDG texture or buffer after graph execution.
+// Read back a two- or three-dimensional RDG texture after graph execution.
 // The caller marks resources for export before compilation so their storage
-// remains dedicated and alive through these synchronous readbacks.
+// storage remains dedicated and alive through these synchronous readbacks.
+// When provided, out_depth receives 1 for 2D textures and the slice count for
+// 3D textures. Bytes are tightly packed in X/Y/Z order.
 bool ReadbackRDGTextureToBytes(
     RDGTexture* texture,
     PixelFormatType format,
     std::vector<std::byte>& out_bytes,
     uint32_t& out_width,
-    uint32_t& out_height
+    uint32_t& out_height,
+    uint32_t* out_depth = nullptr
 );
 bool ReadbackRDGBufferToBytes(RDGBuffer* buffer, std::vector<std::byte>& out_bytes);
 
