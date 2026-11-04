@@ -56,15 +56,6 @@ public:
     void DumpDebugInfo() const;
 
 private:
-    // Stable, injective 2D key; the renderer only uses it as an opaque map key.
-    // NOTE: unrelated to the renderer-side per-chunk indexing (header index /
-    // RT customIndex) despite the similar names.
-    static mi::GigaVoxelChunkId EncodeChunkId(const ChunkCoord & c) {
-        constexpr uint32_t kAxisMask = 0xFFFFFFu;
-        return (static_cast<mi::GigaVoxelChunkId>(static_cast<uint32_t>(c.x) & kAxisMask) << 24)
-             |  static_cast<mi::GigaVoxelChunkId>(static_cast<uint32_t>(c.z) & kAxisMask);
-    }
-
     mi::Scene * scene_ = nullptr;
     std::unordered_map<ShellId, mi::TRef<mi::GigaVoxelInstance>> shells_;
     // Dense shell index allocator (0..255, the low 8 bits of instance customIndex).

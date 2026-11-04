@@ -157,7 +157,7 @@ add_test(NAME macromc_registry COMMAND macromc_registry_test)
 # MacroMC - Greedy Meshing (CPU algorithm + multi-threaded scheduler)
 add_executable(macromc_greedy_meshing_test macromc/greedy_meshing_test.cpp)
 target_link_libraries(macromc_greedy_meshing_test PRIVATE
-    macromc_meshing macromc_world macromc_registry core infra ${GTEST_LIBRARIES})
+    macromc_meshing macromc_world macromc_registry macromc_gigavoxel_bridge core infra ${GTEST_LIBRARIES})
 mi_apply_app_manifest(macromc_greedy_meshing_test)
 add_test(NAME macromc_greedy_meshing COMMAND macromc_greedy_meshing_test)
 

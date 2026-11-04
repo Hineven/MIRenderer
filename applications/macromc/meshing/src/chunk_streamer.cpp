@@ -39,13 +39,15 @@ void ChunkStreamer::Tick(ChunkCoord cam_chunk) {
     auto newly_ready = registry_->Advance();
     for (const auto& coord : newly_ready) {
         dirty_set_.insert(coord);
-        for (int dx = -1; dx <= 1; ++dx) {
+        for (int dy = -1; dy <= 1; ++dy) {
             for (int dz = -1; dz <= 1; ++dz) {
-                if (dx == 0 && dz == 0) continue;
-                ChunkCoord nc{coord.x + dx, coord.z + dz};
-                // Only neighbours already resident need a re-mesh; absent ones
-                // will be meshed fresh when they load.
-                if (registry_->Find(nc)) dirty_set_.insert(nc);
+                for (int dx = -1; dx <= 1; ++dx) {
+                    if (dx == 0 && dy == 0 && dz == 0) continue;
+                    ChunkCoord nc{coord.x + dx, coord.y + dy, coord.z + dz};
+                    // Only neighbours already resident need a re-mesh; absent ones
+                    // will be meshed fresh when they load.
+                    if (registry_->Find(nc)) dirty_set_.insert(nc);
+                }
             }
         }
     }
@@ -61,22 +63,26 @@ void ChunkStreamer::UpdateEnvelope(ChunkCoord cam_chunk) {
     // there is nothing to reconcile — skip the rebuild entirely.
     if (envelope_cam_chunk_ && *envelope_cam_chunk_ == cam_chunk) return;
 
-    // Build this tick's target envelope.
-    // Envelope = chebyshev ball of radius (active_radius+1) in the XZ plane:
-    //   - inner ball radius active_radius      => kActive
-    //   - ring at exactly active_radius+1      => kBorderline (neighbour ring)
-    const int R = config_.active_radius;
+    // Envelope = (XZ Chebyshev radius + 1) x (Y radius + 1), clipped to the
+    // world height. The outer layers are borderline; only the inner core ticks.
+    const int R = std::max(0, config_.horizontal_sim_distance / static_cast<int>(kChunkSizeX));
+    const int RY = std::max(0, config_.vertical_sim_distance / static_cast<int>(kChunkSizeY));
     std::unordered_set<ChunkCoord, ChunkCoordHash> new_envelope;
-    for (int dz = -(R + 1); dz <= (R + 1); ++dz) {
-        for (int dx = -(R + 1); dx <= (R + 1); ++dx) {
-            new_envelope.insert({cam_chunk.x + dx, cam_chunk.z + dz});
+    for (int dy = -(RY + 1); dy <= RY + 1; ++dy) {
+        const int cy = cam_chunk.y + dy;
+        if (cy < 0 || cy >= static_cast<int>(kWorldChunkCountY)) continue;
+        for (int dz = -(R + 1); dz <= R + 1; ++dz) {
+            for (int dx = -(R + 1); dx <= R + 1; ++dx) {
+                new_envelope.insert({cam_chunk.x + dx, cy, cam_chunk.z + dz});
+            }
         }
     }
 
     auto now = std::chrono::steady_clock::now();
 
-    // Entries: in new_envelope but not in the old envelope_. Request load +
-    // reconcile sim, and cancel any pending unload (player re-entered).
+    // Entries: reconcile simulation state for the whole overlapping envelope;
+    // only newly entered chunks need a registry load request. Pending unloads
+    // are cancelled for every entry that is inside again.
     //
     // Generation priority is distance-based: nearest chunks generate first so
     // the player sees terrain appear near->far. We map chebyshev distance
@@ -90,12 +96,13 @@ void ChunkStreamer::UpdateEnvelope(ChunkCoord cam_chunk) {
     // the streamer computes the priority and hands it over.
     constexpr mi::TaskPriority kGenPrioFloor = mi::TaskPriorities::kLow;   // farthest
     constexpr mi::TaskPriority kGenPrioCeil  = 127;                          // nearest (<= mesh max)
-    const int max_cheb = R + 1;
+    const int max_cheb = std::max(R + 1, RY + 1);
     for (const auto& c : new_envelope) {
-        if (envelope_.count(c)) continue;  // was already inside
-
-        int cheb = std::max(std::abs(c.x - cam_chunk.x), std::abs(c.z - cam_chunk.z));
-        ChunkSim target_sim = (cheb <= R) ? ChunkSim::kActive : ChunkSim::kBorderline;
+        const int cheb_xz = std::max(std::abs(c.x - cam_chunk.x), std::abs(c.z - cam_chunk.z));
+        const int distance_y = std::abs(c.y - cam_chunk.y);
+        const int cheb = std::max(cheb_xz, distance_y);
+        ChunkSim target_sim = (cheb_xz <= R && distance_y <= RY)
+                              ? ChunkSim::kActive : ChunkSim::kBorderline;
 
         // Linear interp: cheb=0 -> ceil, cheb=max_cheb -> floor. Use a uint64
         // intermediate to avoid uint32 overflow (the priority range is

@@ -14,7 +14,7 @@ _hineven, 26.6.17_
 | `ChunkPresence` | kAbsent / kLoading / kReady / kUnloading | voxel 数据生命周期 | S0(注册即步进 + tick Advance) |
 | `ChunkSim` | kInactive / kBorderline / kActive | 是否参与 S1 tick | S0(玩家移动跨 chunk 边界) |
 
-`ChunkData` 退化为纯数据容器(Palette + SubChunk[256]),不持状态。
+`ChunkData` 退化为纯数据容器（Palette + SubChunk[16]），不持状态。
 
 ## 2. ChunkRegistry API
 
@@ -97,7 +97,7 @@ class EventBus : public mi::RefCounted<> {
 
 ## 4. 已知 TODO(本次骨架未覆盖)
 
-- ~~S0 的 active-set/borderline-ring 自动维护逻辑(玩家移动检测 → `SetSimState` 批量更新)。~~ **已实现**:`MacroMCApp::UpdateStreamingEnvelope()` 在 S0 驱动立方柱 envelope(R=8 active + R+1 borderline),按 camera chunk 的 chebyshev 距离算目标 sim,diff registry 现状后批量 RequestLoad / SetSimState。
+- ~~S0 的 active-set/borderline-ring 自动维护逻辑(玩家移动检测 → `SetSimState` 批量更新)。~~ **已实现**：`ChunkStreamer::Tick()` 在 S0 驱动三维 envelope，横向使用 XZ Chebyshev 距离，纵向使用独立 chunk 层距离，按目标 sim 批量 RequestLoad / SetSimState。
 - ~~S2 dirty-set 跟踪:`Advance()` 返回的新 ready 列表需标 dirty 驱动 meshing。~~ **已实现**:`MacroMCApp::StageS2_Derivation()` 消费 `dirty_set_`,对每个 dirty chunk 先 `RegisterChunk` 再 `RequestMesh`。S0 把 `Advance()` 的 newly_ready 喂入 dirty_set;新 ready chunk 的已注册邻居也被标 dirty(消除保守边界面的 seam 残留)。
 - ~~worldgen → `ChunkGeneratorFn` 的适配层(在 macromc_app 里接 `SimpleTerrainWorldgen`)。~~ **已实现**:`MacroMCApp::InitWorldSubsystems()` 把 `SimpleTerrainWorldgen` / `EmptyWorldgen` 包成 2 参 `ChunkGeneratorFn`(shell 参数传 nullptr,当前 worldgen 不用),按 ShellCategory 注册到 registry。
 - event 的 S1 dispatch 路由(`DrainAll` 后按 target_chunk 分发到各 chunk 的 tick handler)。**未实现**(stub:S1 只 DrainAll 不 dispatch)。
@@ -115,13 +115,15 @@ class EventBus : public mi::RefCounted<> {
 | 磁盘 ↔ 内存 | **不存在** | 无序列化;worldgen 确定性重生等价,延后 |
 | 玩家移动 → sim/streaming | **通** | `ChunkStreamer::Tick(cam_chunk)`(原 `MacroMCApp::UpdateStreamingEnvelope`) |
 
-### 5.1 立方柱 envelope(几何)
+### 5.1 三维 envelope（几何）
 
-- chunk 本身是 16×4096×16 整根 Y 柱,`ChunkCoord` 是 2D(XZ),envelope 在 Y 退化。
-- envelope = XZ 平面的 chebyshev 方形:
-  - 内层 `cheb <= R` → `kActive`(参与 S1 tick)。R=8 → 17×17 = 289。
-  - 外环 `cheb == R+1` → `kBorderline`(resident 但不 tick,供 active 边缘读邻居——15-block 规则)。→ 共 19×19 = 361 resident。
-- 玩家位置:暂用 fly camera 的 `view_->camera_.position`(entity 系统起来后再分离)。
+- chunk 为 32×32×64，`ChunkCoord` 为三维；世界 Y=0..4095 对应 chunk 层 0..63。
+- 横向沿用 XZ Chebyshev 距离，纵向使用独立的 chunk 层距离：
+  - 默认 `horizontal_sim_distance=128m`，即 R=4；`vertical_sim_distance=64m`，即 RY=1。
+  - `cheb_xz <= R && abs(y-player_y) <= RY` → `kActive`，默认内部为 9×9×3。
+  - 横向或纵向外扩一层 → `kBorderline`，默认内部为 11×11×5；世界顶底裁剪无效 Y 层。
+- borderline 保持 resident 供邻接读取和 meshing，但不参与 S1 tick。
+- 玩家位置暂由 PlayerEntity/camera 快照提供；gameplay unload 不通知 renderer 单 chunk 销毁。
 
 ### 5.2 10s grace unload(防抖动)
 
@@ -137,9 +139,11 @@ grace 放驱动器层(app),不放 registry——registry 不该知道玩家存�
 - S2 排空 `dirty_set_`:每个 chunk 先 `RegisterChunk`(给 meshing context 一个 TRef lease,邻居快照能含它)再 `RequestMesh`。
 - unload 前(`FlushGraceQueue`)先 `UnregisterChunk` + 从 `dirty_set_` 移除,再 `RequestUnload`。
 
-### 5.4 ChunkCoord 三维遗留根除
+### 5.4 ChunkCoord 三维化
 
-历史遗留:`ChunkCoord` 原是 `glm::ivec3`,Y 恒为 0(chunk 整根柱),到处手工塞 `0`——迷惑源。本轮根除为独立 2D struct `{int x, z}`(+ `operator==`),字段名直接表达"XZ 平面坐标,无 Y"。`ChunkCoordHash` 改为只 hash x,z。所有转换函数(`BlockWorldToChunkCoord` / `ChunkCoordToBlockOrigin` / `ChunkToRegionCoord`)去掉手工塞 0。`SubChunkCoord` / `BlockCoord` / `WorldPos` 保持 `ivec3`/`vec3`(它们确实三维)。
+`ChunkCoord` 是独立三维 struct `{int x, y, z}`（+ `operator==`）。`ChunkCoordHash` 混合 x/y/z。所有坐标转换函数（`BlockWorldToChunkCoord` / `BlockWorldToLocal` / `ChunkCoordToBlockOrigin`）使用同一套 floor division，避免负坐标和 Y=63/64 边界不一致。`ChunkToRegionCoord` 显式忽略 Y，保持 EventBus 的 XZ 8×8 region 路由粒度。
+
+SubChunk 固定 16³，每 chunk 为 2×4×2=16 个，线性布局为 `sx + 2*sz + 4*sy`。world、mesher、flatten 和 renderer host 镜像共用该顺序；GPU 位域布局不变。
 
 ### 5.5 streaming 驱动器提取为 `ChunkStreamer`(可测试 + 控制接口地基)
 

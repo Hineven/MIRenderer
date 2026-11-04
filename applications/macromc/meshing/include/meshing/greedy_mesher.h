@@ -33,8 +33,8 @@ MACROMC_MESHING_NAMESPACE_BEGIN
 // Implementations:
 //   - SingleChunkVoxelSource: only the center chunk is known; everything
 //     outside is treated as air (conservative boundary faces).
-//   - NeighborAwareVoxelSource (in ChunkMeshingContext): resolves the 6
-//     neighbor chunks under a shared lock.
+//   - NeighborAwareVoxelSource (in ChunkMeshingContext): resolves neighboring
+//     chunks through an immutable TRef snapshot.
 class VoxelSource {
 public:
     virtual ~VoxelSource() = default;
@@ -85,7 +85,7 @@ public:
 
     // Mesh one subchunk of `chunk` into `out_mesh`.
     //   chunk_coord : (shell) world-space chunk coordinate of `chunk` (for neighbor lookup).
-    //   subchunk_index  : subchunk index within the chunk (0..255).
+    //   subchunk_index  : linear subchunk index within the chunk (0..15).
     //   source      : voxel accessor for neighbor queries (crosses chunk boundary).
     void MeshSubChunk(const MACROMC_WORLD_NAMESPACE::ChunkData& chunk,
                       const MACROMC_WORLD_NAMESPACE::ChunkCoord& chunk_coord,
@@ -121,7 +121,7 @@ private:
     // sweep_base/count : sweep range along d, in chunk-local block coords.
     // normal_sign  : +1 (positive face) or -1 (negative face).
     // weld_map     : packed chunk-local position -> welded vertex index.
-    //                Key = (y << 10) | (x << 5) | z (x/z <= 16, y <= 4096).
+    //                Key = (y << 12) | (x << 6) | z (x/z <= 32, y <= 64).
     void MeshFaceDirection(const MACROMC_WORLD_NAMESPACE::ChunkData& chunk,
                            const VoxelSource& source,
                            int d, int u, int v,

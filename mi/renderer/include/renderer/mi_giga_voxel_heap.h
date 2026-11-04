@@ -34,14 +34,13 @@ class GigaVoxelGeometryRangeKeeper;
 // =============================================================================
 // Chunk layout convention (renderer-layer knowledge).
 //
-// A GigaVoxel chunk is a full-height column of voxels, laid out as a 2D grid in
-// the XZ plane (one chunk per (x,z) coord), full height in Y. The renderer needs
-// these dimensions to turn a chunk coordinate into a world placement, because
-// chunk vertices are stored in CHUNK-LOCAL space (local origin = the chunk's
-// world corner) and the per-chunk world placement is reconstructed from the
-// coordinate here rather than baked into the vertices.
+// A GigaVoxel chunk occupies a 32x64x32 XYZ cell in the 3D chunk grid. The renderer
+// needs these dimensions to turn a chunk coordinate into a world placement,
+// because chunk vertices are stored in CHUNK-LOCAL space (local origin = the
+// chunk's world corner) and the per-chunk world placement is reconstructed from
+// the coordinate here rather than baked into the vertices.
 //
-// These match the macromc chunk dimensions (16x16 footprint, 4096 tall). They
+// These match the macromc chunk dimensions (32x32 footprint, 64 tall). They
 // are renderer-layer compile-time constants so the renderer does NOT depend on
 // macromc; the producer (viewer / macromc_app) passes a GigaVoxelChunkCoord and
 // the renderer derives the world origin.
@@ -49,33 +48,28 @@ class GigaVoxelGeometryRangeKeeper;
 // Defined in this header (not mi_giga_voxel.h) because GigaVoxelChunkHandle
 // below embeds GigaVoxelChunkCoord, and mi_giga_voxel.h includes this file.
 // =============================================================================
-inline static constexpr uint32_t kGigaVoxelChunkSizeX = 16;   // chunk footprint in X (meters)
-inline static constexpr uint32_t kGigaVoxelChunkSizeY = 4096; // chunk height   in Y (meters)
-inline static constexpr uint32_t kGigaVoxelChunkSizeZ = 16;   // chunk footprint in Z (meters)
+inline static constexpr uint32_t kGigaVoxelChunkSizeX = 32;
+inline static constexpr uint32_t kGigaVoxelChunkSizeY = 64;
+inline static constexpr uint32_t kGigaVoxelChunkSizeZ = 32;
 
-// 2D chunk coordinate on the XZ tiling grid. This is the renderer-layer mirror
-// of macromc's ChunkCoord (kept separate to avoid mi/ depending on macromc).
-// The producer converts its own coord type to this at the UploadChunk call site.
+// 3D chunk coordinate. This renderer-layer mirror stays independent of macromc.
 struct GigaVoxelChunkCoord {
     int32_t x {};
+    int32_t y {};
     int32_t z {};
 };
 
-// World-space origin (min corner) of a chunk column. Vertices in that chunk are
-// local to this origin, so world = ChunkWorldOrigin(coord) + local_position.
-// Y is always 0: chunks are full-height columns, not split along Y, so the
-// chunk-local Y axis already covers the full 0..kGigaVoxelChunkSizeY range.
+// World-space origin (minimum corner) of a chunk. Vertices are chunk-local.
 FORCEINLINE glm::vec3 GigaVoxelChunkWorldOrigin(GigaVoxelChunkCoord coord) {
     return glm::vec3(
         static_cast<float>(coord.x * static_cast<int32_t>(kGigaVoxelChunkSizeX)),
-        0.0f,
+        static_cast<float>(coord.y * static_cast<int32_t>(kGigaVoxelChunkSizeY)),
         static_cast<float>(coord.z * static_cast<int32_t>(kGigaVoxelChunkSizeZ))
     );
 }
 
-// Chunk-local AABB for a full chunk column (the maximal extent a chunk-local
-// vertex can reach). Used as the per-chunk local AABB when the geometry does
-// not need an exact vertex scan.
+// Chunk-local AABB for a full chunk (the maximal extent a chunk-local vertex
+// can reach). Used when the geometry does not need an exact vertex scan.
 FORCEINLINE AABB GigaVoxelChunkLocalAABB() {
     return AABB(
         glm::vec3(0.0f, 0.0f, 0.0f),
@@ -151,7 +145,7 @@ struct GigaVoxelHeapPressure {
 // AllocateChunk and released by the handle's header_slot_keeper when the handle
 // is dropped, and lets a visibility-buffer pixel / RT hit recover this chunk's
 // vertex/index span from the GPU side.
-// `coord` is the chunk's 2D grid coordinate; the heap writes the derived world
+// `coord` is the chunk's 3D grid coordinate; the heap writes the derived world
 // origin (GigaVoxelChunkWorldOrigin) into the chunk header so the raster /
 // visibility path can place chunk-local vertices into world space.
 struct GigaVoxelChunkHandle {
@@ -160,7 +154,7 @@ struct GigaVoxelChunkHandle {
     uint32_t index_offset  {};  // element offset into the index heap
     uint32_t index_count   {};
     uint32_t chunk_header_index {0xFFFFFFFFu};  // index into GigaVoxelChunkHeaderBuffer
-    GigaVoxelChunkCoord coord {};               // 2D grid coord -> world origin
+    GigaVoxelChunkCoord coord {};               // 3D grid coord -> world origin
     GigaVoxelChunkResidency residency {GigaVoxelChunkResidency::kCold};
     bool     valid         {false};
     // Keep the header slot / geometry ranges alive until the GPU has finished

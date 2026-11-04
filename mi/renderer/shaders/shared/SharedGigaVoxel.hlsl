@@ -54,7 +54,7 @@ struct GigaVoxelChunkHeader {
     uint IndexCount;
     float3 ChunkOrigin;       // World position of the chunk's local-space origin
     // Offset (in elements) into the per-chunk non-empty subchunk metadata list,
-    // and count of entries (23 + 9 bits; a chunk has at most 256 subchunks).
+    // and count of entries (23 + 9 bits; a chunk has at most 16 subchunks).
     uint NonEmptySubchunkMetadataListOffset_Count;
     // Offset (in elements) into the global per-triangle material table
     // (GigaVoxelMaterialBuffer). Triangle i of this chunk reads entry
@@ -64,10 +64,9 @@ struct GigaVoxelChunkHeader {
     uint MaterialTableOffset;
 };
 
-// Chunks span the full world height (4096 blocks) in 16-block subchunks, so a
-// chunk has at most 256 non-empty subchunks. The packed count field is 9 bits
-// so it can hold that maximum with room to spare.
-#define GIGA_VOXEL_MAX_SUBCHUNKS_PER_CHUNK 256u
+// A 32x32x64 chunk has 16 subchunks. The packed count field remains 9 bits so
+// the GPU layout is unchanged by the chunk-size migration.
+#define GIGA_VOXEL_MAX_SUBCHUNKS_PER_CHUNK 16u
 
 FORCEINLINE uint PackNonEmptySubchunkMetadataListOffset_Count(uint Offset, uint Count) {
     return ((Count & 0x1FFu) << 23) | (Offset & 0x7FFFFFu);

@@ -62,9 +62,11 @@
 
 ### 3.3 Chunk 与 SubChunk
 
-- **Chunk**：16 × 4096 × 16 blocks，磁盘 I/O 和压缩的基本单位
-- **SubChunk**：16 × 16 × 16 blocks（MC 经典），内存组织和 culling 的基本单位
-- **Chunk 级 Palette 压缩**：所有 subchunk 共享 chunk palette，压缩后 ~50~200KB/chunk
+- **Chunk**：32×32×64 blocks（XYZ 为 32×64×32），gameplay、磁盘 I/O 和压缩的基本单位；世界高度 4096，共 64 层 chunk。
+- **SubChunk**：16×16×16 blocks（MC 经典），内存组织和 culling 的基本单位；每 chunk 为 2×4×2=16 个，线性布局 `sx + 2*sz + 4*sy`。
+- **Chunk 级 Palette 压缩**：同一垂直 chunk 的 subchunk 共享 chunk palette；压缩预算需按 32×32×64 重新测量。
+- **模拟与渲染驻留分离**：横向/纵向 simulation distance 只驱动 gameplay；renderer 自主管理完成 mesh 的上传和驻留。
+- **Far-field 待重推**：TFC/LFC 的 chunk card、水平 chunk 合并数量和内存表仍基于旧的 16×4096×16 全高柱，不能直接作为新 chunk 的实现参数。本轮不实现 far-field。
 
 ### 3.4 邻居依赖（所有级别统一）
 

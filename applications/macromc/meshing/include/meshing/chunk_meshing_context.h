@@ -43,7 +43,7 @@ struct ChunkMeshState {
 // Responsibilities:
 //   1. Neighbor sharing via TRef lease (NOT a lock): each Entry holds a
 //      TRef<ChunkData> for its center chunk. A mesh task snapshots TRef copies
-//      of the center + 8 neighbours at scheduling time (sync-gate B has already
+//      of the center + 26 neighbours at scheduling time (sync-gate B has already
 //      passed, so the voxel set is stable) and meshes against the snapshot
 //      lock-free. This realises TICK_PACING §3.3(II) — zero fine-grained locks
 //      on the hot path.
@@ -81,7 +81,7 @@ public:
 
     // Request (re-)meshing of a chunk. Schedules one greedy-mesh task that meshes
     // all subchunks into the chunk's VoxelMeshJobResult. The task captures TRef
-    // snapshots of the center + 8 neighbours (those currently registered) so it
+    // snapshots of the center + 26 neighbours (those currently registered) so it
     // can read boundary voxels lock-free on the worker.
     //   camera_chunk : the chunk the camera is in, for distance-based priority.
     //   max_priority_distance : chunks farther than this get priority 0.

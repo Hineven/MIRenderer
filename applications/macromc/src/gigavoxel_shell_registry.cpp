@@ -6,6 +6,8 @@
 
 #include "gigavoxel_shell_registry.h"
 
+#include "gigavoxel_bridge/gigavoxel_bridge.h"
+
 #include <core/infra.h>
 #include <utility>
 
@@ -57,8 +59,8 @@ void GigaVoxelShellRegistry::HandleCommand(const DestroyGigaVoxelShellCmd & cmd)
 bool GigaVoxelShellRegistry::HandleCommand(UploadChunkMeshCmd & cmd, bool log_failure) {
     auto it = shells_.find(cmd.shell);
     if (it == shells_.end()) return true;
-    auto chunk_id = EncodeChunkId(cmd.coord);
-    mi::GigaVoxelChunkCoord gv_coord{cmd.coord.x, cmd.coord.z};
+    auto chunk_id = EncodeGigaVoxelChunkId(cmd.coord);
+    mi::GigaVoxelChunkCoord gv_coord{cmd.coord.x, cmd.coord.y, cmd.coord.z};
     const auto result = it->second->GetGigaVoxel()->UploadChunk_Async(
         chunk_id, gv_coord,
         cmd.subchunk_vertex_offsets,
@@ -71,8 +73,8 @@ bool GigaVoxelShellRegistry::HandleCommand(UploadChunkMeshCmd & cmd, bool log_fa
     if (result == mi::GigaVoxelUpdateResult::kSuccess) return true;
 
     if (log_failure) {
-        MI_WARN("GigaVoxel upload failed: shell={} chunk=({}, {}) result={}",
-                (uint32_t)cmd.shell, cmd.coord.x, cmd.coord.z, (int)result);
+        MI_WARN("GigaVoxel upload failed: shell={} chunk=({}, {}, {}) result={}",
+                (uint32_t)cmd.shell, cmd.coord.x, cmd.coord.y, cmd.coord.z, (int)result);
     }
     return result == mi::GigaVoxelUpdateResult::kInvalidArgument;
 }
@@ -81,19 +83,20 @@ void GigaVoxelShellRegistry::HandleCommand(UpdateSubchunkMeshCmd & cmd) {
     auto it = shells_.find(cmd.shell);
     if (it == shells_.end()) return;
     const auto result = it->second->GetGigaVoxel()->UpdateSubchunk_Async(
-        EncodeChunkId(cmd.coord), cmd.subchunk_y, cmd.opaque,
+        EncodeGigaVoxelChunkId(cmd.coord), cmd.subchunk_index, cmd.opaque,
         std::move(cmd.vertices), std::move(cmd.indices),
         std::move(cmd.triangle_materials));
     if (result != mi::GigaVoxelUpdateResult::kSuccess) {
-        MI_WARN("GigaVoxel subchunk update failed: shell={} chunk=({}, {}) y={} result={}",
-                (uint32_t)cmd.shell, cmd.coord.x, cmd.coord.z, cmd.subchunk_y, (int)result);
+        MI_WARN("GigaVoxel subchunk update failed: shell={} chunk=({}, {}, {}) index={} result={}",
+                (uint32_t)cmd.shell, cmd.coord.x, cmd.coord.y, cmd.coord.z,
+                cmd.subchunk_index, (int)result);
     }
 }
 
 void GigaVoxelShellRegistry::HandleCommand(const DestroyChunkMeshCmd & cmd) {
     auto it = shells_.find(cmd.shell);
     if (it == shells_.end()) return;
-    it->second->GetGigaVoxel()->RemoveChunk(EncodeChunkId(cmd.coord));
+    it->second->GetGigaVoxel()->RemoveChunk(EncodeGigaVoxelChunkId(cmd.coord));
 }
 
 void GigaVoxelShellRegistry::DumpDebugInfo() const {

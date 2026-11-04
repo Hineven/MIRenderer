@@ -10,11 +10,10 @@ MACROMC_WORLD_NAMESPACE_BEGIN
 
 // ChunkCoordHash implementation
 size_t ChunkCoordHash::operator()(const ChunkCoord& c) const {
-    // ChunkCoord is 2D (XZ); a chunk spans full world height, so there is no
-    // Y component to hash. Mixing x and z is sufficient.
     size_t h1 = std::hash<int>()(c.x);
-    size_t h2 = std::hash<int>()(c.z);
-    return h1 ^ (h2 << 1);
+    size_t h2 = std::hash<int>()(c.y);
+    size_t h3 = std::hash<int>()(c.z);
+    return h1 ^ (h2 << 1) ^ (h3 << 2);
 }
 
 WorldShellData::WorldShellData(ShellId id, ShellCategory category)

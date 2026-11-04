@@ -75,8 +75,8 @@ protected:
 };
 
 struct GigaVoxelSubchunkMetadata {
-    // y-index of the subchunk, ranging from 0(low) to 255(high).
-    uint32_t subchunk_y: 31;
+    // Linear subchunk index within the chunk, ranging from 0 to 15.
+    uint32_t subchunk_index: 31;
     // 1 if the subchunk is opaque (no alpha testing)
     uint32_t opaque : 1;
 };
@@ -191,7 +191,7 @@ public:
     // (nothing is destroyed on failure). On success the old version is retired
     // through the delayed geometry keeper and the chunk's BLAS is marked dirty.
     // The data is per-subchunk packed; indices are subchunk-local. `subchunk_meta`
-    // supplies each subchunk's y-index and opaque flag; `triangle_materials` is
+    // supplies each subchunk's linear index and opaque flag; `triangle_materials` is
     // the per-triangle material table (see GigaVoxelChunkHeader.MaterialTableOffset).
     // Uploads are recorded directly on the graphics queue: BatchedUploadContext
     // spans capture an absolute destination offset, which would go stale if the
@@ -213,7 +213,7 @@ public:
     // previous contents (see GigaVoxelUpdateResult).
     GigaVoxelUpdateResult UpdateSubchunk_Async(
         GigaVoxelChunkId id,
-        uint32_t subchunk_y,
+        uint32_t subchunk_index,
         bool opaque,
         std::vector<GigaVoxelVertex> vertices,
         std::vector<uint32_t> indices,
@@ -297,7 +297,7 @@ protected:
     // subchunk order is preserved. Returns kHotPressure (chunk untouched) when
     // the hot budget cannot hold the new layout.
     GigaVoxelUpdateResult RebuildHotChunk(GigaVoxelChunkId id,
-                                          uint32_t subchunk_y,
+                                          uint32_t subchunk_index,
                                           bool opaque,
                                           std::vector<GigaVoxelVertex> vertices,
                                           std::vector<uint32_t> indices,
@@ -328,7 +328,7 @@ protected:
             uint32_t subchunk_index_offset;
             uint32_t subchunk_index_count;
             uint32_t subchunk_index_capacity;
-            uint32_t subchunk_y : 31;
+            uint32_t subchunk_index : 31;
             uint32_t opaque : 1;
         };
         std::vector<ChunkNonEmptySubchunkMetadata> subchunks;

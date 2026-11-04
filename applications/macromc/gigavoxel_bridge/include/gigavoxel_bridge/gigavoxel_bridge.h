@@ -37,6 +37,15 @@ struct FlattenedChunkMesh {
     std::vector<uint32_t> triangle_materials;
 };
 
+// Stable opaque ID shared by MacroMC and viewer bring-up. X/Z keep their
+// original 24-bit fields; Y occupies the upper 16 bits.
+FORCEINLINE mi::GigaVoxelChunkId EncodeGigaVoxelChunkId(
+    const MACROMC_WORLD_NAMESPACE::ChunkCoord& c) {
+    return (static_cast<mi::GigaVoxelChunkId>(static_cast<uint32_t>(c.x) & 0xFFFFFFu) << 24)
+         | (static_cast<mi::GigaVoxelChunkId>(static_cast<uint32_t>(c.y) & 0xFFFFu) << 48)
+         |  static_cast<mi::GigaVoxelChunkId>(static_cast<uint32_t>(c.z) & 0xFFFFFFu);
+}
+
 FlattenedChunkMesh FlattenChunkMesh(
     const std::shared_ptr<MACROMC_MESHING_NAMESPACE::VoxelMeshJobResult> & result);
 

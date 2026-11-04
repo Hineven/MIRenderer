@@ -43,13 +43,14 @@
 using namespace macromc;
 
 namespace {
-// Small radius so tests stay fast. R=2 => 5x5 active + 7x7 borderline ring
-// = 49 resident chunks. Enough to exercise envelope diff / grace / dirty logic
-// without spawning hundreds of worldgen tasks per tick.
+// Small radius so tests stay fast. R=2 gives a 7x7 XZ envelope and five Y
+// layers (three active plus two borderline layers).
 constexpr int kTestRadius = 2;
-// Expected envelope size for a given radius (active + borderline ring):
-//   side = 2*(R+1)+1 = 2R+3, total = side*side.
-constexpr size_t EnvelopeSizeFor(int radius) { auto s = 2*radius+3; return size_t(s)*size_t(s); }
+constexpr int kTestVerticalLayers = 5;
+constexpr size_t EnvelopeSizeFor(int radius) {
+    const auto side = 2 * radius + 3;
+    return size_t(side) * size_t(side) * kTestVerticalLayers;
+}
 
 // Wait for all in-flight tasks on the TaskGraph to finish (worldgen workers
 // drain). TaskGraph has no WaitAll (that's a TaskGroup method), so we poll
@@ -137,7 +138,8 @@ protected:
             });
 
         ChunkStreamer::Config cfg;
-        cfg.active_radius = kTestRadius;
+        cfg.horizontal_sim_distance = kTestRadius * static_cast<int>(kChunkSizeX);
+        cfg.vertical_sim_distance = static_cast<int>(kChunkSizeY);
         cfg.unload_grace_seconds = 0.05;  // short, so grace tests can sleep briefly
         streamer_ = ChunkStreamer::Create(cfg);
         streamer_->SetRegistry(registry_.Raw());
@@ -191,7 +193,7 @@ protected:
     mi::TRef<ChunkMeshingContext> ctx_;
     mi::TRef<ChunkStreamer> streamer_;
     mi::TRef<Profiler> profiler_;
-    ChunkCoord last_cam_{0, 0};  // tracks the last cam_chunk fed to Tick()
+    ChunkCoord last_cam_{0, 2, 0};  // tracks the last cam_chunk fed to Tick()
 };
 
 // ============================================================================
@@ -200,7 +202,7 @@ protected:
 // ============================================================================
 TEST_F(StreamingStressTest, WalksInLine_ChunksLoadAndUnloadGracefully) {
     // Seed the initial envelope and let worldgen settle.
-    last_cam_ = {0, 0};
+    last_cam_ = {0, 2, 0};
     RunTicksAndDrain(*streamer_, last_cam_, 3);
 
     // The envelope should be the full chebyshev ball around the camera.
@@ -210,7 +212,7 @@ TEST_F(StreamingStressTest, WalksInLine_ChunksLoadAndUnloadGracefully) {
     // envelope and enter the grace queue; the near +X chunks should load.
     size_t pending_seen = 0;
     for (int step = 1; step <= 20; ++step) {
-        last_cam_ = {step, 0};
+        last_cam_ = {step, 2, 0};
         streamer_->Tick(last_cam_);
         (void)streamer_->ConsumeDirtySet();
 
@@ -255,14 +257,14 @@ TEST_F(StreamingStressTest, WalksInLine_ChunksLoadAndUnloadGracefully) {
 //    load/unload. The grace queue absorbs the oscillation.
 // ============================================================================
 TEST_F(StreamingStressTest, JitterAcrossBorder_NoThrashLoad) {
-    last_cam_ = {0, 0};
+    last_cam_ = {0, 2, 0};
     RunTicksAndDrain(*streamer_, last_cam_, 3);
     size_t entries_before = registry_->GetEntryCount();
 
     // Bounce between (0,0) and (1,0) 20 times. With grace=0.05s this is far
     // faster than the grace window, so no chunk should actually unload.
     for (int i = 0; i < 20; ++i) {
-        last_cam_ = {(i % 2), 0};
+        last_cam_ = {(i % 2), 2, 0};
         streamer_->Tick(last_cam_);
         (void)streamer_->ConsumeDirtySet();
     }
@@ -286,7 +288,8 @@ TEST_F(StreamingStressTest, OrphanChunk_KLoadingExitIsTracked) {
     // Use a fresh streamer with zero grace so we can deterministically force an
     // unload right after exit, regardless of wall-clock timing.
     ChunkStreamer::Config cfg;
-    cfg.active_radius = kTestRadius;
+    cfg.horizontal_sim_distance = kTestRadius * static_cast<int>(kChunkSizeX);
+    cfg.vertical_sim_distance = static_cast<int>(kChunkSizeY);
     cfg.unload_grace_seconds = 0.0;  // unload immediately on FlushGraceQueue
     auto fast_streamer = ChunkStreamer::Create(cfg);
     fast_streamer->SetRegistry(registry_.Raw());
@@ -294,7 +297,7 @@ TEST_F(StreamingStressTest, OrphanChunk_KLoadingExitIsTracked) {
 
     // Step 1: stand at (0,0) and tick ONCE. This issues RequestLoad for the
     // whole envelope; most chunks are still kLoading (worldgen hasn't run yet).
-    fast_streamer->Tick({0, 0});
+    fast_streamer->Tick({0, 2, 0});
     (void)fast_streamer->ConsumeDirtySet();
     // Confirm we have loading entries (worldgen not yet drained).
     size_t entries_after_one_tick = registry_->GetEntryCount();
@@ -303,21 +306,66 @@ TEST_F(StreamingStressTest, OrphanChunk_KLoadingExitIsTracked) {
     // Step 2: jump far away (outside the old envelope entirely). Every chunk
     // from the (0,0) envelope is now an exit — including kLoading ones. With
     // zero grace, the next Tick must flush (unload) all of them.
-    ChunkCoord far_away{1000, 1000};
+    ChunkCoord far_away{1000, 2, 1000};
     fast_streamer->Tick(far_away);
     (void)fast_streamer->ConsumeDirtySet();
 
     // The (0,0) envelope chunks must all be gone from the registry now: zero
     // grace means FlushGraceQueue unloaded every exit, kLoading or not. This is
     // the orphan-chunk regression guard.
-    for (int dx = -(kTestRadius+1); dx <= (kTestRadius+1); ++dx) {
-        for (int dz = -(kTestRadius+1); dz <= (kTestRadius+1); ++dz) {
-            EXPECT_FALSE(registry_->Has({dx, dz}))
-                << "chunk {" << dx << "," << dz << "} should have been unloaded";
+    for (int cy = 0; cy <= 4; ++cy) {
+        for (int dx = -(kTestRadius+1); dx <= (kTestRadius+1); ++dx) {
+            for (int dz = -(kTestRadius+1); dz <= (kTestRadius+1); ++dz) {
+                EXPECT_FALSE(registry_->Has({dx, cy, dz}))
+                    << "chunk {" << dx << "," << cy << "," << dz << "} should have been unloaded";
+            }
         }
     }
     // But the far-away envelope loaded instead.
     EXPECT_TRUE(registry_->Has(far_away));
+}
+
+TEST_F(StreamingStressTest, VerticalSimulationUsesThreeLayersAndReconcilesOverlap) {
+    last_cam_ = {0, 2, 0};
+    streamer_->Tick(last_cam_);
+    for (int cy = 0; cy <= 4; ++cy) {
+        ASSERT_TRUE(registry_->Has({0, cy, 0}));
+        const auto expected = (cy >= 1 && cy <= 3) ? ChunkSim::kActive : ChunkSim::kBorderline;
+        EXPECT_EQ(registry_->GetSimState({0, cy, 0}), expected);
+    }
+
+    // Crossing one Y layer must update retained chunks in both directions.
+    last_cam_ = {0, 3, 0};
+    streamer_->Tick(last_cam_);
+    int active_layers = 0;
+    for (int cy = 0; cy < static_cast<int>(kWorldChunkCountY); ++cy) {
+        const ChunkCoord coord{0, cy, 0};
+        if (!registry_->Has(coord)) continue;
+        if (registry_->GetSimState(coord) == ChunkSim::kActive) ++active_layers;
+        if (cy >= 1 && cy <= 5) {
+            const auto expected = (cy >= 2 && cy <= 4) ? ChunkSim::kActive : ChunkSim::kBorderline;
+            EXPECT_EQ(registry_->GetSimState(coord), expected);
+        }
+    }
+    EXPECT_EQ(active_layers, 3);
+}
+
+TEST_F(StreamingStressTest, VerticalEnvelopeClipsAtWorldBounds) {
+    last_cam_ = {0, 0, 0};
+    streamer_->Tick(last_cam_);
+    EXPECT_EQ(streamer_->GetEnvelopeSize(), size_t(2 * kTestRadius + 3) * (2 * kTestRadius + 3) * 3);
+    EXPECT_FALSE(registry_->Has({0, -1, 0}));
+    EXPECT_EQ(registry_->GetSimState({0, 0, 0}), ChunkSim::kActive);
+    EXPECT_EQ(registry_->GetSimState({0, 1, 0}), ChunkSim::kActive);
+    EXPECT_EQ(registry_->GetSimState({0, 2, 0}), ChunkSim::kBorderline);
+
+    last_cam_ = {0, static_cast<int>(kWorldChunkCountY) - 1, 0};
+    streamer_->Tick(last_cam_);
+    EXPECT_EQ(streamer_->GetEnvelopeSize(), size_t(2 * kTestRadius + 3) * (2 * kTestRadius + 3) * 3);
+    EXPECT_FALSE(registry_->Has({0, static_cast<int>(kWorldChunkCountY), 0}));
+    EXPECT_EQ(registry_->GetSimState({0, 62, 0}), ChunkSim::kActive);
+    EXPECT_EQ(registry_->GetSimState({0, 63, 0}), ChunkSim::kActive);
+    EXPECT_EQ(registry_->GetSimState({0, 61, 0}), ChunkSim::kBorderline);
 }
 
 // ============================================================================
@@ -325,15 +373,15 @@ TEST_F(StreamingStressTest, OrphanChunk_KLoadingExitIsTracked) {
 //    dirty (so S2 can re-mesh them to cull the now-shared boundary faces).
 // ============================================================================
 TEST_F(StreamingStressTest, NewlyReadyMarksNeighboursDirty) {
-    last_cam_ = {0, 0};
+    last_cam_ = {0, 2, 0};
     // Tick once to issue loads; drain worldgen so everything becomes ready.
     auto dirty = RunTicksAndDrain(*streamer_, last_cam_, 1);
 
-    // The center chunk (0,0) became ready this pass -> it's dirty.
-    EXPECT_TRUE(dirty.count(ChunkCoord{0, 0}) > 0);
+    // The center chunk (0,2,0) became ready this pass -> it's dirty.
+    EXPECT_TRUE(dirty.count(ChunkCoord{0, 2, 0}) > 0);
     // Its neighbours also became ready and should be dirty too. Pick an
     // in-envelope neighbour and confirm.
-    ChunkCoord neighbour{1, 0};
+    ChunkCoord neighbour{1, 2, 0};
     ASSERT_TRUE(streamer_->IsInEnvelope(neighbour));
     EXPECT_TRUE(dirty.count(neighbour) > 0)
         << "resident neighbour of a newly-ready chunk should be marked dirty";
@@ -344,7 +392,7 @@ TEST_F(StreamingStressTest, NewlyReadyMarksNeighboursDirty) {
 //    next Advance produces new ready chunks.
 // ============================================================================
 TEST_F(StreamingStressTest, ConsumeDirtySetDrainsUntilNextHarvest) {
-    last_cam_ = {0, 0};
+    last_cam_ = {0, 2, 0};
     auto dirty = RunTicksAndDrain(*streamer_, last_cam_, 1);
     ASSERT_FALSE(dirty.empty());
     // After consuming, the streamer's dirty set is empty.
@@ -364,7 +412,7 @@ TEST_F(StreamingStressTest, ConsumeDirtySetDrainsUntilNextHarvest) {
 //    are app-internal; this test exercises the GetResult contract they rely on.)
 // ============================================================================
 TEST_F(StreamingStressTest, S3PollsCompletedMeshesFromS2) {
-    last_cam_ = {0, 0};
+    last_cam_ = {0, 2, 0};
     // S0: produce some ready + dirty chunks.
     auto dirty = RunTicksAndDrain(*streamer_, last_cam_, 2);
     ASSERT_FALSE(dirty.empty());
@@ -424,18 +472,18 @@ TEST_F(StreamingStressTest, S3PollsCompletedMeshesFromS2) {
 //    This is a measurement test (no hard pass/fail threshold — it prints the
 //    numbers); it only asserts that work actually happened (chunks > 0).
 //
-//    Uses a dedicated ChunkStreamer with active_radius=8 (19x19=361 envelope,
-//    matching CHUNK_REGISTRY_DESIGN §5.1) so the numbers reflect a realistic
-//    render distance rather than the tiny R=2 the correctness tests use.
+//    Uses the default 128m horizontal and 64m vertical simulation distances,
+//    producing an 11x11x5 envelope away from the world height bounds.
 // ============================================================================
 TEST_F(StreamingStressTest, PerformanceProfile_WorldgenThroughputAndTickTime) {
-    constexpr int kRealisticRadius = 8;
+    constexpr int kRealisticRadius = 4;
     constexpr int kSteps = 40;  // walk 40 chunks along +X
 
     // Standalone streamer with the realistic radius (the fixture's streamer_
     // uses kTestRadius=2 for the correctness tests; reuse its registry/ctx).
     ChunkStreamer::Config cfg;
-    cfg.active_radius = kRealisticRadius;
+    cfg.horizontal_sim_distance = kRealisticRadius * static_cast<int>(kChunkSizeX);
+    cfg.vertical_sim_distance = static_cast<int>(kChunkSizeY);
     cfg.unload_grace_seconds = 0.05;
     auto streamer = ChunkStreamer::Create(cfg);
     streamer->SetRegistry(registry_.Raw());
@@ -450,9 +498,9 @@ TEST_F(StreamingStressTest, PerformanceProfile_WorldgenThroughputAndTickTime) {
     auto wall_start = std::chrono::high_resolution_clock::now();
     double tick_ns_total = 0;
     int tick_count = 0;
-    ChunkCoord cam{0, 0};
+    ChunkCoord cam{0, 2, 0};
     for (int step = 0; step <= kSteps; ++step) {
-        cam = {step, 0};
+        cam = {step, 2, 0};
         auto tick_begin = std::chrono::high_resolution_clock::now();
         {
             auto scope = profiler_->Scope("tick.streaming_step");

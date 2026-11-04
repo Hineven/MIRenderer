@@ -18,59 +18,71 @@ MACROMC_WORLD_NAMESPACE_BEGIN
 // Centralizes all block <-> chunk <-> subchunk coordinate transformations.
 // =============================================================================
 
+// Floor division for world-to-grid conversion, including negative coordinates.
+FORCEINLINE int FloorDiv(int value, int divisor) {
+    return (value >= 0) ? value / divisor : (value + 1) / divisor - 1;
+}
+
 // Convert a world-space block position to the ChunkCoord that contains it.
-// Uses floor-division to handle negative coordinates correctly.
-// Result is 2D (XZ) — a chunk spans the full world height, so block Y maps to
-// a local Y inside the chunk, not to a chunk coordinate.
 FORCEINLINE ChunkCoord BlockWorldToChunkCoord(const glm::ivec3& block_world_pos) {
     return ChunkCoord(
-        (block_world_pos.x >= 0) ? (block_world_pos.x / static_cast<int>(kChunkSizeX))
-                                 : ((block_world_pos.x + 1) / static_cast<int>(kChunkSizeX) - 1),
-        (block_world_pos.z >= 0) ? (block_world_pos.z / static_cast<int>(kChunkSizeZ))
-                                 : ((block_world_pos.z + 1) / static_cast<int>(kChunkSizeZ) - 1)
+        FloorDiv(block_world_pos.x, static_cast<int>(kChunkSizeX)),
+        FloorDiv(block_world_pos.y, static_cast<int>(kChunkSizeY)),
+        FloorDiv(block_world_pos.z, static_cast<int>(kChunkSizeZ))
     );
 }
 
 // Convert a world-space block position to local coordinates within its chunk.
-// Result: lx in [0, kChunkSizeX), ly in [0, kChunkSizeY), lz in [0, kChunkSizeZ)
 FORCEINLINE glm::ivec3 BlockWorldToLocal(const glm::ivec3& block_world_pos) {
     ChunkCoord cc = BlockWorldToChunkCoord(block_world_pos);
     return glm::ivec3(
         block_world_pos.x - cc.x * static_cast<int>(kChunkSizeX),
-        block_world_pos.y,
+        block_world_pos.y - cc.y * static_cast<int>(kChunkSizeY),
         block_world_pos.z - cc.z * static_cast<int>(kChunkSizeZ)
     );
 }
 
-// Convert a ChunkCoord to the world-space block position of its origin (0,0,0 corner).
-// Y origin is 0 (chunk spans full height from the world bottom).
+// Convert a ChunkCoord to the world-space block position of its minimum corner.
 FORCEINLINE glm::ivec3 ChunkCoordToBlockOrigin(const ChunkCoord& chunk_coord) {
     return glm::ivec3(
         chunk_coord.x * static_cast<int>(kChunkSizeX),
-        0,
+        chunk_coord.y * static_cast<int>(kChunkSizeY),
         chunk_coord.z * static_cast<int>(kChunkSizeZ)
     );
 }
 
-// Convert a local Y coordinate (0~4095) to the SubChunk index (0~255).
+// Convert a local Y coordinate (0~63) to the Y section index (0~3).
 FORCEINLINE uint8_t LocalYToSubChunkIndex(uint32_t ly) {
     return static_cast<uint8_t>(ly / kSubChunkSize);
 }
 
-// Convert a SubChunk index (0~255) to the local Y start of that SubChunk.
+// Convert a Y section index (0~3) to the local Y start of that SubChunk.
 FORCEINLINE uint32_t SubChunkIndexToLocalY(uint8_t subchunk_y) {
     return static_cast<uint32_t>(subchunk_y) * kSubChunkSize;
+}
+
+// Linear subchunk layout shared by storage, meshing and render handoff:
+// sx + 2 * sz + 4 * sy.
+FORCEINLINE uint8_t ChunkLocalToSubChunkIndex(uint32_t lx, uint32_t ly, uint32_t lz) {
+    return static_cast<uint8_t>(
+        lx / kSubChunkSize +
+        (lz / kSubChunkSize) * kSubChunksPerChunkX +
+        (ly / kSubChunkSize) * kSubChunksPerChunkX * kSubChunksPerChunkZ);
+}
+
+FORCEINLINE glm::ivec3 SubChunkIndexToChunkLocalOrigin(uint8_t index) {
+    const uint32_t sx = index % kSubChunksPerChunkX;
+    const uint32_t sz = (index / kSubChunksPerChunkX) % kSubChunksPerChunkZ;
+    const uint32_t sy = index / (kSubChunksPerChunkX * kSubChunksPerChunkZ);
+    return glm::ivec3(sx, sy, sz) * static_cast<int>(kSubChunkSize);
 }
 
 // Convert a world-space block position to SubChunk world-space coordinates.
 FORCEINLINE SubChunkCoord BlockWorldToSubChunkCoord(const glm::ivec3& block_world_pos) {
     return SubChunkCoord(
-        (block_world_pos.x >= 0) ? (block_world_pos.x / static_cast<int>(kSubChunkSize))
-                                 : ((block_world_pos.x + 1) / static_cast<int>(kSubChunkSize) - 1),
-        (block_world_pos.y >= 0) ? (block_world_pos.y / static_cast<int>(kSubChunkSize))
-                                 : ((block_world_pos.y + 1) / static_cast<int>(kSubChunkSize) - 1),
-        (block_world_pos.z >= 0) ? (block_world_pos.z / static_cast<int>(kSubChunkSize))
-                                 : ((block_world_pos.z + 1) / static_cast<int>(kSubChunkSize) - 1)
+        FloorDiv(block_world_pos.x, static_cast<int>(kSubChunkSize)),
+        FloorDiv(block_world_pos.y, static_cast<int>(kSubChunkSize)),
+        FloorDiv(block_world_pos.z, static_cast<int>(kSubChunkSize))
     );
 }
 
@@ -82,19 +94,18 @@ FORCEINLINE BlockFace OppositeFace(BlockFace face) {
 
 // =============================================================================
 // Region coordinates.
-// A region is a kRegionSize x kRegionSize group of chunks in the XZ plane
-// (chunks span full height, so regions are 2D). Regions are the checkerboard
-// scheduling and event-routing work unit (see event_bus.h / TICK_PACING).
+// A region is a kRegionSize x kRegionSize group of chunk columns in the XZ
+// plane. Regions remain 2D event-routing work units even though chunks are 3D.
 // =============================================================================
 static constexpr int kRegionSize = 8;
 
-// Convert a chunk coord to its containing region coord. Floor-division handles
-// negatives correctly. The result is a ChunkCoord (2D XZ) at the region's
-// chunk-grid origin.
+// Convert to the XZ region coordinate. Y is fixed to zero so every vertical
+// chunk in the same column maps to the same EventBus inbox.
 FORCEINLINE ChunkCoord ChunkToRegionCoord(const ChunkCoord& cc) {
     return ChunkCoord(
-        (cc.x >= 0) ? cc.x / kRegionSize : (cc.x + 1) / kRegionSize - 1,
-        (cc.z >= 0) ? cc.z / kRegionSize : (cc.z + 1) / kRegionSize - 1
+        FloorDiv(cc.x, kRegionSize),
+        0,
+        FloorDiv(cc.z, kRegionSize)
     );
 }
 

@@ -264,6 +264,12 @@ GigaVoxelUpdateResult GigaVoxel::UploadChunk_Async(GigaVoxelChunkId id,
     // renderer degenerate triangles — a BLAS over them can hard-hang the driver.
     // Release builds trust the contract (no per-upload filtering cost).
     DebugAssertChunkGeometryValid(vertices, indices, triangle_materials);
+    // Empty results are revision updates too: remove any previous geometry and
+    // avoid sending zero-sized ranges through the geometry/metadata allocators.
+    if (vertices.empty()) {
+        RemoveChunk(id);
+        return GigaVoxelUpdateResult::kSuccess;
+    }
 
     const bool hot = residency == GigaVoxelChunkResidency::kHot;
     const uint32_t actual_vertex_count = static_cast<uint32_t>(vertices.size());
@@ -292,7 +298,7 @@ GigaVoxelUpdateResult GigaVoxel::UploadChunk_Async(GigaVoxelChunkId id,
             subchunk_index_offsets[i] > next_ioffset ||
             subchunk_index_offsets[i] % 3 != 0 ||
             (next_ioffset - subchunk_index_offsets[i]) % 3 != 0 ||
-            in_subchunk_metadata[i].subchunk_y >= GIGA_VOXEL_MAX_SUBCHUNKS_PER_CHUNK) {
+            in_subchunk_metadata[i].subchunk_index >= GIGA_VOXEL_MAX_SUBCHUNKS_PER_CHUNK) {
             return GigaVoxelUpdateResult::kInvalidArgument;
         }
         const uint32_t v_count = next_voffset - subchunk_vertex_offsets[i];
@@ -302,7 +308,7 @@ GigaVoxelUpdateResult GigaVoxel::UploadChunk_Async(GigaVoxelChunkId id,
         ChunkNonEmptySubchunkMetadataList::ChunkNonEmptySubchunkMetadata meta {};
         meta.subchunk_vertex_count = v_count;
         meta.subchunk_index_count = i_count;
-        meta.subchunk_y = in_subchunk_metadata[i].subchunk_y;
+        meta.subchunk_index = in_subchunk_metadata[i].subchunk_index;
         meta.opaque = in_subchunk_metadata[i].opaque;
         if (hot) {
             if (hot_vertex_capacity > UINT32_MAX || hot_index_capacity > UINT32_MAX) {
@@ -581,7 +587,7 @@ void GigaVoxel::UploadSubchunkMetadata(ChunkNonEmptySubchunkMetadataList & meta_
 
 GigaVoxelUpdateResult GigaVoxel::RebuildHotChunk(
     GigaVoxelChunkId id,
-    uint32_t subchunk_y,
+    uint32_t subchunk_index,
     bool opaque,
     std::vector<GigaVoxelVertex> vertices,
     std::vector<uint32_t> indices,
@@ -601,7 +607,7 @@ GigaVoxelUpdateResult GigaVoxel::RebuildHotChunk(
     auto & meta = mit->second;
 
     struct Entry {
-        uint32_t y {};
+        uint32_t subchunk_index {};
         bool opaque {};
         bool gpu_source {};
         uint32_t v_count {};
@@ -621,7 +627,7 @@ GigaVoxelUpdateResult GigaVoxel::RebuildHotChunk(
     bool inserted = false;
     auto add_cpu_entry = [&] {
         Entry e;
-        e.y = subchunk_y;
+        e.subchunk_index = subchunk_index;
         e.opaque = opaque;
         e.gpu_source = false;
         e.v_count = static_cast<uint32_t>(vertices.size());
@@ -633,14 +639,14 @@ GigaVoxelUpdateResult GigaVoxel::RebuildHotChunk(
         inserted = true;
     };
     for (const auto & s : meta.subchunks) {
-        if (!inserted && s.subchunk_y >= subchunk_y) {
+        if (!inserted && s.subchunk_index >= subchunk_index) {
             add_cpu_entry();
         }
-        if (s.subchunk_y == subchunk_y) {
+        if (s.subchunk_index == subchunk_index) {
             continue;
         }
         Entry e;
-        e.y = s.subchunk_y;
+        e.subchunk_index = s.subchunk_index;
         e.opaque = s.opaque;
         e.gpu_source = true;
         e.v_count = s.subchunk_vertex_count;
@@ -775,7 +781,7 @@ GigaVoxelUpdateResult GigaVoxel::RebuildHotChunk(
         s.subchunk_index_offset = e.i_off;
         s.subchunk_index_count = e.i_count;
         s.subchunk_index_capacity = e.i_cap;
-        s.subchunk_y = e.y;
+        s.subchunk_index = e.subchunk_index;
         s.opaque = e.opaque;
         meta.subchunks.push_back(s);
     }
@@ -807,14 +813,14 @@ GigaVoxelUpdateResult GigaVoxel::RebuildHotChunk(
 
 GigaVoxelUpdateResult GigaVoxel::UpdateSubchunk_Async(
     GigaVoxelChunkId id,
-    uint32_t subchunk_y,
+    uint32_t subchunk_index,
     bool opaque,
     std::vector<GigaVoxelVertex> vertices,
     std::vector<uint32_t> indices,
     std::vector<uint32_t> triangle_materials) {
     if (vertices.empty() || indices.empty() || indices.size() % 3 != 0 ||
         triangle_materials.size() != indices.size() / 3 ||
-        subchunk_y >= GIGA_VOXEL_MAX_SUBCHUNKS_PER_CHUNK) {
+        subchunk_index >= GIGA_VOXEL_MAX_SUBCHUNKS_PER_CHUNK) {
         return GigaVoxelUpdateResult::kInvalidArgument;
     }
     DebugAssertSubchunkGeometryValid(vertices, indices, triangle_materials);
@@ -828,19 +834,19 @@ GigaVoxelUpdateResult GigaVoxel::UpdateSubchunk_Async(
     // from the cold source; promoting first would allocate a second full layout
     // only to replace it immediately.
     if (hit->second.residency == GigaVoxelChunkResidency::kCold) {
-        return RebuildHotChunk(id, subchunk_y, opaque,
+        return RebuildHotChunk(id, subchunk_index, opaque,
                                std::move(vertices), std::move(indices),
                                std::move(triangle_materials));
     }
-    auto find_subchunk = [subchunk_y](auto & subchunks) {
+    auto find_subchunk = [subchunk_index](auto & subchunks) {
         return std::find_if(subchunks.begin(), subchunks.end(),
-            [subchunk_y](const auto & s) { return s.subchunk_y == subchunk_y; });
+            [subchunk_index](const auto & s) { return s.subchunk_index == subchunk_index; });
     };
     auto sub_it = find_subchunk(mit->second.subchunks);
     if (sub_it == mit->second.subchunks.end() ||
         vertices.size() > sub_it->subchunk_vertex_capacity ||
         indices.size() > sub_it->subchunk_index_capacity) {
-        return RebuildHotChunk(id, subchunk_y, opaque,
+        return RebuildHotChunk(id, subchunk_index, opaque,
                                std::move(vertices), std::move(indices),
                                std::move(triangle_materials));
     }

@@ -1,5 +1,7 @@
 # GigaVoxel LOD 层级定义
 
+> **当前迁移说明**：gameplay/VC chunk 已改为 32×32×64（XYZ 32×64×32），每 chunk 16 个 16³ SubChunk。下文 TFC/LFC 的 card 分辨率、水平 chunk 合并数量、覆盖范围和内存估算仍保留旧全高柱方案的历史推导，实施 far-field 前必须重新推导；本轮不实现这些级别。
+
 ## 1. 总览
 
 GigaVoxel 将体素世界按视距分层为三种 Chunk 类型：VC、TFC、LFC。
@@ -28,8 +30,8 @@ GigaVoxel 将体素世界按视距分层为三种 Chunk 类型：VC、TFC、LFC�
 | 概念 | 定义 |
 |------|------|
 | **Block** | 最小体素单元，1m × 1m × 1m |
-| **Chunk** | 16 × 4096 × 16 blocks（水平 16m × 高度 4096m × 纵深 16m），共 1,048,576 blocks/chunk |
-| **SubChunk** | Chunk 按高度切分的子区域，用于 culling。建议每 64 blocks 一个 subchunk → 每 chunk 64 个 subchunks |
+| **Chunk** | 32 × 32 × 64 blocks（XYZ 32×64×32），共 65,536 blocks/chunk；世界高度 4096，共 64 层 chunk |
+| **SubChunk** | 16³，用于存储和 culling；每 chunk 2×4×2=16 个，线性布局 `sx + 2*sz + 4*sy` |
 | **LOD Block** | LFC 中合并后的体素单元，边长 = 1m × LOD 倍率 |
 
 ---
@@ -40,8 +42,8 @@ GigaVoxel 将体素世界按视距分层为三种 Chunk 类型：VC、TFC、LFC�
 
 | 属性 | 值 |
 |------|-----|
-| **距离范围** | 0 ~ 128m（约 8 chunk 半径） |
-| **体素分辨率** | 1:1（原始 16×4096×16 blocks） |
+| **距离范围** | 0 ~ 128m（默认横向 4 chunk 半径；纵向模拟距离独立） |
+| **体素分辨率** | 1:1（原始 32×32×64 blocks） |
 | **几何** | Greedy Meshing 生成的精确三角面片（每 chunk 约 2000~8000 triangles，取决于地形复杂度） |
 | | **Greedy Meshing 说明**：只合并相同 block type 的连续共面面片，UV 通过 frac() tiling 重复 atlas tile。 |
 | | 交替 pattern（石-草-石-草）下退化为 per-block quad，但在自然地形中平均压缩率 75~90%。 |
@@ -52,7 +54,7 @@ GigaVoxel 将体素世界按视距分层为三种 Chunk 类型：VC、TFC、LFC�
 | **光栅渲染** | 硬件光栅（标准 draw call） |
 | **光追渲染** | 完整 RT（hit shader 访问完整材质） |
 | **邻居依赖** | Greedy meshing 需邻居 chunk 边界数据做面剔除 |
-| **CPU 开销** | 高（greedy meshing 需遍历 1M blocks） |
+| **CPU 开销** | 高（greedy meshing 遍历当前 64m 垂直切片及必要邻接） |
 | **GPU 内存/chunk** | ~100KB mesh (含 normal/uv) + ~200KB BLAS ≈ 300KB |
 
 **VC 是最"诚实"的表达**——几何和材质与原始体素数据完全一致。

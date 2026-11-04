@@ -24,11 +24,12 @@ SingleChunkVoxelSource::SingleChunkVoxelSource(const ChunkData& chunk, const Chu
 BlockId SingleChunkVoxelSource::GetBlockIdAtWorld(int32_t bx, int32_t by, int32_t bz) const {
     // Outside this chunk => air (conservative).
     int32_t lx = bx - origin_.x;
+    int32_t ly = by - origin_.y;
     int32_t lz = bz - origin_.z;
     if (lx < 0 || lx >= static_cast<int32_t>(kChunkSizeX)) return kAirBlockId;
+    if (ly < 0 || ly >= static_cast<int32_t>(kChunkSizeY)) return kAirBlockId;
     if (lz < 0 || lz >= static_cast<int32_t>(kChunkSizeZ)) return kAirBlockId;
-    if (by < 0 || by >= static_cast<int32_t>(kChunkSizeY)) return kAirBlockId;
-    return chunk_.GetBlockId(static_cast<uint32_t>(lx), static_cast<uint32_t>(by), static_cast<uint32_t>(lz));
+    return chunk_.GetBlockId(static_cast<uint32_t>(lx), static_cast<uint32_t>(ly), static_cast<uint32_t>(lz));
 }
 
 // ============================================================================
@@ -63,11 +64,11 @@ struct MaskEntry {
     BlockId owner = kAirBlockId;
 };
 
-// Pack a chunk-local block corner into a weld key. x/z lie in [0,16]
-// (positive face planes at 16), y in [0,4096].
+// Pack a chunk-local block corner into a weld key. x/z lie in [0,32] and y in
+// [0,64], including positive face planes.
 FORCEINLINE uint32_t PackWeldKey(const glm::ivec3 & p) {
-    return (static_cast<uint32_t>(p.y) << 10)
-         | (static_cast<uint32_t>(p.x) << 5)
+    return (static_cast<uint32_t>(p.y) << 12)
+         | (static_cast<uint32_t>(p.x) << 6)
          |  static_cast<uint32_t>(p.z);
 }
 } // namespace
@@ -82,7 +83,7 @@ void GreedyMesher::MeshSubChunk(const ChunkData& chunk,
     out_mesh.opaque = true;
 
     constexpr int kUnit = static_cast<int>(kSubChunkSize);
-    const int y0 = static_cast<int>(subchunk_index) * kUnit;
+    const glm::ivec3 subchunk_origin = SubChunkIndexToChunkLocalOrigin(subchunk_index);
 
     // Axis orderings for (sweep d, transverse u, transverse v).
     struct Axis { int d, u, v; };
@@ -94,14 +95,15 @@ void GreedyMesher::MeshSubChunk(const ChunkData& chunk,
 
     std::unordered_map<uint32_t, uint32_t> weld_map;
     for (const auto& ax : kAxes) {
-        const int sweep_base = (ax.d == 1) ? y0 : 0;
-        const int u_base = (ax.u == 1) ? y0 : 0;
-        const int v_base = (ax.v == 1) ? y0 : 0;
         MeshFaceDirection(chunk, source, ax.d, ax.u, ax.v,
-                          u_base, kUnit, v_base, kUnit, sweep_base, kUnit,
+                          subchunk_origin[ax.u], kUnit,
+                          subchunk_origin[ax.v], kUnit,
+                          subchunk_origin[ax.d], kUnit,
                           +1, weld_map, out_mesh);
         MeshFaceDirection(chunk, source, ax.d, ax.u, ax.v,
-                          u_base, kUnit, v_base, kUnit, sweep_base, kUnit,
+                          subchunk_origin[ax.u], kUnit,
+                          subchunk_origin[ax.v], kUnit,
+                          subchunk_origin[ax.d], kUnit,
                           -1, weld_map, out_mesh);
     }
 
@@ -125,15 +127,17 @@ void GreedyMesher::MeshChunk(const ChunkData& chunk,
     }};
 
     std::unordered_map<uint32_t, uint32_t> weld_map;
+    const auto axis_count = [](int axis) -> int {
+        if (axis == 0) return static_cast<int>(kChunkSizeX);
+        if (axis == 1) return static_cast<int>(kChunkSizeY);
+        return static_cast<int>(kChunkSizeZ);
+    };
     for (const auto& ax : kAxes) {
-        const int sweep_count = (ax.d == 1) ? static_cast<int>(kChunkSizeY) : static_cast<int>(kSubChunkSize);
-        const int u_count = (ax.u == 1) ? static_cast<int>(kChunkSizeY) : static_cast<int>(kSubChunkSize);
-        const int v_count = (ax.v == 1) ? static_cast<int>(kChunkSizeY) : static_cast<int>(kSubChunkSize);
         MeshFaceDirection(chunk, source, ax.d, ax.u, ax.v,
-                          0, u_count, 0, v_count, 0, sweep_count,
+                          0, axis_count(ax.u), 0, axis_count(ax.v), 0, axis_count(ax.d),
                           +1, weld_map, out_mesh);
         MeshFaceDirection(chunk, source, ax.d, ax.u, ax.v,
-                          0, u_count, 0, v_count, 0, sweep_count,
+                          0, axis_count(ax.u), 0, axis_count(ax.v), 0, axis_count(ax.d),
                           -1, weld_map, out_mesh);
     }
 

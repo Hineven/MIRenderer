@@ -27,7 +27,7 @@ MACROMC_MESHING_NAMESPACE_BEGIN
 // ============================================================================
 class ContextVoxelSource : public VoxelSource {
 public:
-    // A snapshot of {coord -> TRef<ChunkData>} for the center + 8 neighbours.
+    // A snapshot of {coord -> TRef<ChunkData>} for the center + 26 neighbours.
     // Built by RequestMesh on the gameplay thread; moved into the task body.
     using Snapshot = std::unordered_map<MACROMC_WORLD_NAMESPACE::ChunkCoord,
                                         mi::TRef<MACROMC_WORLD_NAMESPACE::ChunkData>,
@@ -38,14 +38,14 @@ public:
 
     MACROMC_REGISTRY_NAMESPACE::BlockId GetBlockIdAtWorld(int32_t bx, int32_t by, int32_t bz) const override {
         using namespace MACROMC_WORLD_NAMESPACE;
+        if (by < 0 || by >= static_cast<int32_t>(kWorldHeightY)) return kAirBlockId;
+        const glm::ivec3 local = BlockWorldToLocal(glm::ivec3(bx, by, bz));
         ChunkCoord cc = BlockWorldToChunkCoord(glm::ivec3(bx, by, bz));
-        int32_t lx = bx - cc.x * static_cast<int32_t>(kChunkSizeX);
-        int32_t lz = bz - cc.z * static_cast<int32_t>(kChunkSizeZ);
 
         auto it = snapshot_.find(cc);
         if (it == snapshot_.end() || !it->second) return kAirBlockId;
-        if (by < 0 || by >= static_cast<int32_t>(kChunkSizeY)) return kAirBlockId;
-        return it->second->GetBlockId(static_cast<uint32_t>(lx), static_cast<uint32_t>(by), static_cast<uint32_t>(lz));
+        return it->second->GetBlockId(
+            static_cast<uint32_t>(local.x), static_cast<uint32_t>(local.y), static_cast<uint32_t>(local.z));
     }
 
 private:
@@ -67,8 +67,9 @@ mi::TRef<ChunkMeshingContext> ChunkMeshingContext::Create(const BlockRegistry& r
 uint32_t ChunkMeshingContext::ComputePriority(ChunkCoord a, ChunkCoord b, uint32_t max_distance) {
     // Chebyshev (chessboard) distance in chunk grid; nearer => higher priority.
     int32_t dx = std::abs(a.x - b.x);
+    int32_t dy = std::abs(a.y - b.y);
     int32_t dz = std::abs(a.z - b.z);
-    int32_t dist = std::max(dx, dz);
+    int32_t dist = std::max({dx, dy, dz});
     if (static_cast<uint32_t>(dist) >= max_distance) return 0;
     return max_distance - static_cast<uint32_t>(dist);
 }
@@ -119,17 +120,18 @@ mi::TaskRef ChunkMeshingContext::RequestMesh(ChunkCoord coord, ChunkCoord camera
 
     uint32_t priority = ComputePriority(coord, camera_chunk, max_priority_distance);
 
-    // Snapshot the center + 8 neighbours (XZ ring; Y is full height) so the
-    // worker does not touch chunks_ directly.
+    // Snapshot the center + 26 neighbours so the worker does not touch chunks_
+    // directly. Missing vertical neighbours are conservative air until loaded.
     ContextVoxelSource::Snapshot snapshot;
-    for (int dx = -1; dx <= 1; ++dx)
-        for (int dz = -1; dz <= 1; ++dz) {
-            ChunkCoord nc{coord.x + dx, coord.z + dz};
-            auto nit = chunks_.find(nc);
-            if (nit != chunks_.end() && nit->second.chunk) {
-                snapshot.emplace(nc, nit->second.chunk);
+    for (int dy = -1; dy <= 1; ++dy)
+        for (int dz = -1; dz <= 1; ++dz)
+            for (int dx = -1; dx <= 1; ++dx) {
+                ChunkCoord nc{coord.x + dx, coord.y + dy, coord.z + dz};
+                auto nit = chunks_.find(nc);
+                if (nit != chunks_.end() && nit->second.chunk) {
+                    snapshot.emplace(nc, nit->second.chunk);
+                }
             }
-        }
 
     GreedyMesher* mesher_raw = mesher_.Raw();
     // The previous result may still be read by the render thread.
@@ -151,7 +153,8 @@ mi::TaskRef ChunkMeshingContext::RequestMesh(ChunkCoord coord, ChunkCoord camera
         // The center chunk must be in the snapshot (we registered it).
         auto cit = snapshot.find(coord);
         if (cit == snapshot.end() || !cit->second) {
-            MI_WARN("Can not find the chunk ({}, {}) to be generated within the voxel view context!", coord.x, coord.z);
+            MI_WARN("Can not find the chunk ({}, {}, {}) to be generated within the voxel view context!",
+                    coord.x, coord.y, coord.z);
             return;
         }
         ChunkData* chunk = cit->second.Raw();
@@ -161,15 +164,13 @@ mi::TaskRef ChunkMeshingContext::RequestMesh(ChunkCoord coord, ChunkCoord camera
         ContextVoxelSource source(std::move(snapshot), coord);
 
         result_ptr->Clear();
-        // NOTE: sy must NOT be uint8_t — kSubChunksPerChunkY==256 would overflow at
-        // 255->0 and loop forever. Use a wide int.
-        for (uint32_t sy = 0; sy < kSubChunksPerChunkY; ++sy) {
-            if (chunk->GetSubChunk(static_cast<uint8_t>(sy)).IsEmpty()) continue;
-            // CHUNK-LOCAL origin: vertices are emitted relative to the chunk's
-            // min corner (X/Z = 0), with Y absolute (0..kChunkSizeY, subchunk
-            // offset sy*kSubChunkSize). The chunk's world placement is carried
-            // separately by its GigaVoxelChunkCoord -> ChunkOrigin on the device.
-            mesher_raw->MeshSubChunk(*chunk, coord, static_cast<uint8_t>(sy), source, result_ptr->subchunk_meshes[sy]);
+        for (uint32_t subchunk_index = 0; subchunk_index < kSubChunksPerChunk; ++subchunk_index) {
+            if (chunk->GetSubChunk(static_cast<uint8_t>(subchunk_index)).IsEmpty()) continue;
+            // Vertices are relative to the chunk's minimum XYZ corner. World
+            // placement is reconstructed from the GigaVoxelChunkCoord on device.
+            mesher_raw->MeshSubChunk(
+                *chunk, coord, static_cast<uint8_t>(subchunk_index), source,
+                result_ptr->subchunk_meshes[subchunk_index]);
         }
 
         // Signal completion so GetResult can return the result next poll.

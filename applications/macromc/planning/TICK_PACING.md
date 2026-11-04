@@ -10,7 +10,7 @@ _hineven, 26.6.16_
 ## 0. 前置概念(供本文独立阅读)
 
 - **WorldShell**:可独立 transform 的 `transform + chunk 集合` 容器。大 shell 可达 500 chunk,总 shell 数 1000+。详见 `world_simulation/WORLD_SIMULATION_PLAN.md` §2。
-- **ChunkData**:voxel 数据的权威容器(16×4096×16),`RefCounted<>`,用 `TRef<ChunkData>` 续命。
+- **ChunkData**：voxel 数据的权威容器（32×32×64，XYZ 尺寸 32×64×32），`RefCounted<>`，用 `TRef<ChunkData>` 续命。每 chunk 含 2×4×2=16 个 16³ SubChunk；世界高度 4096，共 64 层 chunk。
 - **数据跟 chunk 走,不跟 shell 走**:mesh、collision(VoxelShape)的子单元挂在 chunk-slice 上,shell 只是 transform + body 分组容器。断裂时 chunk 迁移,子单元零重建。详见 §2.3。
 - **ChunkState 双轴**:`ChunkPresence`(voxel 数据生命周期)+ `ChunkSim`(是否参与 tick)。另有派生轴 `SliceShapeState` / `ShellBodyState`(collision 就绪状态)。
 - **VoxelShape**:阶梯 2 的自定义 Jolt Shape,内部持有 chunk-slice 的 voxel 索引。是 voxel 的**派生物**,挂在 chunk-slice 上。
@@ -51,7 +51,7 @@ _hineven, 26.6.16_
 | Stage | 线程模型 | 职责 | 产出 |
 |---|---|---|---|
 | **S0 Registry** | 单线程 | chunk load/unload、active-set 进出、安装异步生成完的 chunk、处理 shell 注册/反注册请求 | 稳定的 registry + shell 表 |
-| **S1 Simulation** | 并行 + checkerboard(2×2 着色) | gameplay 权威 voxel RW、消费上 tick event、发新 event、**tight physics 同步 flush**(ray/box overlap 查 committed VoxelShape) | dirty subchunk/slice 标记 + 新 event |
+| **S1 Simulation** | 并行 + checkerboard（2×2×2 着色） | gameplay 权威 voxel RW、消费上 tick event、发新 event、**tight physics 同步 flush**（ray/box overlap 查 committed VoxelShape） | dirty subchunk/slice 标记 + 新 event |
 | **S2 Derivation** | 并行,排干 dirty set | **mesh rebuild**(greedy mesh → GigaVoxel renderable)+ **VoxelShape rebuild**(dirty slice 重建 voxel 索引)+ **body group 重组**(断裂时 chunk 归属迁移) | committed mesh + committed VoxelShape + 稳定 body group |
 | **S3 Upload** | render 线程(分离后;单线程下与 gameplay 同线程) | drain gameplay→render 命令队列(UploadChunkMesh 等),在 render 线程创建 GPU 资源 + upload;清理已 unload chunk 的残留。当前(分离前)实现为轮询 GetResult 入 host pending-upload 队列 | GPU-visible mesh(render 阶段);分离前为 pending-upload 队列 |
 | **⊥ boundary** | — | VoxelShape working→committed swap;body group 原子提交 | physics 可读的 committed 快照 |
@@ -114,17 +114,17 @@ S4 是唯一越界的 runner,与 N+1 各 stage 在网格上逐行验证无写冲
 
 ### 3.5 Checkerboard 与 15 格规则(正交契约)
 
-- **15 格规则**(读深度契约):**单 tick 内即时传播半径 < 一个 chunk 宽(15 < 16)**。保证 tick 的级联永远逃不出 center + 1-ring 已加载集合。它管"读深度"——tick 不需要加载第 2 圈 chunk。跨 chunk 的超距作用必须走 event,下一 tick 生效。
-- **Checkerboard**(写隔离契约):2×2 着色,相邻 chunk 不同色、不同 sub-phase tick。保证一个 chunk 被读(邻居 tick 时)时它自己不在被写。消灭 read-while-neighbor-writes 撕裂。
-- **两条契约正交**:15 格管"要不要加载更远的 chunk",checkerboard 管"同时 tick 的 chunk 之间安不安全"。缺一不可。
+- **邻接规则**（读深度契约）：单 tick 内即时传播必须留在 center + 26 邻居已加载集合内，不得读取第二圈 chunk。沿 X/Z 的局部传播宽度小于 32，沿 Y 小于 64；跨 chunk 的超距作用走 event，下一 tick 生效。
+- **Checkerboard**（写隔离契约）：三维 2×2×2 着色，color 由 `(x&1, y&1, z&1)` 组成。共享面的 ±X/±Y/±Z 邻居不同色、不同 sub-phase tick，保证一个 chunk 被邻居读取时自身不在写。
+- **两条契约正交**：邻接规则管“需要加载多远”，checkerboard 管“同时 tick 是否安全”。S1 当前仍为 stub，这里是后续实现的调度约定。
 
-> 工程实现:checkerboard 着色可以预计算(每个 chunk coord 的 color = (x+z) mod 2 的某种扩展)。S1 内按 color 分 2(或 4)个 sub-phase 串行,同 sub-phase 内全并行。active set 不大(~32×32),sub-phase 串行开销可忽略。
+> 工程实现：S1 按 8 个 color 分 sub-phase 串行，同 sub-phase 内并行。默认 active 为 9×9×3；sub-phase 串行开销需在实现时实测。
 
 ### 3.6 Active set 与弱加载邻居圈(工作假设)
 
-- **active set**:以玩家为中心的 simulation distance 内的 chunk,标记 `ChunkSim::kActive`。进出由 S0 处理(玩家移动跨 chunk 边界时)。**已落地骨架**:状态归属 `ChunkRegistry` 的 Entry(`ChunkPresence` + `ChunkSim` 双轴),见 `world/include/world/chunk_registry.h`。
-- **弱加载邻居圈**:active set 外延 1 圈的 chunk 标记 `kBorderline`,被加载(kReady)但不 tick。它们的存在保证 active set 边缘 chunk 的邻居读取(15 格规则)不 miss。
-- **工作假设**:simulation distance 独立于 render distance,通常远小于它(如 sim=8 chunk, render=视 DESTINATION 的 64km)。两者的具体值待定,但 pacing 设计不依赖具体数值。
+- **active set**：以玩家所在三维 chunk 为中心，横向使用 XZ Chebyshev 距离，纵向使用独立层距离。默认横向 128m（R=4）、纵向 64m（RY=1），内部区域 active 为 9×9×3；世界顶底裁剪无效层。状态归属 `ChunkRegistry` 的 Entry。
+- **弱加载邻居圈**：active 在横向和纵向各外扩一层，标记 `kBorderline`，加载但不 tick。默认内部区域 envelope 为 11×11×5，用于 26 邻接读取和 meshing。
+- **与 renderer 解耦**：simulation/borderline 只管理 gameplay 和 meshing 生命周期。renderer 独立控制完成 mesh 的驻留，gameplay unload 不发送单 chunk 销毁通知；render distance 可远大于 simulation distance。
 
 ### 3.6b Event 收割实现(per-region inbox)
 

@@ -62,11 +62,11 @@ FlattenedChunkMesh FlattenChunkMesh(
     const std::shared_ptr<MACROMC_MESHING_NAMESPACE::VoxelMeshJobResult> & result) {
     FlattenedChunkMesh out;
     if (!result) return out;
-    for (const auto & [sy, sub] : std::views::enumerate(result->subchunk_meshes)) {
+    for (const auto & [subchunk_index, sub] : std::views::enumerate(result->subchunk_meshes)) {
         if (sub.IsEmpty()) continue;
         out.subchunk_vertex_offsets.push_back(static_cast<uint32_t>(out.vertices.size()));
         out.subchunk_index_offsets.push_back(static_cast<uint32_t>(out.indices.size()));
-        out.subchunk_metadata.emplace_back(static_cast<uint32_t>(sy), sub.opaque);
+        out.subchunk_metadata.emplace_back(static_cast<uint32_t>(subchunk_index), sub.opaque);
         for (const auto & v : sub.vertices) out.vertices.push_back(ToGigaVoxelVertex(v));
         for (auto index : sub.indices) out.indices.push_back(index);
         assert(sub.triangle_materials.size() == sub.indices.size() / 3

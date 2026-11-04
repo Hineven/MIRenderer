@@ -19,22 +19,17 @@ using BlockCoord = glm::ivec3;      // Block integer coordinates (world space)
 using WorldPos = glm::vec3;         // World absolute floating coordinates
 using SubChunkCoord = glm::ivec3;   // SubChunk integer coordinates (world space)
 
-// ChunkCoord: integer coordinates of a chunk in the XZ plane.
-//
-// A chunk spans the FULL world height (kChunkSizeY = 4096), so there is no
-// per-chunk Y coordinate — a chunk is a vertical column. ChunkCoord is
-// therefore a 2D {x, z} value. This is a dedicated struct (not glm::ivec2) so
-// the field names (.x, .z) match their semantic axis, and so that accidentally
-// indexing a .y component is a compile error rather than a silent dummy 0.
+// ChunkCoord: integer coordinates of a chunk in the 3D chunk grid.
 struct ChunkCoord {
     int x = 0;
+    int y = 0;
     int z = 0;
 
     constexpr ChunkCoord() = default;
-    constexpr ChunkCoord(int x_, int z_) : x(x_), z(z_) {}
+    constexpr ChunkCoord(int x_, int y_, int z_) : x(x_), y(y_), z(z_) {}
 
     constexpr bool operator==(const ChunkCoord& other) const {
-        return x == other.x && z == other.z;
+        return x == other.x && y == other.y && z == other.z;
     }
     constexpr bool operator!=(const ChunkCoord& other) const {
         return !(*this == other);
@@ -45,16 +40,25 @@ struct ChunkCoord {
 using ShellId = uint32_t;
 static constexpr ShellId kInvalidShellId = 0;
 
-// Chunk dimensions
-static constexpr size_t kChunkSizeX = 16;
-static constexpr size_t kChunkSizeY = 4096;  // World height
-static constexpr size_t kChunkSizeZ = 16;
-static constexpr size_t kBlocksPerChunk = kChunkSizeX * kChunkSizeY * kChunkSizeZ;  // 1,048,576
+// Chunk and world dimensions. The world height is independent of chunk size.
+static constexpr size_t kChunkSizeX = 32;
+static constexpr size_t kChunkSizeY = 64;
+static constexpr size_t kChunkSizeZ = 32;
+static constexpr size_t kWorldHeightY = 4096;
+static constexpr size_t kWorldChunkCountY = kWorldHeightY / kChunkSizeY;
+static constexpr size_t kBlocksPerChunk = kChunkSizeX * kChunkSizeY * kChunkSizeZ;
+static_assert(kWorldHeightY % kChunkSizeY == 0);
 
-// SubChunk dimensions (16x16x16, MC classic)
+// SubChunk dimensions (16x16x16, MC classic).
 static constexpr size_t kSubChunkSize = 16;
-static constexpr size_t kSubChunksPerChunkY = kChunkSizeY / kSubChunkSize;  // 256
-static constexpr size_t kBlocksPerSubChunk = kSubChunkSize * kSubChunkSize * kSubChunkSize;  // 4096
+static constexpr size_t kSubChunksPerChunkX = kChunkSizeX / kSubChunkSize;
+static constexpr size_t kSubChunksPerChunkY = kChunkSizeY / kSubChunkSize;
+static constexpr size_t kSubChunksPerChunkZ = kChunkSizeZ / kSubChunkSize;
+static constexpr size_t kSubChunksPerChunk =
+    kSubChunksPerChunkX * kSubChunksPerChunkY * kSubChunksPerChunkZ;
+static constexpr size_t kBlocksPerSubChunk = kSubChunkSize * kSubChunkSize * kSubChunkSize;
+static_assert(kChunkSizeX % kSubChunkSize == 0 && kChunkSizeY % kSubChunkSize == 0 &&
+              kChunkSizeZ % kSubChunkSize == 0);
 
 // Palette constants
 static constexpr size_t kMaxPaletteSize = 256;

@@ -412,7 +412,7 @@ void GigaVoxelGeometryHeap::UpdateChunkHeader(
     mi_check(subchunk_meta_offset <= 0x7FFFFFu,
              "GigaVoxel subchunk metadata offset exceeds the 23-bit header field.");
     mi_check(subchunk_meta_count <= GIGA_VOXEL_MAX_SUBCHUNKS_PER_CHUNK,
-             "GigaVoxel subchunk count exceeds the 256-subchunk chunk height.");
+             "GigaVoxel subchunk count exceeds the 16-subchunk chunk capacity.");
     row.NonEmptySubchunkMetadataListOffset_Count =
         PackNonEmptySubchunkMetadataListOffset_Count(subchunk_meta_offset, subchunk_meta_count);
     // Per-triangle material table (chunk index-buffer order). Null for empty

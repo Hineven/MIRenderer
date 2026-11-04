@@ -12,7 +12,7 @@
 
 #include "meshing/common.h"
 #include "registry/types.h"   // BlockId
-#include "world/types.h"      // BlockFace, kSubChunkSize, kSubChunksPerChunkY
+#include "world/types.h"      // BlockFace, kSubChunkSize, kSubChunksPerChunk
 
 #include <glm/glm.hpp>
 
@@ -115,13 +115,13 @@ struct VoxelMesh {
     }
 };
 
-// Result of meshing a whole chunk: one VoxelMesh per subchunk (0..kSubChunksPerChunkY-1).
-// Null entry means the subchunk produced no geometry (was empty / all culled).
+// Result of meshing a whole chunk: one VoxelMesh per linear subchunk index.
+// Empty entries produced no geometry (were empty / fully culled).
 struct VoxelMeshJobResult {
-    std::vector<VoxelMesh> subchunk_meshes;   // size == kSubChunksPerChunkY
+    std::vector<VoxelMesh> subchunk_meshes;   // size == kSubChunksPerChunk
 
     void Init() {
-        subchunk_meshes.resize(MACROMC_WORLD_NAMESPACE::kSubChunksPerChunkY);
+        subchunk_meshes.resize(MACROMC_WORLD_NAMESPACE::kSubChunksPerChunk);
     }
 
     void Clear() {

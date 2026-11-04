@@ -19,7 +19,7 @@ MACROMC_WORLD_NAMESPACE_BEGIN
 // This is the fundamental memory organization unit for voxel data.
 //
 // Storage optimization:
-//   - kEmpty:   No memory allocated (all air). ~90% of subchunks in 4096m world.
+//   - kEmpty:   No memory allocated (all air), used by above-terrain sections.
 //   - kUniform: Single palette index stored (all same block type). No array allocated.
 //   - kMixed:   Full 4096-byte index array allocated.
 //

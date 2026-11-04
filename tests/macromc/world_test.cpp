@@ -29,8 +29,7 @@ static testing::AssertionResult CmpIVec3(const char* a_expr, const char* b_expr,
 }
 #define EXPECT_IVEC3_EQ(a, b) EXPECT_PRED_FORMAT2(CmpIVec3, a, b)
 
-// ChunkCoord is now a dedicated 2D {x,z} struct with operator==, so it compares
-// directly without a helper. (Previously it was glm::ivec3 and needed CmpIVec3.)
+// ChunkCoord is a dedicated 3D struct with operator==, so it compares directly.
 #define EXPECT_CHUNKCOORD_EQ(a, b) EXPECT_EQ(a, b)
 
 class WorldTest : public ::testing::Test {
@@ -160,53 +159,65 @@ TEST_F(WorldTest, SubChunkFillAir) {
 // =============================================================================
 
 TEST_F(WorldTest, ChunkDataCreate) {
-    auto chunk = mi::Create<ChunkData>(ChunkCoord{0, 0});
-    EXPECT_CHUNKCOORD_EQ(chunk->GetCoord(), ChunkCoord(0, 0));
+    auto chunk = mi::Create<ChunkData>(ChunkCoord{0, 0, 0});
+    EXPECT_CHUNKCOORD_EQ(chunk->GetCoord(), ChunkCoord(0, 0, 0));
     // Note: ChunkData no longer carries presence/sim state — that lives in
     // ChunkRegistry. See chunk_registry.h / chunk_registry tests.
 }
 
 TEST_F(WorldTest, ChunkDataSetGetBlock) {
-    auto chunk = mi::Create<ChunkData>(ChunkCoord{0, 0});
+    auto chunk = mi::Create<ChunkData>(ChunkCoord{0, 0, 0});
 
-    chunk->SetBlock(5, 100, 10, BuiltinBlocks::kStoneId);
-    EXPECT_EQ(chunk->GetBlockId(5, 100, 10), BuiltinBlocks::kStoneId);
+    chunk->SetBlock(5, 40, 10, BuiltinBlocks::kStoneId);
+    EXPECT_EQ(chunk->GetBlockId(5, 40, 10), BuiltinBlocks::kStoneId);
+}
+
+TEST_F(WorldTest, ChunkDataAddressesAllSubChunkAxes) {
+    auto chunk = mi::Create<ChunkData>(ChunkCoord{0, 0, 0});
+    chunk->SetBlock(15, 15, 15, BuiltinBlocks::kStoneId);
+    chunk->SetBlock(16, 16, 16, BuiltinBlocks::kDirtId);
+    chunk->SetBlock(31, 63, 31, BuiltinBlocks::kGrassId);
+
+    EXPECT_EQ(chunk->GetBlockId(15, 15, 15), BuiltinBlocks::kStoneId);
+    EXPECT_EQ(chunk->GetBlockId(16, 16, 16), BuiltinBlocks::kDirtId);
+    EXPECT_EQ(chunk->GetBlockId(31, 63, 31), BuiltinBlocks::kGrassId);
+    EXPECT_EQ(chunk->CountNonEmptySubChunks(), 3u);
 }
 
 TEST_F(WorldTest, ChunkDataFill) {
-    auto chunk = mi::Create<ChunkData>(ChunkCoord{0, 0});
+    auto chunk = mi::Create<ChunkData>(ChunkCoord{0, 0, 0});
     chunk->Fill(BuiltinBlocks::kDirtId);
 
     // All positions should be dirt
     EXPECT_EQ(chunk->GetBlockId(0, 0, 0), BuiltinBlocks::kDirtId);
-    EXPECT_EQ(chunk->GetBlockId(15, 2000, 15), BuiltinBlocks::kDirtId);
+    EXPECT_EQ(chunk->GetBlockId(31, 63, 31), BuiltinBlocks::kDirtId);
 }
 
 TEST_F(WorldTest, ChunkDataSetBlockWithState) {
-    auto chunk = mi::Create<ChunkData>(ChunkCoord{0, 0});
+    auto chunk = mi::Create<ChunkData>(ChunkCoord{0, 0, 0});
 
     // Set a block carrying state, read back the full {id, state}.
     BlockData top_slab{BuiltinBlocks::kStoneId, 1};
-    chunk->SetBlock(5, 100, 10, top_slab);
-    EXPECT_EQ(chunk->GetBlock(5, 100, 10), top_slab);
-    EXPECT_EQ(chunk->GetBlock(5, 100, 10).state, 1);
+    chunk->SetBlock(5, 40, 10, top_slab);
+    EXPECT_EQ(chunk->GetBlock(5, 40, 10), top_slab);
+    EXPECT_EQ(chunk->GetBlock(5, 40, 10).state, 1);
 
     // A neighbouring cell with the same id but different state must store
     // distinctly (distinct palette entries).
     BlockData bot_slab{BuiltinBlocks::kStoneId, 2};
-    chunk->SetBlock(6, 100, 10, bot_slab);
-    EXPECT_EQ(chunk->GetBlock(6, 100, 10), bot_slab);
+    chunk->SetBlock(6, 40, 10, bot_slab);
+    EXPECT_EQ(chunk->GetBlock(6, 40, 10), bot_slab);
 
     // Id-only SetBlock defaults state to 0.
-    chunk->SetBlock(7, 100, 10, BuiltinBlocks::kStoneId);
-    EXPECT_EQ(chunk->GetBlock(7, 100, 10).state, 0);
+    chunk->SetBlock(7, 40, 10, BuiltinBlocks::kStoneId);
+    EXPECT_EQ(chunk->GetBlock(7, 40, 10).state, 0);
 }
 
 TEST_F(WorldTest, ChunkDataSubChunkAccess) {
-    auto chunk = mi::Create<ChunkData>(ChunkCoord{0, 0});
+    auto chunk = mi::Create<ChunkData>(ChunkCoord{0, 0, 0});
 
     // All subchunks should be empty initially
-    for (size_t i = 0; i < kSubChunksPerChunkY; ++i) {
+    for (size_t i = 0; i < kSubChunksPerChunk; ++i) {
         EXPECT_TRUE(chunk->GetSubChunk(static_cast<uint8_t>(i)).IsEmpty());
     }
     EXPECT_EQ(chunk->CountNonEmptySubChunks(), 0u);
@@ -217,25 +228,36 @@ TEST_F(WorldTest, ChunkDataSubChunkAccess) {
 // =============================================================================
 
 TEST_F(WorldTest, CoordConversion) {
-    // Positive coordinates
-    EXPECT_CHUNKCOORD_EQ(BlockWorldToChunkCoord({0, 0, 0}), ChunkCoord(0, 0));
-    EXPECT_CHUNKCOORD_EQ(BlockWorldToChunkCoord({15, 0, 15}), ChunkCoord(0, 0));
-    EXPECT_CHUNKCOORD_EQ(BlockWorldToChunkCoord({16, 0, 16}), ChunkCoord(1, 1));
+    EXPECT_CHUNKCOORD_EQ(BlockWorldToChunkCoord({0, 0, 0}), ChunkCoord(0, 0, 0));
+    EXPECT_CHUNKCOORD_EQ(BlockWorldToChunkCoord({31, 63, 31}), ChunkCoord(0, 0, 0));
+    EXPECT_CHUNKCOORD_EQ(BlockWorldToChunkCoord({32, 64, 32}), ChunkCoord(1, 1, 1));
+    EXPECT_CHUNKCOORD_EQ(BlockWorldToChunkCoord({0, 4095, 0}), ChunkCoord(0, 63, 0));
 
-    // Negative coordinates
-    EXPECT_CHUNKCOORD_EQ(BlockWorldToChunkCoord({-1, 0, -1}), ChunkCoord(-1, -1));
-    EXPECT_CHUNKCOORD_EQ(BlockWorldToChunkCoord({-16, 0, -16}), ChunkCoord(-1, -1));
+    // Floor division keeps all axes consistent across negative boundaries.
+    EXPECT_CHUNKCOORD_EQ(BlockWorldToChunkCoord({-1, -1, -1}), ChunkCoord(-1, -1, -1));
+    EXPECT_CHUNKCOORD_EQ(BlockWorldToChunkCoord({-32, -64, -32}), ChunkCoord(-1, -1, -1));
+    EXPECT_CHUNKCOORD_EQ(BlockWorldToChunkCoord({-33, -65, -33}), ChunkCoord(-2, -2, -2));
+    EXPECT_IVEC3_EQ(BlockWorldToLocal({-1, -1, -1}), glm::ivec3(31, 63, 31));
+    EXPECT_IVEC3_EQ(BlockWorldToLocal({32, 64, 32}), glm::ivec3(0, 0, 0));
+    EXPECT_IVEC3_EQ(ChunkCoordToBlockOrigin({2, 3, 4}), glm::ivec3(64, 192, 128));
 }
 
 TEST_F(WorldTest, SubChunkIndexConversion) {
     EXPECT_EQ(LocalYToSubChunkIndex(0), 0);
     EXPECT_EQ(LocalYToSubChunkIndex(15), 0);
     EXPECT_EQ(LocalYToSubChunkIndex(16), 1);
-    EXPECT_EQ(LocalYToSubChunkIndex(4095), 255);
+    EXPECT_EQ(LocalYToSubChunkIndex(63), 3);
 
     EXPECT_EQ(SubChunkIndexToLocalY(0), 0u);
     EXPECT_EQ(SubChunkIndexToLocalY(1), 16u);
-    EXPECT_EQ(SubChunkIndexToLocalY(255), 4080u);
+    EXPECT_EQ(SubChunkIndexToLocalY(3), 48u);
+
+    EXPECT_EQ(ChunkLocalToSubChunkIndex(0, 0, 0), 0);
+    EXPECT_EQ(ChunkLocalToSubChunkIndex(16, 0, 0), 1);
+    EXPECT_EQ(ChunkLocalToSubChunkIndex(0, 0, 16), 2);
+    EXPECT_EQ(ChunkLocalToSubChunkIndex(0, 16, 0), 4);
+    EXPECT_EQ(ChunkLocalToSubChunkIndex(31, 63, 31), 15);
+    EXPECT_IVEC3_EQ(SubChunkIndexToChunkLocalOrigin(15), glm::ivec3(16, 48, 16));
 }
 
 // =============================================================================
@@ -251,16 +273,15 @@ TEST_F(WorldTest, ShellDataCreate) {
 
 TEST_F(WorldTest, ShellDataAddChunk) {
     auto shell = mi::Create<WorldShellData>(1, ShellCategory::kTerrain);
-    auto chunk = mi::Create<ChunkData>(ChunkCoord{0, 0});
+    auto chunk = mi::Create<ChunkData>(ChunkCoord{0, 0, 0});
 
-    shell->SetChunk(ChunkCoord{0, 0}, chunk);
+    shell->SetChunk(ChunkCoord{0, 0, 0}, chunk);
     EXPECT_EQ(shell->GetChunkCount(), 1u);
-    EXPECT_TRUE(shell->HasChunk(ChunkCoord{0, 0}));
+    EXPECT_TRUE(shell->HasChunk(ChunkCoord{0, 0, 0}));
 
-    auto retrieved = shell->GetChunk(ChunkCoord{0, 0});
+    auto retrieved = shell->GetChunk(ChunkCoord{0, 0, 0});
     ASSERT_NE(retrieved.Raw(), nullptr);
-    // ChunkCoord is now a 2D {x,z} struct with operator== (was glm::ivec3).
-    EXPECT_CHUNKCOORD_EQ(retrieved->GetCoord(), ChunkCoord(0, 0));
+    EXPECT_CHUNKCOORD_EQ(retrieved->GetCoord(), ChunkCoord(0, 0, 0));
 }
 
 // =============================================================================
@@ -293,61 +314,48 @@ TEST_F(WorldTest, WorldDataMultipleShells) {
 TEST_F(WorldTest, SimpleTerrainWorldgen) {
     macromc::SimpleTerrainWorldgen gen(12345);
     auto shell = mi::Create<WorldShellData>(1, ShellCategory::kTerrain);
-    auto chunk = mi::Create<ChunkData>(ChunkCoord{0, 0});
+    auto bottom = mi::Create<ChunkData>(ChunkCoord{0, 0, 0});
+    auto top = mi::Create<ChunkData>(ChunkCoord{0, 63, 0});
 
-    gen.GenerateChunk(shell.Raw(), ChunkCoord{0, 0}, chunk.Raw());
+    gen.GenerateChunk(shell.Raw(), ChunkCoord{0, 0, 0}, bottom.Raw());
+    gen.GenerateChunk(shell.Raw(), ChunkCoord{0, 63, 0}, top.Raw());
 
-    // Bottom (y=0) should be bedrock (not air)
-    EXPECT_NE(chunk->GetBlockId(0, 0, 0), kAirBlockId);
+    EXPECT_EQ(bottom->GetBlockId(0, 0, 0), BuiltinBlocks::kBedrockId);
 
-    // Top should be air (y > terrain height)
     int air_count = 0;
-    for (uint32_t x = 0; x < 16; x++) {
-        for (uint32_t z = 0; z < 16; z++) {
-            if (chunk->GetBlockId(x, 4095, z) == kAirBlockId) air_count++;
+    for (uint32_t x = 0; x < kChunkSizeX; x++) {
+        for (uint32_t z = 0; z < kChunkSizeZ; z++) {
+            if (top->GetBlockId(x, 63, z) == kAirBlockId) air_count++;
         }
     }
-    EXPECT_EQ(air_count, 256);  // All top blocks should be air
+    EXPECT_EQ(air_count, static_cast<int>(kChunkSizeX * kChunkSizeZ));
 }
 
 TEST_F(WorldTest, SimpleTerrainWorldgenAirSubChunksAreEmpty) {
-    // Regression guard for the air-at-slot-0 invariant.
-    // Before the fix, worldgen wrote explicit air blocks for the entire
-    // ~3900m above the surface, which forced those SubChunks into kMixed
-    // (4KB each) and silently dropped the bedrock at y=0 (palette[0]).
-    // After the fix, air is the default and above-surface SubChunks must
-    // stay kEmpty, consuming zero memory.
+    // Above-surface vertical chunks must retain the default-air representation.
     macromc::SimpleTerrainWorldgen gen(12345);
     auto shell = mi::Create<WorldShellData>(1, ShellCategory::kTerrain);
-    auto chunk = mi::Create<ChunkData>(ChunkCoord{0, 0});
+    auto chunk = mi::Create<ChunkData>(ChunkCoord{0, 2, 0});
 
-    gen.GenerateChunk(shell.Raw(), ChunkCoord{0, 0}, chunk.Raw());
+    gen.GenerateChunk(shell.Raw(), ChunkCoord{0, 2, 0}, chunk.Raw());
 
-    // Bedrock at y=0 must actually be present (was silently dropped before fix).
-    EXPECT_EQ(chunk->GetBlockId(0, 0, 0), BuiltinBlocks::kBedrockId);
-
-    // Surface terrain stays in the bottom few SubChunks only (base_height=64,
-    // variation=32, so at most y=96 -> subchunks 0..5). Everything above
-    // must remain kEmpty since worldgen never writes air there.
-    size_t non_empty = chunk->CountNonEmptySubChunks();
-    EXPECT_LE(non_empty, 8u) << "Above-surface SubChunks must stay kEmpty";
-
-    // The very top SubChunk must be empty (read-back returns air).
-    const SubChunk& top = chunk->GetSubChunk(255);
+    // Default terrain is below y=96, so the y=128..191 chunk is entirely air.
+    EXPECT_EQ(chunk->CountNonEmptySubChunks(), 0u);
+    const SubChunk& top = chunk->GetSubChunk(15);
     EXPECT_TRUE(top.IsEmpty());
-    EXPECT_EQ(chunk->GetBlockId(0, 4095, 0), kAirBlockId);
+    EXPECT_EQ(chunk->GetBlockId(0, 63, 0), kAirBlockId);
 }
 
 TEST_F(WorldTest, EmptyWorldgen) {
     macromc::EmptyWorldgen gen;
     auto shell = mi::Create<WorldShellData>(1, ShellCategory::kEmpty);
-    auto chunk = mi::Create<ChunkData>(ChunkCoord{0, 0});
+    auto chunk = mi::Create<ChunkData>(ChunkCoord{0, 0, 0});
 
-    gen.GenerateChunk(shell.Raw(), ChunkCoord{0, 0}, chunk.Raw());
+    gen.GenerateChunk(shell.Raw(), ChunkCoord{0, 0, 0}, chunk.Raw());
 
     // Everything should be air
     EXPECT_EQ(chunk->GetBlockId(0, 0, 0), kAirBlockId);
-    EXPECT_EQ(chunk->GetBlockId(8, 2048, 8), kAirBlockId);
+    EXPECT_EQ(chunk->GetBlockId(8, 63, 8), kAirBlockId);
     EXPECT_EQ(chunk->CountNonEmptySubChunks(), 0u);
 }
 

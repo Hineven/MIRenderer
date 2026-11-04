@@ -1102,9 +1102,9 @@ void MacroMCApp::DumpGameplayDebugInfo() {
     const glm::ivec3 block = glm::ivec3(glm::floor(position));
     const ChunkCoord chunk = BlockWorldToChunkCoord(block);
     MI_LOG(MIInfraLogType::kInfo,
-           "MacroMC gameplay stream_position=({:.3f}, {:.3f}, {:.3f}) chunk=({}, {}) "
+           "MacroMC gameplay stream_position=({:.3f}, {:.3f}, {:.3f}) chunk=({}, {}, {}) "
            "registry={} envelope={} dirty={} mesh_requests={} in_flight={} pending_uploads={}",
-           position.x, position.y, position.z, chunk.x, chunk.z,
+           position.x, position.y, position.z, chunk.x, chunk.y, chunk.z,
            chunk_registry_ ? chunk_registry_->GetEntryCount() : 0,
            streamer_ ? streamer_->GetEnvelopeSize() : 0,
            streamer_ ? streamer_->GetDirtySetSize() : 0,

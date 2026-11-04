@@ -74,16 +74,16 @@ struct UploadChunkMeshCmd {
 struct UpdateSubchunkMeshCmd {
     ShellId shell = kInvalidShellId;
     ChunkCoord coord {};
-    uint32_t subchunk_y = 0;
+    uint32_t subchunk_index = 0;
     bool opaque = true;
     std::vector<mi::GigaVoxelVertex> vertices;
     std::vector<uint32_t> indices;
     std::vector<uint32_t> triangle_materials;
 };
 
-// Destroy a chunk's GPU-side mesh data (the per-chunk BLAS + heap range). Sent
-// when a chunk is unloaded on the gameplay side. The render-side asset may keep
-// the data alive a little longer for fade-out — that's its own lifecycle.
+// Explicitly remove a chunk's GPU-side mesh data, used during shell teardown.
+// Gameplay streaming unload does not send this command; renderer residency is
+// managed independently by GigaVoxel.
 struct DestroyChunkMeshCmd {
     ShellId shell = kInvalidShellId;
     ChunkCoord coord {};

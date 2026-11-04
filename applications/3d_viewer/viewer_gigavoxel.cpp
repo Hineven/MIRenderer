@@ -30,10 +30,10 @@ MI_NAMESPACE_BEGIN
 namespace {
 
 // ---- Config for the bring-up terrain --------------------------------------
-// A small NxN chunk grid around the origin. Kept tiny so worldgen + meshing
-// finish instantly in-process. Currently a SINGLE chunk (R=0) for the first
-// end-to-end GigaVoxel RT bring-up — isolate one chunk before scaling up.
-constexpr int kBringUpChunkRadius = 7; // (2R+1)^2 chunks => 1x1 with R=0
+// A small XZ grid with two vertical layers, enough to cover the simple
+// terrain generator's default 64 +/- 32m height range.
+constexpr int kBringUpChunkRadius = 7;
+constexpr int kBringUpChunkCountY = 2;
 
 } // namespace
 
@@ -55,13 +55,15 @@ mi::TRef<GigaVoxelInstance> CreateGigaVoxelBringUp(
     world.SetPrimaryShell(shell->GetId());
 
     SimpleTerrainWorldgen worldgen(1337u);
-    ChunkCoord camera_chunk {0, 0};
-    for (int cz = -kBringUpChunkRadius; cz <= kBringUpChunkRadius; ++cz) {
-        for (int cx = -kBringUpChunkRadius; cx <= kBringUpChunkRadius; ++cx) {
-            ChunkCoord coord {cx, cz};
-            auto chunk = mi::Create<ChunkData>(coord);
-            worldgen.GenerateChunk(shell.Raw(), coord, chunk.Raw());
-            shell->SetChunk(coord, chunk);
+    ChunkCoord camera_chunk {0, 0, 0};
+    for (int cy = 0; cy < kBringUpChunkCountY; ++cy) {
+        for (int cz = -kBringUpChunkRadius; cz <= kBringUpChunkRadius; ++cz) {
+            for (int cx = -kBringUpChunkRadius; cx <= kBringUpChunkRadius; ++cx) {
+                ChunkCoord coord {cx, cy, cz};
+                auto chunk = mi::Create<ChunkData>(coord);
+                worldgen.GenerateChunk(shell.Raw(), coord, chunk.Raw());
+                shell->SetChunk(coord, chunk);
+            }
         }
     }
 
@@ -92,9 +94,8 @@ mi::TRef<GigaVoxelInstance> CreateGigaVoxelBringUp(
         if (!result) continue;
         auto flat = macromc::FlattenChunkMesh(result);
         if (flat.vertices.empty() || flat.indices.empty()) continue;
-        auto chunk_id = static_cast<mi::GigaVoxelChunkId>(
-            (uint64_t(uint32_t(coord.x) & 0xFFFFFF) << 24) | uint64_t(uint32_t(coord.z) & 0xFFFFFF));
-        mi::GigaVoxelChunkCoord gv_coord{coord.x, coord.z};
+        auto chunk_id = macromc::EncodeGigaVoxelChunkId(coord);
+        mi::GigaVoxelChunkCoord gv_coord{coord.x, coord.y, coord.z};
         gv->UploadChunk_Async(
             chunk_id, gv_coord,
             std::move(flat.subchunk_vertex_offsets),
@@ -125,8 +126,8 @@ mi::TRef<GigaVoxelInstance> CreateGigaVoxelBringUp(
         MI_WARN("GigaVoxelInstance creation failed during bring-up.");
         return {};
     }
-    MI_INFO("GigaVoxel bring-up: created terrain over {}x{} chunks, {} vertices / {} indices.",
-            grid_extent, grid_extent, vtx_count, idx_count);
+    MI_INFO("GigaVoxel bring-up: created terrain over {}x{}x{} chunks, {} vertices / {} indices.",
+            grid_extent, kBringUpChunkCountY, grid_extent, vtx_count, idx_count);
     return inst;
 }
 

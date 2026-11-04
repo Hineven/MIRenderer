@@ -64,7 +64,7 @@ public:
     }
 
     // Apply one subchunk edit. Indices are subchunk-local.
-    void UpdateSubchunk(ChunkCoord coord, uint32_t subchunk_y, bool opaque,
+    void UpdateSubchunk(ChunkCoord coord, uint32_t subchunk_index, bool opaque,
                         std::vector<mi::GigaVoxelVertex> vertices,
                         std::vector<uint32_t> indices,
                         std::vector<uint32_t> triangle_materials) {
@@ -72,7 +72,7 @@ public:
         UpdateSubchunkMeshCmd cmd;
         cmd.shell = shell_;
         cmd.coord = coord;
-        cmd.subchunk_y = subchunk_y;
+        cmd.subchunk_index = subchunk_index;
         cmd.opaque = opaque;
         cmd.vertices = std::move(vertices);
         cmd.indices = std::move(indices);

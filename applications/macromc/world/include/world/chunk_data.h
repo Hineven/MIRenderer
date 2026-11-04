@@ -18,13 +18,13 @@ MACROMC_WORLD_NAMESPACE_BEGIN
 // ChunkData: Pure data container for a chunk.
 //
 // Architecture:
-//   Chunk = Palette + SubChunk[256]
+//   Chunk = Palette + SubChunk[16]
 //   - Palette maps compact 8-bit indices to actual BlockIds (shared across all SubChunks)
 //   - Each SubChunk is 16x16x16 blocks, storing palette indices
-//   - Empty SubChunks consume zero memory (~90% of a 4096m-height chunk)
+//   - Empty SubChunks consume no block-index array
 //   - Uniform SubChunks store a single index (no array allocated)
 //
-// Chunk dimensions: 16 x 4096 x 16 = 1,048,576 blocks
+// Chunk dimensions: 32 x 64 x 32 = 65,536 blocks
 class ChunkData : public mi::RefCounted<> {
 public:
     explicit ChunkData(ChunkCoord coord);
@@ -38,7 +38,7 @@ public:
     ChunkCoord GetCoord() const { return coord_; }
 
     // --- Block access (local coordinates within chunk) ---
-    // lx: 0~15, ly: 0~4095, lz: 0~15
+    // lx: 0~31, ly: 0~63, lz: 0~31
 
     // Get the full block identity {id, state} at the position (resolves palette).
     BlockData GetBlock(uint32_t lx, uint32_t ly, uint32_t lz) const;
@@ -62,8 +62,8 @@ public:
     }
 
     // --- SubChunk access ---
-    SubChunk& GetSubChunk(uint8_t subchunk_y);
-    const SubChunk& GetSubChunk(uint8_t subchunk_y) const;
+    SubChunk& GetSubChunk(uint8_t subchunk_index);
+    const SubChunk& GetSubChunk(uint8_t subchunk_index) const;
 
     // --- Palette access ---
     Palette& GetPalette() { return palette_; }
@@ -82,9 +82,9 @@ public:
 private:
     ChunkCoord coord_;
     Palette palette_;
-    SubChunk sub_chunks_[kSubChunksPerChunkY];  // 256 subchunks
+    SubChunk sub_chunks_[kSubChunksPerChunk];
 
-    // Initialize subchunk section_y values.
+    // Initialize chunk-local Y section values.
     void InitSubChunks();
 };
 

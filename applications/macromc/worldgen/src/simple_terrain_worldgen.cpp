@@ -25,39 +25,41 @@ void SimpleTerrainWorldgen::GenerateChunk(WorldShellData* shell,
     auto dirt_id = reg.GetBlockId("dirt");
     auto grass_id = reg.GetBlockId("grass");
 
+    if (coord.y < 0 || coord.y >= static_cast<int>(kWorldChunkCountY)) return;
+
     // Chunk base world position
-    float chunk_base_x = static_cast<float>(coord.x * static_cast<int>(kChunkSizeX));
-    float chunk_base_z = static_cast<float>(coord.z * static_cast<int>(kChunkSizeZ));
+    const int chunk_base_x = coord.x * static_cast<int>(kChunkSizeX);
+    const int chunk_base_y = coord.y * static_cast<int>(kChunkSizeY);
+    const int chunk_base_z = coord.z * static_cast<int>(kChunkSizeZ);
 
     // Generate terrain for each column
     for (uint32_t lx = 0; lx < kChunkSizeX; ++lx) {
         for (uint32_t lz = 0; lz < kChunkSizeZ; ++lz) {
-            float world_x = chunk_base_x + static_cast<float>(lx);
-            float world_z = chunk_base_z + static_cast<float>(lz);
+            float world_x = static_cast<float>(chunk_base_x) + static_cast<float>(lx);
+            float world_z = static_cast<float>(chunk_base_z) + static_cast<float>(lz);
 
             // Sample height using octave noise
             float height_sample = SampleHeight(world_x, world_z);
             int terrain_height = static_cast<int>(base_height_ + height_sample * height_variation_);
-            terrain_height = std::clamp(terrain_height, 1, static_cast<int>(kChunkSizeY) - 1);
+            terrain_height = std::clamp(terrain_height, 1, static_cast<int>(kWorldHeightY) - 1);
 
-            // Fill column. Air is the chunk's default value (SubChunk kEmpty),
-            // so we stop at the surface instead of writing ~3900m of air blocks.
-            // Writing air explicitly would force every above-surface SubChunk
-            // into kMixed (4KB each), blowing the voxel-cache budget.
-            for (uint32_t y = 0; y <= static_cast<uint32_t>(terrain_height); ++y) {
+            // Air is the default value. Fill only the intersection between this
+            // vertical chunk and the terrain column; other layers stay empty.
+            const int y_end = std::min(terrain_height, chunk_base_y + static_cast<int>(kChunkSizeY) - 1);
+            for (int world_y = chunk_base_y; world_y <= y_end; ++world_y) {
                 MACROMC_REGISTRY_NAMESPACE::BlockId block_id;
 
-                if (y == 0) {
+                if (world_y == 0) {
                     block_id = bedrock_id;
-                } else if (y < static_cast<uint32_t>(terrain_height) - 4) {
+                } else if (world_y < terrain_height - 4) {
                     block_id = stone_id;
-                } else if (y < static_cast<uint32_t>(terrain_height)) {
+                } else if (world_y < terrain_height) {
                     block_id = dirt_id;
-                } else {  // y == terrain_height (surface)
+                } else {  // world_y == terrain_height (surface)
                     block_id = grass_id;
                 }
 
-                out_data->SetBlock(lx, y, lz, block_id);
+                out_data->SetBlock(lx, static_cast<uint32_t>(world_y - chunk_base_y), lz, block_id);
             }
         }
     }

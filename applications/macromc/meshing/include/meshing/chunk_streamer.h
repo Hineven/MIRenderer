@@ -26,9 +26,8 @@ MACROMC_MESHING_NAMESPACE_BEGIN
 // ChunkStreamer — the streaming driver extracted out of MacroMCApp.
 //
 // Owns the S0-stage streaming logic per TICK_PACING §3.1 + CHUNK_REGISTRY_DESIGN
-// §5: given a camera/player chunk each tick, it keeps the ChunkRegistry's
-// resident set in sync with a cubic-column envelope (active core + borderline
-// neighbour ring), drives graceful (grace-timed) unload of chunks that left the
+// §5: given a player chunk each tick, it keeps the ChunkRegistry's resident set
+// in sync with a 3D envelope (active core + borderline neighbour ring), drives graceful (grace-timed) unload of chunks that left the
 // envelope, harvests finished async worldgen, and marks the dirty set for S2.
 //
 // Design notes:
@@ -55,9 +54,11 @@ class ChunkMeshingContext;
 class ChunkStreamer : public mi::RefCounted<> {
 public:
     struct Config {
-        // Chebyshev radius of the active core in the XZ plane. Chunks within
-        // this radius are kActive (tick in S1).
-        int active_radius = 8;
+        // Simulation distances in world meters. They are converted to integer
+        // chunk-layer radii; horizontal uses XZ Chebyshev distance, while Y is
+        // an independent layer distance. Defaults: 4 XZ layers and 1 Y layer.
+        int horizontal_sim_distance = 128;
+        int vertical_sim_distance = 64;
 
         // Grace period before a chunk that left the envelope is actually
         // unloaded. Prevents load/unload thrash when the player jitters across
@@ -78,7 +79,7 @@ public:
     void SetRegistry(ChunkRegistry* registry);
     void SetMeshingContext(ChunkMeshingContext* meshing);
 
-    // One streaming tick. cam_chunk is the player/camera's chunk (XZ column),
+    // One streaming tick. cam_chunk is the player/camera's 3D chunk,
     // computed by the caller. Internally:
     //   1. UpdateEnvelope(cam_chunk) — only if cam_chunk changed since last tick.
     //      Issues RequestLoad / SetSimState for new entries, queues exits into
