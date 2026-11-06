@@ -7,6 +7,7 @@
 #include <renderer/mi_giga_voxel.h>
 
 #include <algorithm>
+#include <functional>
 #include <ranges>
 
 #include <rdg/rdg_builder.h>
@@ -22,7 +23,7 @@
 
 MI_NAMESPACE_BEGIN
 
-static void ReleaseChunkPartition(DeviceBindlessResourceAllocator * owner, uint32_t partition) {
+static void ReleaseChunkPartitionDelayed(DeviceBindlessResourceAllocator * owner, uint32_t partition) {
     if (auto * partition_allocator = owner->GetPartitionAllocator()) {
         partition_allocator->FreePartition(partition);
     }
@@ -82,17 +83,101 @@ void GigaVoxel::SetDirty(bool dirty) {
 
 void GigaVoxel::BumpInstancesRevision() { ++instances_revision_; }
 
-void GigaVoxel::AcquireChunkPartition(GigaVoxelChunkId id) {
+size_t GigaVoxelTFCPartitionGroupCoordHash::operator () (
+    GigaVoxelTFCPartitionGroupCoord coord) const {
+    size_t hash = std::hash<int32_t> {}(coord.x);
+    const auto combine = [&hash](int32_t value) {
+        hash ^= std::hash<int32_t> {}(value) + static_cast<size_t>(0x9E3779B9u)
+              + (hash << 6) + (hash >> 2);
+    };
+    combine(coord.y);
+    combine(coord.z);
+    return hash;
+}
+
+GigaVoxel::ChunkPartition GigaVoxel::AllocateChunkPartition() {
     auto * allocator = Renderer::Get().GetDeviceAllocator();
     auto * partition_allocator = allocator->GetPartitionAllocator();
     mi_check(partition_allocator != nullptr, "GigaVoxel requires a partition allocator.");
     const uint32_t partition = partition_allocator->AllocatePartition();
-    chunk_partitions_[id] = ChunkPartition{
+    return ChunkPartition{
         partition,
         TRef<DelayedDestructionResource>(
             new TDelayedReleaseKeeper<DeviceBindlessResourceAllocator>(
-                allocator, partition, &ReleaseChunkPartition))
+                allocator, partition, &ReleaseChunkPartitionDelayed))
     };
+}
+
+void GigaVoxel::UpdateChunkPartition(GigaVoxelChunkId id, GigaVoxelChunkCoord coord,
+                                     GigaVoxelChunkRepresentation representation) {
+    const auto old_representation = chunk_representations_.find(id);
+    const auto old_coord = chunk_coords_.find(id);
+    if (representation == GigaVoxelChunkRepresentation::kTFC &&
+        old_representation != chunk_representations_.end() &&
+        old_representation->second == GigaVoxelChunkRepresentation::kTFC &&
+        old_coord != chunk_coords_.end()) {
+        const auto group_coord = GetGigaVoxelTFCPartitionGroupCoord(coord);
+        if (GetGigaVoxelTFCPartitionGroupCoord(old_coord->second) == group_coord) {
+            // A whole-mesh replacement within one group keeps both membership and
+            // the partition id stable. Also repair a missing per-chunk reference
+            // without disturbing the other members.
+            auto & group = tfc_partition_groups_[group_coord];
+            if (group.members.empty()) group.partition = AllocateChunkPartition();
+            group.members.insert(id);
+            chunk_partitions_[id] = group.partition;
+            return;
+        }
+    }
+
+    ChunkPartition new_partition;
+    if (representation == GigaVoxelChunkRepresentation::kTFC) {
+        auto & group = tfc_partition_groups_[GetGigaVoxelTFCPartitionGroupCoord(coord)];
+        if (group.members.empty()) group.partition = AllocateChunkPartition();
+        group.members.insert(id);
+        new_partition = group.partition;
+    } else {
+        new_partition = AllocateChunkPartition();
+    }
+
+    // Acquire the replacement first. Releasing the old VC entry or TFC
+    // membership afterwards cannot transiently destroy the new partition.
+    ReleaseChunkPartition(id);
+    chunk_partitions_[id] = std::move(new_partition);
+}
+
+void GigaVoxel::ReleaseChunkPartition(GigaVoxelChunkId id) {
+    const auto representation = chunk_representations_.find(id);
+    const auto coord = chunk_coords_.find(id);
+    if (representation != chunk_representations_.end() &&
+        representation->second == GigaVoxelChunkRepresentation::kTFC &&
+        coord != chunk_coords_.end()) {
+        const auto group_coord = GetGigaVoxelTFCPartitionGroupCoord(coord->second);
+        auto group = tfc_partition_groups_.find(group_coord);
+        if (group != tfc_partition_groups_.end()) {
+            group->second.members.erase(id);
+            if (group->second.members.empty()) {
+                // Erasing the group drops its owning keeper. Per-chunk TRefs may
+                // extend that keeper briefly; final id release remains delayed.
+                tfc_partition_groups_.erase(group);
+            }
+        }
+    }
+    chunk_partitions_.erase(id);
+}
+
+GigaVoxelChunkDebugInfo GigaVoxel::GetChunkDebugInfo(GigaVoxelChunkId id) const {
+    GigaVoxelChunkDebugInfo info {};
+    const auto handle = chunk_handles_.find(id);
+    if (handle == chunk_handles_.end() || !handle->second.valid) return info;
+    info.valid = true;
+    info.residency = handle->second.residency;
+    if (const auto it = chunk_representations_.find(id); it != chunk_representations_.end()) {
+        info.representation = it->second;
+    }
+    if (const auto it = chunk_partitions_.find(id); it != chunk_partitions_.end()) {
+        info.partition_id = it->second.id;
+    }
+    return info;
 }
 
 // Epsilon for geometry validity guards. Degenerate triangles (area below this)
@@ -238,7 +323,37 @@ static void RecomputeAABB(const std::unordered_map<GigaVoxelChunkId, AABB> & loc
     }
 }
 
-GigaVoxelUpdateResult GigaVoxel::UploadChunk_Async(GigaVoxelChunkId id,
+GigaVoxelUpdateResult GigaVoxel::UploadChunk_Async(
+    GigaVoxelChunkId id,
+    GigaVoxelChunkCoord coord,
+    const std::vector<uint32_t>& subchunk_vertex_offsets,
+    const std::vector<uint32_t>& subchunk_index_offsets,
+    const std::vector<GigaVoxelSubchunkMetadata>& subchunk_meta,
+    const std::vector<GigaVoxelVertex>& vertices,
+    const std::vector<uint32_t>& indices,
+    const std::vector<uint32_t>& triangle_materials,
+    GigaVoxelChunkResidency residency) {
+    return UploadChunkInternal(id, coord, subchunk_vertex_offsets, subchunk_index_offsets,
+                               subchunk_meta, vertices, indices, triangle_materials,
+                               GigaVoxelChunkRepresentation::kVC, residency);
+}
+
+GigaVoxelUpdateResult GigaVoxel::UploadTFC_Async(
+    GigaVoxelChunkId id,
+    GigaVoxelChunkCoord coord,
+    const std::vector<uint32_t>& subchunk_vertex_offsets,
+    const std::vector<uint32_t>& subchunk_index_offsets,
+    const std::vector<GigaVoxelSubchunkMetadata>& subchunk_meta,
+    const std::vector<GigaVoxelVertex>& vertices,
+    const std::vector<uint32_t>& indices,
+    const std::vector<uint32_t>& triangle_materials) {
+    return UploadChunkInternal(id, coord, subchunk_vertex_offsets, subchunk_index_offsets,
+                               subchunk_meta, vertices, indices, triangle_materials,
+                               GigaVoxelChunkRepresentation::kTFC,
+                               GigaVoxelChunkResidency::kCold);
+}
+
+GigaVoxelUpdateResult GigaVoxel::UploadChunkInternal(GigaVoxelChunkId id,
                                              GigaVoxelChunkCoord coord,
                                              const std::vector<uint32_t>& subchunk_vertex_offsets,
                                              const std::vector<uint32_t>& subchunk_index_offsets,
@@ -246,6 +361,7 @@ GigaVoxelUpdateResult GigaVoxel::UploadChunk_Async(GigaVoxelChunkId id,
                                              const std::vector<GigaVoxelVertex>& vertices,
                                              const std::vector<uint32_t>& indices,
                                              const std::vector<uint32_t>& triangle_materials,
+                                             GigaVoxelChunkRepresentation representation,
                                              GigaVoxelChunkResidency residency) {
     if (in_subchunk_metadata.size() != subchunk_vertex_offsets.size() ||
         in_subchunk_metadata.size() != subchunk_index_offsets.size()) {
@@ -512,16 +628,21 @@ GigaVoxelUpdateResult GigaVoxel::UploadChunk_Async(GigaVoxelChunkId id,
         }
     }
 
+    // Partition assignment is part of publication. It can retain a TFC group,
+    // acquire a new group, or allocate a fresh VC partition without disturbing
+    // the old geometry before every allocation above has succeeded.
+    UpdateChunkPartition(id, coord, representation);
+
     // Publish the new version and retire the old one. Its geometry range and
     // header slot are released through the delayed keepers.
     if (auto old = chunk_handles_.find(id); old != chunk_handles_.end()) {
         heap->FreeChunk(old->second);
         chunk_handles_.erase(old);
         chunk_BLAS_.erase(id);
-        chunk_partitions_.erase(id);
     }
     chunk_handles_[id] = h;
     chunk_coords_[id] = coord;
+    chunk_representations_[id] = representation;
     auto & stored_meta = chunk_subchunks_[id];
     stored_meta = std::move(meta_list);
 
@@ -529,10 +650,8 @@ GigaVoxelUpdateResult GigaVoxel::UploadChunk_Async(GigaVoxelChunkId id,
     heap->UpdateChunkHeader(h, stored_meta.subchunks_device.Raw(),
                             stored_meta.materials_device.Raw(), &upload_queue);
 
-    // Assign a per-asset slot (for customIndex) + a global partition id (for
-    // PTLAS). Both are stable until this chunk is removed.
-    AcquireChunkPartition(id);
-
+    // The partition was assigned before publication. The instance revision bump
+    // below makes GigaVoxelInstance refresh its cached RT instances.
     chunk_aabbs_[id] = chunk_local_aabb;
     glm::vec3 origin = GigaVoxelChunkWorldOrigin(coord);
     AABB chunk_world_aabb(chunk_local_aabb.min + origin, chunk_local_aabb.max + origin);
@@ -830,6 +949,13 @@ GigaVoxelUpdateResult GigaVoxel::UpdateSubchunk_Async(
     if (hit == chunk_handles_.end() || mit == chunk_subchunks_.end()) {
         return GigaVoxelUpdateResult::kInvalidArgument;
     }
+    if (const auto representation = chunk_representations_.find(id);
+        representation != chunk_representations_.end() &&
+        representation->second == GigaVoxelChunkRepresentation::kTFC) {
+        // TFC stays cold and uses whole-chunk replacement. The VC cold-edit path
+        // below deliberately promotes to hot and is therefore not valid here.
+        return GigaVoxelUpdateResult::kInvalidArgument;
+    }
     // Cold chunks become hot on the first edit. Build the hot layout directly
     // from the cold source; promoting first would allocate a second full layout
     // only to replace it immediately.
@@ -1064,11 +1190,12 @@ void GigaVoxel::RemoveChunk(GigaVoxelChunkId id) {
         glm::vec3 origin = GigaVoxelChunkWorldOrigin(cit->second);
         removed_world_aabb = AABB(lit->second.min + origin, lit->second.max + origin);
     }
+    ReleaseChunkPartition(id);
     chunk_aabbs_.erase(id);
     chunk_coords_.erase(id);
+    chunk_representations_.erase(id);
     chunk_blas_dirty_.erase(id);
     chunk_subchunks_.erase(id);
-    chunk_partitions_.erase(id);
     {
         // If the removed chunk touched the asset AABB border, we need to check
         // all other chunks to find the new border
@@ -1090,7 +1217,9 @@ void GigaVoxel::ClearAllChunks() {
     chunk_subchunks_.clear();
     chunk_aabbs_.clear();
     chunk_coords_.clear();
+    chunk_representations_.clear();
     chunk_partitions_.clear();
+    tfc_partition_groups_.clear();
     aabb_ = AABB::Empty();
     BumpInstancesRevision();
     SetDirty();

@@ -15,6 +15,12 @@
 
 MI_NAMESPACE_BEGIN
 
+RetiredPTLASBLASReferences::RetiredPTLASBLASReferences(
+    std::vector<TRef<RHIAccelerationStructure>> && references)
+    : references_(std::move(references)) {}
+
+RetiredPTLASBLASReferences::~RetiredPTLASBLASReferences() = default;
+
 DeviceScene::DeviceScene () {
     auto & rhi = RHI::Get();
     d_renderable_transforms_ = rhi.CreateBuffer(sizeof(glm::mat4x3) * Scene::kMaxNumRenderables, RHIBufferUsageFlagBits::kStorage);

@@ -155,9 +155,13 @@ constexpr glm::vec3 kRayleighScattering{5.802e-6f, 13.558e-6f, 33.1e-6f}; // β_
 constexpr float kRayleighHeight = 8.0e3f;                                 // H_R
 constexpr glm::vec3 kMieScattering{3.996e-6f};                            // β_M at sea level
 constexpr float kMieHeight = 1.2e3f;                                      // H_M
-constexpr float kMieAbsorption = 4.4e-6f;                                 // α_M
+// α_M: UE's default MieAbsorptionScale is 0.000444 km^-1 (UE SkyAtmosphereComponent.cpp),
+// i.e. 4.44e-7 m^-1. (An earlier value of 4.4e-6 was 10x too large; it darkened the
+// near-ground/horizon air by turning the Mie single-scattering albedo into ~0.48.)
+constexpr float kMieAbsorption = 4.44e-7f;                                // α_M
 constexpr float kMiePhaseG = 0.76f;                                       // g
-constexpr glm::vec2 kOzoneHeightRange{10.0e3f, 40.0e3f};
+// Ozone tent: UE's default is TipAltitude 25 km, Width 15 km -> base spans 17.5..32.5 km.
+constexpr glm::vec2 kOzoneHeightRange{17.5e3f, 32.5e3f};
 constexpr glm::vec3 kOzoneAbsorption{0.650e-6f, 1.881e-6f, 0.085e-6f};    // κ_O3
 constexpr float kPlanetRadius = 6360.0e3f;
 constexpr float kAtmosphereRadius = 6460.0e3f;                            // 100km top

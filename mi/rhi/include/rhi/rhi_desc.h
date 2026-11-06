@@ -461,6 +461,7 @@ struct RHIDrawStateDesc {
         for(auto & att : attachments) {
             att = nullptr;
         }
+        depth_stencil_attachment = nullptr;
     }
     FORCEINLINE void SetNumAttachments (uint32_t num) {
         num_framebuffer_attachments_ = num;

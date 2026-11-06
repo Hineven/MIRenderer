@@ -325,7 +325,7 @@ void Helpers::UploadWithRDG_Unsafe(RenderGraphBuilder & builder, RHIBufferSpan b
     memcpy(staging_buffer_ptr, data, buffer.size);
     staging_buffer->Unmap();
     builder.AddPass("UploadWithRDG_Unsafe", RDGPassType::kGeneric, {}, {}, {}, {},
-        [src = staging_buffer.Raw(), dst = buffer]([[maybe_unused]] RDGPass * pass, RHICommandQueueGraphics & queue) {
+        [src = staging_buffer, dst = buffer]([[maybe_unused]] RDGPass * pass, RHICommandQueueGraphics & queue) {
             queue.BufferBarrier(dst,
                 RHIPipelineStageFlagBits::kAll, RHIPipelineStageFlagBits::kTransfer,
                 RHIGPUAccessFlagBits::kAll, RHIGPUAccessFlagBits::kTransferWrite);
@@ -344,7 +344,7 @@ void Helpers::UploadWithRDG(RenderGraphBuilder &builder, RDGBuffer * buffer, con
     memcpy(staging_buffer_ptr, data, size);
     staging_buffer->Unmap();
     builder.AddPass("UploadWithRDG", RDGPassType::kGeneric, {}, {}, {}, {},
-        [src = staging_buffer.Raw(), dst = buffer, size, dst_offset]([[maybe_unused]] RDGPass * pass, RHICommandQueueGraphics & queue) {
+        [src = staging_buffer, dst = buffer, size, dst_offset]([[maybe_unused]] RDGPass * pass, RHICommandQueueGraphics & queue) {
             auto dst_span = dst->GetRHI();
             dst_span.size = size;
             dst_span.offset += dst_offset;

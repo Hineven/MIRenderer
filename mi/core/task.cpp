@@ -88,6 +88,7 @@ TaskRef TaskInitializer::Done(bool fire_immediately) {
     return result;
 }
 
+// state_mutex_ must be held. Unlike Cancel(), does not propagate to successors.
 void Task::CancelLocked() {
     const TaskStateType state = state_.load(std::memory_order_acquire);
     if (state == TaskStateType::kFinished || state == TaskStateType::kRunning) {
@@ -108,32 +109,38 @@ void Task::Fire() {
     assert(std::this_thread::get_id() == created_thread_id_);
     assert(state_ == TaskStateType::kUninitialized || state_ == TaskStateType::kCancelled);
 
-    std::lock_guard<std::mutex> lock(state_mutex_);
-    // If cancelled before firing, don't enqueue (promise was already broken by Cancel())
-    if (cancelled_.load(std::memory_order_acquire)) return;
-    if (TaskGraph::Get().shutdown_.load(std::memory_order_acquire)) {
-        // The graph will never run this task; release any waiter now.
-        CancelLocked();
-        return;
-    }
-    state_ = TaskStateType::kReady;
-    if (num_unfinished_precedents_ == 0) {
-        if (!TaskGraph::Get().OnTaskReadyToRun(this)) {
-            // Shutdown won the race after the check above.
-            CancelLocked();
+    bool fire_failed = false;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        // If cancelled before firing, don't enqueue (promise was already broken by Cancel())
+        if (cancelled_.load(std::memory_order_acquire)) return;
+        if (TaskGraph::Get().shutdown_.load(std::memory_order_acquire)) {
+            // The graph will never run this task.
+            fire_failed = true;
+        } else {
+            state_ = TaskStateType::kReady;
+            if (num_unfinished_precedents_ == 0) {
+                fire_failed = !TaskGraph::Get().OnTaskReadyToRun(this);
+            }
         }
+    }
+    if (fire_failed) {
+        Cancel();
     }
 }
 
 void Task::OnPrecedentFinished() {
     if (--num_unfinished_precedents_ == 0) {
-        std::lock_guard<std::mutex> lock(state_mutex_);
-        if (state_ == TaskStateType::kReady) {
-            if (TaskGraph::Get().shutdown_.load(std::memory_order_acquire)) {
-                CancelLocked();
-            } else if (!TaskGraph::Get().OnTaskReadyToRun(this)) {
-                CancelLocked();
+        bool enqueue_failed = false;
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            if (state_ == TaskStateType::kReady) {
+                enqueue_failed = TaskGraph::Get().shutdown_.load(std::memory_order_acquire) ||
+                                 !TaskGraph::Get().OnTaskReadyToRun(this);
             }
+        }
+        if (enqueue_failed) {
+            Cancel();
         }
     }
 }

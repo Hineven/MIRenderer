@@ -34,8 +34,14 @@ void VulkanCommandExecutor::Initialize_RHIThread() {
     CHECK_RHI_THREAD();
     for(int i = 0; i < (int)RHICommandQueueType::kMax; i++) {
         auto & chain = state_chains_[i];
+        vk::SemaphoreTypeCreateInfo timeline_type {
+            vk::SemaphoreType::eTimeline, 0
+        };
+        vk::SemaphoreCreateInfo semaphore_info {};
+        semaphore_info.pNext = &timeline_type;
+        chain.retirement_timeline = GetVulkanRHI()->GetDevice().createSemaphore(semaphore_info);
         for(auto & state : chain.states) {
-            state.Init((RHICommandQueueType)i);
+            state.Init((RHICommandQueueType)i, chain.retirement_timeline);
         }
     }
 }
@@ -47,6 +53,7 @@ void VulkanCommandExecutor::Destroy_RHIThread() {
         for(auto & state : chain.states) {
             state.Destroy();
         }
+        GetVulkanRHI()->GetDevice().destroySemaphore(chain.retirement_timeline);
     }
 }
 
@@ -839,13 +846,28 @@ void VulkanCommandExecutor::RHIFrameEnd(RHICommandQueueBase *cmd, RHISyncPoint *
             });
 #endif
         }
+        uint64_t submission_id = chain.next_submission_id + 1;
+        std::array<vk::Semaphore, 2> signal_semaphores {
+            present_ready_sem, chain.retirement_timeline
+        };
+        std::array<uint64_t, 1> wait_values {0};
+        std::array<uint64_t, 2> signal_values {0, submission_id};
+        vk::TimelineSemaphoreSubmitInfo timeline_info {};
+        timeline_info.setWaitSemaphoreValueCount(1)
+            .setPWaitSemaphoreValues(wait_values.data())
+            .setSignalSemaphoreValueCount(2)
+            .setPSignalSemaphoreValues(signal_values.data());
         auto submit_info = vk::SubmitInfo {
             1, &image_ready_sem, &submit_wait_stages,
             1, &state.cmd,
-            1, &present_ready_sem
+            2, signal_semaphores.data()
         };
+        submit_info.pNext = &timeline_info;
         auto vk_sync = (VulkanSyncPoint*)sync;
         queue.submit(submit_info, vk_sync ? vk_sync->GetFence() : nullptr);
+        chain.next_submission_id = submission_id;
+        state.last_submission_id = submission_id;
+        cmd->OnCommandBufferSubmitted_RHIThread(submission_id);
         // Submission is done, we can reset the command buffer handle to make sure it is not used again
         state.cmd = nullptr;
         // 4. present the swapchain image
@@ -1199,10 +1221,10 @@ void VulkanCommandExecutor::RHIInsertTimestamp(RHICommandQueueBase * buffer, RHI
 
 void VulkanCommandExecutor::RHISubmitCommandBuffer(RHICommandQueueBase *buffer, RHISyncPoint * sync,
                                                    const std::string & submit_prefix,
-                                                   // TODO make this useful (or completely remove it)
-                                                   [[maybe_unused]] bool recycle_resources) {
+                                                   bool recycle_resources) {
     CHECK_RHI_THREAD();
-    auto & state = state_chains_[(uint32_t)buffer->GetCommandQueueType()].Current(false);
+    auto & chain = state_chains_[(uint32_t)buffer->GetCommandQueueType()];
+    auto & state = chain.Current(false);
     if (sync) {
         // Place an execution barrier if sync point is specified, barrier the previously submitted commands
         state.BeginCmd();
@@ -1227,16 +1249,54 @@ void VulkanCommandExecutor::RHISubmitCommandBuffer(RHICommandQueueBase *buffer, 
         auto submit_info = vk::SubmitInfo()
                 .setCommandBufferCount(1)
                 .setPCommandBuffers(&cmd);
-        if (dirty) queue.submit(submit_info, sync ? ((VulkanSyncPoint*)sync)->GetFence() : nullptr);
+        if (dirty) {
+            uint64_t submission_id = chain.next_submission_id + 1;
+            vk::Semaphore signal_semaphore = chain.retirement_timeline;
+            vk::TimelineSemaphoreSubmitInfo timeline_info {};
+            timeline_info.setSignalSemaphoreValueCount(1)
+                .setPSignalSemaphoreValues(&submission_id);
+            submit_info.pNext = &timeline_info;
+            submit_info.setSignalSemaphoreCount(1)
+                .setPSignalSemaphores(&signal_semaphore);
+            queue.submit(submit_info, sync ? ((VulkanSyncPoint*)sync)->GetFence() : nullptr);
+            chain.next_submission_id = submission_id;
+            state.last_submission_id = submission_id;
+            buffer->OnCommandBufferSubmitted_RHIThread(submission_id);
+        } else {
+            buffer->DiscardTranslatedResources_RHIThread();
+        }
     } else {
-        // No command buffer to submit
+        // Translation completed without producing device commands.
+        buffer->DiscardTranslatedResources_RHIThread();
     }
     // Reset the handle to the command buffer after submission
     state.cmd = nullptr;
     // Reset binding states
     state.ResetStates();
 
+    if (recycle_resources) {
+        RHIPollCommandQueueRetirement(buffer);
+    }
     if(sync) ((VulkanSyncPoint*)sync)->NotifySubmission();
+}
+
+void VulkanCommandExecutor::RHIPollCommandQueueRetirement(RHICommandQueueBase * buffer) {
+    CHECK_RHI_THREAD();
+    auto & chain = state_chains_[(uint32_t)buffer->GetCommandQueueType()];
+    uint64_t completed_submission_id = 0;
+    auto counter_result = static_cast<vk::Result>(vkGetSemaphoreCounterValue(
+        static_cast<VkDevice>(GetVulkanRHI()->GetDevice()),
+        static_cast<VkSemaphore>(chain.retirement_timeline), &completed_submission_id));
+    if (counter_result != vk::Result::eSuccess || completed_submission_id == UINT64_MAX) {
+        MI_LOG(MIInfraLogType::kError,
+            "Failed to query command retirement timeline: previous={} completed={} result={}",
+            chain.completed_submission_id, completed_submission_id, vk::to_string(counter_result));
+        return;
+    }
+    if (completed_submission_id > chain.completed_submission_id) {
+        chain.completed_submission_id = completed_submission_id;
+    }
+    buffer->RetireCompletedSubmissions_RHIThread(chain.completed_submission_id);
 }
 
 MI_NAMESPACE_END

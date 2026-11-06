@@ -219,7 +219,8 @@ void BatchedUploadContext::Fire(RenderGraphBuilder &builder) {
 #endif
 
     auto pass = builder.AddPass("BatchedUploadBuffers", RDGPassType::kGeneric, {}, {}, nullptr, nullptr,
-        [staging = staging_buffer.Raw(), pending_rhi = std::move(pending_uploads_), pending_rdg = std::move(pending_rdg_uploads_),
+        // The pass keeps staging alive until recording acquires command references.
+        [staging = staging_buffer, pending_rhi = std::move(pending_uploads_), pending_rdg = std::move(pending_rdg_uploads_),
             rhi_barriers = std::move(extra_rhi_barriers_)](
             [[maybe_unused]] RDGPass *pass, RHICommandQueueGraphics & queue
         ) {
@@ -229,7 +230,7 @@ void BatchedUploadContext::Fire(RenderGraphBuilder &builder) {
                 auto size = e.data.size();
                 auto rounded_size = RoundUp(size, 16);
                 auto dst_span = RHIBufferSpan{e.dst_buffer.buffer, e.dst_buffer.offset, size};
-                queue.CopyBuffer(RHIBufferSpan{staging, offset, size}, dst_span);
+                queue.CopyBuffer(RHIBufferSpan{staging.Raw(), offset, size}, dst_span);
                 offset += rounded_size;
             }
             for (const auto& e : pending_rdg) {
@@ -238,7 +239,7 @@ void BatchedUploadContext::Fire(RenderGraphBuilder &builder) {
                 auto dst_span = e.dst_buffer->GetRHI();
                 dst_span.offset += e.dst_offset;
                 dst_span.size   = size;
-                queue.CopyBuffer(RHIBufferSpan{staging, offset, size}, dst_span);
+                queue.CopyBuffer(RHIBufferSpan{staging.Raw(), offset, size}, dst_span);
                 offset += rounded_size;
             }
             {

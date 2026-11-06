@@ -65,32 +65,22 @@ GigaVoxel 将体素世界按视距分层为三种 Chunk 类型：VC、TFC、LFC�
 
 | 属性 | 值 |
 |------|-----|
-| **距离范围** | 128 ~ 512m（约 8~32 chunk 半径） |
-| **体素分辨率** | 1:1（几何基于原始 16×4096×16 blocks） |
-| **几何** | CPU 烘焙的简化 mesh（可做 more aggressive 的 greedy meshing / face merging） |
-| **材质** | Chunk Card 系统——每面一张小纹理卡 |
-| **纹理（Chunk Card）** | top/bottom: 16×16，sides: 16×32（更高的高度分辨率），CPU 端烘焙，SSBO 存储 |
-| **BLAS** | 每 chunk 独立 BLAS，`kPreferFastTrace` |
-| **TLAS Instance** | 每 chunk 1 个 instance |
-| **光栅渲染** | 硬件光栅，fragment shader 从 chunk card buffer 查色 |
-| **光追渲染** | RT hit shader 从 chunk card buffer 查色（简化材质） |
-| **邻居依赖** | 烘焙 mesh 时需邻居数据做面剔除 |
-| **CPU 开销** | 中（mesh 烘焙 + card 烘焙，遍历 1M blocks） |
-| **GPU 内存/chunk** | ~50KB mesh + ~8KB card + ~100KB BLAS ≈ 158KB |
+| **距离范围** | 目标为 128 ~ 512m，具体选择策略后续设计 |
+| **体素分辨率** | 1:1（原始 32×32×64 blocks） |
+| **几何** | 与VC相同的精确mesh，采用正常分材质的greedy meshing，可表达栅栏等非规整opaque方块 |
+| **材质** | 与VC相同的逐三角形primitive material |
+| **纹理** | 直接引用全局block texture atlas |
+| **Geometry Residency** | 固定cold geometry，使用紧凑布局，整chunk替换 |
+| **BLAS** | 每TFC chunk独立BLAS，`kPreferFastTrace` |
+| **PTLAS Instance** | 每TFC chunk一个instance；每4×4×4个chunk共用一个partition，最多64个instance/group |
+| **Partition覆盖范围** | 128×256×128m；三个轴均按chunk coord除以4向下取整分组 |
+| **光栅渲染** | 复用VC硬件光栅和visibility decode |
+| **光追渲染** | 复用VC RT hit shader和完整材质求值；所有TFC instance进入scene PTLAS |
+| **邻居依赖** | 与VC相同，只在meshing时需要邻居数据做面剔除 |
+| **CPU 开销** | 与VC相近，无额外card烘焙 |
+| **GPU 内存/chunk** | 与cold VC相近，无hot subchunk slack |
 
-**TFC 的核心思想**：几何仍然是精确的（1:1 体素），但材质从"逐 block 引用纹理"退化为"逐面一张烘焙纹理卡"。
-
-**Chunk Card 详解**：
-- 每个 face 的 card 是该面上所有可见 block 纹理的投影拼合
-- **Top/Bottom face**: 16×16 texels（水平 16m × 16m，1:1 映射）
-- **Side faces (N/S/E/W)**: 16×32 texels（水平 16m × 垂直 4096m，垂直方向 128:1 压缩）
-  - 侧面的垂直分辨率很低，但在 TFC 距离上几乎看不到侧面细节，可以接受
-  - 如需提升，可改为 16×64 或 32×64，开销仍然可控
-- 每 chunk card 总大小: 2×(16×16) + 4×(16×32) = 512 + 2048 = **2560 texels × 4 bytes ≈ 10KB**
-- Card 在 CPU 端烘焙：遍历该面可见 block → 采样其纹理 → 写入 card 对应像素
-- Card 以 `StructuredBuffer<uint>` (或 `uint4`) 形式存储在 GPU SSBO 中
-- Shader 访问：`instance_custom_index` → card buffer offset → texel lookup
-- 流送：staging buffer → device buffer async copy
+TFC保留VC的几何和材质表达，当前差异集中在residency与PTLAS partition粒度。chunk card、跨材质greedy merge和独立TFC TLAS均不属于当前设计。VC/TFC共存、自动LOD选择和streaming在后续设计中确定。
 
 ---
 
@@ -196,13 +186,14 @@ Chunk A (LFC2)    Chunk B (LFC2)
 | Chunk 范围 | 1 chunk | 1 chunk | 1 chunk | 2×2 chunks | 4×4 chunks | 8×8 chunks | 16×16 chunks |
 | LOD Block 尺寸 | 1m cube | 1m cube | 1m cube | 2m cube | 4m cube | 8×4×8 m | 16×8×16 m |
 | LOD Block 数量 | 1M | 1M | 1M | 524K | 262K | 262K | 131K |
-| 几何来源 | Greedy mesh | Baked mesh | LOD cubes | LOD cubes | LOD cubes | LOD cuboids | LOD cuboids |
-| 材质 | Atlas+UV | Chunk card | Single color | Single color | Single color | Single color | Single color |
+| 几何来源 | Greedy mesh | Greedy mesh | LOD cubes | LOD cubes | LOD cubes | LOD cuboids | LOD cuboids |
+| 材质 | Per-triangle material + atlas | Per-triangle material + atlas | Single color | Single color | Single color | Single color | Single color |
 | 光栅方式 | HW raster | HW raster | SW raster | SW raster | SW raster | SW raster | SW raster |
 | BLAS | Per-chunk | Per-chunk | Per-chunk | Per-LFC-chunk | Per-LFC-chunk | Per-LFC-chunk | Per-LFC-chunk |
-| ~GPU 内存 | ~300KB | ~158KB | ~228KB | ~104KB | ~48KB | ~48KB | ~24KB |
+| PTLAS partition | Per-chunk | 4×4×4 chunks | 待定 | 待定 | 待定 | 待定 | 待定 |
+| ~GPU 内存 | ~300KB | 与cold VC相近 | ~228KB | ~104KB | ~48KB | ~48KB | ~24KB |
 | **邻居依赖** | 强(meshing) | 强(meshing) | 有(边界) | 有(边界) | 有(边界) | 有(边界) | 有(边界) |
-| **CPU 处理** | 重 | 中 | 轻 | 轻 | 轻 | 轻 | 轻 |
+| **CPU 处理** | 重 | 与VC相近 | 轻 | 轻 | 轻 | 轻 | 轻 |
 
 ---
 

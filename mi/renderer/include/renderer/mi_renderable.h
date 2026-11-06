@@ -31,6 +31,8 @@ MI_NAMESPACE_BEGIN
 // partitionIndex + explicitAABB. The legacy single-BLAS path (GetBLAS +
 // GetInstanceCustomIndex) is equivalent to one global-partition instance.
 struct RenderableBLASInstance {
+    // Non-owning. DeviceScene's PTLAS reference set extends this BLAS lifetime
+    // across build and trace submissions after the renderer gathers instances.
     RHIAccelerationStructure * blas {nullptr};
     Transform transform {};          // world-space instance transform
     uint32_t  instance_custom_index {0};

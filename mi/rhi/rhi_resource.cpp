@@ -31,6 +31,8 @@ RHIResource::RHIResource() {
 
 RHIResource::~RHIResource () {
     // Make TRef compile
+    mi_assert(cmd_ref_count_.load(std::memory_order_acquire) == 0,
+              "Destroying an RHI resource while GPU commands still reference it.");
 #ifndef NDEBUG
     g_living_rhi_resource_counter.fetch_sub(1);
 #endif
@@ -38,12 +40,14 @@ RHIResource::~RHIResource () {
 
 void RHIResource::QueueForDeletion() {
     VerifyOwnerThread();
-    CHECK_THREAD(ThreadType::kRenderThread, ThreadType::kRHIThread);
-    mi_assert(RHI::HasSingleton(), "Potentially deleting a resource after RHI shutdown.");
-    // This function lives in the render thread, so we use the frame index of the render thread.
-    // It is always bigger than the frame index of the RHI thread.
-    [[maybe_unused]] auto deleted = RHI::Get().AddResourcePendingForDeletion(this);
-    mi_assert(deleted, "Resource deletion queue overflow.");
+    CHECK_THREAD(ThreadType::kRenderThread, ThreadType::kTaskGraphWorkerThread);
+    mi_check(!IsRHIThread(),
+        "RHI thread must not drop the last TRef of an RHI resource; "
+        "command references should use IncCmdRef/DecCmdRef instead.");
+    mi_check(RHI::HasSingleton(), "Potentially deleting a resource after RHI shutdown.");
+    // Entering the retirement channel marks the end of the host TRef lifetime.
+    // Actual destruction waits for cmd_ref_count_ to reach zero on the RHI thread.
+    RHI::Get().AddResourcePendingForDeletion(this);
 }
 
 void RHIResource::SetName([[maybe_unused]] const std::string & name) {

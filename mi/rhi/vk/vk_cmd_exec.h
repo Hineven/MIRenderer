@@ -79,6 +79,8 @@ public:
     void RHISubmitCommandBuffer (RHICommandQueueBase * buffer, RHISyncPoint * sync,
         const std::string & submit_prefix, bool release_resources) override ;
 
+    void RHIPollCommandQueueRetirement (RHICommandQueueBase * buffer) override ;
+
     void * GetCurrentNativeCommandBuffer (RHICommandQueueType type) override ;
 protected:
 
@@ -93,6 +95,8 @@ protected:
         // Each command queue has its own command pool and 1 single command buffer recording
         vk::CommandPool cmd_pool {};
         vk::CommandBuffer cmd {};
+        vk::Semaphore retirement_timeline {};
+        uint64_t last_submission_id {};
         // Keep track of allocated command buffers to free later. Used when RESET_COMMAND_POOL is false
         std::vector<vk::CommandBuffer> cmd_buffers_to_free {};
         bool cmd_recording_started {};
@@ -117,7 +121,7 @@ protected:
         void ResetStates();
         // Reset the command buffer, and reset internal states.
         // Should be called after submitting a command buffer.
-        void Init (RHICommandQueueType type) ;
+        void Init (RHICommandQueueType type, vk::Semaphore timeline) ;
         void Destroy () ;
         // Clear the command buffer and descriptor sets.
         // @param return_resources_to_system: If true, the resources allocated by the command buffer and descriptor sets
@@ -202,6 +206,9 @@ protected:
     struct {
         CommandQueueState states[2];
         int state_index {};
+        vk::Semaphore retirement_timeline {};
+        uint64_t next_submission_id {};
+        uint64_t completed_submission_id {};
         inline CommandQueueState & Current(bool begin_cmd = true) {
             if (begin_cmd) {
                 states[state_index].BeginCmd();

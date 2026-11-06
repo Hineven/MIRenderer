@@ -77,31 +77,29 @@ std::future<void> RHI::AdvanceFrame(RHISyncPoint * sync_point) {
 }
 
 void RHI::RecycleRHIResourcesPendingForDeletion_RHIThread(bool force) {
-    bool removal = true;
-    // Try to delete the resource that is not ready to be deleted in the previous frame first.
-    if(remaining_resource_record_pending_for_deletion_.resource) {
-        removal = false;
-        if(force || remaining_resource_record_pending_for_deletion_.frame_index < RHI::Get().GetFrameIndex()) {
-            delete remaining_resource_record_pending_for_deletion_.resource;
+    if (force) {
+        // The caller has already idled the device during shutdown.
+        graphics_command_queue_.ReleaseAllCommandReferences_RHIThread();
+    } else {
+        GetCommandExecutor()->RHIPollCommandQueueRetirement(&graphics_command_queue_);
+    }
+
+    RHIResource * resource = nullptr;
+    while (resources_pending_for_deletion_.Pop(resource)) {
+        resources_waiting_for_cmd_completion_.push_back(resource);
+    }
+    size_t write_index = 0;
+    for (size_t read_index = 0; read_index < resources_waiting_for_cmd_completion_.size(); ++read_index) {
+        resource = resources_waiting_for_cmd_completion_[read_index];
+        if (force || resource->GetCmdRefCount() == 0) {
+            resources_waiting_for_cmd_completion_[read_index] = nullptr;
+            delete resource;
             resources_pending_for_deletion_count_.fetch_sub(1, std::memory_order_relaxed);
-            remaining_resource_record_pending_for_deletion_ = {};
-            removal = true;
+        } else {
+            resources_waiting_for_cmd_completion_[write_index++] = resource;
         }
     }
-    // Delete the resources that are ready to be deleted in the queue.
-    if(removal) {
-        RHIResourceToRecycle resource {};
-        while(resources_pending_for_deletion_.Pop(resource)) {
-            if(force || resource.frame_index < RHI::Get().GetFrameIndex() - 1) {
-                delete resource.resource;
-                resources_pending_for_deletion_count_.fetch_sub(1, std::memory_order_relaxed);
-            } else {
-                // The resource is not ready to be deleted, delay it to the next frame;
-                remaining_resource_record_pending_for_deletion_ = resource;
-                break;
-            }
-        }
-    }
+    resources_waiting_for_cmd_completion_.resize(write_index);
 }
 
 static RHI * GDynamicRHI = nullptr;

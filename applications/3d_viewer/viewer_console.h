@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <chrono>
 #include <functional>
+#include <mutex>
 #include <utility>
 #include <nlohmann/json.hpp>
 #include <renderer/mi_cvar.h>
@@ -85,6 +86,7 @@ public:
     std::vector<ConsoleLogEntry> GetLatestUniqueLogs(size_t max_count) const;
 
     std::vector<ConsoleLogEntry> logs_;
+    mutable std::mutex logs_mutex_;
     void ClearLog();
     void ClearHistory();
 

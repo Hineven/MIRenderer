@@ -222,31 +222,21 @@ protected:
 
     RHI() ;
 
-    struct RHIResourceToRecycle {
-        RHIResource *resource;
-        size_t frame_index;
-    };
-
-    // Only the render thread is allowed to operate on RHI resource references
-    // so there are only one producer and one consumer (RHI thread) for this queue.
-    TLockFreeQueue<RHIResourceToRecycle, LockFreeQueueUserType::kOne, LockFreeQueueUserType::kOne, 16384>
+    // The render thread and task graph workers (e.g. shader hot reload) produce
+    // deletion records and the RHI thread consumes them. Resources wait here
+    // until all recorded GPU command references end.
+    TLockFreeQueue<RHIResource *, LockFreeQueueUserType::kMultiple, LockFreeQueueUserType::kOne, 16384>
         resources_pending_for_deletion_ {};
-    // The resource that is not ready to be deleted in the previous frame.
-    RHIResourceToRecycle remaining_resource_record_pending_for_deletion_ {};
+    std::vector<RHIResource *> resources_waiting_for_cmd_completion_ {};
     std::atomic<size_t> resources_pending_for_deletion_count_ {0};
 
-    // The function can be called from BOTH render thread and RHI thread. frame_index_ counter is retrieved from
-    // either sides.
-    FORCEINLINE bool AddResourcePendingForDeletion (RHIResource * resource) {
-        bool pushed = resources_pending_for_deletion_.Push({resource, GetFrameIndexForCurrentThread()});
-        if (pushed) {
-            resources_pending_for_deletion_count_.fetch_add(1, std::memory_order_relaxed);
-        }
-        return pushed;
+    FORCEINLINE void AddResourcePendingForDeletion (RHIResource * resource) {
+        resources_pending_for_deletion_.Push(resource);
+        resources_pending_for_deletion_count_.fetch_add(1, std::memory_order_relaxed);
     }
 
-    // @param force if true, all pending resources will be recycled even if they are
-    // potentially not ready to be recycled.
+    // @param force if true, all pending resources are recycled after the caller
+    // has idled the device during shutdown.
     void RecycleRHIResourcesPendingForDeletion_RHIThread(bool force = false) ;
 
 

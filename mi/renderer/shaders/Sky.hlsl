@@ -95,6 +95,7 @@ RWTexture3D<float4> MultiScatterLUTOutput;
 Texture3D<float4> PreviousMultiScatterLUT;
 
 static const float kPI = 3.14159265f;
+static const float kInv4PI = 1.0f / (4.0f * kPI);
 
 float3 GetCubemapDirection(uint Face, float2 uv) {
     float2 p = uv * 2.0f - 1.0f;
@@ -113,6 +114,13 @@ float RayleighPhase(float CosTheta) {
     return 3.0f / (16.0f * kPI) * (1.0f + CosTheta * CosTheta);
 }
 
+// Unnormalized Henyey-Greenstein lobe. `CosTheta` is dot(view ray into the scene, toward-sun):
+// +1 = looking at the sun (forward-scattering peak). This is the same convention as the
+// normalized `HenyeyGreensteinPhaseFunction` used by the cloud/material shaders, which form is
+//   (1 - g^2) / (4*pi * (1 + g^2 - 2*g*cos)^1.5).
+// Callers here multiply by kInv4PI so the phase integrates to 1 over the sphere; the shared
+// `HenyeyGreensteinPhaseFunction` (headers/Scattering.hlsl) uses the opposite (-cos / +2g*cos)
+// convention and must not be substituted for this one.
 float HenyeyGreenstein(float CosTheta, float g) {
     float g2 = g * g;
     return (1.0f - g2) / pow(1.0f + g2 - 2.0f * g * CosTheta, 1.5f);
@@ -184,7 +192,14 @@ float3 IntegrateAtmosphereRadiance (float3 RayDir, float3 SunDirection) {
 
         float3 Extinction = GetExtinction(h);
 
-        ViewOpticalDepth += Extinction * dt;
+        // The sample point p sits at the step midpoint, so the optical depth from the camera to
+        // p is the accumulated depth plus HALF a step. The old code advanced ViewOpticalDepth by
+        // the full step before using it, which evaluated the transmittance at the step end and
+        // biased the in-scattering towards the far end. The bias is largest where the step is
+        // long in optical depth (the horizon ray: blue beta*dt ~ 1.5 on the first step), and it
+        // darkened/reddened the horizon band by up to ~2x. Keep accumulating the optical depth
+        // per step (midpoint extinction); only the evaluation point moves to the sample.
+        float3 ViewOpticalDepthAtSample = ViewOpticalDepth + Extinction * (0.5f * dt);
 
         float p_dot_sun = dot(p, SunDirection);
         float SunDiscriminant = p_dot_sun * p_dot_sun
@@ -227,15 +242,19 @@ float3 IntegrateAtmosphereRadiance (float3 RayDir, float3 SunDirection) {
             sun_optical_depth = 1e30f; // -> transmittance 0 -> no in-scatter from this point
         }
 
-        float3 transmittance = exp(-(ViewOpticalDepth + sun_optical_depth));
+        float3 transmittance = exp(-(ViewOpticalDepthAtSample + sun_optical_depth));
         float CosTheta = dot(RayDir, SunDirection);
         float phase_r = RayleighPhase(CosTheta);
-        float phase_m = HenyeyGreenstein(CosTheta, Atmosphere.MiePhaseG);
+        // HG is the unnormalized lobe (see its definition); normalize it here so Mie scattering
+        // matches UE's HenyeyGreensteinPhase (which folds 1/(4*pi) into the function).
+        float phase_m = kInv4PI * HenyeyGreenstein(CosTheta, Atmosphere.MiePhaseG);
 
         float3 RayleighExt = GetRayleighExt(h);
         float3 MieExt = GetMieExt(h);
         // Single scattering: in-scattered sunlight = transmittance * scattering * phase * dt
         radiance += transmittance * (RayleighExt * phase_r + MieExt * phase_m) * dt;
+
+        ViewOpticalDepth += Extinction * dt;
     }
 
     radiance *= Atmosphere.SolarIrradiance;
@@ -474,12 +493,17 @@ void BakeMultiScatterLUT(uint3 DispatchThreadID : SV_DispatchThreadID) {
             float t = (float(i) + 0.5f) * dt;
             float3 ps = p + dir * t;
             float hs = length(ps) - Atmosphere.PlanetRadius;
-            T_view *= exp(-GetExtinction(hs) * dt);
+            float3 Extinction = GetExtinction(hs);
+            // Same step-midpoint transmittance rule as the sky/AP marches: ps is the midpoint,
+            // so use half a step of extinction for the sample and advance the full step after.
+            float3 T_viewAtSample = T_view * exp(-Extinction * (0.5f * dt));
 
             float h_frac = saturate(sqrt(hs / (Atmosphere.AtmosphereRadius - Atmosphere.PlanetRadius)));
             // The source LUT's v axis is (mu_sun' + 1) / 2 - exactly this texel's v.
             float3 A = MultiScatterSourceLUT.SampleLevel(LinearEdgeSampler, float2(h_frac, v), 0).rgb;
-            M += T_view * A * GetScattering(hs) * dt;
+            M += T_viewAtSample * A * GetScattering(hs) * dt;
+
+            T_view *= exp(-Extinction * dt);
         }
     }
 
@@ -551,8 +575,11 @@ void BakeAerialPerspective(uint3 DispatchThreadID : SV_DispatchThreadID) {
         float t = (float(i) + 0.5f) * dt;
         float3 p = Origin + RayDir * t;
         float h = length(p) - Atmosphere.PlanetRadius;
-        ViewOpticalDepth += GetExtinction(h) * dt;
-        float3 T_view = exp(-ViewOpticalDepth);
+        float3 Extinction = GetExtinction(h);
+        // Sample p is the step midpoint: evaluate the view transmittance there (half a step),
+        // then advance the accumulated optical depth by the full step at the end. See the same
+        // fix in IntegrateAtmosphereRadiance.
+        float3 T_view = exp(-(ViewOpticalDepth + Extinction * (0.5f * dt)));
 
         // Sun transmittance from the transmittance LUT, identical to GetAtmosphereRadiance
         // (same sqrt-mapped lookup and planet-occlusion rule).
@@ -576,7 +603,7 @@ void BakeAerialPerspective(uint3 DispatchThreadID : SV_DispatchThreadID) {
         // Single scattering (E_sun applied after the march, mirroring GetAtmosphereRadiance).
         InScatteringSingle += T_view * T_sun * dt * (
             GetRayleighExt(h) * RayleighPhase(CosThetaSun)
-            + GetMieExt(h) * HenyeyGreenstein(CosThetaSun, Atmosphere.MiePhaseG));
+            + kInv4PI * GetMieExt(h) * HenyeyGreenstein(CosThetaSun, Atmosphere.MiePhaseG));
         // Multiple scattering: isotropic source A(h, mu_sun) from the source LUT. A already
         // includes E_sun and the average phase 1/4pi (see BakeMultiScatterSource), matching the
         // M-LUT integration in BakeMultiScatterLUT.
@@ -584,6 +611,8 @@ void BakeAerialPerspective(uint3 DispatchThreadID : SV_DispatchThreadID) {
             float3 A = MultiScatterSourceLUT.SampleLevel(LinearEdgeSampler, float2(h_frac, v_sun), 0).rgb;
             InScatteringMulti += T_view * A * GetScattering(h) * dt;
         }
+
+        ViewOpticalDepth += Extinction * dt;
     }
 
     float3 InScattering = InScatteringSingle * Atmosphere.SolarIrradiance + InScatteringMulti;

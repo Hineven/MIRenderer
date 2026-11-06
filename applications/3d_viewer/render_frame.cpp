@@ -76,11 +76,11 @@ void RenderImGui (RenderGraphBuilder & builder, RDGTexture * backbuffer) {
 
     // Upload vertex data
     builder.AddPass("Upload ImGui Vertices", {},
-        [vertex_raw = vertex_buffer.Raw(), vertex_staging_raw = vertex_staging.Raw(),
-            index_raw = index_buffer.Raw(), index_staging_raw = index_staging.Raw()]
+        [vertex_raw = vertex_buffer.Raw(), vertex_staging,
+            index_raw = index_buffer.Raw(), index_staging]
         ([[maybe_unused]] RDGPass * pass, RHICommandQueueGraphics & cmd) {
-        cmd.CopyBuffer(vertex_staging_raw->GetSpan(), vertex_raw->GetRHI());
-        cmd.CopyBuffer(index_staging_raw->GetSpan(), index_raw->GetRHI());
+        cmd.CopyBuffer(vertex_staging->GetSpan(), vertex_raw->GetRHI());
+        cmd.CopyBuffer(index_staging->GetSpan(), index_raw->GetRHI());
     })->AddBufferH(vertex_buffer.Raw(), RHIGPUAccessFlagBits::kWrite)
     ->AddBufferH(index_buffer.Raw(), RHIGPUAccessFlagBits::kWrite);
 

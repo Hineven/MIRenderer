@@ -686,9 +686,14 @@ MyInfra::CompileHLSLToSPIRV(
             if (FAILED(hr)) {
                 IDxcBlobEncoding* error_blob;
                 compile_result->GetErrorBuffer(&error_blob);
-                error.resize(error_blob->GetBufferSize() - 1); // -1 to exclude null terminator
-                memcpy(error.data(), error_blob->GetBufferPointer(), error_blob->GetBufferSize() - 1);
-                error_blob->Release();
+                if (error_blob) {
+                    auto count = error_blob->GetBufferSize() ? error_blob->GetBufferSize() - 1 : 0;
+                    error.resize(count);
+                    memcpy(error.data(), error_blob->GetBufferPointer(), count);
+                    error_blob->Release();
+                } else {
+                    error = "DXC Compile failed without an error buffer.";
+                }
                 compile_result->Release();
                 hlsl_blob->Release();
                 return {};

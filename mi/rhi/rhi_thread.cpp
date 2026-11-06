@@ -191,10 +191,20 @@ void RHIWorkerThread::Run() {
         if(task_queue_.Pop(task)) {
             if(task.type == RHIThreadTaskType::kTranslate) {
                 RHICommandBase *command = static_cast<RHICommandBase *>(task.param.ptr);
+                std::vector<RHIResource *> retained_resources;
+                // Collect the complete chain before executing any command. The
+                // recording thread acquired the matching references at AddCommand.
                 while (command) {
-                    command->ExecuteAndDestruct(*task.queue);
+                    command->GetRetainedResources(retained_resources);
                     command = command->next_command_;
                 }
+                command = static_cast<RHICommandBase *>(task.param.ptr);
+                while (command) {
+                    auto * next_command = command->next_command_;
+                    command->ExecuteAndDestruct(*task.queue);
+                    command = next_command;
+                }
+                task.queue->OnCommandsTranslated_RHIThread(std::move(retained_resources));
                 // Notify the task is finished
                 task.promise.set_value();
             } else if(task.type == RHIThreadTaskType::kSubmit) {

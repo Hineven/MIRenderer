@@ -45,6 +45,21 @@ public:
         return ref_count_;
     }
 
+    // Command references are acquired on the render thread before a command is
+    // enqueued and released on the RHI thread after its submission completes.
+    FORCEINLINE void IncCmdRef() {
+        cmd_ref_count_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    FORCEINLINE void DecCmdRef() {
+        [[maybe_unused]] auto previous = cmd_ref_count_.fetch_sub(1, std::memory_order_acq_rel);
+        assert(previous > 0 && "Unbalanced RHI command reference.");
+    }
+
+    FORCEINLINE uint32_t GetCmdRefCount() const {
+        return cmd_ref_count_.load(std::memory_order_acquire);
+    }
+
     FORCEINLINE RHIResourceFlags GetFlags() const {
         return flags_;
     }
@@ -79,15 +94,18 @@ protected:
 
     // Can only be allocated by RHI and memory is allocated via infrastructure.
     RHIResource() ;
-    // Queue up in a global list for deletion.
-    // Queued resources will be deleted after (but not immediately after)
-    // their frame ends execution on the device.
+    // Queue up in a global list for deletion. The RHI thread destroys the
+    // resource after all command references have completed on the device.
     void QueueForDeletion () ;
 
     // Only a single thread (the render thread, or the RHI thread) is allowed to operate on RHI resource references
     // for its entire lifetime.
     // so no need for atomic operations
     uint32_t ref_count_ {0};
+
+    // Number of recorded command references whose GPU submissions have not
+    // completed yet. This is independent from the host-side TRef count.
+    std::atomic<uint32_t> cmd_ref_count_ {0};
 
 #ifndef NDEBUG
     // For validation purposes only
@@ -103,9 +121,8 @@ private:
 #endif
 };
 
-// Called within RHI thread. Resources that are at least 1 frame older than
-// the current frame in the pending queue will be recycled. By this we ensure
-// that they are really no longer used by host or device.
+// Called within the RHI thread. Pending resources are destroyed once their
+// recorded GPU command references have all completed.
 void RecycleRHIResourcesPendingForDeletion_RHIThread();
 
 // Only the render thread is allowed to operate on RHI resource references

@@ -274,6 +274,7 @@ VulkanRHI::VulkanRHI(const VulkanRHICreateInfo * extra) {
 #ifdef MI_ENABLE_AFTERMATH
             // Nsight Aftermath: driver-side GPU crash dump diagnostics.
             VK_NV_DEVICE_DIAGNOSTICS_CONFIG_EXTENSION_NAME,
+            VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME,
 #endif
             // SPV extensions (not supported by NVIDIA)
             // VK_GOOGLE_USER_TYPE_EXTENSION_NAME,

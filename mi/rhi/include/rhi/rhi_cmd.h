@@ -11,10 +11,16 @@
 #include <array>
 #include <cstring>
 #include <stack>
+#include <vector>
+#include <map>
 
 #include "rhi_desc.h"
 #include "rhi_as_types.h"
 #include "rhi_ptlas.h"
+#include "rhi_texture.h"
+#include "rhi_pipeline.h"
+#include "rhi_root_signature.h"
+#include "rhi_as.h"
 #include "core/base.h"
 #include "core/util/alloc.h"
 #include "rhi/rhi_types.h"
@@ -28,6 +34,9 @@ MI_NAMESPACE_BEGIN
 class RHICommandBase {
 public:
     virtual ~RHICommandBase() ;
+    // Append every RHI resource directly referenced by this command. Called on
+    // the render thread for retain acquisition and again before translation.
+    virtual void GetRetainedResources (std::vector<RHIResource *> & resources) = 0;
     // Only called once per object
     virtual void ExecuteAndDestruct ([[maybe_unused]] RHICommandQueueBase & cmd) = 0;
     // Give direct access to the rhi translation thread.
@@ -39,13 +48,35 @@ protected:
 
 class RHIEmptyCommand : public RHICommandBase {
 public:
+    void GetRetainedResources (std::vector<RHIResource *> &) override {}
     void ExecuteAndDestruct (RHICommandQueueBase & cmd) override ;
 };
+
+FORCEINLINE void RHIAppendCommandResource (
+    std::vector<RHIResource *> & resources, RHIResource * resource) {
+    if (resource) resources.push_back(resource);
+}
+
+FORCEINLINE void RHIAppendCommandResource (
+    std::vector<RHIResource *> & resources, const RHIBufferSpan & buffer) {
+    RHIAppendCommandResource(resources, buffer.buffer);
+}
 
 template<typename T>
 class TRHILambdaCommand : public RHICommandBase {
 public:
-    TRHILambdaCommand(T func) : func_(std::move(func)) {}
+    TRHILambdaCommand(
+        T func, std::span<RHIResource * const> retained_resources)
+        : func_(std::move(func)) {
+        this->retained_resources_.reserve(retained_resources.size());
+        for (auto * resource : retained_resources) {
+            RHIAppendCommandResource(this->retained_resources_, resource);
+        }
+    }
+    void GetRetainedResources (std::vector<RHIResource *> & resources) override {
+        resources.insert(
+            resources.end(), retained_resources_.begin(), retained_resources_.end());
+    }
     void ExecuteAndDestruct (RHICommandQueueBase & cmd) override {
         MI_RHI_CMD_STAT_INC(RHICmdStatId::kLambda);
         func_(cmd);
@@ -53,6 +84,9 @@ public:
     }
 private:
     T func_;
+    // Own the pointer list because the second collection runs on the RHI thread
+    // after the caller's span and its backing storage may have expired.
+    std::vector<RHIResource *> retained_resources_ {};
 };
 
 template<typename T>
@@ -75,10 +109,17 @@ public:
     RHICommandQueueBase() ;
     virtual ~RHICommandQueueBase() ;
 
-    // Queue a lambda function to be executed on the RHI thread
+    // Queue a lambda function to be executed on the RHI thread. Declare every
+    // RHI resource the lambda directly accesses through retained_resources;
+    // their command references are released after this submission completes.
+    // Persistent indirect dependencies such as PTLAS instance BLAS addresses
+    // remain the caller's responsibility.
     template<typename T>
-    void RHIExecute (T func) {
-        auto cmd = AllocateCommand<TRHILambdaCommand<T>>(std::move(func));
+    void RHIExecute (
+        T func,
+        std::span<RHIResource * const> retained_resources = {}) {
+        auto cmd = AllocateCommand<TRHILambdaCommand<T>>(
+            std::move(func), retained_resources);
         AddCommand(cmd);
     }
 
@@ -127,6 +168,13 @@ public:
         EnqueueRHIFrameEndTask(this, sync_point);
     }
 
+    // Internal RHI-thread handoffs for command resource retirement.
+    void OnCommandsTranslated_RHIThread (std::vector<RHIResource *> && resources) ;
+    void OnCommandBufferSubmitted_RHIThread (uint64_t submission_id) ;
+    void DiscardTranslatedResources_RHIThread () ;
+    void RetireCompletedSubmissions_RHIThread (uint64_t completed_submission_id) ;
+    void ReleaseAllCommandReferences_RHIThread () ;
+
     // Allocate raw memory
     FORCEINLINE void * AllocateRaw (size_t size) {
         assert(IsRenderThread());
@@ -161,6 +209,10 @@ public:
         allocator_index_ = 1 - allocator_index_;
         buffer_allocator_[allocator_index_].Reset();
         command_allocator_[allocator_index_].Reset();
+        // Vulkan descriptor tables are frame-scoped as well. Bind commands own
+        // a copy of their dependencies, so clearing this record-side index
+        // does not affect commands awaiting translation.
+        signature_parameter_table_resources_.clear();
     }
 
 protected:
@@ -177,11 +229,23 @@ protected:
     }
 
     void AddCommand (RHICommandBase * cmd) {
+        command_resources_scratch_.clear();
+        cmd->GetRetainedResources(command_resources_scratch_);
+        for (auto * resource : command_resources_scratch_) {
+            resource->IncCmdRef();
+        }
         if constexpr (MI_BYPASS_RHI_THREAD) {
             DEBUG_PROFILE_SECTION(AddCommand);
+            // Preserve the outer command's list before execution. A lambda may
+            // record nested commands, which reuse command_resources_scratch_.
+            translated_resources_.insert(
+                translated_resources_.end(),
+                command_resources_scratch_.begin(), command_resources_scratch_.end());
+            command_resources_scratch_.clear();
             // If we are bypassing the RHI thread, execute the command immediately.
             cmd->ExecuteAndDestruct(*this);
         } else {
+            command_resources_scratch_.clear();
             if (!first_command_) {
                 first_command_ = last_command_ = AllocateCommand<RHIEmptyCommand>();
             }
@@ -199,6 +263,17 @@ protected:
 
     RHICommandBase * first_command_ {};
     RHICommandBase * last_command_ {};
+
+    // Reused on the render thread to acquire references at command recording.
+    std::vector<RHIResource *> command_resources_scratch_ {};
+    // Collected again during translation. These vectors have independent
+    // lifetimes from the frame-local command allocators.
+    std::vector<RHIResource *> translated_resources_ {};
+    std::map<uint64_t, std::vector<RHIResource *>> submissions_pending_retirement_ {};
+
+    // Render-thread table dependency index. Entries mirror the frame-scoped
+    // Vulkan table ids and let a later submission retain resources at bind.
+    std::map<uint32_t, std::vector<RHIResource *>> signature_parameter_table_resources_ {};
 
     RHICommandQueueType queue_type_ {RHICommandQueueType::kGraphics};
 
@@ -229,6 +304,9 @@ public:
                            uint32_t mip_level, uint32_t base_layer, uint32_t layer_count)
     : texture_(texture), clear_value_(clear_value), mip_level_(mip_level),
           base_layer_(base_layer), layer_count_(layer_count) {}
+    void GetRetainedResources (std::vector<RHIResource *> & resources) override {
+        RHIAppendCommandResource(resources, texture_);
+    }
     void Execute(RHICommandQueueBase & cmd) override ;
 
     RHITexture * texture_;
@@ -242,6 +320,9 @@ class RHICommandClearBuffer : public TRHICommand<RHICommandClearBuffer> {
 public:
     RHICommandClearBuffer(RHIBufferSpan buffer, uint32_t clear_value)
         : buffer_(buffer), clear_value_(clear_value) {}
+    void GetRetainedResources (std::vector<RHIResource *> & resources) override {
+        RHIAppendCommandResource(resources, buffer_);
+    }
     void Execute(RHICommandQueueBase & cmd) override ;
     RHIBufferSpan buffer_;
     uint32_t clear_value_;
@@ -259,6 +340,10 @@ public:
           src_tex_width_(src_tex_width), src_tex_height_(src_tex_height),
           dst_tex_x_(dst_tex_x), dst_tex_y_(dst_tex_y), dst_tex_z_(dst_tex_z),
           dst_tex_width_(dst_tex_width), dst_tex_height_(dst_tex_height), dst_tex_depth_(dst_tex_depth){}
+    void GetRetainedResources (std::vector<RHIResource *> & resources) override {
+        RHIAppendCommandResource(resources, buffer_);
+        RHIAppendCommandResource(resources, texture_);
+    }
     void Execute(RHICommandQueueBase & cmd) override ;
 
     RHIBufferSpan buffer_;
@@ -288,6 +373,10 @@ public:
           dst_tex_width_(dst_tex_width), dst_tex_height_(dst_tex_height),
           src_tex_x_(src_tex_x), src_tex_y_(src_tex_y), src_tex_z_(src_tex_z),
           src_tex_width_(src_tex_width), src_tex_height_(src_tex_height), src_tex_depth_(src_tex_depth) {}
+    void GetRetainedResources (std::vector<RHIResource *> & resources) override {
+        RHIAppendCommandResource(resources, texture_);
+        RHIAppendCommandResource(resources, buffer_);
+    }
     void Execute(RHICommandQueueBase & cmd) override ;
 
     RHITexture * texture_;
@@ -310,6 +399,10 @@ class RHICommandCopyBuffer : public TRHICommand<RHICommandCopyBuffer> {
 public:
     RHICommandCopyBuffer(RHIBufferSpan src, RHIBufferSpan dst)
         : src_(src), dst_(dst) {}
+    void GetRetainedResources (std::vector<RHIResource *> & resources) override {
+        RHIAppendCommandResource(resources, src_);
+        RHIAppendCommandResource(resources, dst_);
+    }
     void Execute (RHICommandQueueBase & cmd) override ;
 
     RHIBufferSpan src_;
@@ -333,6 +426,10 @@ public:
           src_mip_(src_mip), dst_mip_(dst_mip),
           src_base_layer_(src_base_layer), src_layer_count_(src_layer_count),
           dst_base_layer_(dst_base_layer), dst_layer_count_(dst_layer_count) {}
+    void GetRetainedResources (std::vector<RHIResource *> & resources) override {
+        RHIAppendCommandResource(resources, src_);
+        RHIAppendCommandResource(resources, dst_);
+    }
     void Execute(RHICommandQueueBase & cmd) override ;
 
     RHITexture * src_;
@@ -366,6 +463,10 @@ public:
           src_base_layer_(src_base_layer), src_layer_count_(src_layer_count),
           dst_base_layer_(dst_base_layer), dst_layer_count_(dst_layer_count),
             filter_(filter) {}
+    void GetRetainedResources (std::vector<RHIResource *> & resources) override {
+        RHIAppendCommandResource(resources, src_);
+        RHIAppendCommandResource(resources, dst_);
+    }
     void Execute(RHICommandQueueBase & cmd) override ;
 
     RHITexture * src_;
@@ -383,12 +484,14 @@ public:
 class RHICommandBeginRendering : public TRHICommand<RHICommandBeginRendering> {
 public:
     RHICommandBeginRendering() {}
+    void GetRetainedResources (std::vector<RHIResource *> &) override {}
     void Execute(RHICommandQueueBase & cmd) override ;
 };
 
 class RHICommandEndRendering : public TRHICommand<RHICommandEndRendering> {
 public:
     RHICommandEndRendering() {}
+    void GetRetainedResources (std::vector<RHIResource *> &) override {}
     void Execute(RHICommandQueueBase & cmd) override ;
 };
 
@@ -396,6 +499,12 @@ class RHICommandUpdateDrawState : public TRHICommand<RHICommandUpdateDrawState> 
 public:
     RHICommandUpdateDrawState(const RHIDrawStateDesc & draw_state)
         : draw_state_(draw_state) {}
+    void GetRetainedResources (std::vector<RHIResource *> & resources) override {
+        for (uint32_t i = 0; i < draw_state_.num_framebuffer_attachments_; ++i) {
+            RHIAppendCommandResource(resources, draw_state_.attachments[i]);
+        }
+        RHIAppendCommandResource(resources, draw_state_.depth_stencil_attachment);
+    }
     void Execute(RHICommandQueueBase & cmd) override ;
 
     RHIDrawStateDesc draw_state_;
@@ -405,6 +514,7 @@ class RHICommandDraw : public TRHICommand<RHICommandDraw> {
 public:
     RHICommandDraw(uint32_t vertex_count, uint32_t instance_count, uint32_t first_vertex, uint32_t first_instance)
         : vertex_count_(vertex_count), instance_count_(instance_count), first_vertex_(first_vertex), first_instance_(first_instance) {}
+    void GetRetainedResources (std::vector<RHIResource *> &) override {}
     void Execute(RHICommandQueueBase & cmd) override ;
 
     uint32_t vertex_count_;
@@ -417,6 +527,7 @@ class RHICommandSetScissor : public TRHICommand<RHICommandSetScissor> {
 public:
     RHICommandSetScissor(int x, int y, uint32_t width, uint32_t height)
         : x_(x), y_(y), width_(width), height_(height) {}
+    void GetRetainedResources (std::vector<RHIResource *> &) override {}
     void Execute(RHICommandQueueBase & cmd) override ;
 
     int x_;
@@ -429,6 +540,7 @@ class RHICommandSetViewport : public TRHICommand<RHICommandSetViewport> {
 public:
     RHICommandSetViewport(float x, float y, float width, float height, float min_depth, float max_depth)
         : x_(x), y_(y), width_(width), height_(height), min_depth_(min_depth), max_depth_(max_depth) {}
+    void GetRetainedResources (std::vector<RHIResource *> &) override {}
     void Execute(RHICommandQueueBase & cmd) override ;
 
     float x_;
@@ -442,6 +554,7 @@ public:
 class RHICommandSetCullMode : public TRHICommand<RHICommandSetCullMode> {
 public:
     RHICommandSetCullMode(RHICullModeType cull_mode): cull_mode_(cull_mode) {}
+    void GetRetainedResources (std::vector<RHIResource *> &) override {}
     void Execute(RHICommandQueueBase & cmd) override ;
 
     RHICullModeType cull_mode_;
@@ -456,6 +569,9 @@ public:
              instance_count_(instance_count), first_index_(first_index),
              base_vertex_index_(base_vertex_index), first_instance_index_(first_instance_index),
              index_type_(index_type) {}
+    void GetRetainedResources (std::vector<RHIResource *> & resources) override {
+        RHIAppendCommandResource(resources, index_buffer_);
+    }
     void Execute(RHICommandQueueBase & cmd) override ;
 
     RHIBufferSpan index_buffer_;
@@ -471,6 +587,9 @@ class RHICommandDrawIndirect : public TRHICommand<RHICommandDrawIndirect> {
 public:
     RHICommandDrawIndirect(RHIBufferSpan command, uint32_t count)
         : command_(command), count_(count) {}
+    void GetRetainedResources (std::vector<RHIResource *> & resources) override {
+        RHIAppendCommandResource(resources, command_);
+    }
     void Execute(RHICommandQueueBase & cmd) override ;
 
     RHIBufferSpan command_;
@@ -481,6 +600,10 @@ class RHICommandDrawIndexedIndirect : public TRHICommand<RHICommandDrawIndexedIn
 public:
     RHICommandDrawIndexedIndirect(RHIBufferSpan index_buffer, RHIBufferSpan indirect_buffer, uint32_t draw_count, RHIIndexType index_type):
         index_buffer_(index_buffer), indirect_buffer_(indirect_buffer), draw_count_(draw_count), index_type_(index_type) {}
+    void GetRetainedResources (std::vector<RHIResource *> & resources) override {
+        RHIAppendCommandResource(resources, index_buffer_);
+        RHIAppendCommandResource(resources, indirect_buffer_);
+    }
     void Execute(RHICommandQueueBase & cmd) override ;
 
     RHIBufferSpan index_buffer_;
@@ -493,6 +616,7 @@ class RHICommandDispatch : public TRHICommand<RHICommandDispatch> {
 public:
     RHICommandDispatch(uint32_t group_count_x, uint32_t group_count_y, uint32_t group_count_z)
         : group_count_x_(group_count_x), group_count_y_(group_count_y), group_count_z_(group_count_z) {}
+    void GetRetainedResources (std::vector<RHIResource *> &) override {}
     void Execute(RHICommandQueueBase & cmd) override ;
 
     uint32_t group_count_x_;
@@ -504,6 +628,9 @@ class RHICommandDispatchIndirect : public TRHICommand<RHICommandDispatchIndirect
 public:
     RHICommandDispatchIndirect(RHIBuffer * dispatch_command_buffer, uint32_t offset)
         : dispatch_command_buffer_(dispatch_command_buffer), offset_(offset) {}
+    void GetRetainedResources (std::vector<RHIResource *> & resources) override {
+        RHIAppendCommandResource(resources, dispatch_command_buffer_);
+    }
     void Execute(RHICommandQueueBase & cmd) override ;
 
     RHIBuffer * dispatch_command_buffer_;
@@ -514,6 +641,10 @@ class RHICommandBindGraphicsPipeline : public TRHICommand<RHICommandBindGraphics
 public:
     RHICommandBindGraphicsPipeline(RHIGraphicsPipeline * pipeline, RHIPipelineRootSignature * root_signature)
         : pipeline_(pipeline), root_signature_(root_signature) {}
+    void GetRetainedResources (std::vector<RHIResource *> & resources) override {
+        RHIAppendCommandResource(resources, pipeline_);
+        RHIAppendCommandResource(resources, root_signature_);
+    }
     void Execute(RHICommandQueueBase & cmd) override ;
 
     RHIGraphicsPipeline * pipeline_;
@@ -524,6 +655,10 @@ class RHICommandBindComputePipeline : public TRHICommand<RHICommandBindComputePi
 public:
     RHICommandBindComputePipeline(RHIComputePipeline * pipeline, RHIPipelineRootSignature * root_signature)
         : pipeline_(pipeline), root_signature_(root_signature) {}
+    void GetRetainedResources (std::vector<RHIResource *> & resources) override {
+        RHIAppendCommandResource(resources, pipeline_);
+        RHIAppendCommandResource(resources, root_signature_);
+    }
     void Execute(RHICommandQueueBase & cmd) override ;
 
     RHIComputePipeline * pipeline_;
@@ -537,6 +672,33 @@ struct RHISignatureParameterTableCreateInfo {
     RHIBindPipelineParametersDesc desc;
 };
 
+FORCEINLINE void RHIAppendSignatureParameterTableResources(
+    std::vector<RHIResource *> & resources,
+    const RHISignatureParameterTableCreateInfo & table) {
+    RHIAppendCommandResource(resources, table.root_signature);
+    for (auto & buffer : table.desc.uniforms) {
+        RHIAppendCommandResource(resources, buffer.buffer);
+    }
+    for (auto & buffer : table.desc.storages) {
+        RHIAppendCommandResource(resources, buffer.buffer);
+    }
+    for (auto & texture : table.desc.uavs) {
+        RHIAppendCommandResource(resources, texture.texture);
+    }
+    for (auto & texture : table.desc.srvs) {
+        RHIAppendCommandResource(resources, texture.texture);
+    }
+    for (auto & sampler : table.desc.samplers) {
+        RHIAppendCommandResource(resources, sampler.resource);
+    }
+    for (auto & acceleration_structure : table.desc.acceleration_structures) {
+        RHIAppendCommandResource(resources, acceleration_structure.resource);
+    }
+    for (auto & ptlas : table.desc.partitioned_acceleration_structures) {
+        RHIAppendCommandResource(resources, ptlas.resource);
+    }
+}
+
 // Batch-create N signature parameter tables whose ids are contiguous: base, base+1, ..., base+N-1.
 // Mirrors the barrier batch command idiom (RHICommandBufferBarrier): count + raw pointer to a
 // frame-local array of create-infos. On the Vulkan backend the per-table descriptor set allocations
@@ -546,8 +708,12 @@ public:
     RHICommandCreateSignatureParameterTables(
         uint32_t base_table_id, uint32_t count, RHISignatureParameterTableCreateInfo * tables)
         : base_table_id_(base_table_id), count_(count), tables_(tables) {}
+    void GetRetainedResources (std::vector<RHIResource *> & resources) override {
+        for (uint32_t i = 0; i < count_; ++i) {
+            RHIAppendSignatureParameterTableResources(resources, tables_[i]);
+        }
+    }
     void Execute(RHICommandQueueBase & cmd) override;
-
     uint32_t base_table_id_;
     uint32_t count_;
     RHISignatureParameterTableCreateInfo * tables_;
@@ -557,18 +723,30 @@ class RHICommandBindSignatureParameterTable : public TRHICommand<RHICommandBindS
 public:
     RHICommandBindSignatureParameterTable(
         uint32_t table_id,
-        RHIBindPointType point)
-        : table_id_(table_id), point_(point) {}
+        RHIBindPointType point,
+        std::vector<RHIResource *> table_resources)
+        : table_id_(table_id), point_(point),
+          table_resources_(std::move(table_resources)) {}
+    void GetRetainedResources (std::vector<RHIResource *> & resources) override {
+        resources.insert(resources.end(), table_resources_.begin(), table_resources_.end());
+    }
     void Execute(RHICommandQueueBase & cmd) override;
 
     uint32_t table_id_;
     RHIBindPointType point_;
+    // A table can be created by an earlier submission than the bind that uses
+    // it. Keep an owning command-local copy so later submissions retain the
+    // resources referenced by the descriptor set.
+    std::vector<RHIResource *> table_resources_;
 };
 
 class RHICommandBindVertexBuffer : public TRHICommand<RHICommandBindVertexBuffer> {
 public:
     RHICommandBindVertexBuffer(uint32_t binding, RHIBufferSpan buffer)
         : binding_(binding), buffer_(buffer) {}
+    void GetRetainedResources (std::vector<RHIResource *> & resources) override {
+        RHIAppendCommandResource(resources, buffer_);
+    }
     void Execute(RHICommandQueueBase & cmd) override ;
 
     RHIBufferSpan buffer_;
@@ -584,6 +762,7 @@ class RHICommandPushConstants : public TRHICommand<RHICommandPushConstants> {
 public:
     RHICommandPushConstants(std::span<std::byte> data, RHIBindPointType point, RHIShaderFrequencyFlags stages)
         : data_(data), point_(point), stages_(stages) {}
+    void GetRetainedResources (std::vector<RHIResource *> &) override {}
     void Execute(RHICommandQueueBase & cmd) override;
 
     std::span<std::byte> data_;
@@ -597,6 +776,7 @@ public:
                             RHIGPUAccessFlags src_accesses, RHIGPUAccessFlags dst_accesses)
         : src_stages_(src_stages), dst_stages_(dst_stages),
           src_accesses_(src_accesses), dst_accesses_(dst_accesses) {}
+    void GetRetainedResources (std::vector<RHIResource *> &) override {}
     void Execute(RHICommandQueueBase & cmd) override ;
 
     RHIPipelineStageFlags src_stages_;
@@ -615,6 +795,11 @@ public:
     ): num_textures_(num_textures),
     textures_(textures), layouts_(layouts), src_stages_(src_stages), dst_stages_(dst_stages),
     src_accesses_(src_accesses), dst_accesses_(dst_accesses) {}
+    void GetRetainedResources (std::vector<RHIResource *> & resources) override {
+        for (uint32_t i = 0; i < num_textures_; ++i) {
+            RHIAppendCommandResource(resources, textures_[i]);
+        }
+    }
     void Execute(RHICommandQueueBase & cmd) override ;
     uint32_t num_textures_;
     RHITexture ** textures_;
@@ -635,6 +820,11 @@ public:
     ): num_buffers_(num_buffers),
         buffers_(buffers), src_stages_(src_stages), dst_stages_(dst_stages),
         src_accesses_(src_accesses), dst_accesses_(dst_accesses) {}
+    void GetRetainedResources (std::vector<RHIResource *> & resources) override {
+        for (uint32_t i = 0; i < num_buffers_; ++i) {
+            RHIAppendCommandResource(resources, buffers_[i]);
+        }
+    }
     void Execute(RHICommandQueueBase & cmd) override ;
     uint32_t num_buffers_;
     RHIBufferSpan * buffers_;
@@ -662,6 +852,14 @@ public:
         num_buffers_(num_buffers), buffers_(buffers),
         buf_src_stages_(buf_src_stages), buf_dst_stages_(buf_dst_stages),
         buf_src_accesses_(buf_src_accesses), buf_dst_accesses_(buf_dst_accesses) {}
+    void GetRetainedResources (std::vector<RHIResource *> & resources) override {
+        for (uint32_t i = 0; i < num_textures_; ++i) {
+            RHIAppendCommandResource(resources, textures_[i]);
+        }
+        for (uint32_t i = 0; i < num_buffers_; ++i) {
+            RHIAppendCommandResource(resources, buffers_[i]);
+        }
+    }
     void Execute(RHICommandQueueBase & cmd) override ;
     uint32_t num_textures_;
     RHITexture ** textures_;
@@ -688,6 +886,11 @@ public:
     ): num_barriers_(num_barriers),
         acceleration_structures_(acceleration_structures), src_stages_(src_stages), dst_stages_(dst_stages),
         src_accesses_(src_accesses), dst_accesses_(dst_accesses) {}
+    void GetRetainedResources (std::vector<RHIResource *> & resources) override {
+        for (uint32_t i = 0; i < num_barriers_; ++i) {
+            RHIAppendCommandResource(resources, acceleration_structures_[i]);
+        }
+    }
     void Execute(RHICommandQueueBase & cmd) override ;
     uint32_t num_barriers_;
     RHIAccelerationStructure ** acceleration_structures_;
@@ -712,6 +915,11 @@ public:
     ): num_barriers_(num_barriers),
         ptlas_(ptlas), src_stages_(src_stages), dst_stages_(dst_stages),
         src_accesses_(src_accesses), dst_accesses_(dst_accesses) {}
+    void GetRetainedResources (std::vector<RHIResource *> & resources) override {
+        for (uint32_t i = 0; i < num_barriers_; ++i) {
+            RHIAppendCommandResource(resources, ptlas_[i]);
+        }
+    }
     void Execute(RHICommandQueueBase & cmd) override ;
     uint32_t num_barriers_;
     RHIPartitionedTLAS ** ptlas_;
@@ -725,6 +933,7 @@ class RHICommandDebugMarkerBegin : public TRHICommand<RHICommandDebugMarkerBegin
 public:
     RHICommandDebugMarkerBegin(const char* marker_name, const std::array<float, 4>& color = {1.0f, 1.0f, 1.0f, 1.0f})
             : marker_name_(marker_name), color_(color) {}
+    void GetRetainedResources (std::vector<RHIResource *> &) override {}
     void Execute(RHICommandQueueBase & cmd) override;
 
     const char* marker_name_;
@@ -734,6 +943,7 @@ public:
 class RHICommandDebugMarkerEnd : public TRHICommand<RHICommandDebugMarkerEnd> {
 public:
     RHICommandDebugMarkerEnd() = default;
+    void GetRetainedResources (std::vector<RHIResource *> &) override {}
     void Execute(RHICommandQueueBase & cmd) override;
 };
 
@@ -741,6 +951,7 @@ class RHICommandDebugMarkerInsert : public TRHICommand<RHICommandDebugMarkerInse
 public:
     RHICommandDebugMarkerInsert(const char* marker_name, const std::array<float, 4>& color = {1.0f, 1.0f, 1.0f, 1.0f})
             : marker_name_(marker_name), color_(color) {}
+    void GetRetainedResources (std::vector<RHIResource *> &) override {}
     void Execute(RHICommandQueueBase & cmd) override;
 
     const char* marker_name_;
@@ -752,6 +963,9 @@ class RHICommandInsertTimestamp : public TRHICommand<RHICommandInsertTimestamp> 
 public:
     RHICommandInsertTimestamp(RHITimestamp* timestamp, RHIPipelineStageFlagBits stage)
         : timestamp_(timestamp), stage_(stage) {}
+    void GetRetainedResources (std::vector<RHIResource *> & resources) override {
+        RHIAppendCommandResource(resources, timestamp_);
+    }
     void Execute(RHICommandQueueBase & cmd) override;
 
     RHITimestamp* timestamp_;
@@ -765,6 +979,24 @@ public:
         const RHIAccelerationStructureBuildGeometryInfo& build_info,
         RHIBufferSpan scratch_buffer)
         : build_info_(build_info), scratch_buffer_(scratch_buffer) {}
+    void GetRetainedResources (std::vector<RHIResource *> & resources) override {
+        RHIAppendCommandResource(resources, build_info_.src_acceleration_structure);
+        RHIAppendCommandResource(resources, build_info_.dst_acceleration_structure);
+        RHIAppendCommandResource(resources, scratch_buffer_);
+        if (build_info_.type == RHIAccelerationStructureType::kBottomLevel) {
+            for (auto & geometry : build_info_.geometries) {
+                if (geometry.type == RHIASGeometryType::kTriangles) {
+                    RHIAppendCommandResource(resources, geometry.triangles.vertex_data);
+                    RHIAppendCommandResource(resources, geometry.triangles.index_data);
+                    RHIAppendCommandResource(resources, geometry.triangles.transform_data);
+                } else if (geometry.type == RHIASGeometryType::kAABBs) {
+                    RHIAppendCommandResource(resources, geometry.aabbs.aabb_data);
+                }
+            }
+        } else if (build_info_.type == RHIAccelerationStructureType::kTopLevel) {
+            RHIAppendCommandResource(resources, build_info_.instance_data);
+        }
+    }
     void Execute(RHICommandQueueBase & cmd) override ;
 
     RHIAccelerationStructureBuildGeometryInfo build_info_;
@@ -795,6 +1027,13 @@ public:
           indirect_commands_buffer_(indirect_commands_buffer),
           indirect_commands_count_buffer_(indirect_commands_count_buffer),
           input_(input) {}
+    void GetRetainedResources (std::vector<RHIResource *> & resources) override {
+        RHIAppendCommandResource(resources, dst_ptlas_);
+        RHIAppendCommandResource(resources, src_ptlas_);
+        RHIAppendCommandResource(resources, scratch_buffer_);
+        RHIAppendCommandResource(resources, indirect_commands_buffer_);
+        RHIAppendCommandResource(resources, indirect_commands_count_buffer_);
+    }
     void Execute(RHICommandQueueBase & cmd) override;
 
     RHIPartitionedTLAS* dst_ptlas_;
@@ -810,6 +1049,10 @@ class RHICommandBindRayTracingPipeline : public TRHICommand<RHICommandBindRayTra
 public:
     RHICommandBindRayTracingPipeline(RHIRayTracingPipeline * pipeline, RHIPipelineRootSignature * root_signature)
         : pipeline_(pipeline), root_signature_(root_signature) {}
+    void GetRetainedResources (std::vector<RHIResource *> & resources) override {
+        RHIAppendCommandResource(resources, pipeline_);
+        RHIAppendCommandResource(resources, root_signature_);
+    }
     void Execute(RHICommandQueueBase & cmd) override ;
 
     RHIRayTracingPipeline * pipeline_;
@@ -825,6 +1068,12 @@ public:
         RHIBufferSpan callable_sbt)
         : raygen_sbt_(raygen_sbt), miss_sbt_(miss_sbt),
           hit_sbt_(hit_sbt), callable_sbt_(callable_sbt) {}
+    void GetRetainedResources (std::vector<RHIResource *> & resources) override {
+        RHIAppendCommandResource(resources, raygen_sbt_);
+        RHIAppendCommandResource(resources, miss_sbt_);
+        RHIAppendCommandResource(resources, hit_sbt_);
+        RHIAppendCommandResource(resources, callable_sbt_);
+    }
     void Execute(RHICommandQueueBase & cmd) override ;
 
     RHIBufferSpan raygen_sbt_;
@@ -837,6 +1086,7 @@ class RHICommandDispatchRays : public TRHICommand<RHICommandDispatchRays> {
 public:
     RHICommandDispatchRays(uint32_t width, uint32_t height, uint32_t depth)
         : width_(width), height_(height), depth_(depth) {}
+    void GetRetainedResources (std::vector<RHIResource *> &) override {}
     void Execute(RHICommandQueueBase & cmd) override ;
 
     uint32_t width_;
@@ -853,6 +1103,12 @@ public:
         RHIBufferSpan indirect_buffer
     ): raygen_(raygen), miss_(miss), miss_stride_(miss_stride), hit_(hit), hit_stride_(hit_stride),
         indirect_buffer_(indirect_buffer) {}
+    void GetRetainedResources (std::vector<RHIResource *> & resources) override {
+        RHIAppendCommandResource(resources, raygen_);
+        RHIAppendCommandResource(resources, miss_);
+        RHIAppendCommandResource(resources, hit_);
+        RHIAppendCommandResource(resources, indirect_buffer_);
+    }
     void Execute(RHICommandQueueBase & cmd) override ;
 
     RHIBufferSpan raygen_;
@@ -867,6 +1123,9 @@ class RHICommandDispatchRaysIndirect2 : public TRHICommand<RHICommandDispatchRay
 public:
     RHICommandDispatchRaysIndirect2(RHIBufferSpan indirect_buffer)
         : indirect_buffer_(indirect_buffer) {}
+    void GetRetainedResources (std::vector<RHIResource *> & resources) override {
+        RHIAppendCommandResource(resources, indirect_buffer_);
+    }
     void Execute(RHICommandQueueBase & cmd) override ;
 
     RHIBufferSpan indirect_buffer_;
@@ -1009,17 +1268,28 @@ public:
         RHIBindPipelineParametersDesc desc) {
         auto * entry = Allocate<RHISignatureParameterTableCreateInfo[]>(1);
         entry[0] = { root_signature, desc };
-        AddCommand(AllocateCommand<RHICommandCreateSignatureParameterTables>(table_id, 1, entry));
+        CreateSignatureParameterTables(table_id, 1, entry);
     }
     // Batch-create `count` signature parameter tables with contiguous ids
     // [base_table_id, base_table_id + count). `tables` points to frame-local storage the caller
     // allocated via the command buffer and must remain valid until the command executes.
     FORCEINLINE void CreateSignatureParameterTables(
         uint32_t base_table_id, uint32_t count, RHISignatureParameterTableCreateInfo * tables) {
+        for (uint32_t i = 0; i < count; ++i) {
+            auto & resources = signature_parameter_table_resources_[base_table_id + i];
+            resources.clear();
+            RHIAppendSignatureParameterTableResources(resources, tables[i]);
+        }
         AddCommand(AllocateCommand<RHICommandCreateSignatureParameterTables>(base_table_id, count, tables));
     }
     FORCEINLINE void BindSignatureParameterTable(uint32_t table_id, RHIBindPointType point) {
-        AddCommand(AllocateCommand<RHICommandBindSignatureParameterTable>(table_id, point));
+        std::vector<RHIResource *> table_resources;
+        if (auto iterator = signature_parameter_table_resources_.find(table_id);
+            iterator != signature_parameter_table_resources_.end()) {
+            table_resources = iterator->second;
+        }
+        AddCommand(AllocateCommand<RHICommandBindSignatureParameterTable>(
+            table_id, point, std::move(table_resources)));
     }
 
     // Push a block of push constant data to the pipeline currently bound on the given bind point.

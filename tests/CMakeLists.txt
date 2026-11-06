@@ -62,6 +62,14 @@ add_custom_command(
 )
 target_include_directories(rhi_test PRIVATE ${Stb_INCLUDE_DIR})
 target_link_libraries(rhi_test PRIVATE cpptrace::cpptrace infra rhi core ${GTEST_LIBRARIES})
+mi_apply_app_manifest(rhi_test)
+if(WIN32 AND MI_ENABLE_AFTERMATH AND DEFINED MI_AFTERMATH_DLL)
+    add_custom_command(TARGET rhi_test POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${MI_AFTERMATH_DLL}" $<TARGET_FILE_DIR:rhi_test>
+        COMMENT "Copying GFSDK_Aftermath_Lib.x64.dll to test output directory"
+    )
+endif()
 add_test(NAME rhi COMMAND rhi_test)
 
 # RDG
@@ -143,6 +151,11 @@ add_test(NAME renderer_light_cluster COMMAND renderer_light_cluster_test)
 add_executable(renderer_kd_tree_test renderer/test_kd_tree.cpp)
 target_link_libraries(renderer_kd_tree_test PRIVATE renderer util ${GTEST_LIBRARIES})
 add_test(NAME renderer_kd_tree COMMAND renderer_kd_tree_test)
+
+# Renderer - GigaVoxel TFC partition grouping
+add_executable(renderer_giga_voxel_partition_test renderer/test_giga_voxel_partition.cpp)
+target_link_libraries(renderer_giga_voxel_partition_test PRIVATE renderer util ${GTEST_LIBRARIES})
+add_test(NAME renderer_giga_voxel_partition COMMAND renderer_giga_voxel_partition_test)
 
 # MacroMC - World (chunk / palette / subchunk / worldgen)
 add_executable(macromc_world_test macromc/world_test.cpp)

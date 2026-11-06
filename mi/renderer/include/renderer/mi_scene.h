@@ -9,6 +9,7 @@
 
 #include <set>
 #include <stack>
+#include <unordered_map>
 #include <vector>
 #include <random>
 #include <core/base.h>
@@ -23,6 +24,21 @@
 #include <renderer/mi_aabb.h>
 
 MI_NAMESPACE_BEGIN
+
+// Owns BLAS references removed from DeviceScene's PTLAS instance data.
+// Scene's delayed-destruction queue takes ownership directly, so the intrusive
+// reference count inherited from DelayedDestructionResource is unused here.
+class RetiredPTLASBLASReferences final : public DelayedDestructionResource {
+public:
+    explicit RetiredPTLASBLASReferences(
+        std::vector<TRef<RHIAccelerationStructure>> && references);
+protected:
+    void QueueForDestruction() const override {}
+    ~RetiredPTLASBLASReferences() override;
+private:
+    std::vector<TRef<RHIAccelerationStructure>> references_;
+};
+
 // Integrated class managing the rendering world. This class is not for general use and should only be used
 // for rendering. Scene management is not its responsibility.
 // It is responsible for holding renderables and rendering resources of a scene.
@@ -55,7 +71,23 @@ protected:
     // both the source (previous frame's state) and the destination of an update
     // build. The NV PTLAS spec permits src == dst (in-place update); an initial
     // build uses src == nullptr. Capacity is tracked below to decide Build vs Update.
+    //
+    // Special renderer-side lifetime convention: PTLAS instance records contain
+    // raw BLAS device addresses that RHI cannot recover from their device buffer.
+    // ptlas_blas_references_ owns the current unique BLAS set for both PTLAS
+    // builds and all subsequent ray traces. The renderer reconciles this Map only
+    // when a PTLAS write may change the BLAS set; unchanged entries retain their
+    // existing TRef. Removed references move into RetiredPTLASBLASReferences, and
+    // Scene releases them through the delayed queue ticked after the previous-
+    // frame GPU fence. This covers submissions that still use the previous PTLAS
+    // contents while their owners stream or replace chunk / mesh BLAS objects.
     TRef<RHIPartitionedTLAS> PTLAS_;
+    struct PTLASBLASReference {
+        TRef<RHIAccelerationStructure> reference;
+        uint64_t last_seen_generation {0};
+    };
+    std::unordered_map<RHIAccelerationStructure *, PTLASBLASReference> ptlas_blas_references_;
+    uint64_t ptlas_blas_reference_generation_ {0};
     bool ptlas_allocated_ {false};  // whether PTLAS backing buffers exist
     uint32_t ptlas_partition_count_ {0};  // capacity tracking for rebuild decisions
     uint32_t ptlas_instance_count_ {0};

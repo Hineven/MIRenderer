@@ -94,8 +94,10 @@ static vk::DescriptorPool CreateFrameTemporaryDescriptorPool() {
     );
 }
 
-void VulkanCommandExecutor::CommandQueueState::Init(RHICommandQueueType type) {
+void VulkanCommandExecutor::CommandQueueState::Init(
+    RHICommandQueueType type, vk::Semaphore timeline) {
     CHECK_RHI_THREAD();
+    retirement_timeline = timeline;
     {
         assert(cmd_pool == nullptr);
         assert(cmd == nullptr);
@@ -134,6 +136,17 @@ void VulkanCommandExecutor::CommandQueueState::Clear(bool return_resources_to_sy
     CHECK_RHI_THREAD();
     // Clear states, get ready for the next frame.
     auto rhi = GetVulkanRHI();
+    // Command buffers and descriptor pools may still be referenced by the GPU.
+    // Reuse this state only after its latest submission has completed.
+    if (last_submission_id) {
+        vk::SemaphoreWaitInfo wait_info {};
+        wait_info.setSemaphoreCount(1)
+            .setPSemaphores(&retirement_timeline)
+            .setPValues(&last_submission_id);
+        auto wait_result = rhi->GetDevice().waitSemaphores(wait_info, UINT64_MAX);
+        mi_check(wait_result == vk::Result::eSuccess, "Failed to wait for command queue state retirement.");
+        last_submission_id = 0;
+    }
     {
         memset(bound_vertex_buffers, 0, sizeof(bound_vertex_buffers));
         bound_index_buffer = {};

@@ -86,7 +86,7 @@ TEST(RHITest, RHIRayTracedTriangle) {
             auto shader_source = LoadShaderSourceFromFile("rhi/resources/ray_traced_triangle.hlsl");
             auto shader_code_span = std::span(shader_source.data(), shader_source.size());
             auto raygen_bcode = GetInfra().CompileHLSLToSPIRV(
-                    L"", "Raygen", "lib_6_3", shader_code_span, options, errmsg);
+                    L"", "Raygen", "lib_6_3", shader_code_span, {}, options, errmsg);
             if (raygen_bcode.empty()) {
                 MI_LOG(MIInfraLogType::kError, "Failed to compile vertex shader: {}", errmsg);
             }
@@ -97,7 +97,7 @@ TEST(RHITest, RHIRayTracedTriangle) {
             );
             EXPECT_TRUE(raygen_shader);
             auto closest_hit_bcode = GetInfra().CompileHLSLToSPIRV(
-                    L"", "ClosestHit", "lib_6_3", shader_code_span, options, errmsg);
+                    L"", "ClosestHit", "lib_6_3", shader_code_span, {}, options, errmsg);
             if (closest_hit_bcode.empty()) {
                 MI_LOG(MIInfraLogType::kError, "Failed to compile vertex shader: {}", errmsg);
             }
@@ -108,7 +108,7 @@ TEST(RHITest, RHIRayTracedTriangle) {
             );
             EXPECT_TRUE(closest_hit_shader);
             auto miss_bcode = GetInfra().CompileHLSLToSPIRV(
-        L"", "Miss", "lib_6_3", shader_code_span, options, errmsg);
+        L"", "Miss", "lib_6_3", shader_code_span, {}, options, errmsg);
             if (miss_bcode.empty()) {
                 MI_LOG(MIInfraLogType::kError, "Failed to compile vertex shader: {}", errmsg);
             }
@@ -139,7 +139,7 @@ TEST(RHITest, RHIRayTracedTriangle) {
                     .max_recursion_depth = 1,
             };
             auto pipeline = RHI::Get().CreateRayTracingPipeline(pipeline_desc, "RHIRayTracedTriangle",
-                CreateRootSignatureFromShaders({raygen_shader.Raw(), closest_hit_shader.Raw(), miss_shader.Raw()}));
+                CreateRootSignatureFromShaders({raygen_shader.Raw(), closest_hit_shader.Raw(), miss_shader.Raw()}).Raw());
             EXPECT_TRUE(pipeline);
             EXPECT_TRUE(pipeline->IsValid());
 
@@ -409,7 +409,7 @@ TEST(RHITest, RHIRayTracedTriangle) {
                     RHIGPUAccessFlagBits::kWrite,
                     RHIGPUAccessFlagBits::kRW
             );
-            queue.BindPipeline(pipeline.Raw());
+            queue.BindPipeline(pipeline.Raw(), pipeline->GetRootSignature());
             auto sbt_buffer = RHI::Get().CreateBuffer(
                     1024,
                     RHIBufferUsageFlagBits::kShaderBindingTable

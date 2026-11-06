@@ -425,7 +425,7 @@ void StaticMesh::UpdateOnDevice_Async (DeviceBindlessResourceAllocator * alloc, 
                     RHIGPUAccessFlagBits::kAccelerationStructureRW,
                     RHIGPUAccessFlagBits::kAccelerationStructureRW
                 );
-                auto scratch_buffer = RHI::Get().CreateBuffer(sizes.build_scratch_size, RHIBufferUsageFlagBits::kAccelerationStructureScratch);
+                auto scratch_buffer = RHI::Get().CreateBuffer(sizes.update_scratch_size, RHIBufferUsageFlagBits::kAccelerationStructureScratch);
                 queue.BuildAccelerationStructure(build_info, scratch_buffer->GetSpan());
                 updated = true;
             }

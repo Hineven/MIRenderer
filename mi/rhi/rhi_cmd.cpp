@@ -19,6 +19,60 @@ RHICommandQueueBase::~RHICommandQueueBase() {
 
 }
 
+namespace {
+void ReleaseCommandResources_RHIThread (std::vector<RHIResource *> & resources) {
+    CHECK_RHI_THREAD();
+    for (auto * resource : resources) {
+        resource->DecCmdRef();
+    }
+    resources.clear();
+}
+}
+
+void RHICommandQueueBase::OnCommandsTranslated_RHIThread (std::vector<RHIResource *> && resources) {
+    CHECK_RHI_THREAD();
+    if (resources.empty()) return;
+    if (translated_resources_.empty()) {
+        translated_resources_ = std::move(resources);
+    } else {
+        translated_resources_.insert(
+            translated_resources_.end(), resources.begin(), resources.end());
+    }
+}
+
+void RHICommandQueueBase::OnCommandBufferSubmitted_RHIThread (uint64_t submission_id) {
+    CHECK_RHI_THREAD();
+    mi_assert(submission_id > 0, "Submission ids start at one.");
+    if (translated_resources_.empty()) return;
+    auto [iterator, inserted] = submissions_pending_retirement_.emplace(
+        submission_id, std::move(translated_resources_));
+    mi_assert(inserted, "A submission id can only retire one command buffer batch.");
+    translated_resources_.clear();
+}
+
+void RHICommandQueueBase::DiscardTranslatedResources_RHIThread () {
+    ReleaseCommandResources_RHIThread(translated_resources_);
+}
+
+void RHICommandQueueBase::RetireCompletedSubmissions_RHIThread (uint64_t completed_submission_id) {
+    CHECK_RHI_THREAD();
+    while (!submissions_pending_retirement_.empty()) {
+        auto iterator = submissions_pending_retirement_.begin();
+        if (iterator->first > completed_submission_id) break;
+        ReleaseCommandResources_RHIThread(iterator->second);
+        submissions_pending_retirement_.erase(iterator);
+    }
+}
+
+void RHICommandQueueBase::ReleaseAllCommandReferences_RHIThread () {
+    CHECK_RHI_THREAD();
+    DiscardTranslatedResources_RHIThread();
+    for (auto & [submission_id, resources] : submissions_pending_retirement_) {
+        ReleaseCommandResources_RHIThread(resources);
+    }
+    submissions_pending_retirement_.clear();
+}
+
 void RHICommandQueueBase::PreDestruction() {
     sync_point_.SafeRelease();
 }

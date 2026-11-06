@@ -44,8 +44,8 @@ MACROMC_WORLD_NAMESPACE_BEGIN
 //     region inbox, flattened into a vector grouped by target_chunk for the
 //     checkerboard consumers. O(total events), single-threaded, negligible.
 //   - During S1 (checkerboard parallel) and during S4 (cross-tick): any thread
-//     may Emit() into a region inbox. TConsumeAllQueue is MPSC (shared_lock
-//     Push), so concurrent producers are safe with the single S1 consumer.
+//     may Emit() into a region inbox. TConsumeAllQueue is MPSC (serialized
+//     mutex Push), so concurrent producers are safe with the single S1 consumer.
 //
 // The queue is append-only and drained wholesale each tick — no per-event
 // lifetime, no mid-tick partial consumption.
@@ -153,7 +153,7 @@ public:
 
 private:
     // Per-region inbox wrapper. The queue itself is non-movable (owns a
-    // shared_mutex + fixed array), so it lives behind a unique_ptr that stays
+    // mutex + fixed array), so it lives behind a unique_ptr that stays
     // put during map rehashes. The optional retire_at timestamp supports
     // delayed GC (see GC): set when the region first goes empty, cleared when
     // the region becomes resident again, acted on once the grace elapses.

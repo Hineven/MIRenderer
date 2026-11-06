@@ -68,8 +68,6 @@ std::future<void> EnqueueRHIFrameEndTask (RHICommandQueueBase * command_buffer, 
 void EnqueueRHIThreadIdleTask ();
 
 // Increment the frame counter kept by the RHI thread.
-// The counter is used to filter RHI resources to recycle. Resources that are at least
-// 1 frame older than the current frame will be recycled.
 void AdvanceFrame_RHIThread () ;
 
 // Get the frame index of RHI thread (may lagging behind RHI::Get().FrameIndex(), used by the RHI thread)

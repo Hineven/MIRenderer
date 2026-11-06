@@ -15,6 +15,8 @@
 
 #include <exception>
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cpptrace/from_current.hpp>
 
 #define STB_IMAGE_IMPLEMENTATION
@@ -70,6 +72,93 @@ TEST(RHITest, RHIStart) {
     DestroyInfra();
 }
 
+TEST(RHITest, RHIResourceRetirement) {
+    using namespace mi;
+    TransferInfra(std::make_unique<MyInfra>());
+    GetInfra().Init();
+    SetCurrentThreadType(ThreadType::kRenderThread);
+    RHI::InitializeSingleton(RHIType::kVulkan);
+
+    [[maybe_unused]] const uint64_t baseline_resource_count = RHIResource::GetLivingRHIResourceCount();
+    constexpr uint32_t kCopyCount = 32;
+    auto & queue = RHI::Get().GetGraphicsCommandQueue();
+    auto readback = RHI::Get().CreateBuffer(
+        kCopyCount * sizeof(uint32_t), RHIBufferUsageFlagBits::kReadback);
+    auto * readback_values = static_cast<uint32_t *>(readback->Map());
+    memset(readback_values, 0, kCopyCount * sizeof(uint32_t));
+
+    for (uint32_t i = 0; i < kCopyCount; ++i) {
+        auto staging = RHI::Get().CreateBuffer(sizeof(uint32_t), RHIBufferUsageFlagBits::kStaging);
+        auto device_buffer = RHI::Get().CreateBuffer(sizeof(uint32_t), RHIBufferUsageFlagBits::kStorage);
+        *static_cast<uint32_t *>(staging->Map()) = 0x5a000000u + i;
+        queue.CopyBuffer(staging->GetSpan(), device_buffer->GetSpan());
+        queue.BufferBarrier(
+            device_buffer->GetSpan(),
+            RHIPipelineStageFlagBits::kTransfer,
+            RHIPipelineStageFlagBits::kTransfer,
+            RHIGPUAccessFlagBits::kWrite,
+            RHIGPUAccessFlagBits::kRead);
+        queue.CopyBuffer(device_buffer->GetSpan(), readback->GetSpan(i * sizeof(uint32_t), sizeof(uint32_t)));
+        queue.EnqueueTranslation();
+        staging.SafeRelease();
+        device_buffer.SafeRelease();
+    }
+
+    auto sync = RHI::Get().CreateSyncPoint();
+    queue.EnqueueTranslateAndSubmit(sync.Raw());
+    sync->Wait();
+    for (uint32_t i = 0; i < kCopyCount; ++i) {
+        EXPECT_EQ(0x5a000000u + i, readback_values[i]);
+    }
+
+    readback.SafeRelease();
+    sync.SafeRelease();
+    RHI::Get().AdvanceFrame().wait();
+#ifndef NDEBUG
+    EXPECT_EQ(baseline_resource_count, RHIResource::GetLivingRHIResourceCount());
+#endif
+
+    RHI::DestroySingleton();
+    GetInfra().Shutdown();
+    DestroyInfra();
+}
+
+TEST(RHITest, RHILambdaResourceRetirement) {
+    using namespace mi;
+    TransferInfra(std::make_unique<MyInfra>());
+    GetInfra().Init();
+    SetCurrentThreadType(ThreadType::kRenderThread);
+    RHI::InitializeSingleton(RHIType::kVulkan);
+
+    [[maybe_unused]] const uint64_t baseline_resource_count = RHIResource::GetLivingRHIResourceCount();
+    auto & queue = RHI::Get().GetGraphicsCommandQueue();
+    auto buffer = RHI::Get().CreateBuffer(sizeof(uint32_t), RHIBufferUsageFlagBits::kStorage);
+    auto * buffer_raw = buffer.Raw();
+    std::atomic<uint32_t> observed_cmd_ref_count {0};
+    std::array<RHIResource *, 2> retained_resources {buffer_raw, nullptr};
+    queue.RHIExecute(
+        [buffer_raw, &observed_cmd_ref_count](RHICommandQueueBase &) {
+            observed_cmd_ref_count.store(buffer_raw->GetCmdRefCount());
+        },
+        retained_resources);
+    buffer.SafeRelease();
+
+    auto sync = RHI::Get().CreateSyncPoint();
+    queue.EnqueueTranslateAndSubmit(sync.Raw());
+    sync->Wait();
+    EXPECT_GT(observed_cmd_ref_count.load(), 0u);
+
+    sync.SafeRelease();
+    RHI::Get().AdvanceFrame().wait();
+#ifndef NDEBUG
+    EXPECT_EQ(baseline_resource_count, RHIResource::GetLivingRHIResourceCount());
+#endif
+
+    RHI::DestroySingleton();
+    GetInfra().Shutdown();
+    DestroyInfra();
+}
+
 TEST(RHITest, RHIShaderCompile) {
     using namespace mi;
     TransferInfra(std::make_unique<MyInfra>());
@@ -87,7 +176,7 @@ TEST(RHITest, RHIShaderCompile) {
         auto shader_code = "RWTexture2D<float4> Tex; [numthreads(1, 1, 1)] void Main() {Tex[int2(0, 0)] = 0.f.xxxx;}";
         auto shader_code_span = std::span(reinterpret_cast<const char *>(shader_code), strlen(shader_code));
         std::string errmsg;
-        auto shader_bytecode = GetInfra().CompileHLSLToSPIRV(L"", "Main", "cs_6_3", shader_code_span, options, errmsg);
+        auto shader_bytecode = GetInfra().CompileHLSLToSPIRV(L"", "Main", "cs_6_3", shader_code_span, {}, options, errmsg);
         auto bytecode_span = std::span(reinterpret_cast<const std::byte *>(shader_bytecode.data()),
                                        shader_bytecode.size() * sizeof(uint32_t));
         if (shader_bytecode.empty()) {
@@ -222,7 +311,7 @@ TEST(RHITest, RHITriangle) {
             std::string errmsg;
 
             auto v_shader_bcode = GetInfra().CompileHLSLToSPIRV(
-                    L"", "Main", "vs_6_3", std::span(v_shader_code, strlen(v_shader_code)), options, errmsg);
+                    L"", "Main", "vs_6_3", std::span(v_shader_code, strlen(v_shader_code)), {}, options, errmsg);
             if (v_shader_bcode.empty()) {
                 MI_LOG(MIInfraLogType::kError, "Failed to compile vertex shader: {}", errmsg);
             }
@@ -241,7 +330,7 @@ TEST(RHITest, RHITriangle) {
             EXPECT_TRUE(vinputs[1].format == RHIVertexAttributeFormatType::k2xFp32);
 
             auto f_shader_bcode = GetInfra().CompileHLSLToSPIRV(
-                    L"", "Main", "ps_6_3", std::span(f_shader_code, strlen(f_shader_code)), options, errmsg);
+                    L"", "Main", "ps_6_3", std::span(f_shader_code, strlen(f_shader_code)), {}, options, errmsg);
             if (f_shader_bcode.empty()) {
                 MI_LOG(MIInfraLogType::kError, "Failed to compile fragment shader: {}", errmsg);
             }
@@ -311,7 +400,7 @@ TEST(RHITest, RHITriangle) {
                     },
             };
             auto pipeline = RHI::Get().CreateGraphicsPipeline(pipeline_desc, "RHITriangle",
-                CreateRootSignatureFromShaders({v_shader.Raw(), f_shader.Raw()}));
+                CreateRootSignatureFromShaders({v_shader.Raw(), f_shader.Raw()}).Raw());
             EXPECT_TRUE(pipeline);
             EXPECT_TRUE(pipeline->IsValid());
             auto texture0 = RHI::Get().CreateTexture(
@@ -378,7 +467,7 @@ TEST(RHITest, RHITriangle) {
                     RHIGPUAccessFlagBits::kWrite,
                     RHIGPUAccessFlagBits::kRW
             );
-            queue.BindPipeline(pipeline.Raw());
+            queue.BindPipeline(pipeline.Raw(), pipeline->GetRootSignature());
             RHIDrawStateDesc ds {};
             ds.SetAttachment(0, texture0.Raw());
             ds.SetAttachment(1, texture1.Raw());
@@ -598,9 +687,9 @@ TEST(RHITest, FragmentUint123Outputs) {
 
         std::string errmsg;
         auto v_shader_bcode = GetInfra().CompileHLSLToSPIRV(
-            L"", "Main", "vs_6_3", std::span(v_shader_code, strlen(v_shader_code)), options, errmsg);
+            L"", "Main", "vs_6_3", std::span(v_shader_code, strlen(v_shader_code)), {}, options, errmsg);
         auto f_shader_bcode = GetInfra().CompileHLSLToSPIRV(
-            L"", "Main", "ps_6_3", std::span(f_shader_uint123_code, strlen(f_shader_uint123_code)), options, errmsg);
+            L"", "Main", "ps_6_3", std::span(f_shader_uint123_code, strlen(f_shader_uint123_code)), {}, options, errmsg);
         if (v_shader_bcode.empty() || f_shader_bcode.empty()) {
         MI_LOG(MIInfraLogType::kError, "Failed to compile uint123 test shaders: {}", errmsg);
         }
@@ -615,11 +704,11 @@ TEST(RHITest, FragmentUint123Outputs) {
             RHIShaderIRType::kSPIRV, std::span(reinterpret_cast<const std::byte *>(f_shader_bcode.data()),
                                f_shader_bcode.size() * sizeof(uint32_t))
         );
-        ASSERT_TRUE(v_shader);
-        ASSERT_TRUE(f_shader);
+        EXPECT_TRUE(v_shader);
+        EXPECT_TRUE(f_shader);
 
         auto foutputs = f_shader->GetFragmentOutputDesc();
-        ASSERT_EQ(foutputs.size(), 3);
+        EXPECT_EQ(foutputs.size(), 3);
         EXPECT_EQ(foutputs[0].format, RHIFragmentOutputFormatType::k1xUIint32);
         EXPECT_EQ(foutputs[1].format, RHIFragmentOutputFormatType::k2xUIint32);
         EXPECT_EQ(foutputs[2].format, RHIFragmentOutputFormatType::k3xUIint32);
@@ -631,6 +720,11 @@ TEST(RHITest, FragmentUint123Outputs) {
                 .stride = v_shader->GetVertexStride(),
                 .input_rate = RHIVertexInputRateType::kVertex
             }
+        };
+        auto attachment_descs = std::vector<RHIColorAttachmentDesc>{
+            RHIColorAttachmentDesc{.format = PixelFormatType::kR32_UINT},
+            RHIColorAttachmentDesc{.format = PixelFormatType::kR32G32_UINT},
+            RHIColorAttachmentDesc{.format = PixelFormatType::kR32G32B32_UINT}
         };
         auto pipeline_desc = RHIGraphicsPipelineDesc{
             .stages = {
@@ -647,15 +741,11 @@ TEST(RHITest, FragmentUint123Outputs) {
                 false,
                 RHIDepthCompareOpType::kLess
             },
-            .color_attachments = {
-                RHIColorAttachmentDesc{.format = PixelFormatType::kR32_UINT},
-                RHIColorAttachmentDesc{.format = PixelFormatType::kR32G32_UINT},
-                RHIColorAttachmentDesc{.format = PixelFormatType::kR32G32B32_UINT}
-            }
+            .color_attachments = {attachment_descs.begin(), attachment_descs.end()}
         };
 
         auto pipeline = RHI::Get().CreateGraphicsPipeline(pipeline_desc, "RHIMRT",
-            CreateRootSignatureFromShaders({v_shader.Raw(), f_shader.Raw()}));
+            CreateRootSignatureFromShaders({v_shader.Raw(), f_shader.Raw()}).Raw());
         EXPECT_TRUE(pipeline);
         EXPECT_TRUE(pipeline->IsValid());
 
@@ -675,8 +765,9 @@ TEST(RHITest, FragmentUint123Outputs) {
         EXPECT_TRUE(texture1);
         EXPECT_TRUE(texture2);
     }
-    RHI::Get().FinalizeSingleton();
-    GetInfra().Finalize();
+    RHI::DestroySingleton();
+    GetInfra().Shutdown();
+    DestroyInfra();
     } CPPTRACE_CATCH (...) {
     FAIL() << cpptrace::from_current_exception().to_string();
     }

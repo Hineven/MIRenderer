@@ -283,7 +283,9 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
     // from their sizes, then merged into one flat list for TLAS build.
     struct GatheredInstance {
         Renderable * renderable;           // for transform-dirty / blas-updated flags
-        RHIAccelerationStructure * blas;    // non-null
+        // Non-owning. DeviceScene::ptlas_blas_references_ extends the BLAS
+        // lifetime across PTLAS build and trace submissions after gathering.
+        RHIAccelerationStructure * blas;
         const RenderableBLASInstance * desc;// points into the renderable's span (nullptr = legacy)
     };
     std::vector<GatheredInstance> global_gathered;      // global-partition instances
@@ -391,6 +393,43 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
                 scene_ds->ptlas_allocated_ = true;
                 scene_ds->ptlas_partition_count_ = partition_count;
                 scene_ds->ptlas_instance_count_ = instance_count;
+            }
+
+            // Reconcile exact BLAS pointers only when this PTLAS write may change
+            // the set. The BLAS-updated flag covers handle changes hidden by a
+            // 32-bit VRT hash collision. Transform-only writes and idle frames
+            // keep the existing Map without scanning or copying BLAS references.
+            if (should_rebuild_tlas || vrt_blas_updated) {
+                if (scene_ds->ptlas_blas_references_.empty()) {
+                    scene_ds->ptlas_blas_references_.reserve(gathered_instances.size());
+                }
+                const uint64_t generation = ++scene_ds->ptlas_blas_reference_generation_;
+                for (const auto & gi : gathered_instances) {
+                    auto [it, inserted] = scene_ds->ptlas_blas_references_.try_emplace(gi.blas);
+                    if (inserted) {
+                        // One owning reference keeps a BLAS alive for any number
+                        // of PTLAS instances that share its device address.
+                        it->second.reference = gi.blas;
+                    }
+                    it->second.last_seen_generation = generation;
+                }
+                std::vector<TRef<RHIAccelerationStructure>> retired_references;
+                for (auto it = scene_ds->ptlas_blas_references_.begin();
+                     it != scene_ds->ptlas_blas_references_.end();) {
+                    if (it->second.last_seen_generation != generation) {
+                        retired_references.emplace_back(std::move(it->second.reference));
+                        it = scene_ds->ptlas_blas_references_.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+                // Keep only removed BLAS objects alive through Scene's fence-paced
+                // queue. Entries shared by the old and new PTLAS contents never
+                // leave the current Map and need no retirement work.
+                if (!retired_references.empty()) {
+                    view->scene_->EnqueueForDelayedDestruction(
+                        new RetiredPTLASBLASReferences(std::move(retired_references)));
+                }
             }
 
             // Prepare WRITE_INSTANCE data for ALL instances.

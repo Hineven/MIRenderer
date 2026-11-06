@@ -12,7 +12,6 @@
 #include <cassert>
 #include <mutex>
 #include <thread>
-#include <shared_mutex>
 #include <vector>
 #include <core/common.h>
 
@@ -77,16 +76,20 @@ public:
     FORCEINLINE void Push (U&& t) {
         static_assert(std::is_same_v<std::remove_cvref_t<U>, T>, "Push type must be the same as the queue type");
         while (true) {
-            std::lock_guard<std::mutex> lock(mutex_);
-            size_t old_head = head_;
-            size_t next_head = (old_head + 1) % RingBudget;
-            if (next_head == tail_) {
-                std::this_thread::yield();
-            } else {
-                ring_[old_head] = std::forward<U>(t);
-                head_ = next_head;
-                break;
+            bool pushed = false;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                size_t old_head = head_;
+                size_t next_head = (old_head + 1) % RingBudget;
+                if (next_head != tail_) {
+                    ring_[old_head] = std::forward<U>(t);
+                    head_ = next_head;
+                    pushed = true;
+                }
             }
+            if (pushed) return;
+            // Full: yield outside the mutex so the consumer can drain the ring.
+            std::this_thread::yield();
         }
     }
 
@@ -116,40 +119,33 @@ private:
 };
 
 // A queue designed to have multiple producers and one consumer relatively consuming all items in the queue.
-// Writing to the queue frequently can potentially block the consumer.
 template<typename T, uint32_t Budget = 16 * 1024>
 class TConsumeAllQueue {
 public:
 
     template<typename U = T>
     FORCEINLINE bool Push (U && element) {
-        std::shared_lock lock(mutex_);
-        size_t next_head = std::atomic_fetch_add(&head_, (size_t)1);
-        if (next_head >= Budget) return false;
-        data[next_head % Budget] = std::forward<U>(element);
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (count_ >= Budget) return false;
+        data_[count_++] = std::forward<U>(element);
         return true;
     }
 
     FORCEINLINE std::vector<T> ConsumeAll () {
-        std::unique_lock lock(mutex_);
-        size_t current_head = head_.load(std::memory_order_relaxed);
-        size_t current_tail = 0;
         std::vector<T> result;
-        result.reserve(current_head);
-
-        while (current_tail < current_head) {
-            result.emplace_back(std::move(data[current_tail % Budget]));
-            current_tail++;
+        std::lock_guard<std::mutex> lock(mutex_);
+        result.reserve(count_);
+        for (uint32_t i = 0; i < count_; i++) {
+            result.emplace_back(std::move(data_[i]));
         }
-
-        head_ = 0; // Reset head after consuming all
+        count_ = 0;
         return result;
     }
 
 protected:
-    T data[Budget];
-    std::atomic<size_t> head_ {0};
-    std::shared_mutex mutex_;
+    std::mutex mutex_ {};
+    uint32_t count_ {0};
+    T data_[Budget] {};
 };
 
 MI_NAMESPACE_END

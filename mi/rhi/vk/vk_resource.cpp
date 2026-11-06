@@ -37,8 +37,8 @@ RHISampler(desc) {
     }
     vk_sampler_ = device.createSampler(
         vk::SamplerCreateInfo()
-        .setMagFilter(GetVulkanFilter(desc.min_filter))
-        .setMinFilter(GetVulkanFilter(desc.mag_filter))
+            .setMagFilter(GetVulkanFilter(desc.mag_filter))
+            .setMinFilter(GetVulkanFilter(desc.min_filter))
         .setAddressModeU(GetVulkanAddressingMode(desc.address_mode_u))
         .setAddressModeV(GetVulkanAddressingMode(desc.address_mode_v))
         .setAddressModeW(GetVulkanAddressingMode(desc.address_mode_w))

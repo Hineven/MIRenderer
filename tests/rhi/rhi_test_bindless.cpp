@@ -215,7 +215,7 @@ TEST(RHITest, RHIBindlessTextureDraw) {
             std::string errmsg;
 
             auto v_shader_bcode = GetInfra().CompileHLSLToSPIRV(
-                    L"", "Main", "vs_6_3", std::span(v_shader_code, strlen(v_shader_code)), options, errmsg);
+                    L"", "Main", "vs_6_3", std::span(v_shader_code, strlen(v_shader_code)), {}, options, errmsg);
             if (v_shader_bcode.empty()) {
                 MI_LOG(MIInfraLogType::kError, "Failed to compile vertex shader: {}", errmsg);
             }
@@ -234,7 +234,7 @@ TEST(RHITest, RHIBindlessTextureDraw) {
             EXPECT_TRUE(vinputs[1].format == RHIVertexAttributeFormatType::k2xFp32);
 
             auto f_shader_bcode = GetInfra().CompileHLSLToSPIRV(
-                    L"", "Main", "ps_6_3", std::span(f_shader_code, strlen(f_shader_code)), options, errmsg);
+                    L"", "Main", "ps_6_3", std::span(f_shader_code, strlen(f_shader_code)), {}, options, errmsg);
             if (f_shader_bcode.empty()) {
                 MI_LOG(MIInfraLogType::kError, "Failed to compile fragment shader: {}", errmsg);
             }
@@ -296,7 +296,7 @@ TEST(RHITest, RHIBindlessTextureDraw) {
                     },
             };
             auto pipeline = RHI::Get().CreateGraphicsPipeline(pipeline_desc, "BindlessTextureDraw",
-                CreateRootSignatureFromShaders({v_shader.Raw(), f_shader.Raw()}));
+                CreateRootSignatureFromShaders({v_shader.Raw(), f_shader.Raw()}).Raw());
             EXPECT_TRUE(pipeline);
             EXPECT_TRUE(pipeline->IsValid());
 
@@ -410,7 +410,7 @@ TEST(RHITest, RHIBindlessTextureDraw) {
                     RHIGPUAccessFlagBits::kWrite,
                     RHIGPUAccessFlagBits::kRW
             );
-            queue.BindPipeline(pipeline.Raw());
+            queue.BindPipeline(pipeline.Raw(), pipeline->GetRootSignature());
             RHIDrawStateDesc ds {};
             ds.SetAttachment(0, texture0.Raw());
             ds.SetClearValue(0, {0.f, 1.f, 0.f, 1.f});

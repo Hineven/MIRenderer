@@ -264,9 +264,8 @@ void VulkanCommandExecutor::RHIBuildPartitionedTLAS(RHICommandQueueBase *cmd, RH
     vk_build_info.input = vk_input;
     vk_build_info.dstAccelerationStructureData = dst_ptlas->GetDeviceAddress();
     // srcAccelerationStructureData: 0 for an initial build (no source PTLAS), or the
-    // previously-built PTLAS address for an update. Matches the NVIDIA sample.
-    // (Do NOT self-reference dst as src — validation flags the overlapping address
-    // range as VUID-vkCmdBuildPartitionedAccelerationStructuresNV-pBuildInfo-10549.)
+    // previously-built PTLAS address for an update. VUID 10549 permits src == dst
+    // for an in-place update; distinct source and destination storage must not overlap.
     vk_build_info.srcAccelerationStructureData =
         src_ptlas ? src_ptlas->GetDeviceAddress() : 0;
     vk_build_info.scratchData = scratch_buffer->GetDeviceAddress() + build_ptlas->scratch_buffer_.offset;

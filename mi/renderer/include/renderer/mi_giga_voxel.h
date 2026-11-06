@@ -113,6 +113,52 @@ struct GigaVoxelSubchunkMetadata {
 using GigaVoxelChunkId = uint64_t;
 static constexpr GigaVoxelChunkId kInvalidGigaVoxelChunkId = UINT64_MAX;
 
+// Renderer-side representation tag. Both representations use the same GPU
+// geometry, material and hit-decode layouts; the tag only controls update and
+// partition ownership policies.
+enum class GigaVoxelChunkRepresentation : uint8_t {
+    kVC,
+    kTFC,
+};
+
+// TFC partitions cover a 4x4x4 chunk cell (128x256x128 meters). Grouping all
+// three axes keeps a partition local to the vertical region visible during
+// ordinary gameplay while retaining one BLAS and one RT instance per chunk.
+inline constexpr int32_t kGigaVoxelTFCPartitionGroupSize = 4;
+
+struct GigaVoxelTFCPartitionGroupCoord {
+    int32_t x {};
+    int32_t y {};
+    int32_t z {};
+    bool operator == (const GigaVoxelTFCPartitionGroupCoord &) const = default;
+};
+
+struct GigaVoxelTFCPartitionGroupCoordHash {
+    size_t operator () (GigaVoxelTFCPartitionGroupCoord coord) const;
+};
+
+FORCEINLINE int32_t GigaVoxelTFCPartitionFloorDiv(int32_t value) {
+    const int32_t quotient = value / kGigaVoxelTFCPartitionGroupSize;
+    const int32_t remainder = value % kGigaVoxelTFCPartitionGroupSize;
+    return quotient - (remainder < 0 ? 1 : 0);
+}
+
+FORCEINLINE GigaVoxelTFCPartitionGroupCoord GetGigaVoxelTFCPartitionGroupCoord(
+    GigaVoxelChunkCoord coord) {
+    return {
+        GigaVoxelTFCPartitionFloorDiv(coord.x),
+        GigaVoxelTFCPartitionFloorDiv(coord.y),
+        GigaVoxelTFCPartitionFloorDiv(coord.z),
+    };
+}
+
+struct GigaVoxelChunkDebugInfo {
+    GigaVoxelChunkRepresentation representation {GigaVoxelChunkRepresentation::kVC};
+    GigaVoxelChunkResidency residency {GigaVoxelChunkResidency::kCold};
+    uint32_t partition_id {};
+    bool valid {};
+};
+
 // Result of a whole-chunk or subchunk upload.
 enum class GigaVoxelUpdateResult : uint8_t {
     kSuccess,
@@ -185,6 +231,8 @@ public:
     // global_instances_dirty_ scheme on StaticMeshInstance.
     FORCEINLINE uint64_t GetInstancesRevision() const { return instances_revision_; }
     size_t GetChunkCount() const { return chunk_handles_.size(); }
+    size_t GetTFCPartitionGroupCount() const { return tfc_partition_groups_.size(); }
+    GigaVoxelChunkDebugInfo GetChunkDebugInfo(GigaVoxelChunkId id) const;
 
     // ---- Chunk geometry (heap-backed; O(1) alloc/free + incremental upload) ----
     // Add or replace a chunk; failure semantics on GigaVoxelUpdateResult
@@ -207,7 +255,20 @@ public:
         const std::vector<uint32_t>& triangle_materials,
         GigaVoxelChunkResidency residency = GigaVoxelChunkResidency::kCold);
 
-    // Apply one subchunk update. Indices are subchunk-local. A cold chunk is
+    // Upload a TFC chunk through the same geometry/material path as VC. TFC is
+    // always cold and shares a partition with the other chunks in its 4x4x4
+    // group. It still owns an independent BLAS and RT instance.
+    GigaVoxelUpdateResult UploadTFC_Async(
+        GigaVoxelChunkId id,
+        GigaVoxelChunkCoord coord,
+        const std::vector<uint32_t>& subchunk_vertex_offsets,
+        const std::vector<uint32_t>& subchunk_index_offsets,
+        const std::vector<GigaVoxelSubchunkMetadata>& subchunk_meta,
+        const std::vector<GigaVoxelVertex>& vertices,
+        const std::vector<uint32_t>& indices,
+        const std::vector<uint32_t>& triangle_materials);
+
+    // Apply one subchunk update. Indices are subchunk-local. A cold VC chunk is
     // rebuilt directly in the hot layout; a hot chunk updates in place when its
     // reserved slot fits and rebuilds otherwise. On failure the chunk keeps its
     // previous contents (see GigaVoxelUpdateResult).
@@ -283,9 +344,28 @@ protected:
     // GigaVoxelInstances know to lazily rebuild their cached_instances_.
     void BumpInstancesRevision();
 
-    // Per-chunk partition lifecycle. The partition id is released through a
-    // delayed keeper so RT instances from the previous frames stay valid.
-    void AcquireChunkPartition(GigaVoxelChunkId id);
+    GigaVoxelUpdateResult UploadChunkInternal(
+        GigaVoxelChunkId id,
+        GigaVoxelChunkCoord coord,
+        const std::vector<uint32_t>& subchunk_vertex_offsets,
+        const std::vector<uint32_t>& subchunk_index_offsets,
+        const std::vector<GigaVoxelSubchunkMetadata>& subchunk_meta,
+        const std::vector<GigaVoxelVertex>& vertices,
+        const std::vector<uint32_t>& indices,
+        const std::vector<uint32_t>& triangle_materials,
+        GigaVoxelChunkRepresentation representation,
+        GigaVoxelChunkResidency residency);
+
+    // Partition lifecycle. TFC members share a group-owned delayed keeper; the
+    // group releases its id only after its last member leaves.
+    struct ChunkPartition {
+        uint32_t id {};
+        TRef<DelayedDestructionResource> keeper;
+    };
+    ChunkPartition AllocateChunkPartition();
+    void UpdateChunkPartition(GigaVoxelChunkId id, GigaVoxelChunkCoord coord,
+                              GigaVoxelChunkRepresentation representation);
+    void ReleaseChunkPartition(GigaVoxelChunkId id);
 
     // Residency transitions. Synchronous render-thread operations that record GPU
     // copies; the old range is retired through its delayed keeper. Demotion moves
@@ -342,14 +422,16 @@ protected:
     void UploadSubchunkMetadata(ChunkNonEmptySubchunkMetadataList & meta_list,
                                 RHICommandQueueGraphics & queue);
     std::unordered_map<GigaVoxelChunkId, ChunkNonEmptySubchunkMetadataList> chunk_subchunks_;
-    // chunk id -> partition id (one partition per chunk). The keeper delays the
-    // id release until the GPU has finished the frames that can still gather the
-    // chunk's RT instance.
-    struct ChunkPartition {
-        uint32_t id {};
-        TRef<DelayedDestructionResource> keeper;
-    };
+    // chunk id -> partition id. VC entries are unique; TFC entries share the
+    // keeper owned by their group below.
     std::unordered_map<GigaVoxelChunkId, ChunkPartition> chunk_partitions_;
+    struct TFCPartitionGroup {
+        ChunkPartition partition;
+        std::unordered_set<GigaVoxelChunkId> members;
+    };
+    std::unordered_map<GigaVoxelTFCPartitionGroupCoord, TFCPartitionGroup,
+                       GigaVoxelTFCPartitionGroupCoordHash> tfc_partition_groups_;
+    std::unordered_map<GigaVoxelChunkId, GigaVoxelChunkRepresentation> chunk_representations_;
     // chunk id -> chunk-local AABB (the chunk's geometry bounds in chunk-local
     // space, i.e. local origin = the chunk's world corner). Maintained for
     // incremental aabb updates and per-chunk world AABB derivation (local AABB

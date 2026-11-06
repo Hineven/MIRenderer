@@ -7,6 +7,7 @@
 #include "viewer_gigavoxel.h"
 
 #include <algorithm>
+#include <unordered_map>
 #include <vector>
 
 #include "gigavoxel_bridge/gigavoxel_bridge.h"
@@ -42,7 +43,8 @@ constexpr int kBringUpGenerationCountY = kBringUpChunkCountY + 1;
 
 mi::TRef<GigaVoxelInstance> CreateGigaVoxelBringUp(
     Scene * scene,
-    DeviceBindlessResourceAllocator * allocator
+    DeviceBindlessResourceAllocator * allocator,
+    bool use_tfc
 ) {
     if (!scene || !allocator) return {};
 
@@ -104,15 +106,27 @@ mi::TRef<GigaVoxelInstance> CreateGigaVoxelBringUp(
         if (flat.vertices.empty() || flat.indices.empty()) continue;
         auto chunk_id = macromc::EncodeGigaVoxelChunkId(coord);
         mi::GigaVoxelChunkCoord gv_coord{coord.x, coord.y, coord.z};
-        gv->UploadChunk_Async(
-            chunk_id, gv_coord,
-            std::move(flat.subchunk_vertex_offsets),
-            std::move(flat.subchunk_index_offsets),
-            std::move(flat.subchunk_metadata),
-            std::move(flat.vertices),
-            std::move(flat.indices),
-            std::move(flat.triangle_materials)
-        );
+        if (use_tfc) {
+            gv->UploadTFC_Async(
+                chunk_id, gv_coord,
+                flat.subchunk_vertex_offsets,
+                flat.subchunk_index_offsets,
+                flat.subchunk_metadata,
+                flat.vertices,
+                flat.indices,
+                flat.triangle_materials
+            );
+        } else {
+            gv->UploadChunk_Async(
+                chunk_id, gv_coord,
+                flat.subchunk_vertex_offsets,
+                flat.subchunk_index_offsets,
+                flat.subchunk_metadata,
+                flat.vertices,
+                flat.indices,
+                flat.triangle_materials
+            );
+        }
     }
 
 
@@ -124,6 +138,31 @@ mi::TRef<GigaVoxelInstance> CreateGigaVoxelBringUp(
     // 6. Build per-chunk BLAS + refresh header (sync wrapper for bring-up).
     gv->UpdateOnDevice(allocator);
 
+    if (use_tfc) {
+        std::unordered_map<uint32_t, uint32_t> partition_members;
+        bool valid = true;
+        for (const auto & [id, handle] : gv->GetChunkHandles()) {
+            const auto info = gv->GetChunkDebugInfo(id);
+            if (!info.valid || info.representation != GigaVoxelChunkRepresentation::kTFC ||
+                info.residency != GigaVoxelChunkResidency::kCold) {
+                MI_WARN("Invalid TFC debug state for chunk {}.", id);
+                valid = false;
+                continue;
+            }
+            ++partition_members[info.partition_id];
+        }
+        for (const auto & [partition, count] : partition_members) {
+            if (count > 64) {
+                MI_WARN("TFC partition {} contains {} chunks (maximum is 64).", partition, count);
+                valid = false;
+            }
+        }
+        if (!valid || partition_members.size() != gv->GetTFCPartitionGroupCount()) {
+            MI_WARN("TFC partition diagnostics do not match the live group set.");
+            return {};
+        }
+    }
+
     const int grid_extent = 2 * kBringUpChunkRadius + 1;
     const uint32_t vtx_count = gv->GetGeometryHeap() ? static_cast<uint32_t>(gv->GetGeometryHeap()->GetVertexHighWatermark()) : 0u;
     const uint32_t idx_count = gv->GetGeometryHeap() ? static_cast<uint32_t>(gv->GetGeometryHeap()->GetIndexHighWatermark()) : 0u;
@@ -134,8 +173,9 @@ mi::TRef<GigaVoxelInstance> CreateGigaVoxelBringUp(
         MI_WARN("GigaVoxelInstance creation failed during bring-up.");
         return {};
     }
-    MI_INFO("GigaVoxel bring-up: created terrain over {}x{}x{} chunks, {} vertices / {} indices.",
-            grid_extent, kBringUpChunkCountY, grid_extent, vtx_count, idx_count);
+    MI_INFO("GigaVoxel bring-up ({}): created terrain over {}x{}x{} chunks, {} vertices / {} indices, {} TFC partition groups.",
+            use_tfc ? "TFC" : "VC", grid_extent, kBringUpChunkCountY, grid_extent,
+            vtx_count, idx_count, use_tfc ? gv->GetTFCPartitionGroupCount() : 0);
     return inst;
 }
 

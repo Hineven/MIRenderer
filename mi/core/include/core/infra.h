@@ -94,7 +94,7 @@ public:
     // Open a volatile blob resource (that may have external writers)
     inline TRef<BlobResourceInterface> RIO_Open_Volatile (const MIResourcePath & res_path, MIInfraResourceHintType hint, BlobResourceAccessFlags access = BlobResourceAccessFlagBits::kRead) {
         auto f = RIO_Open(res_path, hint, access);
-        f->SetVolatile();
+        if (f) f->SetVolatile();
         return f;
     }
 

@@ -30,7 +30,8 @@ class ViewerApp;
 // alive keeps the asset alive — no separate asset handle is needed.
 mi::TRef<class GigaVoxelInstance> CreateGigaVoxelBringUp(
     class Scene * scene,
-    class DeviceBindlessResourceAllocator * allocator
+    class DeviceBindlessResourceAllocator * allocator,
+    bool use_tfc = false
 );
 
 MI_NAMESPACE_END

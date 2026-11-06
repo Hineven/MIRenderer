@@ -60,10 +60,12 @@ uint32_t ViewerImGuiConsole::GetConsoleTextColor(ConsoleLogType type) {
 }
 
 void ViewerImGuiConsole::ClearLog() {
+    std::lock_guard lock(logs_mutex_);
     logs_.clear();
 }
 
 void ViewerImGuiConsole::AppendLogEntry(ConsoleLogEntry item) {
+    std::lock_guard lock(logs_mutex_);
     if (!logs_.empty()) {
         auto & last_item = logs_.back();
         if (last_item.text == item.text
@@ -79,6 +81,7 @@ void ViewerImGuiConsole::AppendLogEntry(ConsoleLogEntry item) {
 }
 
 std::vector<ViewerImGuiConsole::ConsoleLogEntry> ViewerImGuiConsole::GetLatestUniqueLogs(size_t max_count) const {
+    std::lock_guard lock(logs_mutex_);
     if (max_count == 0 || logs_.empty()) {
         return {};
     }
@@ -232,6 +235,7 @@ void ViewerImGuiConsole::DrawImGuiConsoleEmbedded(glm::vec2 size) {
         return std::string(buf);
     };
 
+    std::unique_lock logs_lock(logs_mutex_);
     for (auto & item : logs_)
     {
 
@@ -317,6 +321,7 @@ void ViewerImGuiConsole::DrawImGuiConsoleEmbedded(glm::vec2 size) {
             ImGui::TextUnformatted(item.text.c_str());
         }
     }
+    logs_lock.unlock();
 
     if (scroll_to_bottom_ || (auto_scroll_ && ImGui::GetScrollY() >= ImGui::GetScrollMaxY()))
     {

@@ -17,7 +17,7 @@ bool EventBus::Emit(const Event& e) {
     auto it = inboxes_.find(region);
     if (it == inboxes_.end()) {
         // Lazy-create the region inbox on first emit. The inbox is non-movable
-        // (TConsumeAllQueue owns a shared_mutex + fixed array), so it lives
+        // (TConsumeAllQueue owns a mutex + fixed array), so it lives
         // behind a unique_ptr that stays put during map rehashes.
         InboxSlot slot;
         slot.queue = std::make_unique<Inbox>();

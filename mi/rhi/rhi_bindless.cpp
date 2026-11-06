@@ -88,7 +88,7 @@ void RHIBindlessManager::CommitResourceSlotUpdate(RHIBindlessResourceType type, 
                     first_index = (uint32_t)i;
                 }
             }
-            CommitResourceSlotUpdateRHI(type, v[first_index], v.back() - v.front() + 1);
+            CommitResourceSlotUpdateRHI(type, v[first_index], v.back() - v[first_index] + 1);
         }
     }
 }

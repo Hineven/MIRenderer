@@ -3,6 +3,8 @@
  * Author:  hineven
  * See LICENSE for licensing.
  */
+#include <array>
+
 #include "rdg/rdg_shader.h"
 #include "rdg/rdg_builder.h"
 #include "rdg/rdg_helper.h"
@@ -290,7 +292,7 @@ void Renderer::Render_PathTracingDLSS (RendererView *view, RenderGraphBuilder &b
     params->UB = UB;
     params->RWRadiance = noisy_radiance;
 
-    auto * dlss_rr = view->persistent_data_->dlss_rr_context_.Raw();
+    auto dlss_rr = view->persistent_data_->dlss_rr_context_;
     params->RWDepth = dlss_rr->GetDepthBuffer();
     params->RWNormal = dlss_rr->GetNormalBuffer();
     params->RWMotionVector = dlss_rr->GetMotionVectorBuffer();
@@ -317,9 +319,10 @@ void Renderer::Render_PathTracingDLSS (RendererView *view, RenderGraphBuilder &b
     auto * alpha = dlss_rr->GetAlphaBuffer();
     auto jitter = view->camera_jitter_;
 
-    // Grab view matrices for DLSS-RR (column-major 4x4, matches HLSL float4x4)
-    const float * world_to_view = &view->view_common_params_->Camera.WorldToView[0][0];
-    const float * view_to_clip   = &view->view_common_params_->Camera.ViewToNDC[0][0];
+    // Copy view matrices into the RHI-thread lambda instead of retaining
+    // pointers into the view's transient parameter allocation.
+    glm::mat4 world_to_view = view->view_common_params_->Camera.WorldToView;
+    glm::mat4 view_to_clip = view->view_common_params_->Camera.ViewToNDC;
 
     builder.AddPass("DLSS Ray Reconstruction", RDGPassFlagBits::kNeverCull,
         [dlss_rr, noisy_radiance, depth, normal, motion_vector, albedo, specular_albedo, roughness, alpha, dlss_output, jitter, reset_history, world_to_view, view_to_clip]
@@ -330,15 +333,21 @@ void Renderer::Render_PathTracingDLSS (RendererView *view, RenderGraphBuilder &b
                 noisy_radiance, depth, normal, motion_vector,
                 albedo, specular_albedo, roughness, alpha, dlss_output);
 
+            std::array<RHIResource *, 9> retained_resources {
+                noisy_radiance->GetRHI(), depth->GetRHI(), normal->GetRHI(),
+                motion_vector->GetRHI(), albedo->GetRHI(),
+                specular_albedo->GetRHI(), roughness->GetRHI(), alpha->GetRHI(),
+                dlss_output->GetRHI()
+            };
             queue.RHIExecute([=]([[maybe_unused]] RHICommandQueueBase & q) {
                 dlss_rr->Evaluate_RHI(
                     res_snapshot,
                     jitter.x, jitter.y,
                     reset_history,
-                    world_to_view,
-                    view_to_clip
+                    &world_to_view[0][0],
+                    &view_to_clip[0][0]
                 );
-            });
+            }, retained_resources);
         })
         // Use precise storage access flags (not kShaderRead which includes kShaderSampledRead).
         // DLSS-RR reads all inputs as UAV (storage read via Load), not as sampled textures.

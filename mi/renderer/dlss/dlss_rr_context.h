@@ -17,9 +17,10 @@ MI_NAMESPACE_BEGIN
 
 class NGXContext;
 
-// Lightweight snapshot of Vulkan resource handles for DLSS-RR Evaluate.
-// Must be extracted on the Render Thread (where RDG resources are accessible),
-// then passed into the RHI thread lambda for Evaluate.
+// Lightweight, non-owning snapshot of Vulkan resource handles for DLSS-RR Evaluate.
+// Must be extracted on the Render Thread (where RDG resources are accessible).
+// The RHIExecute caller must also retain the corresponding RHITexture objects
+// for the submission; this snapshot only carries the native handles.
 struct DLSSRRResourceSnapshot {
     struct Res {
         void * image_view = nullptr;
@@ -48,8 +49,8 @@ public:
 
     FORCEINLINE bool IsAvailable() const { return is_available_; }
 
-    // Build a snapshot of Vulkan resource handles on the Render Thread.
-    // The snapshot is safe to pass into RHI thread lambdas.
+    // Build a non-owning snapshot of Vulkan resource handles on the Render Thread.
+    // Pair it with RHIExecute's retained resource list when crossing threads.
     DLSSRRResourceSnapshot BuildResourceSnapshot(
         RDGTexture * noisy_radiance,
         RDGTexture * depth,
