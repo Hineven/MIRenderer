@@ -12,6 +12,7 @@
 #include "rhi/rhi_pipeline.h"
 #include "rhi/rhi_texture.h"
 #include "rhi/rhi_param.h"
+#include "rhi/vk/vk_export.h"
 
 #include <exception>
 #include <algorithm>
@@ -121,6 +122,124 @@ TEST(RHITest, RHIResourceRetirement) {
     RHI::DestroySingleton();
     GetInfra().Shutdown();
     DestroyInfra();
+}
+
+static void RunRHIQueueCheckpointCopyTest(bool force_transfer_queue_fallback) {
+    using namespace mi;
+    TransferInfra(std::make_unique<MyInfra>());
+    GetInfra().Init();
+    SetCurrentThreadType(ThreadType::kRenderThread);
+    VulkanRHICreateInfo create_info {};
+    create_info.force_transfer_queue_fallback = force_transfer_queue_fallback;
+    RHI::InitializeSingleton(RHIType::kVulkan, &create_info);
+
+    [[maybe_unused]] const uint64_t baseline_resource_count = RHIResource::GetLivingRHIResourceCount();
+    auto & graphics = RHI::Get().GetGraphicsCommandQueue();
+    auto & transfer = RHI::Get().GetTransferCommandQueue();
+    if (force_transfer_queue_fallback) {
+        EXPECT_FALSE(RHI::Get().IsTransferQueueDedicated());
+    }
+
+    auto empty_submission = transfer.EnqueueTranslateAndSubmit(RHIQueueSubmitDesc {
+        .debug_name = "Empty transfer checkpoint"
+    });
+    ASSERT_TRUE(empty_submission.checkpoint.IsValid());
+    EnqueueRHIQueueCheckpointWaitTask(empty_submission.checkpoint).wait();
+    EXPECT_TRUE(IsRHIQueueCheckpointComplete(empty_submission.checkpoint));
+    EXPECT_TRUE(EnqueueRHIQueueCheckpointQueryTask(empty_submission.checkpoint).get());
+
+    constexpr uint32_t kCopyCount = 32;
+    constexpr size_t kBufferSize = kCopyCount * sizeof(uint32_t);
+    auto staging = RHI::Get().CreateBuffer(
+        kBufferSize, RHIBufferUsageFlagBits::kStaging);
+    auto device_buffer = RHI::Get().CreateBuffer(RHIBufferDesc {
+        .size = kBufferSize,
+        .usage = RHIBufferUsageFlagBits::kStorage,
+        .queue_sharing = RHIBufferQueueSharingMode::kConcurrent
+    });
+    auto bounce = RHI::Get().CreateBuffer(RHIBufferDesc {
+        .size = kBufferSize,
+        .usage = RHIBufferUsageFlagBits::kStorage,
+        .queue_sharing = RHIBufferQueueSharingMode::kConcurrent
+    });
+    auto readback = RHI::Get().CreateBuffer(
+        kBufferSize, RHIBufferUsageFlagBits::kReadback);
+    auto * staging_values = static_cast<uint32_t *>(staging->Map());
+    auto * readback_values = static_cast<uint32_t *>(readback->Map());
+    for (uint32_t i = 0; i < kCopyCount; ++i) {
+        staging_values[i] = 0x71000000u + i;
+        readback_values[i] = 0;
+    }
+
+    RHIQueueSubmission final_submission;
+    for (uint32_t i = 0; i < kCopyCount; ++i) {
+        const size_t offset = i * sizeof(uint32_t);
+        const auto staging_span = staging->GetSpan(offset, sizeof(uint32_t));
+        const auto device_span = device_buffer->GetSpan(offset, sizeof(uint32_t));
+        const auto bounce_span = bounce->GetSpan(offset, sizeof(uint32_t));
+        const auto readback_span = readback->GetSpan(offset, sizeof(uint32_t));
+
+        transfer.CopyBuffer(staging_span, device_span);
+        transfer.BufferBarrier(
+            device_span,
+            RHIPipelineStageFlagBits::kTransfer,
+            RHIPipelineStageFlagBits::kTransfer,
+            RHIGPUAccessFlagBits::kWrite,
+            RHIGPUAccessFlagBits::kRead);
+        auto upload = transfer.EnqueueTranslateAndSubmit(RHIQueueSubmitDesc {
+            .debug_name = "Transfer H2D"
+        });
+        EXPECT_GT(upload.checkpoint.value, empty_submission.checkpoint.value);
+
+        const RHIQueueWait graphics_waits[] = {
+            {upload.checkpoint, RHIPipelineStageFlagBits::kTransfer}
+        };
+        graphics.CopyBuffer(device_span, bounce_span);
+        auto copy = graphics.EnqueueTranslateAndSubmit(RHIQueueSubmitDesc {
+            .waits = graphics_waits,
+            .debug_name = "Graphics device copy"
+        });
+
+        const RHIQueueWait transfer_waits[] = {
+            {copy.checkpoint, RHIPipelineStageFlagBits::kTransfer}
+        };
+        transfer.CopyBuffer(bounce_span, readback_span);
+        final_submission = transfer.EnqueueTranslateAndSubmit(RHIQueueSubmitDesc {
+            .waits = transfer_waits,
+            .debug_name = "Transfer D2H",
+            .recycle_resources = true
+        });
+    }
+
+    // Each semaphore wait supplies the cross-queue memory dependency for its copy.
+    // All batches are submitted before the host waits for the final D2H checkpoint.
+    EnqueueRHIQueueCheckpointWaitTask(final_submission.checkpoint).wait();
+    EXPECT_TRUE(IsRHIQueueCheckpointComplete(final_submission.checkpoint));
+    EXPECT_TRUE(EnqueueRHIQueueCheckpointQueryTask(final_submission.checkpoint).get());
+    for (uint32_t i = 0; i < kCopyCount; ++i) {
+        EXPECT_EQ(0x71000000u + i, readback_values[i]) << "Copy index " << i;
+    }
+
+    staging.SafeRelease();
+    device_buffer.SafeRelease();
+    bounce.SafeRelease();
+    readback.SafeRelease();
+    RHI::Get().AdvanceFrame().wait();
+#ifndef NDEBUG
+    EXPECT_EQ(baseline_resource_count, RHIResource::GetLivingRHIResourceCount());
+#endif
+
+    RHI::DestroySingleton();
+    GetInfra().Shutdown();
+    DestroyInfra();
+}
+
+TEST(RHITest, RHIQueueCheckpointCopy) {
+    RunRHIQueueCheckpointCopyTest(false);
+}
+
+TEST(RHITest, RHIQueueCheckpointCopyFallback) {
+    RunRHIQueueCheckpointCopyTest(true);
 }
 
 TEST(RHITest, RHILambdaResourceRetirement) {

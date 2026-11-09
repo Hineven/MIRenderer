@@ -49,6 +49,9 @@ using RHIComputePipelineRef = TRef<RHIComputePipeline>;
 class RHICommandBase;
 class RHICommandQueueBase;
 class RHICommandQueueGraphics;
+class RHICommandQueueTransfer;
+class RHIQueueSubmissionContext;
+struct RHIQueueCheckpoint;
 
 class RHICommandExecutorInterface;
 

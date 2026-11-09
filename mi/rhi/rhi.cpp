@@ -62,6 +62,9 @@ std::future<void> RHI::AdvanceFrame(RHISyncPoint * sync_point) {
     // Swap allocators after the termination of this frame. No new commands shall be allocated with the old allocators.
     // The swapped out memory will last for about 1 frame more and silently be recycled
     queue.SwapAllocators();
+    assert(!transfer_command_queue_.HasRecordedCommands() &&
+        "Transfer commands must be translated in their recording frame.");
+    transfer_command_queue_.SwapAllocators();
     auto slots_to_free = RHI::Get().GetBindlessManager().PrepareDelayedSlotsForRHIFree();
     auto lambda = [slots_to_free]() {
         // Swap the bindless descriptor set after the command buffer is submitted
@@ -80,8 +83,10 @@ void RHI::RecycleRHIResourcesPendingForDeletion_RHIThread(bool force) {
     if (force) {
         // The caller has already idled the device during shutdown.
         graphics_command_queue_.ReleaseAllCommandReferences_RHIThread();
+        transfer_command_queue_.ReleaseAllCommandReferences_RHIThread();
     } else {
         GetCommandExecutor()->RHIPollCommandQueueRetirement(&graphics_command_queue_);
+        GetCommandExecutor()->RHIPollCommandQueueRetirement(&transfer_command_queue_);
     }
 
     RHIResource * resource = nullptr;
@@ -210,6 +215,7 @@ void RHI::PreDestruction () {
     global_samplers_ = {};
     // Release command queues
     graphics_command_queue_.PreDestruction();
+    transfer_command_queue_.PreDestruction();
     // Tell the bindless manager to release all resource handles it holds
     bindless_manager_->PreDestruction();
 }

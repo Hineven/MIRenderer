@@ -65,11 +65,18 @@ public:
     virtual void RHIAcclerationStructureBarriers(RHICommandQueueBase * cmd, RHICommandAccelerationStructureBarrier *barrier) = 0;
     virtual void RHIPartitionedTLASBarriers(RHICommandQueueBase * cmd, RHICommandPartitionedTLASBarrier *barrier) = 0;
 
-    // Submit all translated command stored within the command buffer and clear them.
-    virtual void RHISubmitCommandBuffer (RHICommandQueueBase * buffer, RHISyncPoint * sync_point,
-        const std::string & submit_prefix, bool recycle_resources) = 0;
+    // Submit translated commands using a checkpoint reserved when the RHI task was enqueued.
+    virtual void RHISubmitCommandBuffer (
+        RHICommandQueueBase * buffer, RHIQueueCheckpoint checkpoint,
+        const RHIQueueSubmitDesc & desc) = 0;
     // End the frame, enqueue a present command.
-    virtual void RHIFrameEnd (RHICommandQueueBase * buffer, RHISyncPoint * sync) = 0;
+    virtual void RHIFrameEnd (
+        RHICommandQueueBase * buffer, RHISyncPoint * sync, RHIQueueCheckpoint checkpoint) = 0;
+
+    // Map a logical queue role to its native submission sequence.
+    virtual RHIQueueSubmissionContext * GetQueueSubmissionContext (RHICommandQueueType type) = 0;
+    virtual void RHIPollQueueCheckpoint (RHIQueueCheckpoint checkpoint) = 0;
+    virtual void RHIWaitQueueCheckpoint (RHIQueueCheckpoint checkpoint) = 0;
 
     // Poll the queue timeline and release command references for completed submissions.
     virtual void RHIPollCommandQueueRetirement (RHICommandQueueBase * buffer) = 0;

@@ -32,6 +32,9 @@ struct VulkanRHICreateInfo {
     uint32_t extra_instance_extension_count;
     const char ** extra_device_extensions;
     uint32_t extra_device_extension_count;
+    // Exercise the shared-submission-context path even when a dedicated
+    // transfer queue family is available.
+    bool force_transfer_queue_fallback = false;
 };
 
 // Native Vulkan texture info for external libraries (e.g. NGX / DLSS)

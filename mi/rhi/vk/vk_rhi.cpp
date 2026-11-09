@@ -227,8 +227,30 @@ VulkanRHI::VulkanRHI(const VulkanRHICreateInfo * extra) {
         assert(graphics_queue_family_index != -1);
 
         graphics_queue_family_index_ = graphics_queue_family_index;
+        transfer_queue_family_index_ = graphics_queue_family_index_;
+        if (!(extra && extra->force_transfer_queue_fallback)) {
+            for (int i = 0; i < (int)queue_family_properties.size(); ++i) {
+                const auto flags = queue_family_properties[i].queueFlags;
+                if ((flags & vk::QueueFlagBits::eTransfer) &&
+                    !(flags & vk::QueueFlagBits::eGraphics) &&
+                    !(flags & vk::QueueFlagBits::eCompute) &&
+                    queue_family_properties[i].queueCount > 0) {
+                    transfer_queue_family_index_ = i;
+                    break;
+                }
+            }
+        }
+        dedicated_transfer_queue_ = transfer_queue_family_index_ != graphics_queue_family_index_;
+
         std::array queue_priorities = {1.0f};
-        vk::DeviceQueueCreateInfo queue_info({}, graphics_queue_family_index, queue_priorities);
+        std::vector<vk::DeviceQueueCreateInfo> queue_infos;
+        queue_infos.push_back(vk::DeviceQueueCreateInfo({}, graphics_queue_family_index_, queue_priorities));
+        if (dedicated_transfer_queue_) {
+            queue_infos.push_back(vk::DeviceQueueCreateInfo({}, transfer_queue_family_index_, queue_priorities));
+        }
+        MI_LOG(MIInfraLogType::kInfo, "Queue families: graphics={}, transfer={} ({})",
+            graphics_queue_family_index_, transfer_queue_family_index_,
+            dedicated_transfer_queue_ ? "dedicated transfer" : "graphics fallback");
 
         std::vector enabled_extension_names = {
             VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME,
@@ -367,7 +389,7 @@ VulkanRHI::VulkanRHI(const VulkanRHICreateInfo * extra) {
         > extended_features;
 
         auto & device_create_info = std::get<0>(extended_features);
-        device_create_info.setQueueCreateInfos(queue_info);
+        device_create_info.setQueueCreateInfos(queue_infos);
         device_create_info.setPEnabledExtensionNames(enabled_extension_names);
         device_create_info.setPEnabledFeatures(&enabled_features);
 
@@ -549,11 +571,20 @@ VulkanRHI::VulkanRHI(const VulkanRHICreateInfo * extra) {
     {
 
         queue_ = device_.getQueue(graphics_queue_family_index_, 0);
+        transfer_queue_ = dedicated_transfer_queue_
+            ? device_.getQueue(transfer_queue_family_index_, 0)
+            : queue_;
 #if MI_ENABLE_RHI_OBJECT_NAMING
         device_.setDebugUtilsObjectNameEXT(vk::DebugUtilsObjectNameInfoEXT{
             vk::ObjectType::eQueue, reinterpret_cast<uint64_t>((VkQueue)queue_),
             "Graphics Queue"
         });
+        if (dedicated_transfer_queue_) {
+            device_.setDebugUtilsObjectNameEXT(vk::DebugUtilsObjectNameInfoEXT{
+                vk::ObjectType::eQueue, reinterpret_cast<uint64_t>((VkQueue)transfer_queue_),
+                "Transfer Queue"
+            });
+        }
 #endif
         LoadPipelineCache();
 
@@ -655,7 +686,7 @@ VulkanRHI::~VulkanRHI() {
         MI_INFO("VulkanRHI: Flushing RHI thread tasks before destruction.");
     });
     flush_fut.wait();
-    queue_.waitIdle();
+    device_.waitIdle();
 
     // Release the resources held by upper layers first
     delete this->bindless_manager_;
@@ -995,9 +1026,16 @@ uint32_t VulkanRHI::GetGraphicsQueueFamilyIndex() {
     return graphics_queue_family_index_;
 }
 
-uint32_t VulkanRHI::GetQueueFamilyIndex([[maybe_unused]] RHICommandQueueType type) {
-    assert(type == RHICommandQueueType::kGraphics);
-    return graphics_queue_family_index_;
+uint32_t VulkanRHI::GetQueueFamilyIndex(RHICommandQueueType type) {
+    switch (type) {
+        case RHICommandQueueType::kGraphics:
+            return graphics_queue_family_index_;
+        case RHICommandQueueType::kTransfer:
+            return transfer_queue_family_index_;
+        default:
+            mi_assert(false, "Unknown command queue type.");
+            return graphics_queue_family_index_;
+    }
 }
 
 RHICommandExecutorInterface * VulkanRHI::GetCommandExecutor() {
@@ -1006,11 +1044,12 @@ RHICommandExecutorInterface * VulkanRHI::GetCommandExecutor() {
 
 void VulkanRHI::WaitForIdle(bool host_only) {
     assert(IsRenderThread());
-    graphics_command_queue_.WaitForIdle("RHI::WaitForIdle", true /* queue_.waitIdle() is sufficient*/);
+    graphics_command_queue_.WaitForIdle("RHI::WaitForIdle", true);
+    transfer_command_queue_.WaitForIdle("RHI::WaitForIdle", true);
     // Furthermore, wait the RHI thread to finish all its work
     EnqueueRHIThreadTask([]() {}).wait();
     if(!host_only) {
-        queue_.waitIdle();
+        device_.waitIdle();
     }
 }
 

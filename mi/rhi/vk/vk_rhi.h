@@ -50,6 +50,10 @@ public:
         return "Vulkan";
     }
 
+    bool IsTransferQueueDedicated() const override {
+        return dedicated_transfer_queue_;
+    }
+
     RHITexture * GetBackBufferForFrameIndex(size_t index) const override;
 
     RHIBufferRef CreateBuffer(RHIBufferDesc desc) override;
@@ -130,6 +134,8 @@ public:
         switch (type) {
             case RHICommandQueueType::kGraphics:
                 return queue_;
+            case RHICommandQueueType::kTransfer:
+                return transfer_queue_;
             default:
                 return {};
         }
@@ -178,6 +184,7 @@ protected:
     vk::PhysicalDevice physical_device_ {};
     vk::Device device_ {};
     vk::Queue queue_ {};
+    vk::Queue transfer_queue_ {};
 
     vk::SurfaceKHR surface_ {};
     vk::SwapchainKHR swapchain_ {};
@@ -220,6 +227,8 @@ protected:
     RHIDeviceProperties rhi_device_properties_ {};
 
     uint32_t graphics_queue_family_index_ {};
+    uint32_t transfer_queue_family_index_ {};
+    bool dedicated_transfer_queue_ = false;
 };
 
 // Shortcut to get the Vulkan RHI instance, only valid when the RHI is initialized to Vulkan

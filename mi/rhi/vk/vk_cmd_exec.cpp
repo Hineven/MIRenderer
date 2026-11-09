@@ -32,29 +32,46 @@ VulkanCommandExecutor::~VulkanCommandExecutor() {
 
 void VulkanCommandExecutor::Initialize_RHIThread() {
     CHECK_RHI_THREAD();
-    for(int i = 0; i < (int)RHICommandQueueType::kMax; i++) {
+    auto rhi = GetVulkanRHI();
+    for (int i = 0; i < (int)RHICommandQueueType::kMax; ++i) {
+        const auto type = (RHICommandQueueType)i;
+        VulkanQueueSubmissionContext * context = nullptr;
+        if (type == RHICommandQueueType::kTransfer && !rhi->IsTransferQueueDedicated()) {
+            context = queue_submission_contexts_[(size_t)RHICommandQueueType::kGraphics];
+        } else {
+            auto owned_context = std::make_unique<VulkanQueueSubmissionContext>();
+            owned_context->queue = rhi->GetQueue(type);
+            owned_context->family_index = rhi->GetQueueFamilyIndex(type);
+            vk::SemaphoreTypeCreateInfo timeline_type {
+                vk::SemaphoreType::eTimeline, 0
+            };
+            vk::SemaphoreCreateInfo semaphore_info {};
+            semaphore_info.pNext = &timeline_type;
+            owned_context->timeline = rhi->GetDevice().createSemaphore(semaphore_info);
+            context = owned_context.get();
+            submission_contexts_.push_back(std::move(owned_context));
+        }
+        queue_submission_contexts_[i] = context;
         auto & chain = state_chains_[i];
-        vk::SemaphoreTypeCreateInfo timeline_type {
-            vk::SemaphoreType::eTimeline, 0
-        };
-        vk::SemaphoreCreateInfo semaphore_info {};
-        semaphore_info.pNext = &timeline_type;
-        chain.retirement_timeline = GetVulkanRHI()->GetDevice().createSemaphore(semaphore_info);
-        for(auto & state : chain.states) {
-            state.Init((RHICommandQueueType)i, chain.retirement_timeline);
+        chain.submission_context = context;
+        for (auto & state : chain.states) {
+            state.Init(type, context);
         }
     }
 }
 
 void VulkanCommandExecutor::Destroy_RHIThread() {
     CHECK_RHI_THREAD();
-    for(int i = 0; i < (int)RHICommandQueueType::kMax; i++) {
-        auto & chain = state_chains_[i];
-        for(auto & state : chain.states) {
+    for (auto & chain : state_chains_) {
+        for (auto & state : chain.states) {
             state.Destroy();
         }
-        GetVulkanRHI()->GetDevice().destroySemaphore(chain.retirement_timeline);
     }
+    for (auto & context : submission_contexts_) {
+        GetVulkanRHI()->GetDevice().destroySemaphore(context->timeline);
+    }
+    submission_contexts_.clear();
+    queue_submission_contexts_.fill(nullptr);
 }
 
 template<typename T> concept VKLayoutType = std::is_same_v<T, vk::ImageLayout>;
@@ -709,8 +726,11 @@ void VulkanCommandExecutor::RHIBindVertexBuffer(RHICommandQueueBase *cmd,
 }
 
 
-void VulkanCommandExecutor::RHIFrameEnd(RHICommandQueueBase *cmd, RHISyncPoint * sync) {
+void VulkanCommandExecutor::RHIFrameEnd(
+    RHICommandQueueBase *cmd, RHISyncPoint * sync, RHIQueueCheckpoint checkpoint) {
     CHECK_RHI_THREAD();
+    mi_assert(cmd->GetCommandQueueType() == RHICommandQueueType::kGraphics,
+        "Frame end and present are only supported on the graphics queue.");
     auto & chain = state_chains_[(uint32_t)cmd->GetCommandQueueType()];
     auto & state = chain.Current();
 
@@ -723,7 +743,10 @@ void VulkanCommandExecutor::RHIFrameEnd(RHICommandQueueBase *cmd, RHISyncPoint *
     auto vk_rhi = GetVulkanRHI();
     if (!vk_rhi->IsSwapChainInitialized()) {
         // Offscreen rendering, no need for presenting, simply do a submission
-        RHISubmitCommandBuffer(cmd, sync, prefix, false);
+        RHISubmitCommandBuffer(cmd, checkpoint, RHIQueueSubmitDesc {
+            .host_sync_point = sync,
+            .debug_name = prefix
+        });
     } else {
         // Do present if needed
         auto queue = vk_rhi->GetQueue(cmd->GetCommandQueueType());
@@ -830,46 +853,14 @@ void VulkanCommandExecutor::RHIFrameEnd(RHICommandQueueBase *cmd, RHISyncPoint *
         // Thus the completion of this command buffer will mark the end of the whole frame.
         state.cmd.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eNone,
             {}, {}, {}, {});
-        // 3. end and submit command buffer.
-        state.CloseCmd();
-        // Use the render-finished semaphore associated with the acquired swapchain image index
+        // 3. Submit with the swapchain binary semaphores and the queue timeline.
         vk::Semaphore present_ready_sem = vk_rhi->vk_swapchain_render_finished_semaphores_[
             swapchain_image_index
         ];
-        vk::PipelineStageFlags submit_wait_stages = vk::PipelineStageFlagBits::eTransfer;
-        if (!prefix.empty()) {
-#if MI_ENABLE_RHI_OBJECT_NAMING
-            GetVulkanRHI()->GetDevice().setDebugUtilsObjectNameEXT(
-                vk::DebugUtilsObjectNameInfoEXT {
-                vk::ObjectType::eCommandBuffer, reinterpret_cast<uint64_t>((VkCommandBuffer)state.cmd),
-                prefix.c_str()
-            });
-#endif
-        }
-        uint64_t submission_id = chain.next_submission_id + 1;
-        std::array<vk::Semaphore, 2> signal_semaphores {
-            present_ready_sem, chain.retirement_timeline
-        };
-        std::array<uint64_t, 1> wait_values {0};
-        std::array<uint64_t, 2> signal_values {0, submission_id};
-        vk::TimelineSemaphoreSubmitInfo timeline_info {};
-        timeline_info.setWaitSemaphoreValueCount(1)
-            .setPWaitSemaphoreValues(wait_values.data())
-            .setSignalSemaphoreValueCount(2)
-            .setPSignalSemaphoreValues(signal_values.data());
-        auto submit_info = vk::SubmitInfo {
-            1, &image_ready_sem, &submit_wait_stages,
-            1, &state.cmd,
-            2, signal_semaphores.data()
-        };
-        submit_info.pNext = &timeline_info;
-        auto vk_sync = (VulkanSyncPoint*)sync;
-        queue.submit(submit_info, vk_sync ? vk_sync->GetFence() : nullptr);
-        chain.next_submission_id = submission_id;
-        state.last_submission_id = submission_id;
-        cmd->OnCommandBufferSubmitted_RHIThread(submission_id);
-        // Submission is done, we can reset the command buffer handle to make sure it is not used again
-        state.cmd = nullptr;
+        SubmitInternal(cmd, chain, checkpoint, RHIQueueSubmitDesc {
+            .host_sync_point = sync,
+            .debug_name = prefix
+        }, image_ready_sem, vk::PipelineStageFlagBits2::eTransfer, present_ready_sem);
         // 4. present the swapchain image
         vk::Result present_result;
         auto present_info = vk::PresentInfoKHR {
@@ -891,7 +882,9 @@ void VulkanCommandExecutor::RHIFrameEnd(RHICommandQueueBase *cmd, RHISyncPoint *
         // Switch to the next state
         chain.state_index = (chain.state_index + 1) % (int) std::size(chain.states);
     }
-    if (sync) ((VulkanSyncPoint*)sync)->NotifySubmission();
+    if (vk_rhi->IsSwapChainInitialized() && sync) {
+        static_cast<VulkanSyncPoint *>(sync)->NotifySubmission();
+    }
 
 
 }
@@ -1219,84 +1212,168 @@ void VulkanCommandExecutor::RHIInsertTimestamp(RHICommandQueueBase * buffer, RHI
 #endif
 }
 
-void VulkanCommandExecutor::RHISubmitCommandBuffer(RHICommandQueueBase *buffer, RHISyncPoint * sync,
-                                                   const std::string & submit_prefix,
-                                                   bool recycle_resources) {
+RHIQueueSubmissionContext * VulkanCommandExecutor::GetQueueSubmissionContext(RHICommandQueueType type) {
+    return queue_submission_contexts_[(size_t)type];
+}
+
+uint64_t VulkanCommandExecutor::PollSubmissionContext(VulkanQueueSubmissionContext * context) {
     CHECK_RHI_THREAD();
-    auto & chain = state_chains_[(uint32_t)buffer->GetCommandQueueType()];
+    uint64_t completed_value = 0;
+    auto counter_result = static_cast<vk::Result>(vkGetSemaphoreCounterValue(
+        static_cast<VkDevice>(GetVulkanRHI()->GetDevice()),
+        static_cast<VkSemaphore>(context->timeline), &completed_value));
+    if (counter_result != vk::Result::eSuccess || completed_value == UINT64_MAX) {
+        MI_LOG(MIInfraLogType::kError,
+            "Failed to query queue checkpoint timeline: previous={} completed={} result={}",
+            context->completed_value, completed_value, vk::to_string(counter_result));
+        return context->completed_value;
+    }
+    if (completed_value > context->completed_value) {
+        context->PublishCompleted(completed_value);
+    }
+    return context->completed_value;
+}
+
+void VulkanCommandExecutor::SubmitInternal(
+    RHICommandQueueBase * buffer, CommandQueueChain & chain,
+    RHIQueueCheckpoint checkpoint, const RHIQueueSubmitDesc & desc,
+    vk::Semaphore binary_wait, vk::PipelineStageFlags2 binary_wait_stages,
+    vk::Semaphore binary_signal) {
+    CHECK_RHI_THREAD();
+    auto * context = chain.submission_context;
+    mi_assert(checkpoint.submission_context == context, "Checkpoint belongs to a different submission context.");
+    mi_assert(checkpoint.value == context->last_submitted_value + 1,
+        "Checkpoint reservation order diverged from native submission order.");
+
     auto & state = chain.Current(false);
-    if (sync) {
-        // Place an execution barrier if sync point is specified, barrier the previously submitted commands
+    if (desc.host_sync_point) {
         state.BeginCmd();
         state.cmd.pipelineBarrier(
             vk::PipelineStageFlagBits::eAllCommands,
             vk::PipelineStageFlagBits::eNone,
-            {}, {}, {}, {}
-        );
+            {}, {}, {}, {});
     }
-    auto & cmd = state.cmd;
+
+    auto cmd = state.cmd;
+    bool dirty = false;
     if (cmd) {
-        if (!submit_prefix.empty()) {
-            GetVulkanRHI()->GetDevice().setDebugUtilsObjectNameEXT(
-                vk::DebugUtilsObjectNameInfoEXT {
+        dirty = state.CloseCmd();
+    }
+#if MI_ENABLE_RHI_OBJECT_NAMING
+    if (cmd && !desc.debug_name.empty()) {
+        GetVulkanRHI()->GetDevice().setDebugUtilsObjectNameEXT(
+            vk::DebugUtilsObjectNameInfoEXT {
                 vk::ObjectType::eCommandBuffer, reinterpret_cast<uint64_t>((VkCommandBuffer)cmd),
-                submit_prefix.c_str()
+                desc.debug_name.c_str()
             });
+    }
+#endif
+
+    std::vector<vk::SemaphoreSubmitInfo> wait_infos;
+    wait_infos.reserve(desc.waits.size() + (binary_wait ? 1 : 0));
+    for (const auto & wait : desc.waits) {
+        auto * wait_context = static_cast<VulkanQueueSubmissionContext *>(wait.checkpoint.submission_context);
+        wait_infos.emplace_back()
+            .setSemaphore(wait_context->timeline)
+            .setValue(wait.checkpoint.value)
+            .setStageMask(GetVulkanPipelineStageFlags(wait.wait_stages));
+    }
+    if (binary_wait) {
+        wait_infos.emplace_back()
+            .setSemaphore(binary_wait)
+            .setValue(0)
+            .setStageMask(binary_wait_stages);
+    }
+
+    std::vector<vk::CommandBufferSubmitInfo> command_infos;
+    if (dirty) {
+        command_infos.emplace_back().setCommandBuffer(cmd);
+    }
+
+    std::vector<vk::SemaphoreSubmitInfo> signal_infos;
+    signal_infos.reserve(binary_signal ? 2 : 1);
+    signal_infos.emplace_back()
+        .setSemaphore(context->timeline)
+        .setValue(checkpoint.value)
+        .setStageMask(vk::PipelineStageFlagBits2::eAllCommands);
+    if (binary_signal) {
+        signal_infos.emplace_back()
+            .setSemaphore(binary_signal)
+            .setValue(0)
+            .setStageMask(vk::PipelineStageFlagBits2::eAllCommands);
+    }
+
+    vk::SubmitInfo2 submit_info;
+    submit_info.setWaitSemaphoreInfos(wait_infos)
+        .setCommandBufferInfos(command_infos)
+        .setSignalSemaphoreInfos(signal_infos);
+    auto * sync = static_cast<VulkanSyncPoint *>(desc.host_sync_point);
+    context->queue.submit2(submit_info, sync ? sync->GetFence() : nullptr);
+    context->last_submitted_value = checkpoint.value;
+
+    if (dirty) {
+        state.last_submission_id = checkpoint.value;
+        if (buffer->GetCommandQueueType() == RHICommandQueueType::kTransfer) {
+            chain.pending_transfer_cmd_buffers.push_back({state.cmd_pool, cmd, checkpoint.value});
         }
-        bool dirty = state.CloseCmd();
-        auto vk_rhi = GetVulkanRHI();
-        auto queue = vk_rhi->GetQueue(buffer->GetCommandQueueType());
-        auto submit_info = vk::SubmitInfo()
-                .setCommandBufferCount(1)
-                .setPCommandBuffers(&cmd);
-        if (dirty) {
-            uint64_t submission_id = chain.next_submission_id + 1;
-            vk::Semaphore signal_semaphore = chain.retirement_timeline;
-            vk::TimelineSemaphoreSubmitInfo timeline_info {};
-            timeline_info.setSignalSemaphoreValueCount(1)
-                .setPSignalSemaphoreValues(&submission_id);
-            submit_info.pNext = &timeline_info;
-            submit_info.setSignalSemaphoreCount(1)
-                .setPSignalSemaphores(&signal_semaphore);
-            queue.submit(submit_info, sync ? ((VulkanSyncPoint*)sync)->GetFence() : nullptr);
-            chain.next_submission_id = submission_id;
-            state.last_submission_id = submission_id;
-            buffer->OnCommandBufferSubmitted_RHIThread(submission_id);
-        } else {
-            buffer->DiscardTranslatedResources_RHIThread();
-        }
+        buffer->OnCommandBufferSubmitted_RHIThread(checkpoint.value);
     } else {
-        // Translation completed without producing device commands.
         buffer->DiscardTranslatedResources_RHIThread();
     }
-    // Reset the handle to the command buffer after submission
     state.cmd = nullptr;
-    // Reset binding states
     state.ResetStates();
+    if (buffer->GetCommandQueueType() == RHICommandQueueType::kTransfer) {
+        // Translation temporaries have been consumed by command recording.
+        state.allocator.Reset();
+    }
+}
 
-    if (recycle_resources) {
+void VulkanCommandExecutor::RHISubmitCommandBuffer(
+    RHICommandQueueBase * buffer, RHIQueueCheckpoint checkpoint,
+    const RHIQueueSubmitDesc & desc) {
+    auto & chain = state_chains_[(uint32_t)buffer->GetCommandQueueType()];
+    SubmitInternal(buffer, chain, checkpoint, desc);
+    if (desc.recycle_resources) {
         RHIPollCommandQueueRetirement(buffer);
     }
-    if(sync) ((VulkanSyncPoint*)sync)->NotifySubmission();
+    if (desc.host_sync_point) {
+        static_cast<VulkanSyncPoint *>(desc.host_sync_point)->NotifySubmission();
+    }
+}
+
+void VulkanCommandExecutor::RHIPollQueueCheckpoint(RHIQueueCheckpoint checkpoint) {
+    PollSubmissionContext(static_cast<VulkanQueueSubmissionContext *>(checkpoint.submission_context));
+}
+
+void VulkanCommandExecutor::RHIWaitQueueCheckpoint(RHIQueueCheckpoint checkpoint) {
+    CHECK_RHI_THREAD();
+    auto * context = static_cast<VulkanQueueSubmissionContext *>(checkpoint.submission_context);
+    vk::SemaphoreWaitInfo wait_info {};
+    wait_info.setSemaphoreCount(1)
+        .setPSemaphores(&context->timeline)
+        .setPValues(&checkpoint.value);
+    auto wait_result = GetVulkanRHI()->GetDevice().waitSemaphores(
+        wait_info, C::kMaxFrameTimeoutNanoseconds);
+    mi_check(wait_result == vk::Result::eSuccess, "Failed to wait for queue checkpoint.");
+    PollSubmissionContext(context);
 }
 
 void VulkanCommandExecutor::RHIPollCommandQueueRetirement(RHICommandQueueBase * buffer) {
     CHECK_RHI_THREAD();
     auto & chain = state_chains_[(uint32_t)buffer->GetCommandQueueType()];
-    uint64_t completed_submission_id = 0;
-    auto counter_result = static_cast<vk::Result>(vkGetSemaphoreCounterValue(
-        static_cast<VkDevice>(GetVulkanRHI()->GetDevice()),
-        static_cast<VkSemaphore>(chain.retirement_timeline), &completed_submission_id));
-    if (counter_result != vk::Result::eSuccess || completed_submission_id == UINT64_MAX) {
-        MI_LOG(MIInfraLogType::kError,
-            "Failed to query command retirement timeline: previous={} completed={} result={}",
-            chain.completed_submission_id, completed_submission_id, vk::to_string(counter_result));
-        return;
+    auto completed_value = PollSubmissionContext(chain.submission_context);
+    if (buffer->GetCommandQueueType() == RHICommandQueueType::kTransfer) {
+        auto device = GetVulkanRHI()->GetDevice();
+        auto & pending = chain.pending_transfer_cmd_buffers;
+        for (auto & entry : pending) {
+            if (entry.checkpoint_value <= completed_value) {
+                device.freeCommandBuffers(entry.pool, 1, &entry.cmd);
+                entry.cmd = nullptr;
+            }
+        }
+        std::erase_if(pending, [](const auto & entry) { return !entry.cmd; });
     }
-    if (completed_submission_id > chain.completed_submission_id) {
-        chain.completed_submission_id = completed_submission_id;
-    }
-    buffer->RetireCompletedSubmissions_RHIThread(chain.completed_submission_id);
+    buffer->RetireCompletedSubmissions_RHIThread(completed_value);
 }
 
 MI_NAMESPACE_END

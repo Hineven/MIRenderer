@@ -95,9 +95,10 @@ static vk::DescriptorPool CreateFrameTemporaryDescriptorPool() {
 }
 
 void VulkanCommandExecutor::CommandQueueState::Init(
-    RHICommandQueueType type, vk::Semaphore timeline) {
+    RHICommandQueueType type, VulkanQueueSubmissionContext * context) {
     CHECK_RHI_THREAD();
-    retirement_timeline = timeline;
+    submission_context = context;
+    queue_type = type;
     {
         assert(cmd_pool == nullptr);
         assert(cmd == nullptr);
@@ -111,7 +112,9 @@ void VulkanCommandExecutor::CommandQueueState::Init(
                 }
         );
         ResetStates();
-        descriptor_pool = CreateFrameTemporaryDescriptorPool();
+        if (type == RHICommandQueueType::kGraphics) {
+            descriptor_pool = CreateFrameTemporaryDescriptorPool();
+        }
     }
 }
 
@@ -127,8 +130,9 @@ void VulkanCommandExecutor::CommandQueueState::Destroy() {
         point.Destroy();
     }
     CloseCmd();
-    rhi->GetGraphicsQueue().waitIdle();
-    rhi->GetDevice().destroyDescriptorPool(descriptor_pool);
+    if (descriptor_pool) {
+        rhi->GetDevice().destroyDescriptorPool(descriptor_pool);
+    }
     rhi->GetDevice().destroyCommandPool(cmd_pool);
 }
 
@@ -141,7 +145,7 @@ void VulkanCommandExecutor::CommandQueueState::Clear(bool return_resources_to_sy
     if (last_submission_id) {
         vk::SemaphoreWaitInfo wait_info {};
         wait_info.setSemaphoreCount(1)
-            .setPSemaphores(&retirement_timeline)
+            .setPSemaphores(&submission_context->timeline)
             .setPValues(&last_submission_id);
         auto wait_result = rhi->GetDevice().waitSemaphores(wait_info, UINT64_MAX);
         mi_check(wait_result == vk::Result::eSuccess, "Failed to wait for command queue state retirement.");
@@ -177,7 +181,7 @@ void VulkanCommandExecutor::CommandQueueState::Clear(bool return_resources_to_sy
             }
         }
     }
-    {
+    if (descriptor_pool) {
         if (RESET_DESCRIPTOR_POOL) {
             if (FREE_DESCRIPTOR_SET) {
                 // Free all descriptor sets allocated from the pool
@@ -221,12 +225,15 @@ void VulkanCommandExecutor::CommandQueueState::BeginCmd () {
                         1
                 }
         )[0];
-        // Add to the list of command buffers to free later
-        cmd_buffers_to_free.push_back(cmd);
+        if (queue_type == RHICommandQueueType::kGraphics) {
+            // Graphics buffers are reclaimed by the existing double-frame state path.
+            cmd_buffers_to_free.push_back(cmd);
+        }
         // Begin recording
         cmd.begin(vk::CommandBufferBeginInfo{});
-        // Setup default dynamic states.
-        SetupDefaultDynamicStates();
+        if (queue_type == RHICommandQueueType::kGraphics) {
+            SetupDefaultDynamicStates();
+        }
     }
 }
 

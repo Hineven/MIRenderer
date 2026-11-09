@@ -633,6 +633,8 @@ FORCEINLINE std::string ToString(RHICommandQueueType type) {
     switch (type) {
         case RHICommandQueueType::kGraphics:
             return "Graphics";
+        case RHICommandQueueType::kTransfer:
+            return "Transfer";
         default:
             return "Unknown";
     }

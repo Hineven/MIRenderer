@@ -13,6 +13,7 @@
 #include "vk_constants.h"
 #include "vk_texture.h"
 #include <array>
+#include <memory>
 
 MI_NAMESPACE_BEGIN
 
@@ -21,6 +22,19 @@ class VulkanGraphicsPipeline;
 class VulkanComputePipeline;
 class VulkanRootSignature;
 struct VulkanPipelineBindingRemappings;
+
+struct VulkanQueueSubmissionContext : RHIQueueSubmissionContext {
+    vk::Queue queue {};
+    vk::Semaphore timeline {};
+    uint32_t family_index = 0;
+    uint64_t last_submitted_value = 0;
+    uint64_t completed_value = 0;
+
+    void PublishCompleted(uint64_t value) {
+        completed_value = value;
+        PublishCompletedValue(value);
+    }
+};
 
 // Command executor translating recoreded commands into Vulkan API calls
 // Public functions are only invoked by the RHI thread
@@ -74,10 +88,16 @@ public:
     void RHIAcclerationStructureBarriers(RHICommandQueueBase *cmd, RHICommandAccelerationStructureBarrier *barrier) override;
     void RHIPartitionedTLASBarriers(RHICommandQueueBase *cmd, RHICommandPartitionedTLASBarrier *barrier) override;
 
-    void RHIFrameEnd(RHICommandQueueBase * cmd, RHISyncPoint * sync) override ;
+    void RHIFrameEnd(
+        RHICommandQueueBase * cmd, RHISyncPoint * sync, RHIQueueCheckpoint checkpoint) override ;
 
-    void RHISubmitCommandBuffer (RHICommandQueueBase * buffer, RHISyncPoint * sync,
-        const std::string & submit_prefix, bool release_resources) override ;
+    void RHISubmitCommandBuffer (
+        RHICommandQueueBase * buffer, RHIQueueCheckpoint checkpoint,
+        const RHIQueueSubmitDesc & desc) override ;
+
+    RHIQueueSubmissionContext * GetQueueSubmissionContext (RHICommandQueueType type) override;
+    void RHIPollQueueCheckpoint (RHIQueueCheckpoint checkpoint) override;
+    void RHIWaitQueueCheckpoint (RHIQueueCheckpoint checkpoint) override;
 
     void RHIPollCommandQueueRetirement (RHICommandQueueBase * buffer) override ;
 
@@ -95,7 +115,8 @@ protected:
         // Each command queue has its own command pool and 1 single command buffer recording
         vk::CommandPool cmd_pool {};
         vk::CommandBuffer cmd {};
-        vk::Semaphore retirement_timeline {};
+        VulkanQueueSubmissionContext * submission_context {};
+        RHICommandQueueType queue_type {RHICommandQueueType::kGraphics};
         uint64_t last_submission_id {};
         // Keep track of allocated command buffers to free later. Used when RESET_COMMAND_POOL is false
         std::vector<vk::CommandBuffer> cmd_buffers_to_free {};
@@ -121,7 +142,7 @@ protected:
         void ResetStates();
         // Reset the command buffer, and reset internal states.
         // Should be called after submitting a command buffer.
-        void Init (RHICommandQueueType type, vk::Semaphore timeline) ;
+        void Init (RHICommandQueueType type, VulkanQueueSubmissionContext * context) ;
         void Destroy () ;
         // Clear the command buffer and descriptor sets.
         // @param return_resources_to_system: If true, the resources allocated by the command buffer and descriptor sets
@@ -203,12 +224,16 @@ protected:
         }
     };
 
-    struct {
+    struct CommandQueueChain {
         CommandQueueState states[2];
         int state_index {};
-        vk::Semaphore retirement_timeline {};
-        uint64_t next_submission_id {};
-        uint64_t completed_submission_id {};
+        VulkanQueueSubmissionContext * submission_context {};
+        struct PendingCommandBuffer {
+            vk::CommandPool pool;
+            vk::CommandBuffer cmd;
+            uint64_t checkpoint_value;
+        };
+        std::vector<PendingCommandBuffer> pending_transfer_cmd_buffers;
         inline CommandQueueState & Current(bool begin_cmd = true) {
             if (begin_cmd) {
                 states[state_index].BeginCmd();
@@ -216,6 +241,16 @@ protected:
             return states[state_index];
         }
     } state_chains_[(uint32_t)RHICommandQueueType::kMax];
+
+    std::vector<std::unique_ptr<VulkanQueueSubmissionContext>> submission_contexts_;
+    std::array<VulkanQueueSubmissionContext *, (size_t)RHICommandQueueType::kMax> queue_submission_contexts_ {};
+
+    uint64_t PollSubmissionContext(VulkanQueueSubmissionContext * context);
+    void SubmitInternal(
+        RHICommandQueueBase * buffer, CommandQueueChain & chain,
+        RHIQueueCheckpoint checkpoint, const RHIQueueSubmitDesc & desc,
+        vk::Semaphore binary_wait = {}, vk::PipelineStageFlags2 binary_wait_stages = {},
+        vk::Semaphore binary_signal = {});
 
     // Build vk::WriteDescriptorSet entries for one signature parameter table into `writes`
     // starting at `write_index`. Buffer/image infos are allocated from `state`. Returns the new

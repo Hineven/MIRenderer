@@ -22,19 +22,18 @@ enum class RHIThreadTaskType {
 };
 
 struct RHIThreadTask {
-    union {
-        void * ptr;
-        struct {
-            RHISyncPoint * sync_point;
-            bool recycle;
-        } submit;
-        struct {
-            RHISyncPoint * sync_point;
-        } frame_end;
-    } param;
-#if MI_ENABLE_RHI_OBJECT_NAMING
+    void * ptr = nullptr;
+    struct {
+        RHISyncPoint * sync_point = nullptr;
+        bool recycle = false;
+        RHIQueueCheckpoint checkpoint;
+        std::vector<RHIQueueWait> waits;
+    } submit;
+    struct {
+        RHISyncPoint * sync_point = nullptr;
+        RHIQueueCheckpoint checkpoint;
+    } frame_end;
     std::string name;
-#endif
     std::function<void()> lambda;
     RHIThreadTaskType type;
     RHICommandQueueBase * queue;
@@ -60,7 +59,7 @@ std::future<void> EnqueueRHICommandTranslationTask (RHICommandQueueBase * comman
         RHIThreadTask task;
         task.type = RHIThreadTaskType::kTranslate;
         task.queue = command_buffer;
-        task.param.ptr = command_chain_head;
+        task.ptr = command_chain_head;
         auto future = task.promise.get_future();
         task_queue_.Push(std::move(task));
         task_queue_sem_.release();
@@ -68,48 +67,69 @@ std::future<void> EnqueueRHICommandTranslationTask (RHICommandQueueBase * comman
     }
 }
 
-std::future<void> EnqueueRHICommandBufferSubmitTask (
-    RHICommandQueueBase * command_buffer, RHISyncPoint * sync,
-    const std::string & submit_prefix, bool recyle_resources
+RHIQueueSubmission EnqueueRHICommandBufferSubmitTask (
+    RHICommandQueueBase * command_buffer, const RHIQueueSubmitDesc & desc
 ) {
-    if (MI_BYPASS_RHI_THREAD) {
-        assert(IsRenderThread());
-        RHI::Get().GetCommandExecutor()->RHISubmitCommandBuffer(command_buffer, sync, submit_prefix, recyle_resources);
-        auto promise = std::promise<void>();
-        // Set the promise value to indicate the task is done
-        promise.set_value();
-        return promise.get_future();
-    } else {
-        RHIThreadTask task;
-        task.type = RHIThreadTaskType::kSubmit;
-        task.queue = command_buffer;
-        task.param.submit.sync_point = sync;
-        task.param.submit.recycle = recyle_resources;
-        auto future = task.promise.get_future();
-        task_queue_.Push(std::move(task));
-        task_queue_sem_.release();
-        return future;
+    assert(IsRenderThread());
+    auto * submission_context = RHI::Get().GetCommandExecutor()->GetQueueSubmissionContext(
+        command_buffer->GetCommandQueueType());
+    mi_assert(submission_context, "Missing submission context for command queue.");
+    auto checkpoint = submission_context->ReserveCheckpoint();
+    for (const auto & wait : desc.waits) {
+        mi_assert(wait.checkpoint.IsValid(), "Invalid queue checkpoint wait.");
+        mi_assert(wait.wait_stages != RHIPipelineStageFlagBits::kNone,
+            "A checkpoint wait requires at least one destination stage.");
+        if (wait.checkpoint.submission_context == submission_context) {
+            mi_assert(wait.checkpoint.value < checkpoint.value,
+                "A submission cannot wait on itself or a future checkpoint on the same queue.");
+        }
     }
+
+    if (MI_BYPASS_RHI_THREAD) {
+        RHI::Get().GetCommandExecutor()->RHISubmitCommandBuffer(command_buffer, checkpoint, desc);
+        auto promise = std::promise<void>();
+        auto future = promise.get_future();
+        promise.set_value();
+        return {checkpoint, std::move(future)};
+    }
+
+    RHIThreadTask task;
+    task.type = RHIThreadTaskType::kSubmit;
+    task.queue = command_buffer;
+    task.submit.sync_point = desc.host_sync_point;
+    task.submit.recycle = desc.recycle_resources;
+    task.submit.checkpoint = checkpoint;
+    task.submit.waits.assign(desc.waits.begin(), desc.waits.end());
+    task.name = desc.debug_name;
+    auto future = task.promise.get_future();
+    task_queue_.Push(std::move(task));
+    task_queue_sem_.release();
+    return {checkpoint, std::move(future)};
 }
 
-std::future<void> EnqueueRHIFrameEndTask (RHICommandQueueBase * command_buffer, RHISyncPoint * sync) {
+RHIQueueSubmission EnqueueRHIFrameEndTask (
+    RHICommandQueueBase * command_buffer, RHISyncPoint * sync) {
+    assert(IsRenderThread());
+    auto * submission_context = RHI::Get().GetCommandExecutor()->GetQueueSubmissionContext(
+        command_buffer->GetCommandQueueType());
+    auto checkpoint = submission_context->ReserveCheckpoint();
     if (MI_BYPASS_RHI_THREAD) {
-        assert(IsRenderThread());
-        RHI::Get().GetCommandExecutor()->RHIFrameEnd(command_buffer, sync);
+        RHI::Get().GetCommandExecutor()->RHIFrameEnd(command_buffer, sync, checkpoint);
         auto promise = std::promise<void>();
-        // Set the promise value to indicate the task is done
+        auto future = promise.get_future();
         promise.set_value();
-        return promise.get_future();
-    } else {
-        RHIThreadTask task;
-        task.type = RHIThreadTaskType::kFrameEnd;
-        task.queue = command_buffer;
-        task.param.frame_end.sync_point = sync;
-        auto future = task.promise.get_future();
-        task_queue_.Push(std::move(task));
-        task_queue_sem_.release();
-        return future;
+        return {checkpoint, std::move(future)};
     }
+
+    RHIThreadTask task;
+    task.type = RHIThreadTaskType::kFrameEnd;
+    task.queue = command_buffer;
+    task.frame_end.sync_point = sync;
+    task.frame_end.checkpoint = checkpoint;
+    auto future = task.promise.get_future();
+    task_queue_.Push(std::move(task));
+    task_queue_sem_.release();
+    return {checkpoint, std::move(future)};
 }
 
 void EnqueueRHIThreadIdleTask () {
@@ -131,6 +151,24 @@ void SignalStopRHIWorkerThreads() {
 
 bool IsRHIThreadActive() {
     return rhi_worker_thread_ && rhi_worker_thread_->IsRunning();
+}
+
+std::future<bool> EnqueueRHIQueueCheckpointQueryTask(RHIQueueCheckpoint checkpoint) {
+    mi_assert(checkpoint.IsValid(), "Cannot query an invalid queue checkpoint.");
+    auto promise = std::make_shared<std::promise<bool>>();
+    auto future = promise->get_future();
+    EnqueueRHIThreadTask([checkpoint, promise]() {
+        RHI::Get().GetCommandExecutor()->RHIPollQueueCheckpoint(checkpoint);
+        promise->set_value(IsRHIQueueCheckpointComplete(checkpoint));
+    });
+    return future;
+}
+
+std::future<void> EnqueueRHIQueueCheckpointWaitTask(RHIQueueCheckpoint checkpoint) {
+    mi_assert(checkpoint.IsValid(), "Cannot wait on an invalid queue checkpoint.");
+    return EnqueueRHIThreadTask([checkpoint]() {
+        RHI::Get().GetCommandExecutor()->RHIWaitQueueCheckpoint(checkpoint);
+    });
 }
 
 std::future<void> EnqueueRHIThreadTask(std::function<void()> && task) {
@@ -190,7 +228,7 @@ void RHIWorkerThread::Run() {
         // Pop the task from the queue
         if(task_queue_.Pop(task)) {
             if(task.type == RHIThreadTaskType::kTranslate) {
-                RHICommandBase *command = static_cast<RHICommandBase *>(task.param.ptr);
+                RHICommandBase *command = static_cast<RHICommandBase *>(task.ptr);
                 std::vector<RHIResource *> retained_resources;
                 // Collect the complete chain before executing any command. The
                 // recording thread acquired the matching references at AddCommand.
@@ -198,7 +236,7 @@ void RHIWorkerThread::Run() {
                     command->GetRetainedResources(retained_resources);
                     command = command->next_command_;
                 }
-                command = static_cast<RHICommandBase *>(task.param.ptr);
+                command = static_cast<RHICommandBase *>(task.ptr);
                 while (command) {
                     auto * next_command = command->next_command_;
                     command->ExecuteAndDestruct(*task.queue);
@@ -208,18 +246,14 @@ void RHIWorkerThread::Run() {
                 // Notify the task is finished
                 task.promise.set_value();
             } else if(task.type == RHIThreadTaskType::kSubmit) {
-                // Submit
+                RHIQueueSubmitDesc desc {
+                    .waits = task.submit.waits,
+                    .host_sync_point = task.submit.sync_point,
+                    .debug_name = task.name,
+                    .recycle_resources = task.submit.recycle
+                };
                 RHI::Get().GetCommandExecutor()->RHISubmitCommandBuffer(
-                        task.queue,
-                        task.param.submit.sync_point,
-#if MI_ENABLE_RHI_OBJECT_NAMING
-                        task.name,
-#else
-                        "",
-#endif
-                        task.param.submit.recycle
-                );
-                // Notify the task is finished
+                    task.queue, task.submit.checkpoint, desc);
                 task.promise.set_value();
             } else if(task.type == RHIThreadTaskType::kLambda) {
                 task.lambda();
@@ -227,9 +261,7 @@ void RHIWorkerThread::Run() {
             } else if (task.type == RHIThreadTaskType::kFrameEnd) {
                 // Frame end
                 RHI::Get().GetCommandExecutor()->RHIFrameEnd(
-                        task.queue,
-                        task.param.frame_end.sync_point
-                );
+                    task.queue, task.frame_end.sync_point, task.frame_end.checkpoint);
                 // Advance command stats for the frame that just ended.
                 RHICmdStats::Get().AdvanceFrame(GetFrameIndexForCurrentThread());
                 // Notify the task is finished

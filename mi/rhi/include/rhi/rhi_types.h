@@ -106,9 +106,18 @@ enum class RHIBufferUsageFlagBits : uint32_t {
 };
 MAKE_FLAGS(RHIBufferUsage)
 
+enum class RHIBufferQueueSharingMode {
+    kExclusive = 0,
+    kConcurrent,
+};
+
 struct RHIBufferDesc {
     size_t size;
     RHIBufferUsageFlags usage;
+    // Buffers accessed by graphics and transfer on distinct families must use kConcurrent.
+    // Transfer-only staging and readback buffers may remain exclusive. Queue checkpoints and
+    // access barriers are still required for cross-queue use.
+    RHIBufferQueueSharingMode queue_sharing {RHIBufferQueueSharingMode::kExclusive};
 };
 
 enum class RHIGPUAccessFlagBits : uint32_t {
@@ -518,6 +527,7 @@ enum class RHIStoreOpType {
 
 enum class RHICommandQueueType {
     kGraphics = 0,
+    kTransfer,
     kMax
 };
 

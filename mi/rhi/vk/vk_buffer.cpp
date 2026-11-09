@@ -14,6 +14,15 @@ VulkanBuffer::VulkanBuffer(RHIBufferDesc desc)
     buffer_info.size = desc.size;
     buffer_info.usage = GetVulkanBufferUsage(desc.usage);
     buffer_info.sharingMode = vk::SharingMode::eExclusive;
+    std::array queue_families {
+        GetVulkanRHI()->GetQueueFamilyIndex(RHICommandQueueType::kGraphics),
+        GetVulkanRHI()->GetQueueFamilyIndex(RHICommandQueueType::kTransfer)
+    };
+    if (desc.queue_sharing == RHIBufferQueueSharingMode::kConcurrent &&
+        queue_families[0] != queue_families[1]) {
+        buffer_info.sharingMode = vk::SharingMode::eConcurrent;
+        buffer_info.setQueueFamilyIndices(queue_families);
+    }
 
     vma::AllocationCreateFlags alloc_flags {};
     if(desc.usage & RHIBufferUsageFlagBits::kStaging) {

@@ -80,7 +80,9 @@ void RHICommandQueueBase::PreDestruction() {
 
 void RHICommandQueueBase::WaitForIdle (const std::string & submit_prefix, bool host_only) {
     if (host_only) {
-         EnqueueTranslateAndSubmit({}, submit_prefix).wait();
+         EnqueueTranslateAndSubmit(RHIQueueSubmitDesc {
+             .debug_name = submit_prefix
+         }).submitted.wait();
     } else {
          auto guard = std::lock_guard(sync_point_mutex_);
          if (!sync_point_) {

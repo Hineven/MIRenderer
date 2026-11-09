@@ -30,7 +30,8 @@ int main (int argc, char** argv) {
         .default_value("");
     program.add_argument("--scale")
         .help("Scale factor")
-        .default_value(cfg.window_scale);
+        .default_value(cfg.window_scale)
+        .scan<'f', float>();
 
     program.add_argument("--empty")
         .help("Start without loading anything (overrides --scene)")

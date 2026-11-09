@@ -131,27 +131,35 @@ public:
         return EnqueueRHICommandTranslationTask(this, tmp);
     }
 
-    // Flush existing commands, and send to RHI thread for baking and submission
-    // @param in_sync_point a sync point that can be waited on for the device to complete executing the submitted commands.
-    // @param recycle_resources whether to recycle translated commands immediately after submission rather than in
-    // frame intervals. May cause overhead.
-    // @return a future that will be ready when the submission is completed.
-    FORCEINLINE std::future<void> SubmitTranslatedCommands (
+    // Flush existing commands and submit them on the RHI thread. The returned
+    // checkpoint is reserved before this function returns.
+    FORCEINLINE RHIQueueSubmission SubmitTranslatedCommands (
+            const RHIQueueSubmitDesc & desc) {
+        return EnqueueRHICommandBufferSubmitTask(this, desc);
+    }
+
+    FORCEINLINE RHIQueueSubmission SubmitTranslatedCommands (
             RHISyncPoint * in_sync_point = nullptr,
             const std::string & submit_prefix = "",
             bool recycle_resources = false) {
-        return EnqueueRHICommandBufferSubmitTask(this, in_sync_point, submit_prefix, recycle_resources);
+        return SubmitTranslatedCommands(RHIQueueSubmitDesc {
+            .host_sync_point = in_sync_point,
+            .debug_name = submit_prefix,
+            .recycle_resources = recycle_resources
+        });
     }
 
-    // Flush existing commands, and send to RHI thread for baking and submission
-    // @param in_sync_point a sync point that can be waited on for the device to complete executing the submitted commands.
-    // @param recycle_resources whether to recycle translated commands immediately after submission rather than in
-    // frame intervals. May cause overhead.
-    // @return a future that will be ready when the submission is completed.
-    FORCEINLINE std::future<void> EnqueueTranslateAndSubmit (
-        RHISyncPoint * in_sync_point = nullptr,
-        const std::string & submit_prefix = "",
-        bool recycle_resources = false) {
+    // Translate and submit existing commands without waiting for host submission.
+    FORCEINLINE RHIQueueSubmission EnqueueTranslateAndSubmit (
+            const RHIQueueSubmitDesc & desc) {
+        EnqueueTranslation();
+        return SubmitTranslatedCommands(desc);
+    }
+
+    FORCEINLINE RHIQueueSubmission EnqueueTranslateAndSubmit (
+            RHISyncPoint * in_sync_point = nullptr,
+            const std::string & submit_prefix = "",
+            bool recycle_resources = false) {
         EnqueueTranslation();
         return SubmitTranslatedCommands(in_sync_point, submit_prefix, recycle_resources);
     }
@@ -163,9 +171,9 @@ public:
     // End the frame, enqueue a present command, and return resources to the system if requested.
     // The command is special, it does not require submission to execute. Translation will be enough.
     // @param sync_point: the fence to set when the frame finished presenting.
-    FORCEINLINE void FrameEnd (RHISyncPoint * sync_point) {
+    FORCEINLINE RHIQueueSubmission FrameEnd (RHISyncPoint * sync_point) {
         EnqueueTranslation();
-        EnqueueRHIFrameEndTask(this, sync_point);
+        return EnqueueRHIFrameEndTask(this, sync_point);
     }
 
     // Internal RHI-thread handoffs for command resource retirement.
@@ -203,6 +211,11 @@ public:
     }
 
     FORCEINLINE RHICommandQueueType GetCommandQueueType () const {return queue_type_;}
+
+    FORCEINLINE bool HasRecordedCommands () const {
+        assert(IsRenderThread());
+        return first_command_ != nullptr;
+    }
 
     // Clear and swap allocators. Move on to the next frame.
     FORCEINLINE void SwapAllocators () {
@@ -1131,10 +1144,53 @@ public:
     RHIBufferSpan indirect_buffer_;
 };
 
+// Buffer copy and barrier operations shared by graphics and transfer queues.
+class RHICommandQueueCopy : public RHICommandQueueBase {
+public:
+    FORCEINLINE void CopyBuffer (RHIBufferSpan src, RHIBufferSpan dst) {
+        AddCommand(AllocateCommand<RHICommandCopyBuffer>(src, dst));
+    }
+
+    FORCEINLINE void MemoryBarrier (
+            RHIPipelineStageFlags src_stages = RHIPipelineStageFlagBits::kAll,
+            RHIPipelineStageFlags dst_stages = RHIPipelineStageFlagBits::kAll,
+            RHIGPUAccessFlags src_access = RHIGPUAccessFlagBits::kAll,
+            RHIGPUAccessFlags dst_access = RHIGPUAccessFlagBits::kAll
+    ) {
+        AddCommand(AllocateCommand<RHICommandMemoryBarrier>(src_stages, dst_stages, src_access, dst_access));
+    }
+
+    FORCEINLINE void BufferBarrier (
+            RHIBufferSpan buffer,
+            RHIPipelineStageFlags src_stages, RHIPipelineStageFlags dst_stages,
+            RHIGPUAccessFlags src_access, RHIGPUAccessFlags dst_access
+    ) {
+        auto * desc = Allocate<RHIBufferSpan[]>(1);
+        desc[0] = buffer;
+        auto src_stages_ptr = Allocate<RHIPipelineStageFlags>();
+        src_stages_ptr[0] = src_stages;
+        auto dst_stages_ptr = Allocate<RHIPipelineStageFlags>();
+        dst_stages_ptr[0] = dst_stages;
+        auto src_access_ptr = Allocate<RHIGPUAccessFlags>();
+        src_access_ptr[0] = src_access;
+        auto dst_access_ptr = Allocate<RHIGPUAccessFlags>();
+        dst_access_ptr[0] = dst_access;
+        AddCommand(AllocateCommand<RHICommandBufferBarrier>(1, desc, src_stages_ptr, dst_stages_ptr, src_access_ptr, dst_access_ptr));
+    }
+
+    FORCEINLINE void BufferBarriers (
+            uint32_t buffer_count, RHIBufferSpan * buffers,
+            RHIPipelineStageFlags * src_stages, RHIPipelineStageFlags * dst_stages,
+            RHIGPUAccessFlags * src_accesses, RHIGPUAccessFlags * dst_accesses
+    ) {
+        AddCommand(AllocateCommand<RHICommandBufferBarrier>(buffer_count, buffers, src_stages, dst_stages, src_accesses, dst_accesses));
+    }
+};
+
 // The first command queue takes care of graphics commands.
-class RHICommandQueueGraphics : public RHICommandQueueBase {
+class RHICommandQueueGraphics : public RHICommandQueueCopy {
 protected:
-    FORCEINLINE RHICommandQueueGraphics(): RHICommandQueueBase() {
+    FORCEINLINE RHICommandQueueGraphics(): RHICommandQueueCopy() {
         queue_type_ = RHICommandQueueType::kGraphics;
     }
 public:
@@ -1215,10 +1271,6 @@ public:
                 src_tex_x, src_tex_y, src_tex_z,
                 src_tex_width, src_tex_height, src_tex_depth));
     }
-    FORCEINLINE void CopyBuffer (RHIBufferSpan src, RHIBufferSpan dst) {
-        AddCommand(AllocateCommand<RHICommandCopyBuffer>(src, dst));
-    }
-
     FORCEINLINE void UpdateDrawState (const RHIDrawStateDesc & draw_state) {
         AddCommand(AllocateCommand<RHICommandUpdateDrawState>(draw_state));
     }
@@ -1313,15 +1365,6 @@ public:
         AddCommand(AllocateCommand<RHICommandBindVertexBuffer>(binding, buffer));
     }
 
-    FORCEINLINE void MemoryBarrier (
-            RHIPipelineStageFlags src_stages = RHIPipelineStageFlagBits::kAll,
-            RHIPipelineStageFlags dst_stages = RHIPipelineStageFlagBits::kAll,
-            RHIGPUAccessFlags src_access = RHIGPUAccessFlagBits::kAll,
-            RHIGPUAccessFlags dst_access = RHIGPUAccessFlagBits::kAll
-    ) {
-        AddCommand(AllocateCommand<RHICommandMemoryBarrier>(src_stages, dst_stages, src_access, dst_access));
-    }
-
     FORCEINLINE void TextureBarrier (
             RHITexture * texture, RHITextureLayoutType layout,
             RHIPipelineStageFlags src_stages, RHIPipelineStageFlags dst_stages,
@@ -1348,32 +1391,6 @@ public:
         RHIGPUAccessFlags * src_accesses, RHIGPUAccessFlags * dst_accesses
     ) {
         AddCommand(AllocateCommand<RHICommandTextureBarrier>(texture_count, textures, layouts, src_stages, dst_stages, src_accesses, dst_accesses));
-    }
-
-    FORCEINLINE void BufferBarrier (
-            RHIBufferSpan buffer,
-            RHIPipelineStageFlags src_stages, RHIPipelineStageFlags dst_stages,
-            RHIGPUAccessFlags src_access, RHIGPUAccessFlags dst_access
-    ) {
-        auto * desc = Allocate<RHIBufferSpan[]>(1);
-        desc[0] = buffer;
-        auto src_stages_ptr = Allocate<RHIPipelineStageFlags>();
-        src_stages_ptr[0] = src_stages;
-        auto dst_stages_ptr = Allocate<RHIPipelineStageFlags>();
-        dst_stages_ptr[0] = dst_stages;
-        auto src_access_ptr = Allocate<RHIGPUAccessFlags>();
-        src_access_ptr[0] = src_access;
-        auto dst_access_ptr = Allocate<RHIGPUAccessFlags>();
-        dst_access_ptr[0] = dst_access;
-        AddCommand(AllocateCommand<RHICommandBufferBarrier>(1, desc, src_stages_ptr, dst_stages_ptr, src_access_ptr, dst_access_ptr));
-    }
-
-    FORCEINLINE void BufferBarriers (
-            uint32_t buffer_count, RHIBufferSpan * buffers,
-            RHIPipelineStageFlags * src_stages, RHIPipelineStageFlags * dst_stages,
-            RHIGPUAccessFlags * src_accesses, RHIGPUAccessFlags * dst_accesses
-    ) {
-        AddCommand(AllocateCommand<RHICommandBufferBarrier>(buffer_count, buffers, src_stages, dst_stages, src_accesses, dst_accesses));
     }
 
     FORCEINLINE void Barriers (
@@ -1535,7 +1552,19 @@ public:
 
 };
 
-// No other kinds of command queues are needed for now.
+// Transfer queues expose buffer copies and synchronization only. When no
+// dedicated family exists, this role shares the graphics submission context.
+// Recorded commands must be translated before the next RHI::AdvanceFrame.
+class RHICommandQueueTransfer : public RHICommandQueueCopy {
+protected:
+    FORCEINLINE RHICommandQueueTransfer(): RHICommandQueueCopy() {
+        queue_type_ = RHICommandQueueType::kTransfer;
+    }
+private:
+    using RHICommandQueueBase::FrameEnd;
+public:
+    friend class RHI;
+};
 
 class RHIScopedDebugMarker {
 public:

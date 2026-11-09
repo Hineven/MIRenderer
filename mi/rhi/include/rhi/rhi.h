@@ -63,6 +63,8 @@ public:
 
     virtual const char * GetName() const = 0;
 
+    virtual bool IsTransferQueueDedicated() const = 0;
+
     // Create a buffer, thread safe
     RHIBufferRef CreateBuffer (size_t size, RHIBufferUsageFlags type) ;
 
@@ -164,7 +166,8 @@ public:
     // queue allocator swapping, etc.
     // This SHOULD NOT be called if the frame before the current frame (which is ending) is not
     // finished on the device yet.
-    // @param sync_point A sync point that can be waited on for the device to complete executing the whole frame.
+    // @param sync_point A sync point for completion of the graphics frame, including present.
+    // Transfer completion is tracked independently through transfer queue checkpoints.
     // @return A future that will be set when all HOST operations are done and the next frame
     // is ready to be rendered.
     virtual std::future<void> AdvanceFrame (RHISyncPoint * sync_point = nullptr) ;
@@ -177,6 +180,10 @@ public:
 
     FORCEINLINE RHICommandQueueGraphics & GetGraphicsCommandQueue () {
         return graphics_command_queue_;
+    }
+
+    FORCEINLINE RHICommandQueueTransfer & GetTransferCommandQueue () {
+        return transfer_command_queue_;
     }
 
     // Return a pointer to a struct containing the underlying graphics API handles
@@ -243,6 +250,7 @@ protected:
     virtual bool InitializeSwapChain_RHI (const void * surface_handle_ptr, uint32_t width, uint32_t height, uint32_t * swapchain_size) = 0;
 
     RHICommandQueueGraphics graphics_command_queue_ {};
+    RHICommandQueueTransfer transfer_command_queue_ {};
 
     // The implementation should create their own bindless manager
     // and assign it to this pointer. It should also be manually deleted.
