@@ -174,14 +174,34 @@ void VulkanCommandExecutor::RHICopyTextureToBuffer(RHICommandQueueBase *cmd,
 
 void VulkanCommandExecutor::RHICopyBuffer(RHICommandQueueBase *queue, RHICommandCopyBuffer *copy_buffer) {
     CHECK_RHI_THREAD();
-    auto & cmd = state_chains_[(uint32_t)queue->GetCommandQueueType()].Current().cmd;
-    auto region = vk::BufferCopy()
-        .setSrcOffset(copy_buffer->src_.offset)
-        .setDstOffset(copy_buffer->dst_.offset)
-        .setSize(std::min(copy_buffer->src_.size, copy_buffer->dst_.size));
-    auto * src_buffer = static_cast<VulkanBuffer*>(copy_buffer->src_.buffer);
-    auto * dst_buffer = static_cast<VulkanBuffer*>(copy_buffer->dst_.buffer);
-    cmd.copyBuffer(src_buffer->GetBuffer(),dst_buffer->GetBuffer(),region);
+    auto & state = state_chains_[(uint32_t)queue->GetCommandQueueType()].Current();
+    const uint32_t num_copies = copy_buffer->num_copies_;
+    // Merge adjacent entries sharing the same buffer pair into one multi-region copy.
+    uint32_t i = 0;
+    while (i < num_copies) {
+        RHIBuffer * src_buffer = copy_buffer->copies_[i].src.buffer;
+        RHIBuffer * dst_buffer = copy_buffer->copies_[i].dst.buffer;
+        uint32_t group_end = i + 1;
+        while (group_end < num_copies &&
+               copy_buffer->copies_[group_end].src.buffer == src_buffer &&
+               copy_buffer->copies_[group_end].dst.buffer == dst_buffer) {
+            ++group_end;
+        }
+        const uint32_t region_count = group_end - i;
+        auto * regions = state.Allocate<vk::BufferCopy[]>(region_count);
+        for (uint32_t r = 0; r < region_count; ++r) {
+            const auto & copy = copy_buffer->copies_[i + r];
+            regions[r] = vk::BufferCopy()
+                .setSrcOffset(copy.src.offset)
+                .setDstOffset(copy.dst.offset)
+                .setSize(std::min(copy.src.size, copy.dst.size));
+        }
+        state.cmd.copyBuffer(
+            static_cast<VulkanBuffer *>(src_buffer)->GetBuffer(),
+            static_cast<VulkanBuffer *>(dst_buffer)->GetBuffer(),
+            vk::ArrayProxyNoTemporaries<const vk::BufferCopy>(region_count, regions));
+        i = group_end;
+    }
 }
 
 void VulkanCommandExecutor::RHICopyTexture(RHICommandQueueBase *queue, RHICommandCopyTexture *copy_texture) {

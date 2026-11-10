@@ -408,18 +408,25 @@ public:
     uint32_t src_tex_depth_;
 };
 
+struct RHIBufferCopy {
+    RHIBufferSpan src;
+    RHIBufferSpan dst;
+};
+
 class RHICommandCopyBuffer : public TRHICommand<RHICommandCopyBuffer> {
 public:
-    RHICommandCopyBuffer(RHIBufferSpan src, RHIBufferSpan dst)
-        : src_(src), dst_(dst) {}
+    RHICommandCopyBuffer(uint32_t num_copies, RHIBufferCopy * copies)
+        : num_copies_(num_copies), copies_(copies) {}
     void GetRetainedResources (std::vector<RHIResource *> & resources) override {
-        RHIAppendCommandResource(resources, src_);
-        RHIAppendCommandResource(resources, dst_);
+        for (uint32_t i = 0; i < num_copies_; ++i) {
+            RHIAppendCommandResource(resources, copies_[i].src);
+            RHIAppendCommandResource(resources, copies_[i].dst);
+        }
     }
     void Execute (RHICommandQueueBase & cmd) override ;
 
-    RHIBufferSpan src_;
-    RHIBufferSpan dst_;
+    uint32_t num_copies_;
+    RHIBufferCopy * copies_;
 };
 
 class RHICommandCopyTexture : public TRHICommand<RHICommandCopyTexture> {
@@ -1148,7 +1155,17 @@ public:
 class RHICommandQueueCopy : public RHICommandQueueBase {
 public:
     FORCEINLINE void CopyBuffer (RHIBufferSpan src, RHIBufferSpan dst) {
-        AddCommand(AllocateCommand<RHICommandCopyBuffer>(src, dst));
+        RHIBufferCopy copy {src, dst};
+        CopyBuffers(std::span<const RHIBufferCopy>(&copy, 1));
+    }
+
+    // Descriptions are copied into frame-local storage; entries carry no ordering guarantee.
+    FORCEINLINE void CopyBuffers (std::span<const RHIBufferCopy> copies) {
+        if (copies.empty()) return;
+        auto * copy_array = Allocate<RHIBufferCopy[]>(copies.size());
+        memcpy(copy_array, copies.data(), sizeof(RHIBufferCopy) * copies.size());
+        AddCommand(AllocateCommand<RHICommandCopyBuffer>(
+            (uint32_t)copies.size(), copy_array));
     }
 
     FORCEINLINE void MemoryBarrier (
@@ -1554,7 +1571,6 @@ public:
 
 // Transfer queues expose buffer copies and synchronization only. When no
 // dedicated family exists, this role shares the graphics submission context.
-// Recorded commands must be translated before the next RHI::AdvanceFrame.
 class RHICommandQueueTransfer : public RHICommandQueueCopy {
 protected:
     FORCEINLINE RHICommandQueueTransfer(): RHICommandQueueCopy() {

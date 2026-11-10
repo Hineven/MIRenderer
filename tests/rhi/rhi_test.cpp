@@ -148,6 +148,9 @@ static void RunRHIQueueCheckpointCopyTest(bool force_transfer_queue_fallback) {
     EXPECT_TRUE(IsRHIQueueCheckpointComplete(empty_submission.checkpoint));
     EXPECT_TRUE(EnqueueRHIQueueCheckpointQueryTask(empty_submission.checkpoint).get());
 
+    transfer.CopyBuffers({});
+    EXPECT_FALSE(transfer.HasRecordedCommands());
+
     constexpr uint32_t kCopyCount = 32;
     constexpr size_t kBufferSize = kCopyCount * sizeof(uint32_t);
     auto staging = RHI::Get().CreateBuffer(
@@ -219,6 +222,120 @@ static void RunRHIQueueCheckpointCopyTest(bool force_transfer_queue_fallback) {
     for (uint32_t i = 0; i < kCopyCount; ++i) {
         EXPECT_EQ(0x71000000u + i, readback_values[i]) << "Copy index " << i;
     }
+
+    for (uint32_t i = 0; i < 6; ++i) {
+        staging_values[16 + i] = 0x72000000u + i;
+        readback_values[16 + i] = 0;
+    }
+    {
+        RHIBufferCopy copies[6];
+        for (uint32_t i = 0; i < 4; ++i) {
+            copies[i] = RHIBufferCopy {
+                staging->GetSpan((16 + i) * sizeof(uint32_t), sizeof(uint32_t)),
+                device_buffer->GetSpan((16 + i) * sizeof(uint32_t), sizeof(uint32_t))
+            };
+        }
+        for (uint32_t i = 0; i < 2; ++i) {
+            copies[4 + i] = RHIBufferCopy {
+                staging->GetSpan((20 + i) * sizeof(uint32_t), sizeof(uint32_t)),
+                bounce->GetSpan((20 + i) * sizeof(uint32_t), sizeof(uint32_t))
+            };
+        }
+        transfer.CopyBuffers(copies);
+        memset(copies, 0, sizeof(copies));
+    }
+    auto batch_upload = transfer.EnqueueTranslateAndSubmit(RHIQueueSubmitDesc {
+        .debug_name = "Transfer multi-region upload"
+    });
+
+    const RHIQueueWait batch_graphics_waits[] = {
+        {batch_upload.checkpoint, RHIPipelineStageFlagBits::kTransfer}
+    };
+    RHIBufferCopy batch_graphics_copies[4];
+    for (uint32_t i = 0; i < 4; ++i) {
+        batch_graphics_copies[i] = RHIBufferCopy {
+            device_buffer->GetSpan((16 + i) * sizeof(uint32_t), sizeof(uint32_t)),
+            bounce->GetSpan((16 + i) * sizeof(uint32_t), sizeof(uint32_t))
+        };
+    }
+    graphics.CopyBuffers(batch_graphics_copies);
+    auto batch_copy = graphics.EnqueueTranslateAndSubmit(RHIQueueSubmitDesc {
+        .waits = batch_graphics_waits,
+        .debug_name = "Graphics multi-region copy"
+    });
+
+    const RHIQueueWait batch_transfer_waits[] = {
+        {batch_copy.checkpoint, RHIPipelineStageFlagBits::kTransfer}
+    };
+    RHIBufferCopy batch_readback_copies[6];
+    for (uint32_t i = 0; i < 6; ++i) {
+        batch_readback_copies[i] = RHIBufferCopy {
+            bounce->GetSpan((16 + i) * sizeof(uint32_t), sizeof(uint32_t)),
+            readback->GetSpan((16 + i) * sizeof(uint32_t), sizeof(uint32_t))
+        };
+    }
+    transfer.CopyBuffers(batch_readback_copies);
+    auto batch_final = transfer.EnqueueTranslateAndSubmit(RHIQueueSubmitDesc {
+        .waits = batch_transfer_waits,
+        .debug_name = "Transfer multi-region readback",
+        .recycle_resources = true
+    });
+    EnqueueRHIQueueCheckpointWaitTask(batch_final.checkpoint).wait();
+    for (uint32_t i = 0; i < 6; ++i) {
+        EXPECT_EQ(0x72000000u + i, readback_values[16 + i]) << "Batch index " << i;
+    }
+
+    staging_values[22] = 0x73000000u;
+    staging_values[23] = 0x73000001u;
+    readback_values[22] = readback_values[23] = 0;
+    transfer.CopyBuffer(
+        staging->GetSpan(22 * sizeof(uint32_t), sizeof(uint32_t)),
+        bounce->GetSpan(22 * sizeof(uint32_t), sizeof(uint32_t)));
+    transfer.EnqueueTranslation();
+    transfer.CopyBuffer(
+        staging->GetSpan(23 * sizeof(uint32_t), sizeof(uint32_t)),
+        bounce->GetSpan(23 * sizeof(uint32_t), sizeof(uint32_t)));
+    transfer.EnqueueTranslation();
+    auto merged = transfer.SubmitTranslatedCommands(RHIQueueSubmitDesc {
+        .debug_name = "Merged translation batches"
+    });
+
+    const RHIQueueWait merged_waits[] = {
+        {merged.checkpoint, RHIPipelineStageFlagBits::kTransfer}
+    };
+    transfer.CopyBuffer(
+        bounce->GetSpan(22 * sizeof(uint32_t), sizeof(uint32_t)),
+        readback->GetSpan(22 * sizeof(uint32_t), sizeof(uint32_t)));
+    transfer.CopyBuffer(
+        bounce->GetSpan(23 * sizeof(uint32_t), sizeof(uint32_t)),
+        readback->GetSpan(23 * sizeof(uint32_t), sizeof(uint32_t)));
+    auto merged_readback = transfer.EnqueueTranslateAndSubmit(RHIQueueSubmitDesc {
+        .waits = merged_waits,
+        .debug_name = "Merged translation readback",
+        .recycle_resources = true
+    });
+    EnqueueRHIQueueCheckpointWaitTask(merged_readback.checkpoint).wait();
+    EXPECT_EQ(0x73000000u, readback_values[22]);
+    EXPECT_EQ(0x73000001u, readback_values[23]);
+
+    staging_values[24] = 0x74000000u;
+    readback_values[24] = 0;
+    transfer.CopyBuffer(
+        staging->GetSpan(24 * sizeof(uint32_t), sizeof(uint32_t)),
+        device_buffer->GetSpan(24 * sizeof(uint32_t), sizeof(uint32_t)));
+    EXPECT_TRUE(transfer.HasRecordedCommands());
+    RHI::Get().AdvanceFrame().wait();
+    EXPECT_FALSE(transfer.HasRecordedCommands());
+
+    transfer.WaitForIdle("Wait for automatic transfer flush");
+    transfer.CopyBuffer(
+        device_buffer->GetSpan(24 * sizeof(uint32_t), sizeof(uint32_t)),
+        readback->GetSpan(24 * sizeof(uint32_t), sizeof(uint32_t)));
+    auto auto_flush_readback = transfer.EnqueueTranslateAndSubmit(RHIQueueSubmitDesc {
+        .debug_name = "Automatic flush readback"
+    });
+    EnqueueRHIQueueCheckpointWaitTask(auto_flush_readback.checkpoint).wait();
+    EXPECT_EQ(0x74000000u, readback_values[24]);
 
     staging.SafeRelease();
     device_buffer.SafeRelease();

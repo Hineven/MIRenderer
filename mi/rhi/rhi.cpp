@@ -62,8 +62,9 @@ std::future<void> RHI::AdvanceFrame(RHISyncPoint * sync_point) {
     // Swap allocators after the termination of this frame. No new commands shall be allocated with the old allocators.
     // The swapped out memory will last for about 1 frame more and silently be recycled
     queue.SwapAllocators();
-    assert(!transfer_command_queue_.HasRecordedCommands() &&
-        "Transfer commands must be translated in their recording frame.");
+    transfer_command_queue_.EnqueueTranslateAndSubmit(RHIQueueSubmitDesc {
+        .debug_name = "Transfer frame flush"
+    });
     transfer_command_queue_.SwapAllocators();
     auto slots_to_free = RHI::Get().GetBindlessManager().PrepareDelayedSlotsForRHIFree();
     auto lambda = [slots_to_free]() {
