@@ -314,7 +314,7 @@ float3 GetAtmosphereRadiance(float3 ViewDirection, float3 SunDirection) {
     float mu_prime = sign(mu_sun) * sqrt(abs(mu_sun));
     float2 tlut_uv = float2(0.0f, (mu_prime + 1.0f) * 0.5f);
     float3 T_sun_ground = (Atmosphere.UseTransmittanceLUT != 0)
-        ? TransmittanceLUT.SampleLevel(LinearEdgeSampler, tlut_uv, 0).rgb
+        ? exp(-TransmittanceLUT.SampleLevel(LinearEdgeSampler, tlut_uv, 0).rgb)
         : 1.0f.xxx;
     static const float kGroundAlbedo = 0.25f;
     float3 E_direct = Atmosphere.SolarIrradiance * T_sun_ground * mu_sun;

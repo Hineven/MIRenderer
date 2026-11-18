@@ -31,9 +31,9 @@ void BakeCloudDensity (uint3 DispatchThreadID : SV_DispatchThreadID) {
     if (any(DispatchThreadID >= res)) return;
 
     float cells_xz = clamp(round(Cloud.DensityFrequency), 4.0f, 32.0f);
-    // 6 vertical cells (octaves: 333/167/83 m) matched to the ~200-640 m cloud heights:
-    // fewer cells made clouds read as extruded slabs.
-    float cells_y = 6.0f;
+    // Vertical cells span the full layer height at march time. Keep the Worley and
+    // Perlin-Worley lattices on adjacent cell counts (6 -> 5 by default).
+    float cells_y = clamp(round(Cloud.DensityVerticalCells), 1.0f, 16.0f);
     float3 base_cells = float3(cells_xz, cells_y, cells_xz);
 
     // Noise coordinate: spans exactly base_cells across the texture. The seed offset is
@@ -58,7 +58,7 @@ void BakeCloudDensity (uint3 DispatchThreadID : SV_DispatchThreadID) {
     float w3 = WorleyShape(qw * 4.0f, base_cells * 4.0f);
 
     // --- A: Perlin-Worley base shape (HZD Schneider 2015) ---
-    float3 pw_cells = float3(cells_xz, 5.0f, cells_xz);  // 400 m vertical PW features
+    float3 pw_cells = float3(cells_xz, max(cells_y - 1.0f, 1.0f), cells_xz);
     float3 qp = (float3(DispatchThreadID) + 0.5f) / float(Cloud.DensityRes) * pw_cells
               + float3(0.91f, 0.37f, 0.63f) * float(Cloud.DensitySeed);
     // Light domain warp (periodic value noise) to break residual lattice alignment.
@@ -162,8 +162,8 @@ void BakeCloudCoverage (uint2 tid : SV_DispatchThreadID) {
     EvaluateCoverageField(xz, cov, cell_id, cloud_type);
     // With an authored weather map the file owns the coverage texture — skip its write
     // but still bake the aux fields below (they stay procedural in both modes).
-    // G = cloud type (0 = stratus .. 0.5 = cumulus .. 1 = Cb), consumed by the type
-    // morphing in EvaluateCloudDensity (CloudAppearance.hlsl).
+    // G preserves the authored cloud-type channel in the weather-map layout. The current
+    // low-band density recipe reads only R; aux fields are still baked in both modes.
     if (Cloud.AuthoredCoverageMap == 0u)
         CloudCoverageOutput[tid] = float4(cov, cloud_type, 0.0f, 1.0f);
     // Aux fields MUST stay formula-identical to the decode in EvaluateCloudDensity
@@ -171,13 +171,12 @@ void BakeCloudCoverage (uint2 tid : SV_DispatchThreadID) {
     float tile = Cloud.CoverageExtent;
     float base_offset = (FBMPerlin2Periodic(xz / tile * 2.0f, 2.0f, Cloud.CoverageSeed + 777u, 2) - 0.5f) * 300.0f;
     float top_n = FBMPerlin2Periodic(xz / tile * 4.0f, 4.0f, Cloud.CoverageSeed + 1234u, 3);
-    float shape_var = FBMPerlin2Periodic(xz / tile * 3.0f, 3.0f, Cloud.CoverageSeed + 4321u, 3);
     float2 warp_freq = xz / (Cloud.DetailTileSize * 3.0f);
     float warp_x = FBMPerlin2(warp_freq + float2(0.0f, 17.3f), Cloud.DensitySeed + 8800u, 3) - 0.5f;
     float warp_z = FBMPerlin2(warp_freq + float2(53.1f, 0.0f), Cloud.DensitySeed + 9900u, 3) - 0.5f;
     CloudAuxFieldOutput[tid] = float4(base_offset / 600.0f + 0.5f,
                                       saturate(top_n),
-                                      saturate(shape_var),
+                                      0.0f,
                                       saturate((warp_x + warp_z) * 0.5f + 0.5f));
 }
 

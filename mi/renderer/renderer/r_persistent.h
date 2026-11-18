@@ -19,21 +19,16 @@ MI_NAMESPACE_BEGIN
 constexpr uint32_t kCloudCoverageMapRes = 1024;
 constexpr float kCloudCoverageMapExtent = 16000.0f;   // >= 2x the coverage drift scale (8 km)
 
-// TODO move this to a internal header.
-// Snapshot of the *shape* generation CVars at the last bake; compare every frame to
-// detect changes and re-bake (independent of the CVar dirty mechanism). Coverage /
-// height / scale / octave-mix are march-time parameters and intentionally not part of
-// the snapshot.
+// Snapshot of the shape generation CVars at the last bake. March-time placement and
+// density composition parameters intentionally stay outside this snapshot.
 struct CloudDensityParams {
-    float tile_size, frequency;
+    float frequency;
     int seed;
-    float height_floor, height_ceil; // vertical cell count derives from the layer
-    int use_pw_shape;                // A channel bake content (clustering vs perlin-worley)
+    float vertical_cells;
 
     bool operator==(const CloudDensityParams & o) const {
-        return tile_size == o.tile_size && frequency == o.frequency
-            && seed == o.seed && height_floor == o.height_floor && height_ceil == o.height_ceil
-            && use_pw_shape == o.use_pw_shape;
+        return frequency == o.frequency && seed == o.seed
+            && vertical_cells == o.vertical_cells;
     }
 };
 

@@ -14,115 +14,120 @@
 static const float kCloudMaxMarchDistance = 20000.0f;
 
 struct CloudParameters {
-    float3 SunDirection;      // toward the sun (light falls from the layer top down)
-    float  DensityTileSize;   // world extent tiled by the density texture (x / z)
-    float3 SunIrradiance;     // sun radiance (TOA spectrum * color * intensity)
-    float  DensityFrequency;  // base lattice cells across the texture (x / z); octaves double it
-    float  DensityScale;      // global density multiplier
-    uint   DensitySeed;       // noise seed offset
-    float  HeightFloor;       // cloud layer base height (world Y)
-    float  HeightCeil;        // cloud layer top height
-    float  Coverage;          // global coverage multiplier [0, 1]
-    float  CoverageMapScale;  // world extent tiled by the CPU coverage map
-    uint   UseCoverageMap;    // sample the CPU coverage map
-    uint   DensityOctaves;    // Worley octaves combined at march time (1..3)
-    uint   MarchSteps;        // max ray march steps
-    uint   DebugMode;         // 0 normal, 1 density, 2 transmittance, 3 density slice
-    float  Extinction;        // extinction coefficient per unit density (1/m)
-    float  Powder;            // Wrenninge hook: tau falloff a in exp(-tau*a); 0 = off
-    float  DebugSliceHeight;  // density slice debug height (world Y)
-    uint   DensityRes;        // density texture resolution (per axis)
-    float  DetailTileSize;    // world extent tiled by the 64^3 detail texture (all axes)
-    float  DetailErosion;     // detail erosion amount subtracted from shape density
-    uint   UseDetail;         // sample the detail erosion texture
-    uint   DetailRes;         // detail texture resolution (per axis)
-    float  CoverageDriftScale; // coverage drift (density modulation) world scale (m)
-    uint   UsePWShape;        // channel A holds Perlin-Worley (M-4) instead of clustering
-    uint   UseCumulusProfile; // prototype asymmetric profile + per-cloud top (M-2)
-    uint   CoverageSeed;      // march-time coverage field seed (drift seed = seed + 31)
-    // --- lighting / temporal extensions ---
-    float  PhaseG;            // HG phase function anisotropy g
-    float  Ambient;           // ambient/sky scattering term [0,1]
-    float  TemporalAlpha;     // current-frame blend weight for temporal accumulation
-    uint   TemporalReset;     // 1 = reset history this frame
-    uint   HalfFilmDimensions_X; // half-resolution film width
-    uint   HalfFilmDimensions_Y; // half-resolution film height
-    // --- self-shadowing / multi-scatter light extensions ---
-    uint   LightSteps;        // light-direction march sample count (0 = vertical approximation)
-    float  LightStepSize;     // light-march step length (m)
-    float  LightIntensity;    // global sun in-scatter brightness multiplier
-    float  TemporalForceBlend; // DEBUG: override temporal history weight (-1 = off)
-    float  ConeMipScale;       // Wrenninge hook: 2nd-order octave weight; 0 = off
-    // --- sparse sampling / wind advection (Nubis 1/16 temporal reconstruction) ---
-    float3 WindVelocityWorld;  // global cloud advection velocity (m/s); 0 = static
-    float  WindDeltaTime;      // frame delta time (s) for reprojection offset
-    float  CoverageExtent;     // world extent (m) tiled by the baked coverage map
-    uint   CoverageRes;        // baked coverage map resolution (per axis)
-    uint   AuthoredCoverageMap; // 1 = an authored map owns coverage mip 0 (bake writes aux only)
-    uint   AmbientFlags;       // bit0: ambient integrates the sky cube; bit1: veil occlusion shape
-    float  CoverageBias;       // additive coverage-envelope offset (extends r.cloud.density.coverage:
-                               // ~-0.6 = empty sky, ~+0.5 = full overcast; 0 = no change)
-    float  LightStepGrowth;    // light-march geometric step growth (1 = uniform steps)
-    float  LightMipClamp;      // max density mip sampled by the light march (large = off)
-    // --- high band (cirrus family): thin 2D slab at ~9-11 km, baked 2D field ---
-    float  HighBandPad0;     // cbuffer alignment: float3 below must not straddle a 16B slot
-    float3 SunIrradianceHigh;  // sun irradiance at the high-band mid altitude (less haze)
-    float  HighBandExtent;     // world extent (m) tiled by the baked high-band map
-    float  HighBandFloor;      // high band base height (world Y)
-    float  HighBandCeil;       // high band top height
-    float  HighBandDensityScale; // high-band density multiplier (cirrus tau << cumulus)
-    float  HighBandDetailStrength; // cirrocumulus detail erosion strength
-    float  HighBandCcAmount;   // cirrocumulus amount [0,1] (0 = off; march-time, no rebake)
-    float  HighBandCiAmount;   // cirrus amount [0,1] (0 = off)
-    float  HighBandMinStep;    // in-band march min step (m): the 2D field is smooth
-    uint   HighBandSeed;       // high-band bake noise seed
-    // --- multi-scatter source mode (Schneider octave series vs fitted LUT) ---
-    uint   MsMode;           // 0 = fitted CloudLightingLUT tap (default), 1 = analytic octave series
-    uint   MsOctaves;        // series mode: scattering orders k = 1..N summed (1..4)
-    float  MsAttenuation;    // series mode: per-order extinction falloff a (order k sees exp(-tau * a^k))
-    float  MsContribution;   // series mode: per-order energy weight c (order k carries c^k)
-    float  MsEccentricity;   // series mode: per-order phase falloff (order k phase g * e^k)
-    // --- per-band phase model (water low band / ice high band dual-lobe HG) ---
-    float  PhaseGBack;         // water (low band) backward-lobe g
-    float  PhaseBackWeight;    // water backward-lobe mixture weight [0,1] (0 = legacy single lobe)
-    float  PhaseGIce;          // ice (high band) forward-lobe g (narrow diffraction peak)
-    float  PhaseGIceBack;      // ice broad-base-lobe g (halo plateau)
-    float  PhaseIceBackWeight; // ice broad-base mixture weight [0,1]
-    // --- cloud-type morphing (stratus <-> cumulus <-> Cb) ---
-    // Coverage map G channel = cloud type in [0,1] (0 = stratus, 0.5 = cumulus = legacy
-    // shape, 1 = Cb). TypeStrength scales the morph amount; 0 reproduces the legacy
-    // (type-agnostic) density field bit-exactly (every morph multiplies by exactly 1).
-    float  TypeStrength;       // [0,2], default 1
-    // --- slab-MC side-entry blend (MsMode 2) ---
-    // Scales the sun-elevation-driven share (cz/(sy+cz)) of the vertical-wall side-entry
-    // MC table blended into the top-entry slab table at LUT bake time. 0 = legacy
-    // top-only table (bit-exact); 1 = projected-area blend of a convex cloud body.
-    float  MsSideWeight;       // [0,2], default 1
-    float  CloudDetailInvertRate; // detail-carve inversion rate; 10 = legacy
-    float  MsPhaseG;           // multi-scatter phase anisotropy; 0 = legacy isotropic
-    float  SilverLiningG;      // silver-lining spike lobe g; 0 = legacy (no spike)
-    float  SilverLiningWeight; // spike share of the forward lobe
-    float  EdgeGate;           // coverage-edge soft-gate width; 0.04 = legacy
-    float  FringeErosion;      // erosion floor at the cloud fringe; 0.15 = legacy
-    float  UpscaleColorSigma;  // bilateral upscale color-sigma floor; 0.5 = legacy
-    float  HighBandShear;      // high-band altitude shear; 0 = legacy
-    uint   HighBandDetailOctaves; // cirrus fine-detail octaves in the bake; 0 = legacy
-    int    HighBandWindShear;  // integer lattice shear (wind-aligned fibers); 0 = legacy
-    float  HighBandBaseCells;  // base lattice cells per tile; 6 = legacy
-    float  HighBandDetailCells; // detail lattice cells per tile; 24 = legacy
-    float  HighBandShearVary;   // meandering altitude-shear direction amount; 0 = fixed
-    float  HighBandContrast;    // bake-time field contrast expansion; 1 = legacy
-    float  HighBandWarp;        // bake-time curl-warp magnitude; 1.2 = legacy
+    float3 SunDirection;
+    float  DensityTileSize;
+
+    float3 SunIrradiance;
+    float  DensityFrequency;
+
+    float  DensityScale;
+    uint   DensitySeed;
+    float  HeightFloor;
+    float  HeightCeil;
+
+    float  Coverage;
+    float  CoverageMapScale;
+    uint   UseCoverageMap;
+    uint   MarchSteps;
+
+    uint   DebugMode;
+    float  Extinction;
+    float  Powder;
+    float  DebugSliceHeight;
+
+    uint   DensityRes;
+    float  DetailTileSize;
+    float  DetailErosion;
+    uint   UseDetail;
+
+    uint   DetailRes;
+    float  CoverageDriftScale;
+    uint   CoverageSeed;
+    float  PhaseG;
+
+    float  Ambient;
+    float  TemporalAlpha;
+    uint   TemporalReset;
+    uint   HalfFilmDimensions_X;
+
+    uint   HalfFilmDimensions_Y;
+    uint   LightSteps;
+    float  LightStepSize;
+    float  LightIntensity;
+
+    float  TemporalForceBlend;
+    float  ConeMipScale;
+    float2 WindPad;
+
+    float3 WindVelocityWorld;
+    float  WindDeltaTime;
+
+    float  CoverageExtent;
+    uint   CoverageRes;
+    uint   AuthoredCoverageMap;
+    uint   AmbientFlags;
+
+    float  CoverageBias;
+    float  LightStepGrowth;
+    float  LightMipClamp;
+    float  HighBandPad0;
+
+    float3 SunIrradianceHigh;
+    float  HighBandExtent;
+
+    float  HighBandFloor;
+    float  HighBandCeil;
+    float  HighBandDensityScale;
+    float  HighBandDetailStrength;
+
+    float  HighBandCcAmount;
+    float  HighBandCiAmount;
+    float  HighBandMinStep;
+    uint   HighBandSeed;
+
+    uint   MsMode;
+    uint   MsOctaves;
+    float  MsAttenuation;
+    float  MsContribution;
+
+    float  MsEccentricity;
+    float  PhaseGBack;
+    float  PhaseBackWeight;
+    float  PhaseGIce;
+
+    float  PhaseGIceBack;
+    float  PhaseIceBackWeight;
+    float  MsSideWeight;
+    float  MsPhaseG;
+
+    float  SilverLiningG;
+    float  SilverLiningWeight;
+    float  EdgeGate;
+    float  UpscaleColorSigma;
+
+    float  HighBandShear;
+    uint   HighBandDetailOctaves;
+    int    HighBandWindShear;
+    float  HighBandBaseCells;
+
+    float  HighBandDetailCells;
+    float  HighBandShearVary;
+    float  HighBandContrast;
+    float  HighBandWarp;
+
+    float  HeightCarve;
+    float  DetailCoreProtection;
+    float  BaseRemapFloor;
+    float  DensityVerticalCells;
 };
 ConstantBuffer<CloudParameters> Cloud;
 
-Texture3D<float4>  CloudDensity;         // 128^3 world-tiling shape noise (RGBA: warped Worley 1/2/4 + clustering)
-Texture3D<float4>  CloudDetail;          // 64^3 high-frequency Worley detail (RGBA, octaves 1/2/4/8) for edge erosion
-Texture2D<float4>  CloudCoverageMap;     // CPU weather map: R = coverage, G = cloud type
-Texture2D<float4>  CloudAuxField;        // baked per-position 2D fields (BakeCloudCoverage):
-                                         // R = base altitude offset (+-300 m), G = cloud-top
-                                         // modulator n (0.85 + 0.30 n), B = shape variation,
-                                         // A = vertical shape warp (+-0.5)
+Texture3D<float4>  CloudDensity;         // 256^3 shape noise (RGB = Worley 1/2/4, A = Perlin-Worley)
+Texture3D<float4>  CloudDetail;          // 128^3 Worley detail (octaves 1/2/4/8) for edge erosion
+Texture2D<float4>  CloudCoverageMap;     // Weather map: R = coverage, G = authored cloud type (reserved)
+Texture2D<float4>  CloudAuxField;        // Baked position fields:
+                                         // R = base altitude offset, G = cloud-top modulator,
+                                         // B = reserved, A = vertical shape warp
 Texture2D<float4>  CloudHighBand;        // baked cirrus-family 2D slab field (BakeCloudHighBand):
                                          // R = cirrocumulus cell base, G = cirrus streak base,
                                          // B = coverage patches, A = cc detail erosion
@@ -507,71 +512,29 @@ float remap (float v, float in_min, float in_max, float out_min, float out_max) 
     return out_min + saturate((v - in_min) / max(in_max - in_min, 1e-5f)) * (out_max - out_min);
 }
 
-// Cumulus height gradient: flat base + height-decaying taper (下宽上窄), whose SHAPE varies
-// per cloud via `shape_var` (round domes vs tapered towers).
-float CumulusHeightGradientVarying (float h, float top_frac, float shape_var) {
-    // Crisper base ramp (3.5% of the layer ~ 70 m): the condensation level is sharp.
-    float bottom    = smoothstep(0.0f, 0.035f, h);
-    float nh        = saturate(h / max(top_frac, 0.05f));
-    // Dome start varies with shape_var: round -> more tapered.
-    float dome_start = lerp(0.55f, 0.75f, shape_var);
-    float dome      = 1.0f - smoothstep(dome_start, 1.0f, nh);
-    return bottom * dome;
+// Photon-style subtractive height shaping. The bottom ramp runs before detail erosion;
+// FinishCarvedCumulusDensity applies the complementary edge lift and bottom wisps after it.
+float CarveCumulusHeight (float density, float nh) {
+    nh = saturate(nh);
+    density -= smoothstep(0.20f, 1.0f, nh) * Cloud.HeightCarve;
+    density *= smoothstep(0.0f, 0.20f, nh);
+    return max(density, 0.0f);
 }
 
-// Coarse LOD density: thresholded coverage × height gradient, used by the cone/mip LOD
-// early-out (lod_factor >= 0.99). Applies the SAME height contraction as the full path
-// (EvaluateCloudDensity stage 3) so far clouds keep the narrow-top silhouette. type_m is
-// the cloud-type morph amount (Cb side keeps dense cores aloft), mirrored from the caller.
-float CoarseLodDensity (float coverage, float height_frac, float top_frac, float shape_var, float type_m = 0.0f) {
-    float nh_c = saturate(height_frac / max(top_frac, 0.05f));
-    float contract_floor = lerp(0.35f, 0.65f, saturate(max(type_m, 0.0f)));
-    float cov_eff = coverage * lerp(1.0f, contract_floor, nh_c * nh_c);
-    float thresholded = saturate((2.0f * cov_eff - 1.0f) / max(cov_eff, 1e-4f));
-    return thresholded * CumulusHeightGradientVarying(height_frac, top_frac, shape_var);
+float FinishCarvedCumulusDensity (float density, float nh) {
+    float edge = lerp(3.0f, 12.0f, saturate(nh));
+    density = (density + density * edge) / (1.0f + density * edge);
+    return density * (0.10f + 0.90f * smoothstep(0.20f, 0.70f, nh));
 }
 
-// Combine the baked channels: warped Worley octaves with decreasing weights, carved by
-// the clustering channel.
-float CombineShapeDensity (float4 shape) {
-    float3 w = float3(0.625f, 0.25f, 0.125f);
-    if (Cloud.DensityOctaves < 2) w.y = 0.0f;
-    if (Cloud.DensityOctaves < 3) w.z = 0.0f;
-    float base = saturate(dot(shape.rgb, w) / (w.x + w.y + w.z));
-
-    float clustering = saturate(shape.a * 1.6f - 0.3f);
-    return base * lerp(1.0f, clustering, 0.55f);
-}
-
-// Perlin-Worley shape combine (prototype stage P1-1 / GPU Pro 7): channel A is the
-// Perlin-Worley base, remapped by the Worley fBm (low_fbm boosts the dense core).
-float CombineShapePerlinWorley (float4 shape) {
-    float3 w = float3(0.625f, 0.25f, 0.125f);
-    if (Cloud.DensityOctaves < 2) w.y = 0.0f;
-    if (Cloud.DensityOctaves < 3) w.z = 0.0f;
-    // low_fbm source = shape.rgb (center-high Worley octaves); shape.a = Perlin-Worley.
-    float low_fbm = dot(shape.rgb, w);
-    // pw_result (center-high) sets the body envelope; low_fbm boosts the dense core
-    // (up to 2x at cloud centers) and leaves clearings near zero.
-    float s = shape.a * lerp(0.5f, 1.0f, low_fbm);
-    // pw window recalibrated for the periodic bake: s clusters ~[0.5, 0.95] at cloud
-    float remapped = saturate((s - 0.42f) / (0.92f - 0.42f));
-    return pow(remapped, 1.4f);
-}
-
-// The Worley octave mix is naturally bright; push contrast for an internal density gradient.
-float ShapeContrast (float shape) {
-    return saturate(smoothstep(0.35f, 1.05f, shape) * 1.15f); // higher lower-bound for internal density gradient
-}
-
-// Combine the four baked detail octave channels (same decreasing-weight scheme as the
-// shape mix; all four octaves always contribute - the detail texture is tiny, so there
-// is no cvar to gate them).
-float CombineDetailDensity (float4 detail) {
-    // All four octaves contribute; the previous 0.0 weight on W wasted the finest
-    // erosion channel baked into the texture.
-    float4 w = float4(0.5f, 0.25f, 0.15f, 0.1f);
-    return saturate(dot(detail, w));
+// Coarse LOD follows the same coverage, height carve and edge lift as the full path.
+// The threshold uses the mean base-field approximation to avoid a second 3D texture tap.
+float CoarseLodDensity (float coverage, float height_frac, float top_frac) {
+    float nh = saturate(height_frac / max(top_frac, 0.05f));
+    if (nh >= 1.0f) return 0.0f;
+    float thresholded = saturate((2.0f * coverage - 1.0f) / max(coverage, 1e-4f));
+    float carved = CarveCumulusHeight(thresholded, nh);
+    return FinishCarvedCumulusDensity(carved, nh);
 }
 
 // ------------------------------------------------------------------
@@ -640,212 +603,74 @@ float EvaluateHighBandDensity (float3 world, float density_mip) {
     return d * Cloud.HighBandDensityScale;
 }
 
-// Compose the cloud density at a world position. Pipeline (Nubis, Schneider SIGGRAPH
-// 2015): coverage early-out -> baked aux fields -> shape noise x height gradient ->
-// coverage threshold with height contraction -> detail erosion.
+// Compose the low-band density from a Perlin-Worley body, a coverage threshold,
+// subtractive height shaping and density-protected detail erosion. The high band has
+// its own thin-slab recipe above; both bands share this entry point with the path tracer.
 float EvaluateCloudDensity (float3 world, float density_mip = 0.0f, bool skip_detail = false) {
-    // Band dispatch by altitude BEFORE any texture fetch: the low-band coverage
-    // early-out below must not suppress high-band clouds overhead, and the empty gap
-    // between the bands must not pay for the 3D fetches. (Bit-identical to the single-band
-    // path: CumulusHeightGradientVarying is exactly 0 beyond h in [0, 1], and the baked
-    // aux base_offset reaches at most +-300 m.)
     if (world.y >= Cloud.HighBandFloor) return EvaluateHighBandDensity(world, density_mip);
-    if (world.y > Cloud.HeightCeil + 300.0f) return 0.0f; // the gap between the bands
-    // cells per texture period (x/z). Vertical: the shape texture's [0,1] in Y maps to the
-    // FULL layer thickness, so the bake's 6 vertical cells span HeightCeil-HeightFloor
-    // (no vertical wrap inside the cloud band).
+    if (world.y > Cloud.HeightCeil + 300.0f) return 0.0f;
+
     float cells_xz = clamp(round(Cloud.DensityFrequency), 4.0f, 32.0f);
-    float layer_thick0 = max(Cloud.HeightCeil - Cloud.HeightFloor, 1e-4f);
+    float layer_thickness = max(Cloud.HeightCeil - Cloud.HeightFloor, 1e-4f);
     float3 tile_scale = float3(Cloud.DensityTileSize * cells_xz,
-                               layer_thick0,
+                               layer_thickness,
                                Cloud.DensityTileSize * cells_xz);
 
-    // ---- coverage field: baked 2D weather map (one texture fetch replaces the
-    // per-sample procedural coverage evaluation) ----
-    float cov = saturate(Cloud.Coverage);
-    float cloud_type = 0.5f; // cumulus (legacy shape) when coverage comes from the scalar cvar
+    float coverage = saturate(Cloud.Coverage);
     if (Cloud.UseCoverageMap != 0) {
-        // R = coverage, G = cloud type (0 = stratus .. 0.5 = cumulus .. 1 = Cb). The
-        // procedural bake (BakeCloudCoverage) derives G from the patch/drift instability;
-        // an authored weather map owns both channels outright.
-        float4 cov_tap = CloudCoverageMap.SampleLevel(LinearWrapSampler, world.xz / Cloud.CoverageExtent, 0);
-        cov = cov_tap.r;
-        cloud_type = cov_tap.g;
-        // Cheap early-out (threshold 0.005): only genuinely-clear pixels skip the 3D
-        // texture samples; the soft edge below keeps the [0, 0.04] band continuous.
-        if (cov <= 0.005f) return 0.0f;
+        coverage = CloudCoverageMap.SampleLevel(
+            LinearWrapSampler, world.xz / Cloud.CoverageExtent, 0).r;
     }
+    if (coverage <= 0.005f) return 0.0f;
 
-    // ---- cone/mip LOD (from step size, see ComputeDensityConeMip) ----
-    float lod_factor = saturate(density_mip / 3.0f);
-    // Per-position 2D fields (base altitude offset, top modulator, shape variation,
-    // vertical warp) come from ONE baked tap (CloudAuxField) — their analytic FBM form
-    // cost ~14 Perlin octaves per density sample, the dominant march / path-tracer
-    // expense. The warp is periodized at CoverageExtent by the bake.
+    // One baked tap supplies condensation offset, local top and vertical shape warp.
     float4 aux = CloudAuxField.SampleLevel(LinearWrapSampler, world.xz / Cloud.CoverageExtent, 0);
-    float base_offset = (aux.r - 0.5f) * 600.0f;   // +-300 m condensation-level variation
-    float h_global = (world.y - Cloud.HeightFloor - base_offset) / layer_thick0;
-    float top_frac  = lerp(0.10f, 0.55f, smoothstep(0.25f, 0.85f, cov)) * (0.85f + 0.30f * aux.g);
-    float shape_var = aux.b;
+    float base_offset = (aux.r - 0.5f) * 600.0f;
+    float height_frac = (world.y - Cloud.HeightFloor - base_offset) / layer_thickness;
+    if (height_frac <= 0.0f || height_frac >= 1.0f) return 0.0f;
+    float top_frac = lerp(0.10f, 0.55f, smoothstep(0.25f, 0.85f, coverage))
+                   * (0.85f + 0.30f * aux.g);
+    float nh = saturate(height_frac / max(top_frac, 0.05f));
 
-    // Cloud-type morph amount in [-1, 1] (stratus .. Cb). TypeStrength = 0 (or type = 0.5)
-    // makes every morph below multiply/divide by exactly 1 -> the bit-exact legacy
-    // (type-agnostic) density field, which is also what the reference path tracer sees.
-    float type_m = (cloud_type - 0.5f) * 2.0f * Cloud.TypeStrength;
-    // Top height: stratus decks stay thin and flat, Cb columns tower toward the layer top.
-    top_frac *= 1.0f + type_m * (type_m >= 0.0f ? 0.75f : 0.7f);
-    float nh_cloud = saturate(h_global / max(top_frac, 0.05f));
+    float lod_factor = saturate(density_mip / 3.0f);
+    if (lod_factor >= 0.99f)
+        return CoarseLodDensity(coverage, height_frac, top_frac) * Cloud.DensityScale;
 
-    // Pure coarse early-out: skip ALL 3D texture sampling for far samples.
-    if (Cloud.UsePWShape != 0 && Cloud.UseCumulusProfile != 0 && lod_factor >= 0.99f) {
-        return CoarseLodDensity(cov, h_global, top_frac, shape_var, type_m) * Cloud.DensityScale;
-    }
-
-    // ---- shape noise (baked; octave weights applied at march time) ----
     float3 shape_uv = world / tile_scale;
-    shape_uv.y += (aux.a - 0.5f) * 0.04f; // ~4% of the layer — vertical variety, flat base kept
-    // Cb anvil: lower the horizontal shape frequency toward the top so the crown spreads
-    // sideways (a divide by exactly 1 on the stratus/legacy side is bit-identical).
-    shape_uv.xz /= 1.0f + max(type_m, 0.0f) * 1.2f * smoothstep(0.45f, 1.0f, nh_cloud);
+    shape_uv.y += (aux.a - 0.5f) * 0.04f;
+    float4 shape = CloudDensity.SampleLevel(LinearWrapSampler, shape_uv, density_mip);
 
-    float4 shape4 = CloudDensity.SampleLevel(LinearWrapSampler, shape_uv, density_mip);
+    float worley_fbm = dot(shape.rgb, float3(0.50f, 0.30f, 0.20f));
+    float base = remap(shape.a, worley_fbm - 1.0f, 1.0f, 0.0f, 1.0f);
+    // The dilation remap has a positive lower bound with the current baked noise.
+    // Restore a true-zero range before applying coverage.
+    base = remap(base, Cloud.BaseRemapFloor, 1.0f, 0.0f, 1.0f);
+
     float density;
-
-    if (Cloud.UsePWShape != 0 && Cloud.UseCumulusProfile != 0) {
-        // ====================================================================
-        // NUBIS DENSITY PIPELINE (Schneider, SIGGRAPH 2015).
-
-        // Billowy dilation weights lean on the BASE Worley octave for rounder, larger
-        // billows (the old fine-leaning 0.28/0.36/0.36 made every cloud equally lumpy).
-        float3 worley_w = float3(0.50f, 0.30f, 0.20f);
-        float worley_fbm = dot(shape4.rgb, worley_w);
-        float base = remap(shape4.a, worley_fbm - 1.0f, 1.0f, 0.0f, 1.0f);
-
-        // (2) Cumulus height gradient with per-cloud top (big domes vs short clouds).
-        float hg = CumulusHeightGradientVarying(h_global, top_frac, shape_var);
-        base *= hg;
-
-        // (3) Coverage threshold with HEIGHT CONTRACTION (下宽上窄 + cauliflower tops).
-        // Cb morph: the contraction floor rises so towering columns keep dense cores
-        // aloft instead of tapering to cauliflower puffs.
-        float contract_floor = lerp(0.35f, 0.65f, saturate(max(type_m, 0.0f)));
-        float cov_eff = cov * lerp(1.0f, contract_floor, nh_cloud * nh_cloud);
-        float full_density;
-        if (Cloud.UseCoverageMap != 0) {
-            full_density = remap(base, 1.0f - cov_eff, 1.0f, 0.0f, 1.0f);
-            // SOFT coverage edge (replaces the old hard `cov <= 0.02 -> 0`): a smoothstep
-            // ramp keeps the density CONTINUOUS across the clearing boundary so jittered
-            // edge samples no longer binary-jump between 0 and the remap output.
-            full_density *= smoothstep(0.0f, Cloud.EdgeGate, cov);
-        } else {
-            full_density = base * cov;
-        }
-
-        // (4) Detail erosion: Worley fBm, INVERTED near the base (HZD form), scaled up
-        // with height and gated off at the flat base. skip_detail: light-march samples
-        // integrate over cells >> the detail wavelength — erosion averages out there.
-        if (Cloud.UseDetail != 0 && !skip_detail && full_density > 0.0f) {
-            float3 detail_coord = world / Cloud.DetailTileSize;
-            float4 detail4 = CloudDetail.SampleLevel(LinearWrapSampler, detail_coord, density_mip);
-            float detail_fbm = dot(detail4.rgb, float3(0.625f, 0.25f, 0.125f));
-            // detail_mod inverts below/above the condensation ramp so the base stays wispy
-            // and the crown is carved. The legacy rate (h*10) completes the inversion at
-            // h_global = 0.10, i.e. 200 m above the layer base — INSIDE a typical cloud
-            // (median height ~330 m), so the carve flips sign in the middle of the body and
-            // punches a hole through 20% of cloud columns (measured runs>1: 20.4% at rate 10
-            // vs 1.0% at rate 4). Lower rates push the inversion higher; 10 = legacy.
-            float detail_mod = lerp(detail_fbm, 1.0f - detail_fbm,
-                                    saturate(h_global * Cloud.CloudDetailInvertRate));
-            float erosion_scale = lerp(0.25f, 2.5f, smoothstep(0.10f, 0.85f, nh_cloud));
-            float erosion = detail_mod * Cloud.DetailErosion * erosion_scale
-                          * smoothstep(0.0f, 0.12f, h_global); // flat-base gate
-            // Fringe-fade gate (2026-08-20): where the pre-erosion density is thin,
-            // subtractive erosion (remap) carves THROUGH and shatters the region into
-            // detached popcorn shreds hovering around cloud crowns. Scaling erosion down
-            // at low density turns those fringes into continuous wispy veils instead;
-            // thick cores keep the full carve.
-            // EDGE LOOK: the 0.15 floor keeps only 15% of the carve at the fringe, so the
-            // silhouette is a smooth blob boundary (an alpha-like fade) rather than the
-            // ragged, eroded edge of a real cumulus. FringeErosion raises the floor toward
-            // 1.0 so the detail carve reaches the boundary. 0.15 = legacy (bit-exact).
-            erosion *= lerp(Cloud.FringeErosion, 1.0f, smoothstep(0.04f, 0.40f, full_density));
-            // Cloud-type morph: Cb cores get a harder cauliflower carve, stratus decks
-            // stay smooth (a multiply by exactly 1 on the legacy side is bit-identical).
-            erosion *= 1.0f + type_m * 0.5f;
-            full_density = remap(full_density, erosion, 1.0f, 0.0f, 1.0f);
-        }
-
-        density = full_density;
-        if (density <= 0.0f) return 0.0f;
+    if (Cloud.UseCoverageMap != 0) {
+        density = remap(base, 1.0f - coverage, 1.0f, 0.0f, 1.0f);
+        density *= smoothstep(0.0f, Cloud.EdgeGate, coverage);
     } else {
-        // ====================================================================
-        // LEGACY PATH (A/B comparison): the previous multi-stage approach.
-        float shape = Cloud.UsePWShape != 0
-            ? CombineShapePerlinWorley(shape4)
-            : ShapeContrast(CombineShapeDensity(shape4));
-
-        float height_gradient;
-        float h;
-        if (Cloud.UseCumulusProfile != 0) {
-            float top_noise = ProtoPerlin3Periodic(
-                float3(world.x * 2.7f / Cloud.CoverageMapScale, 0.0f, world.z * 2.7f / Cloud.CoverageMapScale),
-                Cloud.DensitySeed + 4000u,
-                float3(2.7f, 1.0f, 2.7f)) * 0.5f + 0.5f;
-            float local_top = 0.35f + 0.90f * top_noise;
-            h = h_global / local_top;
-            h = min(h, 1.5f);
-            float bottom = smoothstep(0.0f, 0.08f, h);
-            float top = 1.0f - smoothstep(0.55f, 1.1f, h);
-            height_gradient = bottom * top;
-            float width_noise = ProtoPerlin3Periodic(
-                float3(world.x * 3.3f / Cloud.CoverageMapScale, (world.y - Cloud.HeightFloor) * 1.0f / layer_thick0, world.z * 3.3f / Cloud.CoverageMapScale),
-                Cloud.DensitySeed + 3000u,
-                float3(3.3f, 1.0f, 3.3f)) * 0.5f + 0.5f;
-            float width_mod = 0.55f + 0.45f * width_noise;
-            float h_factor = sin(3.14159f * min(h, 1.0f));
-            float width_effect = 1.0f - (1.0f - width_mod) * (1.0f - h_factor);
-            height_gradient *= width_effect;
-        } else {
-            h = h_global;
-            height_gradient = smoothstep(0.0f, 0.25f, h) * (1.0f - smoothstep(0.55f, 1.0f, h));
-        }
-        density = shape * height_gradient;
-
-        if (Cloud.UseCoverageMap != 0) {
-            float thr_lo = saturate(1.0f - cov * 1.15f);
-            float thr_hi = saturate(thr_lo + 0.35f);
-            density = smoothstep(thr_lo, thr_hi, density);
-            density *= smoothstep(0.0f, 0.04f, cov); // soft edge, same as the Nubis path
-        } else {
-            density *= cov;
-        }
-
-        if (Cloud.UseDetail != 0 && density > 0.0f) {
-            // Detail erosion noise: sampled isotropically in world space (all axes use
-            // the same detail tile size).
-            float3 detail_coord = world / Cloud.DetailTileSize;
-            float4 detail4 = CloudDetail.SampleLevel(LinearWrapSampler, detail_coord, density_mip);
-            float hf = CombineDetailDensity(detail4);
-            float modifier;
-            float amount;
-            if (Cloud.UseCumulusProfile != 0) {
-                float base_boost = 1.0f - smoothstep(0.0f, 0.5f, h_global);
-                modifier = (1.0f - hf) * (0.5f + 0.5f * base_boost);
-                amount = modifier * Cloud.DetailErosion;
-                amount *= saturate(1.0f - density * 0.8f);
-            } else {
-                float base_falloff = pow(saturate(1.0f - h_global), 1.5f);
-                amount = Cloud.DetailErosion * (1.0f - hf) * (0.25f + 0.75f * base_falloff);
-            }
-            density = saturate((density - amount) / max(1.0f - amount, 1e-4f));
-            density = pow(saturate(density), 0.95f);
-        }
+        density = base * coverage;
     }
 
-    if (h_global <= 0.0f || h_global >= 1.0f) return 0.0f;
-    // Density contrast push: sharpen the core/edge boundary (实芯虚边) — a solid core
-    // with a thinner soft edge instead of uniformly fluffy cotton.
-    density = pow(saturate(density), 1.4f);
+    density = CarveCumulusHeight(density, nh);
+    if (nh >= 1.0f) return 0.0f;
+
+    if (Cloud.UseDetail != 0 && !skip_detail && density > 0.0f) {
+        float3 detail_coord = world / Cloud.DetailTileSize;
+        float4 detail = CloudDetail.SampleLevel(LinearWrapSampler, detail_coord, density_mip);
+        float protection = lerp(1.0f, 1.0f - density * density, Cloud.DetailCoreProtection);
+        float detail_fade = 0.60f
+            + 0.20f * smoothstep(0.85f, 1.0f, 1.0f - nh)
+            - 0.35f * smoothstep(0.05f, 0.50f, nh);
+        float erosion = (0.33f * detail.r * detail.r
+                       + 0.40f * detail.a * detail.a * detail_fade)
+                      * Cloud.DetailErosion * protection;
+        density = max(density - erosion, 0.0f);
+    }
+
+    density = FinishCarvedCumulusDensity(density, nh);
     return density * Cloud.DensityScale;
 }
 
