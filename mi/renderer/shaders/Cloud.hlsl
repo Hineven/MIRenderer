@@ -287,12 +287,7 @@ float HenyeyGreenstein (float cos_theta, float g) {
     return (1.0f - g2) / (4.0f * 3.14159265f * max(denom * sqrt(denom), 1e-8f));
 }
 
-// ------------------------------------------------------------------
-// Preintegrated cloud sun-energy LUT (B1). 3D: E(cos_theta, tau_far, density).
-// tau_far = optical depth of the sun veil above the sample (real 6-step light march);
-// density = the sample's segment density — the 3rd axis separates dense-pocket diffusion
-// from wisp edges, which (cos, tau) provably cannot (2D basis-fit floor ~0.153 cloud-L1;
-// the density axis removes ~31% of the sun-term residual, 4-view gate).
+// Precomputed slab multi-scatter table used by lighting mode 2.
 static const uint  kCloudLightLUTRes    = 64;   // cos axis texels
 static const uint  kCloudLightLUTResT   = 16;   // tau axis texels
 static const uint  kCloudLightLUTResD   = 16;   // density axis texels
@@ -301,123 +296,10 @@ static const float kCloudLightLUTDensMax = 1.6f;
 Texture3D<float4>   CloudLightingLUT;            // march-time sample (see the march loop)
 RWTexture3D<float4> CloudLightingLUTOutput;      // bake target
 
-// fit-grid geometry: 8 cos cells over [-1,1], 6 tau cells over [0,8], 4 dens cells over
-// [0,1.6]. A warped 12x8x2 non-uniform variant was tried (sweep_v3): better pure-LUT but
-// the deployed split mode regressed (fine peak cells duplicate the analytic direct term);
-// uniform 8x6x4 + split stays the champion (tmp/eval_cloud/ROADMAP.md).
-static const float kFitCosW = 0.25f;      // 2.0 / 8
-static const float kFitTauW = 1.33333f;   // 8.0 / 6
-static const float kFitDensW = 0.4f;      // 1.6 / 4
-
-// Fitted split corrections on the ANALYTIC direct/ambient terms, applied AT MARCH TIME
-// (see the march loop): the direct term never goes through the LUT (bake-time folding
-// clamps the HG forward peak to the cos-texel-63 value, 1.7-1.8x cos/tau-edge residuals).
-// kDirectTauCorr: per-channel direct scale vs the pixel's TOTAL view tau -ln(T_final)
-//   (skip-roulette thin-segment miss; replaces the former scalar kDirectSplitS).
-// kAmbientTauCorr: sky-ambient scale vs the segment's SUN-VEIL tau (light_tau), rows
-//   keyed by sun elevation sin {0.1094, 0.2503, 0.7071, 0.8660} (6.3/14.5/45/60 deg).
-// Both are 6-knot PWL tables, knots {0, .5, 1, 2, 3.5, 5.5} clamped outward;
-// emit_split.py rewrites them (identity defaults = uncorrected chain).
-static const float3 kDirectTauCorr[6] = { float3(0.9672f, 1.0675f, 1.0650f), float3(0.9672f, 1.0675f, 1.0650f), float3(0.9672f, 1.0675f, 1.0650f), float3(0.9672f, 1.0675f, 1.0650f), float3(0.9672f, 1.0675f, 1.0650f), float3(0.9672f, 1.0675f, 1.0650f) };
-// B tables: refit for the GEOMETRIC light march (r.cloud.light.step_growth > 1, fitted
-// at 6x125 g1.6 by fit11_geo.py, emitted by emit_geo.py). Selected per use site by the
-// growth cvar. Values identical to the A tables = uncorrected geo chain.
-static const float3 kDirectTauCorrB[6] = {
-    float3(1.2649f, 1.3260f, 1.3300f), float3(1.3380f, 1.4025f, 1.4075f),
-    float3(1.3087f, 1.3784f, 1.3808f), float3(1.1952f, 1.2648f, 1.2625f),
-    float3(2.1723f, 2.0882f, 2.0465f), float3(3.1603f, 2.9247f, 2.8445f) };
-static const float3 kAmbientTauCorr[4][6] = {
-    // sunset row (6.3 deg): boosts the ambient fill with sun-veil tau where the measured
-    // PT core deficit lives (fit11 stage-A q x (0.15/0.888), 2026-08-20).
-    { float3(0.8510f, 0.7303f, 0.7438f), float3(0.8719f, 0.7701f, 0.8002f), float3(1.0478f, 0.9276f, 0.9631f), float3(1.4447f, 1.2523f, 1.3020f), float3(1.9227f, 1.6694f, 1.8186f), float3(3.3320f, 2.9937f, 3.3780f) },
-    { float3(1.0000f, 1.0000f, 1.0000f), float3(1.0000f, 1.0000f, 1.0000f), float3(1.0000f, 1.0000f, 1.0000f), float3(1.0000f, 1.0000f, 1.0000f), float3(1.0000f, 1.0000f, 1.0000f), float3(1.0000f, 1.0000f, 1.0000f) },
-    { float3(1.0000f, 1.0000f, 1.0000f), float3(1.0000f, 1.0000f, 1.0000f), float3(1.0000f, 1.0000f, 1.0000f), float3(1.0000f, 1.0000f, 1.0000f), float3(1.0000f, 1.0000f, 1.0000f), float3(1.0000f, 1.0000f, 1.0000f) },
-    { float3(1.0000f, 1.0000f, 1.0000f), float3(1.0000f, 1.0000f, 1.0000f), float3(1.0000f, 1.0000f, 1.0000f), float3(1.0000f, 1.0000f, 1.0000f), float3(1.0000f, 1.0000f, 1.0000f), float3(1.0000f, 1.0000f, 1.0000f) } };
-// Geo light-march (B) ambient rows — same layout/semantics as kAmbientTauCorr.
-static const float3 kAmbientTauCorrB[4][6] = {
-    { float3(0.8262f, 0.7459f, 0.7427f), float3(0.8021f, 0.7567f, 0.8007f), float3(0.9710f, 0.9210f, 1.0011f), float3(1.5091f, 1.3358f, 1.3996f), float3(2.4050f, 2.0589f, 2.2032f), float3(3.3784f, 3.3784f, 3.3784f) },
-    { float3(0.0000f, 0.0000f, 0.0000f), float3(0.0000f, 0.0000f, 0.0000f), float3(0.3644f, 0.4391f, 0.6262f), float3(0.4752f, 0.5858f, 0.7932f), float3(0.8729f, 0.9362f, 1.1203f), float3(2.0918f, 2.0287f, 2.3294f) },
-    { float3(0.7083f, 0.6848f, 0.6851f), float3(0.7461f, 0.7149f, 0.7198f), float3(0.8725f, 0.8235f, 0.8333f), float3(1.1248f, 1.0475f, 1.0507f), float3(1.4967f, 1.3934f, 1.3922f), float3(2.1425f, 2.0001f, 2.0027f) },
-    { float3(0.0000f, 0.0000f, 0.0000f), float3(0.0000f, 0.0000f, 0.1007f), float3(0.7702f, 0.7558f, 0.7832f), float3(0.9987f, 0.9642f, 0.9879f), float3(1.7027f, 1.5477f, 1.5084f), float3(2.3120f, 2.3220f, 2.3601f) } };
-
-// [T-CHANNEL SKIP/STEP BIAS CORRECTION] the production march (42 steps + x4 empty-skip)
-// under-integrates view optical depth (skip-roulette / step-count Jensen bias on T; both
-// vanish at 256 steps — measured bin-mean tau_raw -> tau_true map, ~+0.44 additive tau at
-// moderate depth). PWL through the measured map, evaluated at the raw -ln(T); radiance
-// channels are fitted against PT and stay untouched. Production (DebugMode 0) only —
-// diagnostic exports keep the raw T so the fit chain stays comparable across sessions.
-static const float kTransTauCorr[6] = { 0.0f, 0.766f, 1.348f, 2.313f, 3.715f, 5.414f };
-
-// Shared abscissae of the 6-knot correction tables above.
-static const float kTauCorrKnots[6] = { 0.0f, 0.5f, 1.0f, 2.0f, 3.5f, 5.5f };
-
-// Scalar PWL evaluation of a 6-knot table at view tau (same abscissae as EvalTauCorr6).
-float EvalTauCorr1 (const float knots[6], float tau) {
-    if (tau <= kTauCorrKnots[0]) return knots[0];
-    [unroll]
-    for (int j = 1; j < 6; j++) {
-        if (tau < kTauCorrKnots[j]) {
-            float t = (tau - kTauCorrKnots[j - 1]) / (kTauCorrKnots[j] - kTauCorrKnots[j - 1]);
-            return lerp(knots[j - 1], knots[j], t);
-        }
-    }
-    return knots[5];
-}
-
-// Piecewise-linear evaluation of a 6-knot correction table at view tau (clamped).
-float3 EvalTauCorr6 (const float3 knots[6], float tau) {
-    if (tau <= kTauCorrKnots[0]) return knots[0];
-    [unroll]
-    for (int j = 1; j < 6; j++) {
-        if (tau < kTauCorrKnots[j]) {
-            float t = (tau - kTauCorrKnots[j - 1]) / (kTauCorrKnots[j] - kTauCorrKnots[j - 1]);
-            return lerp(knots[j - 1], knots[j], t);
-        }
-    }
-    return knots[5];
-}
-
-// Ambient correction row for the current sun elevation (PWL over the three rows).
-// Ambient response-law correction on the SUN-VEIL tau axis, 4 elevation rows keyed by
-// sun_dir_y (toward-sun y): sunset 6.3 deg / lowsun 14.5 deg / midsun 45 deg / highsun 60 deg.
-// geo selects the geometric-light-march (B) table set.
-float3 EvalAmbientTauCorr (float tau, float sun_dir_y, bool geo) {
-    static const float kElev[4] = { 0.1094f, 0.2503f, 0.7071f, 0.8660f };
-    if (sun_dir_y <= kElev[0])
-        return geo ? EvalTauCorr6(kAmbientTauCorrB[0], tau) : EvalTauCorr6(kAmbientTauCorr[0], tau);
-    [unroll]
-    for (int r = 1; r < 4; r++) {
-        if (sun_dir_y < kElev[r]) {
-            float t = (sun_dir_y - kElev[r - 1]) / (kElev[r] - kElev[r - 1]);
-            float3 a = geo ? EvalTauCorr6(kAmbientTauCorrB[r - 1], tau) : EvalTauCorr6(kAmbientTauCorr[r - 1], tau);
-            float3 b = geo ? EvalTauCorr6(kAmbientTauCorrB[r], tau) : EvalTauCorr6(kAmbientTauCorr[r], tau);
-            return lerp(a, b, t);
-        }
-    }
-    return geo ? EvalTauCorr6(kAmbientTauCorrB[3], tau) : EvalTauCorr6(kAmbientTauCorr[3], tau);
-}
-
-float FitBump (float x, float center, float width) {
-    float b = cos(clamp((x - center) / width, -1.0f, 1.0f) * 1.57079632f);
-    return b * b;
-}
-
-// [SLAB-MS-TABLE BEGIN] canonical-slab Monte Carlo multi-scatter tables
-// (tmp/slab_bake/slab_bake.py + slab_side_bake.py; rewritten by tmp/slab_bake/emit_slab.py).
-// e_ms(sun_elevation_y, cos_theta, veil_tau): multi-scatter sun energy per unit
-// SunIrradiance, DIRECT TERM EXCLUDED (the march adds HG*exp(-tau) analytically).
-// Pure scattering, 12 bounces, 400k paths/texel. Phase = the renderer's WATER-band
-// dual-lobe blend 0.75*HG(0.6) + 0.25*HG(-0.2) (NEE blend + mixture sampling, exactly
-// ReferencePathTracer.hlsl's phase; baked by tmp/slab_bake/slab_bake_duallobe.py).
-// The blend is FIXED at the shipped phase cvar defaults — the table does not follow
-// runtime phase changes (below HighBandFloor = 9km, i.e. all water-band clouds).
-// veil_tau is the SLANT optical depth along the sun path (matches the march's light_tau tap).
-// Scale invariance in optical units makes the fitted LUT's density axis degenerate.
-// Two entry-surface geometries (the march blends them by sun-facing projected area):
-//   kSlabMS:     half-infinite slab, light enters through the horizontal TOP
-//   kSlabMSSide: half-space behind a VERTICAL sun-facing wall — the broken-field
-//                gap geometry that dominates at low sun (top entry dies as
-//                exp(-tau/sun_y) while side entry dies as exp(-tau/cz)).
+// [SLAB-MS-TABLE BEGIN]
+// Canonical-slab Monte Carlo multi-scatter tables. Direct scattering is evaluated separately
+// in the march. The table uses the default water-cloud phase and does not track phase CVars.
+// Scale invariance in optical units makes the third (density) LUT axis redundant.
 static const float kSlabElev[5] = { 0.08f, 0.20f, 0.40f, 0.65f, 0.90f };
 static const float kSlabTau[6]  = { 0.00f, 0.50f, 1.50f, 3.00f, 5.00f, 8.00f };
 static const float kSlabMS[5][8][6] = {
@@ -573,211 +455,15 @@ float EvalSlabMSSide (float sun_y, float cos_t, float tau) {
 void BakeCloudLightingLUT (uint3 tid : SV_DispatchThreadID) {
     if (any(tid >= uint3(kCloudLightLUTRes, kCloudLightLUTResT, kCloudLightLUTResD))) return;
     float cos_t = (float(tid.x) + 0.5f) / float(kCloudLightLUTRes) * 2.0f - 1.0f;
-    float tau   = (float(tid.y) + 0.5f) / float(kCloudLightLUTResT) * kCloudLightLUTTauMax;
-    float dens  = (float(tid.z) + 0.5f) / float(kCloudLightLUTResD) * kCloudLightLUTDensMax;
-    // [FITCAMPAIGN-3D basis probe] DebugMode in [100, 164): THREE smooth basis bumps of
-    // the 8x6x4 (cos x tau x dens) grid packed into the R/G/B channels as the whole LUT
-    // (batch b = DebugMode - 100 carries probes 3b, 3b+1, 3b+2; probe k = kr*24 + kt*4 + kd).
-    // The march response is per-channel linear in the LUT (out[c] = SunIrr[c] * e_sun[c]
-    // * achromatic weights), so one render measures three basis responses; the offline fit
-    // normalizes each channel by its own SunIrr[c] to recover the achromatic response.
-    if (Cloud.DebugMode >= 100 && Cloud.DebugMode < 164) {
-        int batch = Cloud.DebugMode - 100;
-        float3 e = 0.0f;
-        [unroll] for (int ch = 0; ch < 3; ch++) {
-            int probe = batch * 3 + ch;
-            int kr = probe / 24, kt = (probe / 4) % 6, kd = probe % 4;
-            e[ch] = FitBump(cos_t, -1.0f + (float(kr) + 0.5f) * kFitCosW, kFitCosW)
-                  * FitBump(tau, (float(kt) + 0.5f) * kFitTauW, kFitTauW)
-                  * FitBump(dens, (float(kd) + 0.5f) * kFitDensW, kFitDensW);
-        }
-        CloudLightingLUTOutput[tid] = float4(e, 1.0f);
-        return;
+    float tau = (float(tid.y) + 0.5f) / float(kCloudLightLUTResT) * kCloudLightLUTTauMax;
+    float sy = Cloud.SunDirection.y;
+    float e_ms = EvalSlabMS(sy, cos_t, tau);
+    if (Cloud.MsSideWeight > 0.0f) {
+        float cz = sqrt(max(1.0f - sy * sy, 1e-6f));
+        float w_side = saturate(cz / max(sy + cz, 1e-4f) * Cloud.MsSideWeight);
+        e_ms = lerp(e_ms, EvalSlabMSSide(sy, cos_t, tau), w_side);
     }
-    // [DIRECT-BASIS probe] DebugMode 300/302: the LUT carries ZERO and the march adds the
-    // analytic direct HG(cos)*exp(-light_tau) at march time (flat 1.0 correction) — the
-    // response render measures the deployed direct channel EXACTLY (no LUT texel clamps),
-    // so the offline fit can subtract it and solve the LUT for the INDIRECT residual only.
-    // 302 skips the 64 internal march reps (unusable with fine light-march overrides).
-    if (Cloud.DebugMode == 300 || Cloud.DebugMode == 302) {
-        CloudLightingLUTOutput[tid] = float4(0.0f.xxx, 1.0f);
-        return;
-    }
-
-    // [DIRECT-NOEXP probe] DebugMode 301: HG(cos) ONLY (no exp(-tau)) — paired with mode
-    // 300 (HG*exp) it cancels every common factor (phase, sigma integral, SunIrr), so
-    // response300/response301 = the march's effective sun transmittance and
-    // true_direct/response301 = the PT's — isolating WHERE the 6.6x direct mismatch lives.
-    if (Cloud.DebugMode == 301) {
-        CloudLightingLUTOutput[tid] = float4(HenyeyGreenstein(cos_t, Cloud.PhaseG).xxx, 1.0f);
-        return;
-    }
-
-    // [SLAB-MC MODE] MsMode 2: canonical-slab Monte Carlo table replaces the fitted
-    // bumps. The sun-elevation axis is interpolated at bake time (rebaked on sun move);
-    // the density axis is degenerate in the uniform slab (optical scale invariance).
-    // The TOP-entry table alone starves low-sun lighting: a half-infinite slab only
-    // admits light through its top (grazing entry dies as exp(-tau/sun_y)), while real
-    // broken cumulus are side-lit through their vertical walls and the gaps between
-    // masses. Blend in the SIDE-entry (vertical sun-facing wall) table by the
-    // sun-facing projected area of a convex body: side share = cz / (sy + cz).
-    if (Cloud.MsMode == 2u) {
-        float sy = Cloud.SunDirection.y;
-        float e_ms = EvalSlabMS(sy, cos_t, tau);
-        if (Cloud.MsSideWeight > 0.0f) {
-            float cz = sqrt(max(1.0f - sy * sy, 1e-6f));
-            float w_side = saturate(cz / max(sy + cz, 1e-4f) * Cloud.MsSideWeight);
-            e_ms = lerp(e_ms, EvalSlabMSSide(sy, cos_t, tau), w_side);
-        }
-        CloudLightingLUTOutput[tid] = float4(e_ms, e_ms, e_ms, 1.0f);
-        return;
-    }
-
-    // [FITCAMPAIGN-3D result] fitted coefficients on the 8x6x4 grid (per-channel RGB),
-    // solved offline by non-negative least squares over 192 probe-basis march responses
-    // against the 512spp path-traced reference (4-view dataset). Evaluated as the SAME
-    // raised-cosine bump product the probes used, so the render equals the linear
-    // combination of probe responses EXACTLY (do not replace with a trilinear table).
-    // BUMPS ONLY: the analytic direct term is added at march time (folding it into the
-    // basis loses the HG forward peak — 1.7-1.8x cos/tau-edge residuals).
-    static const float3 kFitted3D[8][6][4] = {
-        // cos cell 0 (-0.875)
-        { float3(0.01746, 0.01726, 0.01765), float3(0.09950, 0.09771, 0.09746), float3(0.11604, 0.10946, 0.10599), float3(0.11255, 0.10694, 0.10308) },
-        { float3(0.00905, 0.00992, 0.00885), float3(0.04350, 0.03945, 0.04131), float3(0.10780, 0.10113, 0.09569), float3(0.10791, 0.10232, 0.09785) },
-        { float3(0.00875, 0.00926, 0.00781), float3(0.04176, 0.04656, 0.04745), float3(0.10257, 0.09721, 0.09123), float3(0.09898, 0.09422, 0.08985) },
-        { float3(0.00235, 0.00455, 0.00534), float3(0.00822, 0.00747, 0.00892), float3(0.08635, 0.07920, 0.07647), float3(0.08376, 0.07947, 0.07704) },
-        { float3(0.00686, 0.01001, 0.01051), float3(0.02389, 0.02551, 0.02403), float3(0.07905, 0.07107, 0.07127), float3(0.07347, 0.07030, 0.06858) },
-        { float3(0.00475, 0.00700, 0.00626), float3(0.00000, 0.00407, 0.00545), float3(0.05950, 0.06172, 0.06050), float3(0.06311, 0.06293, 0.06087) },
-        // cos cell 1 (-0.625)
-        { float3(0.01538, 0.01437, 0.01445), float3(0.11531, 0.10647, 0.10360), float3(0.12063, 0.11253, 0.10896), float3(0.11684, 0.11090, 0.10723) },
-        { float3(0.00655, 0.00758, 0.00914), float3(0.00106, 0.01990, 0.02594), float3(0.10927, 0.10373, 0.09976), float3(0.11232, 0.10699, 0.10279) },
-        { float3(0.00000, 0.00430, 0.00307), float3(0.00000, 0.00000, 0.00000), float3(0.09878, 0.09472, 0.08922), float3(0.10141, 0.09769, 0.09323) },
-        { float3(0.00305, 0.00315, 0.00130), float3(0.00000, 0.00000, 0.01118), float3(0.08059, 0.07656, 0.07501), float3(0.08432, 0.08204, 0.07896) },
-        { float3(0.00275, 0.00311, 0.00000), float3(0.01420, 0.03321, 0.03484), float3(0.06257, 0.06254, 0.06119), float3(0.06797, 0.06773, 0.06513) },
-        { float3(0.00184, 0.00438, 0.00571), float3(0.02681, 0.02183, 0.01907), float3(0.04780, 0.04775, 0.04448), float3(0.05502, 0.05670, 0.05350) },
-        // cos cell 2 (-0.375)
-        { float3(0.02844, 0.02540, 0.02460), float3(0.10074, 0.09955, 0.10236), float3(0.13152, 0.12275, 0.12026), float3(0.12594, 0.11976, 0.11640) },
-        { float3(0.00833, 0.01173, 0.01253), float3(0.10354, 0.10654, 0.10247), float3(0.14915, 0.13906, 0.13325), float3(0.12619, 0.12031, 0.11589) },
-        { float3(0.00000, 0.00547, 0.00373), float3(0.00000, 0.00544, 0.01806), float3(0.13064, 0.13286, 0.12417), float3(0.11255, 0.11041, 0.10521) },
-        { float3(0.01526, 0.01217, 0.00965), float3(0.00000, 0.00000, 0.00000), float3(0.09039, 0.09403, 0.08818), float3(0.08900, 0.08931, 0.08505) },
-        { float3(0.00868, 0.01472, 0.01789), float3(0.04307, 0.03056, 0.03336), float3(0.05779, 0.05869, 0.05504), float3(0.06449, 0.06708, 0.06340) },
-        { float3(0.00521, 0.00860, 0.00960), float3(0.00000, 0.00000, 0.00000), float3(0.01577, 0.02445, 0.01354), float3(0.04065, 0.04837, 0.04350) },
-        // cos cell 3 (-0.125)
-        { float3(0.03145, 0.02822, 0.02820), float3(0.11853, 0.11934, 0.12031), float3(0.13632, 0.13125, 0.12942), float3(0.13581, 0.12996, 0.12724) },
-        { float3(0.01231, 0.01327, 0.01363), float3(0.13074, 0.13045, 0.12907), float3(0.13449, 0.12894, 0.12524), float3(0.13098, 0.12534, 0.12182) },
-        { float3(0.01830, 0.02138, 0.01803), float3(0.03011, 0.02805, 0.02958), float3(0.10468, 0.10154, 0.09637), float3(0.11529, 0.11170, 0.10754) },
-        { float3(0.01435, 0.01237, 0.00684), float3(0.01548, 0.01577, 0.02033), float3(0.07718, 0.07659, 0.07253), float3(0.09362, 0.09346, 0.08980) },
-        { float3(0.01428, 0.02817, 0.03453), float3(0.03435, 0.02643, 0.02508), float3(0.05465, 0.05477, 0.05240), float3(0.06702, 0.07130, 0.06831) },
-        { float3(0.00291, 0.00281, 0.00093), float3(0.00000, 0.00385, 0.00435), float3(0.00249, 0.00912, 0.00977), float3(0.02732, 0.04525, 0.04343) },
-        // cos cell 4 (+0.125)
-        { float3(0.04088, 0.03723, 0.03821), float3(0.18823, 0.18707, 0.18542), float3(0.15974, 0.15366, 0.15181), float3(0.15052, 0.14358, 0.14145) },
-        { float3(0.00022, 0.00587, 0.00490), float3(0.12836, 0.12042, 0.12165), float3(0.14392, 0.13484, 0.13229), float3(0.14312, 0.13579, 0.13317) },
-        { float3(0.00826, 0.01387, 0.01184), float3(0.03143, 0.04028, 0.04125), float3(0.13555, 0.12314, 0.11935), float3(0.13459, 0.12774, 0.12451) },
-        { float3(0.00008, 0.00362, 0.00411), float3(0.02046, 0.02790, 0.02804), float3(0.12996, 0.12087, 0.11796), float3(0.12208, 0.11841, 0.11502) },
-        { float3(0.02239, 0.02616, 0.02350), float3(0.05761, 0.03406, 0.03442), float3(0.10220, 0.09763, 0.09464), float3(0.09502, 0.09591, 0.09250) },
-        { float3(0.00216, 0.00231, 0.00091), float3(0.00013, 0.00723, 0.00786), float3(0.00202, 0.00791, 0.00941), float3(0.04887, 0.05535, 0.05343) },
-        // cos cell 5 (+0.375)
-        { float3(0.05802, 0.05415, 0.05457), float3(0.24318, 0.23336, 0.23295), float3(0.18005, 0.17161, 0.17044), float3(0.16369, 0.15522, 0.15377) },
-        { float3(0.00533, 0.01132, 0.01099), float3(0.09726, 0.09659, 0.09661), float3(0.15230, 0.14445, 0.14274), float3(0.15559, 0.14744, 0.14579) },
-        { float3(0.01748, 0.01982, 0.02048), float3(0.09583, 0.08980, 0.08920), float3(0.17185, 0.16246, 0.15950), float3(0.15687, 0.14959, 0.14742) },
-        { float3(0.00631, 0.01202, 0.01144), float3(0.02572, 0.03303, 0.03203), float3(0.21611, 0.21440, 0.20625), float3(0.15775, 0.15441, 0.15067) },
-        { float3(0.01034, 0.01335, 0.01332), float3(0.05159, 0.03143, 0.03808), float3(0.22879, 0.23310, 0.21762), float3(0.13494, 0.13684, 0.13113) },
-        { float3(0.00000, 0.00195, 0.00076), float3(0.01174, 0.01549, 0.01564), float3(0.01802, 0.03685, 0.02686), float3(0.06689, 0.07428, 0.07026) },
-        // cos cell 6 (+0.625)
-        { float3(0.11605, 0.10581, 0.10674), float3(0.22860, 0.22308, 0.22098), float3(0.18132, 0.17160, 0.17063), float3(0.16856, 0.15834, 0.15753) },
-        { float3(0.00671, 0.02208, 0.02439), float3(0.08046, 0.07400, 0.07407), float3(0.16001, 0.15030, 0.15050), float3(0.16196, 0.15217, 0.15185) },
-        { float3(0.02196, 0.02377, 0.02543), float3(0.11107, 0.10550, 0.10080), float3(0.19246, 0.18113, 0.18628), float3(0.16460, 0.15584, 0.15662) },
-        { float3(0.00325, 0.01576, 0.01463), float3(0.06728, 0.05216, 0.06312), float3(0.20858, 0.20093, 0.20741), float3(0.15879, 0.15301, 0.15343) },
-        { float3(0.02223, 0.01805, 0.01704), float3(0.04217, 0.01136, 0.00627), float3(0.17066, 0.17583, 0.17023), float3(0.12625, 0.12652, 0.12457) },
-        { float3(0.00000, 0.00122, 0.00087), float3(0.01204, 0.01733, 0.01793), float3(0.00000, 0.01636, 0.02899), float3(0.06387, 0.06788, 0.06973) },
-        // cos cell 7 (+0.875)
-        { float3(0.20063, 0.17542, 0.17574), float3(0.18024, 0.15416, 0.15258), float3(0.17257, 0.15641, 0.15556), float3(0.16738, 0.15456, 0.15395) },
-        { float3(0.00000, 0.00000, 0.00440), float3(0.16876, 0.13387, 0.13065), float3(0.16188, 0.14574, 0.14538), float3(0.16103, 0.14894, 0.14882) },
-        { float3(0.00000, 0.03077, 0.03007), float3(0.11032, 0.12020, 0.12391), float3(0.14919, 0.14084, 0.14311), float3(0.15291, 0.14330, 0.14411) },
-        { float3(0.00000, 0.01550, 0.01706), float3(0.06822, 0.02675, 0.02071), float3(0.13008, 0.11499, 0.11563), float3(0.13680, 0.12757, 0.12787) },
-        { float3(0.00000, 0.03582, 0.04584), float3(0.03143, 0.05269, 0.05094), float3(0.09004, 0.08778, 0.08597), float3(0.10299, 0.09902, 0.09836) },
-        { float3(0.00114, 0.00269, 0.00124), float3(0.00079, 0.00779, 0.00895), float3(0.00000, 0.00000, 0.00000), float3(0.05887, 0.05420, 0.05502) }
-    };
-    // Geo light-march (B) bump table — same layout as kFitted3D, refit under
-    // r.cloud.light.step_growth > 1 by fit11_geo_full.py (emit_geo_full.py rewrites).
-    // Selected at LUT bake time by the growth cvar (bake dirty-checks growth).
-    static const float3 kFitted3DB[8][6][4] = {
-        // cos cell 0 (-0.875)
-        { float3(0.01746, 0.01726, 0.01765), float3(0.09950, 0.09771, 0.09746), float3(0.11604, 0.10946, 0.10599), float3(0.11255, 0.10694, 0.10308) },
-        { float3(0.00905, 0.00992, 0.00885), float3(0.04350, 0.03945, 0.04131), float3(0.10780, 0.10113, 0.09569), float3(0.10791, 0.10232, 0.09785) },
-        { float3(0.00875, 0.00926, 0.00781), float3(0.04176, 0.04656, 0.04745), float3(0.10257, 0.09721, 0.09123), float3(0.09898, 0.09422, 0.08985) },
-        { float3(0.00235, 0.00455, 0.00534), float3(0.00822, 0.00747, 0.00892), float3(0.08635, 0.07920, 0.07647), float3(0.08376, 0.07947, 0.07704) },
-        { float3(0.00686, 0.01001, 0.01051), float3(0.02389, 0.02551, 0.02403), float3(0.07905, 0.07107, 0.07127), float3(0.07347, 0.07030, 0.06858) },
-        { float3(0.00475, 0.00700, 0.00626), float3(0.00000, 0.00407, 0.00545), float3(0.05950, 0.06172, 0.06050), float3(0.06311, 0.06293, 0.06087) },
-        // cos cell 1 (-0.625)
-        { float3(0.01538, 0.01437, 0.01445), float3(0.11531, 0.10647, 0.10360), float3(0.12063, 0.11253, 0.10896), float3(0.11684, 0.11090, 0.10723) },
-        { float3(0.00655, 0.00758, 0.00914), float3(0.00106, 0.01990, 0.02594), float3(0.10927, 0.10373, 0.09976), float3(0.11232, 0.10699, 0.10279) },
-        { float3(0.00000, 0.00430, 0.00307), float3(0.00000, 0.00000, 0.00000), float3(0.09878, 0.09472, 0.08922), float3(0.10141, 0.09769, 0.09323) },
-        { float3(0.00305, 0.00315, 0.00130), float3(0.00000, 0.00000, 0.01118), float3(0.08059, 0.07656, 0.07501), float3(0.08432, 0.08204, 0.07896) },
-        { float3(0.00275, 0.00311, 0.00000), float3(0.01420, 0.03321, 0.03484), float3(0.06257, 0.06254, 0.06119), float3(0.06797, 0.06773, 0.06513) },
-        { float3(0.00184, 0.00438, 0.00571), float3(0.02681, 0.02183, 0.01907), float3(0.04780, 0.04775, 0.04448), float3(0.05502, 0.05670, 0.05350) },
-        // cos cell 2 (-0.375)
-        { float3(0.02844, 0.02540, 0.02460), float3(0.10074, 0.09955, 0.10236), float3(0.13152, 0.12275, 0.12026), float3(0.12594, 0.11976, 0.11640) },
-        { float3(0.00833, 0.01173, 0.01253), float3(0.10354, 0.10654, 0.10247), float3(0.14915, 0.13906, 0.13325), float3(0.12619, 0.12031, 0.11589) },
-        { float3(0.00000, 0.00547, 0.00373), float3(0.00000, 0.00544, 0.01806), float3(0.13064, 0.13286, 0.12417), float3(0.11255, 0.11041, 0.10521) },
-        { float3(0.01526, 0.01217, 0.00965), float3(0.00000, 0.00000, 0.00000), float3(0.09039, 0.09403, 0.08818), float3(0.08900, 0.08931, 0.08505) },
-        { float3(0.00868, 0.01472, 0.01789), float3(0.04307, 0.03056, 0.03336), float3(0.05779, 0.05869, 0.05504), float3(0.06449, 0.06708, 0.06340) },
-        { float3(0.00521, 0.00860, 0.00960), float3(0.00000, 0.00000, 0.00000), float3(0.01577, 0.02445, 0.01354), float3(0.04065, 0.04837, 0.04350) },
-        // cos cell 3 (-0.125)
-        { float3(0.03145, 0.02822, 0.02820), float3(0.11853, 0.11934, 0.12031), float3(0.13632, 0.13125, 0.12942), float3(0.13581, 0.12996, 0.12724) },
-        { float3(0.01231, 0.01327, 0.01363), float3(0.13074, 0.13045, 0.12907), float3(0.13449, 0.12894, 0.12524), float3(0.13098, 0.12534, 0.12182) },
-        { float3(0.01830, 0.02138, 0.01803), float3(0.03011, 0.02805, 0.02958), float3(0.10468, 0.10154, 0.09637), float3(0.11529, 0.11170, 0.10754) },
-        { float3(0.01435, 0.01237, 0.00684), float3(0.01548, 0.01577, 0.02033), float3(0.07718, 0.07659, 0.07253), float3(0.09362, 0.09346, 0.08980) },
-        { float3(0.01428, 0.02817, 0.03453), float3(0.03435, 0.02643, 0.02508), float3(0.05465, 0.05477, 0.05240), float3(0.06702, 0.07130, 0.06831) },
-        { float3(0.00291, 0.00281, 0.00093), float3(0.00000, 0.00385, 0.00435), float3(0.00249, 0.00912, 0.00977), float3(0.02732, 0.04525, 0.04343) },
-        // cos cell 4 (+0.125)
-        { float3(0.04088, 0.03723, 0.03821), float3(0.18823, 0.18707, 0.18542), float3(0.15974, 0.15366, 0.15181), float3(0.15052, 0.14358, 0.14145) },
-        { float3(0.00022, 0.00587, 0.00490), float3(0.12836, 0.12042, 0.12165), float3(0.14392, 0.13484, 0.13229), float3(0.14312, 0.13579, 0.13317) },
-        { float3(0.00826, 0.01387, 0.01184), float3(0.03143, 0.04028, 0.04125), float3(0.13555, 0.12314, 0.11935), float3(0.13459, 0.12774, 0.12451) },
-        { float3(0.00008, 0.00362, 0.00411), float3(0.02046, 0.02790, 0.02804), float3(0.12996, 0.12087, 0.11796), float3(0.12208, 0.11841, 0.11502) },
-        { float3(0.02239, 0.02616, 0.02350), float3(0.05761, 0.03406, 0.03442), float3(0.10220, 0.09763, 0.09464), float3(0.09502, 0.09591, 0.09250) },
-        { float3(0.00216, 0.00231, 0.00091), float3(0.00013, 0.00723, 0.00786), float3(0.00202, 0.00791, 0.00941), float3(0.04887, 0.05535, 0.05343) },
-        // cos cell 5 (+0.375)
-        { float3(0.05802, 0.05415, 0.05457), float3(0.24318, 0.23336, 0.23295), float3(0.18005, 0.17161, 0.17044), float3(0.16369, 0.15522, 0.15377) },
-        { float3(0.00533, 0.01132, 0.01099), float3(0.09726, 0.09659, 0.09661), float3(0.15230, 0.14445, 0.14274), float3(0.15559, 0.14744, 0.14579) },
-        { float3(0.01748, 0.01982, 0.02048), float3(0.09583, 0.08980, 0.08920), float3(0.17185, 0.16246, 0.15950), float3(0.15687, 0.14959, 0.14742) },
-        { float3(0.00631, 0.01202, 0.01144), float3(0.02572, 0.03303, 0.03203), float3(0.21611, 0.21440, 0.20625), float3(0.15775, 0.15441, 0.15067) },
-        { float3(0.01034, 0.01335, 0.01332), float3(0.05159, 0.03143, 0.03808), float3(0.22879, 0.23310, 0.21762), float3(0.13494, 0.13684, 0.13113) },
-        { float3(0.00000, 0.00195, 0.00076), float3(0.01174, 0.01549, 0.01564), float3(0.01802, 0.03685, 0.02686), float3(0.06689, 0.07428, 0.07026) },
-        // cos cell 6 (+0.625)
-        { float3(0.11605, 0.10581, 0.10674), float3(0.22860, 0.22308, 0.22098), float3(0.18132, 0.17160, 0.17063), float3(0.16856, 0.15834, 0.15753) },
-        { float3(0.00671, 0.02208, 0.02439), float3(0.08046, 0.07400, 0.07407), float3(0.16001, 0.15030, 0.15050), float3(0.16196, 0.15217, 0.15185) },
-        { float3(0.02196, 0.02377, 0.02543), float3(0.11107, 0.10550, 0.10080), float3(0.19246, 0.18113, 0.18628), float3(0.16460, 0.15584, 0.15662) },
-        { float3(0.00325, 0.01576, 0.01463), float3(0.06728, 0.05216, 0.06312), float3(0.20858, 0.20093, 0.20741), float3(0.15879, 0.15301, 0.15343) },
-        { float3(0.02223, 0.01805, 0.01704), float3(0.04217, 0.01136, 0.00627), float3(0.17066, 0.17583, 0.17023), float3(0.12625, 0.12652, 0.12457) },
-        { float3(0.00000, 0.00122, 0.00087), float3(0.01204, 0.01733, 0.01793), float3(0.00000, 0.01636, 0.02899), float3(0.06387, 0.06788, 0.06973) },
-        // cos cell 7 (+0.875)
-        { float3(0.20063, 0.17542, 0.17574), float3(0.18024, 0.15416, 0.15258), float3(0.17257, 0.15641, 0.15556), float3(0.16738, 0.15456, 0.15395) },
-        { float3(0.00000, 0.00000, 0.00440), float3(0.16876, 0.13387, 0.13065), float3(0.16188, 0.14574, 0.14538), float3(0.16103, 0.14894, 0.14882) },
-        { float3(0.00000, 0.03077, 0.03007), float3(0.11032, 0.12020, 0.12391), float3(0.14919, 0.14084, 0.14311), float3(0.15291, 0.14330, 0.14411) },
-        { float3(0.00000, 0.01550, 0.01706), float3(0.06822, 0.02675, 0.02071), float3(0.13008, 0.11499, 0.11563), float3(0.13680, 0.12757, 0.12787) },
-        { float3(0.00000, 0.03582, 0.04584), float3(0.03143, 0.05269, 0.05094), float3(0.09004, 0.08778, 0.08597), float3(0.10299, 0.09902, 0.09836) },
-        { float3(0.00114, 0.00269, 0.00124), float3(0.00079, 0.00779, 0.00895), float3(0.00000, 0.00000, 0.00000), float3(0.05887, 0.05420, 0.05502) }
-    };
-
-
-    float3 e = 0.0f.xxx;
-    [unroll]
-    for (int kr = 0; kr < 8; kr++) {
-        float bc = FitBump(cos_t, -1.0f + (float(kr) + 0.5f) * kFitCosW, kFitCosW);
-        [unroll]
-        for (int kt = 0; kt < 6; kt++) {
-            float bt = FitBump(tau, (float(kt) + 0.5f) * kFitTauW, kFitTauW);
-            [unroll]
-            for (int kd = 0; kd < 4; kd++) {
-                float bd = FitBump(dens, (float(kd) + 0.5f) * kFitDensW, kFitDensW);
-                // B bumps for the geometric light march (growth > 1), A bumps otherwise;
-                // the bake dirty-checks the growth cvar, so switching re-bakes.
-                e += (Cloud.LightStepGrowth > 1.0f ? kFitted3DB[kr][kt][kd] : kFitted3D[kr][kt][kd]) * (bc * bt * bd);
-            }
-        }
-    }
-    CloudLightingLUTOutput[tid] = float4(e, 1.0f);
+    CloudLightingLUTOutput[tid] = float4(e_ms, e_ms, e_ms, 1.0f);
 }
 
 
@@ -836,32 +522,8 @@ float3 SkyDomeAmbient () {
     [unroll]
     for (int i = 0; i < 15; i++)
         acc += EnvironmentMap.SampleLevel(LinearWrapSampler, -kDirs[i], 0.0f).rgb * kTapW[i];
-    // Each band's mean times its solid-angle share (0.25 * 2pi). OPEN ITEM: the fitted
-    // ambient still wants a ~0.59x scale between high/low sun (effective sky light is
-    // directional) — left as the plain dome until a directional-occlusion axis is fitted
-    // (tmp/eval_cloud/REPORT.md).
+    // Each band's mean times its solid-angle share.
     return acc * (0.25f * 2.0f * 3.14159265f);
-}
-
-// light_tau = optical depth of the full light column above the sample (sun veil); it
-// keys the 3D lighting LUT (see BakeCloudLightingLUT3D).
-
-// [LIGHT-MARCH GROUND TRUTH] debug-only (DebugMode 14): mip-0 density, 1000 x 10 m =
-// 10 km coverage (production 6 x 250 clips the veil tail at low sun). Feeds the
-// calibration tool (tmp/eval_cloud/lightmarch_calib.py) against mode 11.
-// Returns the sun-veil optical depth (tau) of the full light column.
-float SampleLightTransmittanceGT (float3 p, float3 sun_dir, float step_density_scale, out float tau) {
-    const uint n = 1000u;   // near-perfect: 1000 x 10 m (sub-texel; vertical texel ~15.6 m)
-    const float step = 10.0f;
-    float od = 0.0f;
-    [loop]
-    for (uint i = 0; i < n; i++) {
-        float3 sp = p + sun_dir * (step * (float(i) + 0.5f));
-        float d = EvaluateCloudDensity(sp, 0.0f);   // mip 0: the medium's ground truth
-        od += d * step;
-    }
-    tau = od * Cloud.Extinction * step_density_scale;
-    return exp(-tau);
 }
 
 float SampleLightTransmittance (float3 p, float3 sun_dir, float step_density_scale,
@@ -988,15 +650,8 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
     // Frame index for IGN's per-frame temporal offset (see the march-start phase below).
     uint FrameIdx = GetViewFrameIndex();
 
-    // [PROBE internal averaging] Probe/basis debug modes (>= 100: bump batches, 300/301
-    // direct basis) average kProbeInternalReps jitter realizations PER FRAME instead of
-    // relying on ~200 temporal accumulation frames — the averaged output is the same
-    // quantity the temporal EMA converges to (dithers are seeded per-rep below), at a
-    // fraction of the wall clock. Mode 302 opts out (paired with 300-600 step fine light
-    // marches, which 64 reps would make prohibitively slow).
-    const uint kProbeInternalReps = 64u;
     const float kAdaptiveVarianceThreshold = 0.025f;
-    uint reps = (Cloud.DebugMode >= 100u && Cloud.DebugMode != 302u) ? kProbeInternalReps : 1u;
+    uint reps = 1u;
     if (Cloud.DebugMode == 0u && Cloud.HistoryVarianceValid != 0u) {
         float Variance = SamplingHistoryDepth.Load(uint3(DispatchThreadID, 0)).a;
         reps = Variance > kAdaptiveVarianceThreshold ? 2u : 1u;
@@ -1006,12 +661,9 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
     float acc_entry = 0.0f;
     float acc_depth_w = 0.0f;
     for (uint rep = 0u; rep < reps; rep++) {
-    // Per-rep dither seed: distinct realization per (frame, rep) pair in probe and
-    // multi-sample modes; the normal single-sample path keeps the historical seed sequence.
-    uint RepSeed = (reps > 1u) ? (FrameIdx * kProbeInternalReps + rep) : FrameIdx;
+    // Multi-sample pixels use independent view and light-march seeds for each repetition.
+    uint RepSeed = (reps > 1u) ? (FrameIdx * 64u + rep) : FrameIdx;
     float3 radiance = 0.0f;
-    // fit11: analytic direct accumulates SEPARATELY and is scaled once per pixel after
-    // the march (see the pixel-level application note below).
     float3 direct_radiance = 0.0f;
     float transmittance = 1.0f;
     float accumulated_density = 0.0f;
@@ -1021,13 +673,7 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
     float centroid_w = 0.0f;
     float centroid_t = 0.0f;
     float first_dense_t = 1e9f;
-    // FITCAMPAIGN diagnostics (DebugMode 11/12/14): raw scatter-integration weights and
-    // the light-tau they see, for offline LUT fitting against the path-traced reference.
-    float sun_w = 0.0f;
-    float sun_wtau = 0.0f;
-    float sun_wd = 0.0f;      // weighted local (segment) density
 
-    // Phase function + multi-scatter ambient (precomputed once for the whole march).
     float3 view_dir = normalize(-rd);
     // Scattering cosine between the light TRAVEL direction (sun -> sample) and the
     // direction toward the camera (+1 = forward scatter / glare). Cloud.SunDirection
@@ -1039,9 +685,7 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
     float phase_low = EvaluateCloudPhase(cos_theta, Cloud.HeightFloor);
     float phase_high = EvaluateCloudPhase(cos_theta, Cloud.HighBandFloor);
     float phase_iso = 1.0f / (4.0f * 3.14159265f);
-    // Sky-dome ambient (AmbientFlags bit0): integrate the dynamic sky cube over the upper
-    // hemisphere — tracks any lighting-condition change automatically. The legacy branch
-    // (hard-fitted tint keyed on one condition) is kept for A/B only.
+    // Sky-dome ambient or a constant fallback for A/B comparisons.
     float3 sky_ambient_radiance;
     if (Cloud.Ambient > 0.0f && (Cloud.AmbientFlags & 1u) != 0u) {
         sky_ambient_radiance = SkyDomeAmbient();
@@ -1135,19 +779,12 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
             float seg_w = transmittance * (1.0f - step_transmittance);
             transmittance *= step_transmittance;
 
-            // Light-direction self-shadowing: sun-direction march (see
-            // SampleLightTransmittance; tau accuracy tracked by lightmarch_calib.py).
-            // LIGHT-VEIL REUSE: a sample whose scatter weight is negligible (< 0.002)
-            // moves the pixel by at most seg_w x scatter — reuse the previous dense
-            // sample's light tau instead of paying a full light march. Production only:
-            // the fit diagnostics (11/12/14) and probe modes must see exact taus.
+            // Reuse the previous light march when this sample has negligible weight.
             float light_beer;
             float light_tau;
             if (Cloud.DebugMode == 0u && have_prev_light && seg_w < 0.006f) {
                 light_beer = prev_light_beer;
                 light_tau = prev_light_tau;
-            } else if (Cloud.DebugMode == 14) {
-                light_beer = SampleLightTransmittanceGT(p, Cloud.SunDirection, 1.0f, light_tau);
             } else if (Cloud.LightSteps > 0u) {
                 light_beer = SampleLightTransmittance(p, Cloud.SunDirection, 1.0f,
                                                       DispatchThreadID, RepSeed, light_tau);
@@ -1160,18 +797,9 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
             prev_light_beer = light_beer;
             prev_light_tau = light_tau;
             have_prev_light = true;
-            // Preintegrated sun energy (B1): ONE 3D LUT tap covers the multi-scatter
-            // energy. Axes: (cos_theta, sun-veil tau, segment density).
             float3 e_sun;
             if (Cloud.MsMode == 1u) {
-                // [MS SERIES MODE] analytic Schneider octave series (the production-
-                // industry standard, HZD/Nubis/UE5) instead of the fitted LUT: order k
-                // carries contribution^k of the energy through a veil thinned by
-                // attenuation^k with a phase isotropized by eccentricity^k. Orders
-                // k=1..N only — order 0 (single scattering) is the analytic direct
-                // term below, shared with the LUT mode. The series keeps a single
-                // (forward) lobe per order — multi-scatter isotropizes quickly, so the
-                // band's dual-lobe shape matters only for the direct term.
+                // Schneider's octave series approximates successive scattering orders.
                 float tau_k = light_tau * Cloud.MsAttenuation;
                 float g_band = (p.y >= Cloud.HighBandFloor) ? Cloud.PhaseGIce : Cloud.PhaseG;
                 float g_k = g_band * Cloud.MsEccentricity;
@@ -1184,68 +812,24 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
                     w_k *= Cloud.MsContribution;
                 }
             } else {
-            float lut_u = saturate(cos_theta * 0.5f + 0.5f);
-            // TAU DITHER (banding fix): the fitted response's tau-axis wiggle (a real
-            // feature of the 6-bump fit) paints coherent iso-tau shells onto cloud bodies;
-            // a per-pixel per-frame +-1-texel jitter of the LUT tau coordinate decorrelates
-            // the wiggle into noise the temporal accumulation averages away.
-            float lut_tau_jitter = (CloudDither(DispatchThreadID, 977u, RepSeed) - 0.5f)
-                                 * (2.0f / float(kCloudLightLUTResT));
-            float3 lut_uvw = float3(lut_u, saturate(light_tau / kCloudLightLUTTauMax + lut_tau_jitter),
-                                    saturate(seg_density / kCloudLightLUTDensMax));
-            e_sun = CloudLightingLUT.SampleLevel(LinearEdgeSampler, lut_uvw, 0).rgb;
+                float3 lut_uvw = float3(saturate(cos_theta * 0.5f + 0.5f),
+                                        saturate(light_tau / kCloudLightLUTTauMax),
+                                        saturate(seg_density / kCloudLightLUTDensMax));
+                e_sun = CloudLightingLUT.SampleLevel(LinearEdgeSampler, lut_uvw, 0).rgb;
             }
-            // [MS ANGULAR WEIGHT — slab-MC mode only] The slab table supplies only the
-            // multi-scatter ENERGY (per unit sun irradiance): achromatic and baked for an
-            // isotropic-ish medium. Measured against 512spp PT at fixed sun elevation with
-            // the azimuth swept (tmp/ms2_light/): the PT multi-scatter term correlates
-            // +0.95 with cos_theta while the march's correlates -0.68 — the SIGN is
-            // inverted, because forward-scatter configurations also sit at higher
-            // light_tau and the table falls steeply with tau. Result: backscatter clouds
-            // read up to 24% dark, forward clouds up to 16% bright in thick bins.
-            // Fix: a MILD linear angular weight. The measured PT swing is only ~25% of the
-            // mean across the full cos range, so an HG lobe (3x swing) overcorrects badly.
-            // SCOPED TO MsMode 2: the fitted LUT (mode 0) already bakes the angular
-            // dependence into its coefficients, and re-weighting it measurably regresses
-            // (eval2 0.00465 -> 0.00481). MsPhaseG = 0 = legacy (bit-exact).
+            // Slab mode applies a small angular correction to its achromatic table.
             if (Cloud.MsMode == 2u) {
                 e_sun *= 1.0f + Cloud.MsPhaseG * cos_theta;
             }
-            // [MARCH-TIME ANALYTIC DIRECT] the direct term is added here, NOT through the
-            // LUT (exact in cos and tau; the LUT would clamp the HG forward peak). Probe
-            // batches (DebugMode 100..163) and mode 301 must NOT see it; the 300/302
-            // direct-basis modes bake a zero LUT and add the same term with flat 1.0.
-            // fit11: production applies the fitted view-tau correction kDirectTauCorr,
-            // ONCE PER PIXEL by c(-ln T_final) after the march (it was measured per-pixel
-            // against the total view tau; a per-segment multiplier at tau_mid provably
-            // misfires on deep columns). Accumulate UNCORRECTED into direct_radiance.
-            float3 e_direct = 0.0f.xxx;
-            if (!((Cloud.DebugMode >= 100u && Cloud.DebugMode < 164u) || Cloud.DebugMode == 301u)) {
-                // Per-band dual-lobe phase (CloudAppearance.hlsl): water dual-lobe in the
-                // low band, ice narrow-peak + halo plateau in the high band. Degenerate
-                // cvars reproduce the legacy single-lobe HG(PhaseG) bit-exactly.
-                // phase_low / phase_high are hoisted above the march loop (they depend only
-                // on cos_theta and the band, both fixed per pixel).
-                float phase_p = (p.y >= Cloud.HighBandFloor) ? phase_high : phase_low;
-                e_direct = phase_p.xxx * exp(-light_tau);
-            }
-            // [WRENNINGE 2ND-ORDER EXPERIMENT] analytic multi-scatter octave on top of the
-            // fitted LUT (half optical depth, isotropized phase). HIJACKED dead UB fields
-            // (default 0 = off, shader-only): ConeMipScale = octave weight, Powder = tau
-            // falloff a in exp(-tau * a); g attenuation fixed at the canonical 0.5.
+            // Add analytic single scattering separately from the multi-scatter estimate.
+            float phase_p = (p.y >= Cloud.HighBandFloor) ? phase_high : phase_low;
+            float3 e_direct = phase_p.xxx * exp(-light_tau);
+            // Optional second-order scattering experiment.
             if (Cloud.ConeMipScale > 0.0f) {
                 float phase2 = HenyeyGreenstein(cos_theta, Cloud.PhaseG * 0.5f);
                 e_sun += Cloud.ConeMipScale * phase2 * exp(-light_tau * Cloud.Powder);
             }
-            // FITCAMPAIGN diagnostics
-            float sw = seg_w;
-            sun_w += sw;
-            sun_wtau += sw * light_tau;
-            sun_wd += sw * seg_density;
-            // Sun scatter: the 3D LUT is fitted PER CHANNEL — chroma is inside the table
-            // (a separate hand tint fought the fitted chroma and caused a green cast).
-            // SunIrradianceHigh: the high band sits above most of the atmosphere's
-            // extinction, so its sun energy is computed at band altitude (r_cloud.cpp).
+            // Evaluate sunlight at the altitude of the current cloud band.
             float3 sun_irr = (p.y >= Cloud.HighBandFloor) ? Cloud.SunIrradianceHigh : Cloud.SunIrradiance;
             float3 sun_scatter = sun_irr * e_sun * Cloud.LightIntensity;
             direct_radiance += seg_w * sun_irr * e_direct * Cloud.LightIntensity;
@@ -1257,10 +841,7 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
             float ambient_occlusion = ((Cloud.AmbientFlags & 2u) != 0u)
                 ? exp(-0.85f * sqrt(max(light_tau, 0.0f) + 0.15f))
                 : light_beer;
-            // fit11: fitted sun-veil-tau response law on the ambient (per sun-elevation
-            // row); identity rows reproduce the uncorrected chain.
-            float3 sky_ambient = sky_ambient_radiance * Cloud.Ambient * phase_iso * 4.0f * ambient_occlusion
-                               * EvalAmbientTauCorr(light_tau, Cloud.SunDirection.y, Cloud.LightStepGrowth > 1.0f);
+            float3 sky_ambient = sky_ambient_radiance * Cloud.Ambient * phase_iso * 4.0f * ambient_occlusion;
             float3 scatter = sun_scatter + sky_ambient;
             radiance += seg_w * scatter;
             {
@@ -1282,18 +863,7 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
     if (transmittance < TransmittanceCutoff) break; // opaque column: skip farther segments
     } // band segment loop
 
-    // [fit11 PIXEL-LEVEL DIRECT APPLICATION] the accumulated analytic direct is scaled
-    // ONCE by c(-ln T_final) — the per-pixel law the correction was measured against.
-    // Debug direct-basis modes (300/302) keep flat 1.0 so their response stays the raw
-    // chain the fit subtracts.
-    if (!((Cloud.DebugMode >= 100u && Cloud.DebugMode < 164u) || Cloud.DebugMode == 301u)) {
-        bool flat_direct = (Cloud.DebugMode == 300u || Cloud.DebugMode == 302u);
-        float tv = -log(max(transmittance, 1e-6f));
-        float3 corr = flat_direct ? 1.0f.xxx
-                    : (Cloud.LightStepGrowth > 1.0f ? EvalTauCorr6(kDirectTauCorrB, tv)
-                                                    : EvalTauCorr6(kDirectTauCorr, tv));
-        radiance += direct_radiance * corr;
-    }
+    radiance += direct_radiance;
 
     // Debug modes rewrite the output for density-field debugging (see file header).
     float3 out_rgb = radiance;
@@ -1315,29 +885,6 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
         } else {
             out_rgb = 0.0f;
         }
-    } else if (Cloud.DebugMode == 14) {
-        // [LIGHT-MARCH GT] same encoding as mode 11, but the tau comes from
-        // SampleLightTransmittanceGT (mip 0, 10 km coverage).
-        float sw = max(sun_w, 1e-6f);
-        out_rgb = float3(saturate(sun_wtau / sw / 12.0f), saturate(sun_w / 20.0f), transmittance);
-    } else if (Cloud.DebugMode == 11) {
-        // [FITCAMPAIGN] per-pixel scatter-weighted light tau (R = tau_bar/12) and total
-        // scatter weight (G = sum(T*sigma*dt)/20); B = transmittance.
-        float sw = max(sun_w, 1e-6f);
-        out_rgb = float3(saturate(sun_wtau / sw / 12.0f), saturate(sun_w / 20.0f), transmittance);
-    } else if (Cloud.DebugMode == 12) {
-        // [FITCAMPAIGN-3D gate] scatter-weighted descriptors: R = tau_far/12 (sun veil
-        // above the sample), G = local density/2, B = sun_w/20.
-        float sw = max(sun_w, 1e-6f);
-        out_rgb = float3(saturate(sun_wtau / sw / 12.0f), saturate(sun_wd / sw / 2.0f),
-                         saturate(sun_w / 20.0f));
-    }
-
-    // [T-CHANNEL BIAS CORRECTION] production only; diagnostics keep the raw T (see the
-    // kTransTauCorr comment). After all raw-transmittance consumers (direct pixel-level
-    // correction above keys on the raw tau by measurement convention).
-    if (Cloud.DebugMode == 0u) {
-        transmittance = exp(-EvalTauCorr1(kTransTauCorr, -log(max(transmittance, 1e-6f))));
     }
 
     acc_out += float4(out_rgb, transmittance);
@@ -1350,7 +897,7 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
         acc_entry += first_dense_t;
         acc_depth_w += 1.0f;
     }
-    } // rep loop (probe internal averaging)
+    } // sample repetition loop
     CloudOutput[DispatchThreadID] = acc_out / float(reps);
     if (acc_depth_w > 0.0f) {
         CloudDepthOutput[DispatchThreadID] = float2(

@@ -333,14 +333,10 @@ float EstimateCloudTransmittance (float3 p, float3 dir, inout Random rng) {
     return T;
 }
 
-// [TSUN-PAIR diagnostic] deterministic midpoint march toward the sun — the SAME chain as
-// the cloud march's ground-truth light march (SampleLightTransmittanceGT: mip-0 density,
-// x Cloud.Extinction, 10 km coverage). Evaluated at the identical world point as the
-// stochastic ratio-tracked estimate above (r.pathtracing.debug_mode 1): a systematic
-// factor between the two convicts the transmittance chain itself; agreement exonerates
-// it and localizes any march-vs-PT direct mismatch to weighting/measurement.
+// Deterministic midpoint march for comparing the transmittance estimator at the same point.
+// Used by r.pathtracing.debug_mode 1 to separate transmittance errors from weighting errors.
 float EstimateCloudTransmittanceDeterministic (float3 p, float3 dir) {
-    const uint n = 400u;      // 400 x 25 m = 10 km — same coverage as the GT light march
+    const uint n = 400u;      // 400 x 25 m = 10 km
     const float step = 25.0f;
     float od = 0.0f;
     [loop]

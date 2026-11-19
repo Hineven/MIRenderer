@@ -158,14 +158,9 @@ constexpr uint32_t kCloudDetailMips  = 8;  // 128 -> 1 (detail raised to 128^3 f
 constexpr uint32_t kCloudHighBandRes  = 2048;
 constexpr uint32_t kCloudHighBandMips = 12; // 2048 -> 1
 
-// Cloud lighting channel: screen-space ray-marched radiance of the procedural cloud
-// layer (r_cloud.cpp). Kept as an independent channel (like DiffuseDirectLightingData)
-    // so a dedicated cloud denoiser can consume it later (denoised_cloud_radiance + a
-    // use_denoised switch in the composition, mirroring
-    // r.composition.use_denoised_direct_lighting).
-    // Half march/history depths store scaled centroid and first-dense-sample distances.
-    // Full-res composition depths are decoded to world units. The first-dense depth is
-    // used for opaque occlusion; the centroid remains the temporal/aerial reference.
+// Cloud lighting resources consumed by composition.
+// Depth stores scaled centroid and first-dense distances. The centroid is used for temporal
+// transport and aerial perspective; first-dense distance is used for opaque occlusion.
 struct CloudLightingData : public RefCounted<> {
     // RGB = in-scattered cloud radiance, A = transmittance to the march end (clipped at
     // the geometry depth). `radiance` / `depth` are the march output (half-res, noisy).
@@ -213,7 +208,7 @@ extern CVar<float> CVar_CloudLightStepSize;
 extern CVar<float> CVar_CloudLightStepGrowth;
 extern CVar<float> CVar_CloudLightMipClamp;
 extern CVar<float> CVar_CloudLightIntensity;
-// Multi-scatter source mode CVars (Schneider octave series vs fitted LUT).
+// Multi-scatter source mode CVars (analytic octave series or slab table).
 extern CVar<int> CVar_CloudMsMode;
 extern CVar<int> CVar_CloudMsOctaves;
 extern CVar<float> CVar_CloudMsAttenuation;

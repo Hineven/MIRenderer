@@ -90,9 +90,8 @@ struct RendererViewPersistentData {
         TRef<RDGTexture> coverage_;         // 2D 1024^2 RGBA8 weather map (bake target / authored upload target)
         TRef<RDGTexture> aux_field_;        // 2D per-position fields baked with the coverage (base offset / top modulator / shape / warp)
         TRef<RDGTexture> high_band_;        // 2D 2048^2 RGBA16F cirrus-family slab field (BakeCloudHighBand), full mip chain
-        // Preintegrated sun in-scatter energy LUT: 64x16x16 (cos, tau, density), fitted
-        // bump-basis coefficients baked by BakeCloudLightingLUT (r_cloud.cpp). Re-baked
-        // when PhaseG / DebugMode change.
+        // Slab multi-scatter table for lighting mode 2, keyed by cos, tau, and density.
+        // Re-baked when sun elevation or side-entry weight changes.
         TRef<RDGTexture> lighting_lut_;
         bool need_lighting_lut_bake_ { true };
         bool lighting_lut_valid_ { false };
