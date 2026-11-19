@@ -6,6 +6,7 @@
 #include "r_sky.h"
 #include <renderer/mi_scene.h>
 
+#include <algorithm>
 #include <cmath>
 
 #include "../include/renderer/r_geometry_buffer.h"
@@ -206,19 +207,21 @@ glm::vec3 ComputeAtmosphereSunTransmittance(const glm::vec3 & to_sun, float alti
     return glm::exp(-optical_depth);
 }
 
+glm::vec3 GetSolarIrradianceTOA(const Scene * scene) {
+    if (!scene) return kSolarIrradianceTOA;
+    const auto & sun = scene->directional_light_;
+    return sun.enabled
+        ? kSolarIrradianceTOA * sun.color * std::max(sun.intensity, 0.0f)
+        : glm::vec3(0.0f);
+}
+
 // Fill the per-frame atmosphere parameters shared by all sky / atmosphere passes.
 static void FillAtmosphereUB(AtmosphereUB & atmosphere, RendererView *view) {
     // Direction TOWARD the sun (used by the atmosphere). Note: directional_light_.direction is
     // the light's *travel* direction (the rest of the renderer negates it to get ToLightDirection),
     // so the sun lives in the opposite direction.
-    glm::vec3 to_sun = glm::vec3(0.0f, 1.0f, 0.0f);
-    glm::vec3 sun_color = glm::vec3(1.0f);
-    float sun_intensity = 1.0f;
-    if (view->scene_) {
-        to_sun = -view->scene_->directional_light_.direction;
-        sun_color = view->scene_->directional_light_.color;
-        sun_intensity = view->scene_->directional_light_.intensity;
-    }
+    glm::vec3 to_sun(0.0f, 1.0f, 0.0f);
+    if (view->scene_) to_sun = -view->scene_->directional_light_.direction;
     if (glm::length(to_sun) < 1e-6f) to_sun = glm::vec3(0.0f, 1.0f, 0.0f);
     to_sun = glm::normalize(to_sun);
 
@@ -231,11 +234,9 @@ static void FillAtmosphereUB(AtmosphereUB & atmosphere, RendererView *view) {
     atmosphere.OzoneHeightRange = kOzoneHeightRange;
     atmosphere.OzoneAbsorption = kOzoneAbsorption;
     atmosphere.PlanetRadius = kPlanetRadius;
-    // TOA solar spectrum (E_sun) modulated by the user color/intensity knobs. The sky's own
-    // transmittance integrals apply the atmospheric attenuation internally, so E_sun here is
-    // the top-of-atmosphere value; the scene's directional light separately applies the
-    // ground-level transmittance (see FillUniformBufferForDirectionalLight).
-    atmosphere.SolarIrradiance = kSolarIrradianceTOA * sun_color * sun_intensity;
+    // The sky integrates atmospheric attenuation; surface and cloud consumers apply their
+    // altitude-specific transmittance to this same outer-space irradiance.
+    atmosphere.SolarIrradiance = GetSolarIrradianceTOA(view->scene_);
     atmosphere.AtmosphereRadius = kAtmosphereRadius;
     atmosphere.SunDirection = to_sun;
     atmosphere.SkyCubeResolution = view->dynamic_sky_.raw_skycube_
@@ -281,22 +282,16 @@ void Renderer::Render_UpdateDynamicSky(RendererView *view, RenderGraphBuilder &b
     // atmosphere state only. Skip them when the fingerprint is unchanged AND the
     // multi-scatter cross-frame iteration has had its warmup window to converge.
     auto & sky = view->dynamic_sky_;
-    glm::vec3 to_sun(0.0f, 1.0f, 0.0f), sun_color(1.0f);
-    float sun_intensity = 1.0f;
-    if (view->scene_) {
-        to_sun = -view->scene_->directional_light_.direction;
-        sun_color = view->scene_->directional_light_.color;
-        sun_intensity = view->scene_->directional_light_.intensity;
-    }
+    glm::vec3 to_sun(0.0f, 1.0f, 0.0f);
+    if (view->scene_) to_sun = -view->scene_->directional_light_.direction;
+    const glm::vec3 solar_irradiance = GetSolarIrradianceTOA(view->scene_);
     const float aerosol = CVar_AtmosphereAerosolScale.Get();
     const uint32_t lut_flags =
         (CVar_EnableTransmittanceLUT.Get() ? 1u : 0u) | (CVar_EnableMultiScatterLUT.Get() ? 2u : 0u);
-    if (to_sun != sky.last_to_sun_ || sun_color != sky.last_sun_color_ ||
-        sun_intensity != sky.last_sun_intensity_ || aerosol != sky.last_aerosol_scale_ ||
-        lut_flags != sky.last_lut_flags_) {
+    if (to_sun != sky.last_to_sun_ || solar_irradiance != sky.last_solar_irradiance_ ||
+        aerosol != sky.last_aerosol_scale_ || lut_flags != sky.last_lut_flags_) {
         sky.last_to_sun_ = to_sun;
-        sky.last_sun_color_ = sun_color;
-        sky.last_sun_intensity_ = sun_intensity;
+        sky.last_solar_irradiance_ = solar_irradiance;
         sky.last_aerosol_scale_ = aerosol;
         sky.last_lut_flags_ = lut_flags;
         sky.warmup_frames_left_ = kWarmupFrames;

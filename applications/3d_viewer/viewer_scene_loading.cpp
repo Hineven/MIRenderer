@@ -663,10 +663,9 @@ bool ViewerApp::ApplySceneConfig(const nlohmann::json& scene_config, bool clear_
 
     scene_->directional_light_.enabled = true;
     scene_->directional_light_.direction = glm::normalize(glm::vec3(-6.5f, -3.7f, 7.5f));
-    scene_->directional_light_.color = glm::vec3(1.0f, 0.95f, 0.9f);
-    // Physical normalization: intensity 1 = the TOA solar constant as-is (SunIrradiance =
-    // kSolarIrradianceTOA * atmosphere transmittance * color). The old 7.0 was an
-    // eyeballed pre-atmosphere leftover; exposure stays 0 (= exp(0) = neutral).
+    scene_->directional_light_.color = glm::vec3(1.0f);
+    // UE-style daylight calibration: white color and unit intensity produce a neutral RGB
+    // top-of-atmosphere irradiance of 10 before atmospheric attenuation.
     scene_->directional_light_.intensity = 1.0f;
 
     if (scene_config.contains("directional_light") && scene_config["directional_light"].is_object()) {

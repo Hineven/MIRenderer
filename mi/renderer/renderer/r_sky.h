@@ -19,12 +19,15 @@ extern CVar<bool> CVar_EnableTransmittanceLUT;
 extern CVar<bool> CVar_EnableMultiScatterLUT;
 extern CVar<bool> CVar_EnableAerialPerspective;
 
-// TOA (top-of-atmosphere) solar spectral irradiance used by the atmosphere: Bruneton's
-// constants, sampled from the solar spectrum at 630/532/465 nm. They pair with the
-// RayleighScattering values used by the atmosphere model, so all sun-derived quantities
-// (dynamic sky, directional light) are scaled by them; the user color/intensity knobs
-// modulate this spectrum.
-inline constexpr glm::vec3 kSolarIrradianceTOA{1.474f, 1.8504f, 1.91198f};
+// Top-of-atmosphere solar irradiance in linear renderer RGB. Neutral 10 at unit light
+// intensity matches Unreal Engine's default daylight calibration; this is a display-referred
+// scene unit, not a photometric lux value. Output exposure is applied separately.
+inline constexpr glm::vec3 kSolarIrradianceTOA{10.0f};
+
+// Shared sun calibration for the sky, surface lights and clouds. Consumers apply only the
+// atmospheric transmittance appropriate to their altitude. A disabled sun produces no sky
+// illumination, matching the directional-light and cloud paths.
+glm::vec3 GetSolarIrradianceTOA(const Scene * scene);
 
 // Clear-sky atmospheric transmittance along the sun ray (CPU replica of the
 // transmittance-LUT physics in Sky.hlsl). Used to attenuate the directional light's

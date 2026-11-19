@@ -147,8 +147,7 @@ struct RendererView {
         TRef<RDGTexture> out_skycube_;
         // Atmosphere fingerprint of the last integrate (see Renderer::Render_UpdateDynamicSky).
         glm::vec3 last_to_sun_ = glm::vec3(0.0f, -1.0f, 0.0f); // impossible default: dirty
-        glm::vec3 last_sun_color_ = glm::vec3(0.0f);
-        float last_sun_intensity_ = -1.0f;
+        glm::vec3 last_solar_irradiance_ = glm::vec3(-1.0f);
         float last_aerosol_scale_ = -1.0f;
         uint32_t last_lut_flags_ = 0xFFFFFFFFu;
         // Frames remaining in which the integrate is forced after a fingerprint change

@@ -20,7 +20,7 @@
 #include <renderer/mi_renderer_view.h>
 #include <renderer/mi_scene.h>
 
-#include "r_sky.h" // kSolarIrradianceTOA
+#include "r_sky.h"
 #include "r_view_common.h"
 #include "renderer/r_geometry_buffer.h"
 
@@ -40,7 +40,7 @@ CVar<float> CVar_CloudCoverageMapScale("r.cloud.coverage.map_scale", "Coverage p
 CVar<float> CVar_CloudCoverageDriftScale("r.cloud.coverage.drift_scale", "Coverage drift (Perlin density modulation) scale (m)", 8000.0f);
 CVar<int> CVar_CloudCoverageSeed("r.cloud.coverage.seed", "Coverage field noise seed (march-time procedural field; the drift seed derives as seed + 31; default 7 reproduces the validated look)", 7);
 CVar<float> CVar_CloudCoverageBias("r.cloud.coverage.bias", "Additive coverage-envelope offset extending r.cloud.density.coverage beyond [0,1]: ~-0.6 = empty sky, ~+0.5 = full overcast, 0 = no change. Re-bakes the coverage map on change (one-frame delay, no march-time cost).", 0.0f);
-CVar<int> CVar_CloudMarchSteps("r.cloud.march.steps", "Max ray march steps. The march now uses a view-stable ADAPTIVE step (step_dt = kMinStep + t*growth, clamped to kMaxStep, see Cloud.hlsl), so a step here is NOT a fixed world distance. Rough budget: ~32 (performance), ~42 (high quality, default; 44 measured 6.19 ms wall-clock on the cloud-filling view), ~64 (ultra). Empty-space skipping + temporal accumulation fill in below the Nyquist rate, so fewer steps than the worst-case horizon path is fine. The loop exits early at t_far / transmittance cutoff regardless.", 42);
+CVar<int> CVar_CloudMarchSteps("r.cloud.march.steps", "Max ray march steps with view-stable adaptive stepping. The default 96 pairs with 2x / 300 m empty-space skipping to reduce boundary variance and far-path truncation; 42-64 remain cheaper quality options. The loop exits early at t_far / transmittance cutoff regardless.", 96);
 CVar<float> CVar_CloudMarchExtinction("r.cloud.march.extinction", "Extinction coefficient per unit density (1/m); lower lets light penetrate deeper into cloud bodies (less pancake / flat look). 0.020: with the preintegrated LUT lighting, 0.012 left clouds translucent and flat (weak top-lit / base-shadow separation)", 0.020f);
 CVar<float> CVar_CloudMarchPowder("r.cloud.march.powder", "Wrenninge 2nd-order experiment hook (shader-only, default 0 = off): tau falloff a in exp(-light_tau * a) on the added octave. Paired with cone_mip_scale as the octave weight. See Cloud.hlsl [WRENNINGE 2ND-ORDER EXPERIMENT]; the A/B concluded negative (REPORT.md 2026-08-19).", 0.0f);
 CVar<bool> CVar_CloudDetailEnable("r.cloud.detail.enable", "Enable detail erosion (wispy base / billowy top, core protected)", true);
@@ -66,8 +66,7 @@ CVar<float> CVar_CloudMarchAmbient("r.cloud.march.ambient", "Ambient/sky scatter
 CVar<bool> CVar_CloudAmbientUseEnv("r.cloud.march.ambient_use_env", "Sky-dome ambient integrates the DYNAMIC sky cubemap (8 stratified upper-hemisphere taps) instead of the legacy hard-fitted tint mean(SunIrradiance)*(0.388,0.572,0.802). The cube re-integrates every frame from the atmosphere state, so ANY sun-direction / atmosphere-parameter change flows into the cloud ambient automatically (lighting-condition generalization). Keep ON; OFF is only for A/B against the legacy tint.", true);
 CVar<int> CVar_CloudAmbientShape("r.cloud.march.ambient_shape", "Ambient occlusion shape: 0 = full sun-march transmittance (legacy; collapses at low sun elevations), 1 = diffusion-form exp(-1.2*sqrt(tau)) sky-light occlusion (default; measured ambient-term L1 -19% vs Beer and direction-robust). The eval harness pins 1.", 1);
 CVar<bool> CVar_CloudTemporalEnable("r.cloud.temporal.enable", "Enable temporal accumulation (depth reprojection denoiser) at half resolution", true);
-CVar<float> CVar_CloudTemporalAlpha("r.cloud.temporal.alpha", "Floor on the per-frame current-frame blend weight for temporal accumulation. The actual current weight is max(this, 1/(count+1)) so the history grows toward (1 - this) as a pixel accumulates. Lower = stronger denoising but more lag. 0.02: the steady-state noise floor scales with this floor — 0.035 left visible frozen grain, 0.02 halves it at the cost of ~2x slower settling after resets/motion.", 0.02f);
-CVar<float> CVar_CloudTemporalForceBlend("r.cloud.temporal.force_blend", "DEBUG: override the temporal history blend weight (-1 = off, 0..1 = force this value regardless of dynamic/confidence terms; -2 = pure running mean without clip).", -1.0f);
+CVar<float> CVar_CloudTemporalForceBlend("r.cloud.temporal.force_blend", "DEBUG: override the temporal history blend weight (negative = automatic running average, 0..1 = fixed current-frame weight).", -1.0f);
 CVar<bool> CVar_CloudTemporalReset("r.cloud.temporal.reset", "Trigger a temporal history reset next frame (one-shot)", false);
 // Self-shadowing / multi-scatter light CVars.
 CVar<int> CVar_CloudLightSteps("r.cloud.light.steps", "Number of samples along the light direction for per-sample self-shadowing (0 = cheap vertical approximation). 6 steps = ~11% shading error vs a fine 24x64m reference (slightly over-bright shadows); 7-8 narrow it but cost 0.4-0.9 ms/frame — over the 6 ms budget on the cloud-filling view.", 6);
@@ -88,7 +87,7 @@ CVar<float> CVar_CloudLightIntensity("r.cloud.light.intensity", "Global multipli
 // Multi-scatter source mode: the analytic Schneider octave series (production-industry
 // standard, HZD/Nubis/UE5) as an alternative to the fitted CloudLightingLUT tap.
 // March-time parameters only — no rebake on change (the series never reads the LUT).
-CVar<int> CVar_CloudMsMode("r.cloud.light.ms_mode", "Multi-scatter energy source: 0 = fitted CloudLightingLUT tap (default), 1 = analytic Schneider octave series (orders k=1..N over attenuation/contribution/eccentricity), 2 = canonical-slab Monte Carlo table (sun-elevation aware, re-bakes on sun move; underfills lateral transport through broken coverage at grazing sun). Single scattering is NOT part of any mode — it lives in the analytic direct term.", 0);
+CVar<int> CVar_CloudMsMode("r.cloud.light.ms_mode", "Multi-scatter energy source: 0 = fitted CloudLightingLUT tap (default), 1 = analytic Schneider octave series (orders k=1..N over attenuation/contribution/eccentricity), 2 = canonical-slab Monte Carlo table (sun-elevation aware, re-bakes on sun move; underfills lateral transport through broken coverage at grazing sun).", 0);
 CVar<int> CVar_CloudMsOctaves("r.cloud.light.ms_octaves", "Series mode: scattering orders k=1..N summed (1..4). 2 is the production standard (HZD/Nubis).", 2);
 CVar<float> CVar_CloudMsAttenuation("r.cloud.light.ms_attenuation", "Series mode: per-order extinction falloff a — order k transmittance is exp(-tau * a^k) (higher orders see a thinner veil).", 0.5f);
 CVar<float> CVar_CloudMsContribution("r.cloud.light.ms_contribution", "Series mode: per-order energy weight c — order k carries c^k of the sun energy.", 0.5f);
@@ -98,7 +97,6 @@ CVar<float> CVar_CloudMsPhaseG("r.cloud.light.ms_phase_g", "Slab-MC mode (ms_mod
 CVar<float> CVar_CloudSilverLiningG("r.cloud.march.silver_lining_g", "Silver-lining spike lobe anisotropy (Photon uses KleinNishina(2600), which a high-g HG lobe approximates well: HG(0.9) tracks it within a few percent out to ~25 deg). HG alone has no narrow forward peak, so a back-lit cloud rim never lights up; this blends a spike lobe into the cloud phase's forward lobe: phase = w*HG(g_sl) + (1-w)*HG(g_fwd). Normalized mixture (not max()) so the PT's HG mixture sampler matches it exactly and stays unbiased. 0 = legacy (bit-exact). Default 0.95: Photon uses KleinNishina(2600), which a high-g HG lobe approximates (HG(0.9) tracks it within a few percent out to ~25 deg); 0.95 gives the closest match to Photon's forward-peak height at the measured user view.", 0.95f);
 CVar<float> CVar_CloudSilverLiningWeight("r.cloud.march.silver_lining_weight", "Share of the cloud phase's forward lobe carried by the silver-lining spike [0,1]. Only used when r.cloud.march.silver_lining_g > 0. Photon's single-scatter phase puts 0.8 of the forward lobe in the spike; 0.8 matches Photon's single-scatter forward weight (0.8 of the forward lobe in the spike).", 0.8f);
 CVar<float> CVar_CloudEdgeGate("r.cloud.density.edge_gate", "Coverage-edge soft-gate width: density *= smoothstep(0, edge_gate, cov). The legacy 0.04 spans 88-158 m of world distance (measured on the coverage field), which at 3 km is 15-26 half-res pixels — an alpha-like linear fade where a real cumulus edge falls within tens of metres. Narrow it for crisper edges; too narrow reintroduces per-sample binary jumps at jittered boundaries (the reason the gate exists). 0.04 = legacy (bit-exact).", 0.04f);
-CVar<float> CVar_CloudUpscaleColorSigma("r.cloud.upscale.color_sigma", "Bilateral-upscale color-similarity sigma floor. The legacy max(luma*2, 0.5) is 12x the local luma variation inside a cloud (~0.04), so all 16 taps of the 4x4 footprint get weight ~1 and the upscale degenerates to a box blur — the cloud interior loses the fine density structure the path-traced reference resolves. 0.1 preserves interior detail without visible extra grain in the 96-frame multi-view cloud captures. 0.5 = legacy (bit-exact).", 0.1f);
 CVar<float> CVar_CloudHighBandShear("r.cloud.highband.shear", "Altitude shear of the high-band 2D field, in units of the band extent [0,0.2]. Without shear the SAME pattern sits at every altitude, so a grazing ray crosses 1.8-2.7 pattern features vertically while the field only varies horizontally: each cloud column projects to a long vertical streak (measured: density correlates +0.99 between altitudes 800 m apart, and the rendered T std is 0.050). Real cirrus/altostratus are wind-sheared layers; Photon advects each detail octave 0.3*wind*age more than the last for the same reason. With the 300 m slab the shear displacement (shear*extent) already dwarfs the slab's own horizontal travel, so 0.05 is enough; 0 = legacy (bit-exact).", 0.05f);
 CVar<int> CVar_CloudHighBandDetailOctaves("r.cloud.highband.detail_octaves", "Cirrus fine-detail octaves added to the high-band bake (0..4). The base FBM carries all its energy at 1-8 km wavelengths, so without detail the band reads as smooth repetitive blobs instead of wispy cirrus. Each octave subtracts CENTERED noise ((det-0.5)*amp, so the mean is not shifted below the march threshold) at lattice 24*2^o cells (1333 m down to 167 m), amplitude 0.45*detail_strength*0.6^o, with a progressively larger curl offset (1.5*2^o) for per-octave wind shear (Photon's recipe). Re-bakes on change. Default 4; 0 = legacy (bit-exact).", 4);
 CVar<int> CVar_CloudHighBandWindShear("r.cloud.highband.wind_shear", "Wind-aligned fiber shear of the high-band bake lattice (integer, -8..8). The bake samples p = (uv.x*C, uv.y*C + k*uv.x*C); because the matrix [[1,0],[k,1]] is integer it maps the lattice onto itself, so the field stays exactly tileable while its features are elongated ~sqrt(1+k^2) along (1,-k). Why: the field is isotropic ~300-800 m blobs, and a grazing view (3-25 deg elevation across a 2 km slab) smears every blob into a short radial streak, producing a fan-shaped comb over the sky. Fibers pre-elongated along the wind project to coherent parallel bands instead. Re-bakes on change. 0 = legacy (bit-exact).", 8);
@@ -239,8 +237,11 @@ public:
         SHADER_RESOURCE_PARAMETER(Texture2D, CloudAuxField)
         SHADER_RESOURCE_PARAMETER(Texture2D, CloudHighBand)
         SHADER_RESOURCE_PARAMETER(Texture2D, G_Depth)
+        SHADER_RESOURCE_PARAMETER(Texture2D, SamplingHistoryDepth) // previous raw luminance variance in A
         SHADER_RESOURCE_PARAMETER(TextureCube, EnvironmentMap)    // dynamic sky cube: sky-dome ambient
         SHADER_RESOURCE_PARAMETER(Texture3D, CloudLightingLUT)      // preintegrated sun energy E(cos, tau, density)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, SobolBuffer)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, SobolScramblingTileBuffer)
         SHADER_RESOURCE_PARAMETER(SamplerState, LinearWrapSampler)
         SHADER_RESOURCE_PARAMETER(SamplerState, PointEdgeSampler)
         SHADER_RESOURCE_PARAMETER(SamplerState, LinearEdgeSampler)   // CloudLightingLUT tap
@@ -280,7 +281,7 @@ public:
         SHADER_UNIFORM_BUFFER(ViewCommonShaderParameters, View)
         SHADER_UNIFORM_BUFFER(CloudUB, Cloud)
         SHADER_RESOURCE_PARAMETER(Texture2D, HalfRadiance)     // temporally denoised half-res radiance+transmittance
-        SHADER_RESOURCE_PARAMETER(Texture2D, HalfDepth)        // half-res cloud depth (.x)
+        SHADER_RESOURCE_PARAMETER(Texture2D, HalfDepth)        // half-res cloud centroid + first dense depth
         SHADER_RESOURCE_PARAMETER(Texture2D, G_Depth)          // full-res reversed-Z geometry depth (.x)
         SHADER_RESOURCE_PARAMETER(SamplerState, LinearEdgeSampler)
         SHADER_RESOURCE_PARAMETER(RWTexture2D, FullRadiance)   // full-res output consumed by composition
@@ -303,7 +304,7 @@ void CloudLightingData::Allocate(RenderGraphBuilder &builder, RendererView *view
     );
     radiance->SetName("CloudRadianceTransmittance");
     depth = builder.CreateTexture2D(
-        half_w, half_h, PixelFormatType::kR32_FLOAT
+        half_w, half_h, PixelFormatType::kR32G32_FLOAT
     );
     depth->SetName("CloudDepth");
     radiance_full = builder.CreateTexture2D(
@@ -313,7 +314,7 @@ void CloudLightingData::Allocate(RenderGraphBuilder &builder, RendererView *view
     );
     radiance_full->SetName("CloudRadianceTransmittanceFull");
     depth_full = builder.CreateTexture2D(
-        view->film_width_, view->film_height_, PixelFormatType::kR32_FLOAT
+        view->film_width_, view->film_height_, PixelFormatType::kR32G32_FLOAT
     );
     depth_full->SetName("CloudDepthFull");
 }
@@ -326,15 +327,8 @@ void FillCloudUB(CloudUB & cloud, RendererView *view) {
     // direction, so the sun lives in the opposite direction). The cloud light path goes
     // from the layer top down to the sample.
     glm::vec3 to_sun = glm::vec3(0.0f, 1.0f, 0.0f);
-    glm::vec3 sun_color = glm::vec3(1.0f);
-    float sun_intensity = 1.0f;
-    bool sun_enabled = true;
-    if (view->scene_) {
-        to_sun = -view->scene_->directional_light_.direction;
-        sun_color = view->scene_->directional_light_.color;
-        sun_intensity = view->scene_->directional_light_.intensity;
-        sun_enabled = view->scene_->directional_light_.enabled;
-    }
+    if (view->scene_) to_sun = -view->scene_->directional_light_.direction;
+    const glm::vec3 solar_irradiance_toa = GetSolarIrradianceTOA(view->scene_);
     if (glm::length(to_sun) < 1e-6f) to_sun = glm::vec3(0.0f, 1.0f, 0.0f);
 
     cloud.SunDirection = glm::normalize(to_sun);
@@ -344,10 +338,8 @@ void FillCloudUB(CloudUB & cloud, RendererView *view) {
     // Zeroed when the light is disabled — the march must respect the switch like the
     // reference path tracer's NEE does (caught by the sun-off decomposition experiment).
     const float cloud_alt = 0.5f * (CVar_CloudDensityHeightFloor.Get() + CVar_CloudDensityHeightCeil.Get());
-    cloud.SunIrradiance = sun_enabled
-        ? kSolarIrradianceTOA * ComputeAtmosphereSunTransmittance(to_sun, cloud_alt)
-              * sun_color * sun_intensity
-        : glm::vec3(0.0f);
+    cloud.SunIrradiance = solar_irradiance_toa
+        * ComputeAtmosphereSunTransmittance(to_sun, cloud_alt);
     cloud.DensityTileSize = CVar_CloudDensityTileSize.Get();
     cloud.DensityFrequency = CVar_CloudDensityFrequency.Get();
     cloud.DensityScale = CVar_CloudDensityScale.Get();
@@ -372,8 +364,10 @@ void FillCloudUB(CloudUB & cloud, RendererView *view) {
     // Lighting / temporal extensions.
     cloud.PhaseG = CVar_CloudMarchPhaseG.Get();
     cloud.Ambient = CVar_CloudMarchAmbient.Get();
-    cloud.TemporalAlpha = CVar_CloudTemporalAlpha.Get();
     cloud.TemporalReset = CVar_CloudTemporalReset.Get() ? 1u : 0u;
+    cloud.HistoryVarianceValid =
+        (cloud.TemporalReset == 0u && view->persistent_data_->cloud_.temporal_valid_ &&
+         view->persistent_data_->cloud_.history_depth_) ? 1u : 0u;
     // Half-resolution film dimensions for the march dispatch and downstream passes.
     uint32_t hs = std::max(1u, (uint32_t)CVar_CloudRenderScale.Get());
     cloud.HalfFilmDimensions_X = std::max(1u, (uint32_t)((view->film_width_ + hs - 1u) / hs));
@@ -404,10 +398,8 @@ void FillCloudUB(CloudUB & cloud, RendererView *view) {
     // at 10 km the atmosphere attenuates the sun far less than at the cumulus mid level
     // (high clouds stay lit pink long after the low band goes dark at sunset).
     const float high_alt = 0.5f * (CVar_CloudHighBandFloor.Get() + CVar_CloudHighBandCeil.Get());
-    cloud.SunIrradianceHigh = sun_enabled
-        ? kSolarIrradianceTOA * ComputeAtmosphereSunTransmittance(to_sun, high_alt)
-              * sun_color * sun_intensity
-        : glm::vec3(0.0f);
+    cloud.SunIrradianceHigh = solar_irradiance_toa
+        * ComputeAtmosphereSunTransmittance(to_sun, high_alt);
     cloud.HighBandExtent = CVar_CloudHighBandExtent.Get();
     cloud.HighBandFloor = CVar_CloudHighBandFloor.Get();
     cloud.HighBandCeil = CVar_CloudHighBandCeil.Get();
@@ -429,7 +421,6 @@ void FillCloudUB(CloudUB & cloud, RendererView *view) {
     cloud.SilverLiningG = std::clamp(CVar_CloudSilverLiningG.Get(), 0.0f, 0.999f);
     cloud.SilverLiningWeight = std::clamp(CVar_CloudSilverLiningWeight.Get(), 0.0f, 1.0f);
     cloud.EdgeGate = std::clamp(CVar_CloudEdgeGate.Get(), 0.0005f, 0.2f);
-    cloud.UpscaleColorSigma = std::clamp(CVar_CloudUpscaleColorSigma.Get(), 0.01f, 4.0f);
     cloud.HighBandShear = std::clamp(CVar_CloudHighBandShear.Get(), 0.0f, 0.2f);
     cloud.HighBandDetailOctaves = (uint32_t)std::clamp(CVar_CloudHighBandDetailOctaves.Get(), 0, 4);
     cloud.HighBandWindShear = std::clamp(CVar_CloudHighBandWindShear.Get(), -8, 8);
@@ -791,11 +782,16 @@ void Renderer::Render_CloudRayMarch(RendererView *view, RenderGraphBuilder &buil
     params->CloudAuxField = view->persistent_data_->cloud_.aux_field_.Raw();
     params->CloudHighBand = view->persistent_data_->cloud_.high_band_.Raw();
     params->G_Depth = view->g_buffer_->G_depth_.Raw();
+    params->SamplingHistoryDepth = view->persistent_data_->cloud_.history_depth_
+        ? view->persistent_data_->cloud_.history_depth_.Raw()
+        : view->cloud_lighting_->radiance.Raw(); // valid fallback; HistoryVarianceValid is zero
     // Dynamic sky cubemap (or scene env): the cloud ambient integrates the ACTUAL sky, so
     // cloud shadows follow the sky's real colors (sunset warms the undersides automatically)
     // instead of the old hand-tinted constant. See the ambient section in Cloud.hlsl.
     params->EnvironmentMap = GetSceneEnvironmentMap(view->scene_, view, builder);
     params->CloudLightingLUT = view->persistent_data_->cloud_.lighting_lut_.Raw();
+    params->SobolBuffer = builder.Import(sobol_256x256_.Raw());
+    params->SobolScramblingTileBuffer = builder.Import(sobol_scrambling_tile_256x256x8_.Raw());
     params->LinearWrapSampler = RHI::Get().GetGlobalSamplers().linear_wrap;
     params->LinearEdgeSampler = RHI::Get().GetGlobalSamplers().linear_edge;
     params->PointEdgeSampler = RHI::Get().GetGlobalSamplers().point_edge;
@@ -812,8 +808,12 @@ void Renderer::Render_CloudRayMarch(RendererView *view, RenderGraphBuilder &buil
 }
 
 void Renderer::Render_CloudTemporal(RendererView *view, RenderGraphBuilder &builder) {
-    // No-op if clouds disabled this frame (cloud_lighting_ was nulled by the march).
-    if (!view->cloud_lighting_) return;
+    // A disabled cloud pass leaves no current content to reproject against. Seed from the
+    // new march when clouds are enabled again instead of blending their previous history.
+    if (!view->cloud_lighting_) {
+        view->persistent_data_->cloud_.temporal_valid_ = false;
+        return;
+    }
 
     auto & cloud = view->persistent_data_->cloud_;
     uint32_t half_w = view->cloud_lighting_->radiance->GetDesc().dimensions.width;
@@ -827,10 +827,8 @@ void Renderer::Render_CloudTemporal(RendererView *view, RenderGraphBuilder &buil
         return;
     }
 
-    // NO camera-motion trigger: the temporal pipeline is count-driven end to end
-    // (off-screen reseed, per-pixel accumulation count, neighborhood clip for stale
-    // history). A speed-thresholded motion warm-up was tried and removed (binary-armed
-    // a full-screen grain burst during fast rotation while slow rotation never engaged).
+    // NO camera-motion trigger: temporal confidence comes from reprojection and the
+    // effective blend weight. Low-confidence samples receive spatial support in the shader.
 
     // A reset is forced on the first valid frame, on explicit CVar request, or when the
     // history resolution no longer matches the half-res film.
@@ -843,9 +841,9 @@ void Renderer::Render_CloudTemporal(RendererView *view, RenderGraphBuilder &buil
     // Ensure both ping-pong pairs exist at the current half resolution AND the expected
     // format. Created once with SetExport so the RDG pool keeps the physical textures alive
     // across frames; the TRefs hold them between frames. Recreated on resolution change, first
-    // run, or format change (e.g. depth history migrated from R32 to R16G16B16A16 to carry
-    // the accumulation count). The depth history is R16G16B16A16 (R=depth, G=accum count)
-    // so the count travels with the depth through reprojection without a third texture.
+    // run, or format change. Radiance uses R32 to resolve small temporal updates. Depth keeps
+    // the RGBA16 packing: R stores the scaled centroid depth, G the scaled first-dense-sample
+    // depth used for opaque occlusion, and B the effective sample count. A is unused.
     auto ensure_pair = [&](TRef<RDGTexture> & rad, TRef<RDGTexture> & dep, const char * rad_name, const char * dep_name) {
         auto matches = [&](const TRef<RDGTexture> & t, PixelFormatType fmt) {
             return t && t->GetDesc().dimensions.width == half_w
@@ -855,8 +853,7 @@ void Renderer::Render_CloudTemporal(RendererView *view, RenderGraphBuilder &buil
         // Radiance history is R32F: under deep accumulation the per-frame update
         // (alpha * |fresh - hist| ~ 5e-5) is far below fp16 ulp (~5e-4) — the fp16
         // store rounded to a random neighbor code every frame (measured rest L1
-        // floor 0.0007). Depth stays fp16 (depth/count/variance need no sub-ulp
-        // updates; count is integer-exact to 2048).
+        // floor 0.0007).
         if (matches(rad, PixelFormatType::kR32G32B32A32_FLOAT) &&
             matches(dep, PixelFormatType::kR16G16B16A16_FLOAT)) return;
         rad = RDGTexture::Create2D(
@@ -889,6 +886,9 @@ void Renderer::Render_CloudTemporal(RendererView *view, RenderGraphBuilder &buil
     params->View = view->view_common_params_;
     auto ub = builder.Allocate<CloudUB>();
     FillCloudUB(*ub, view);
+    // Automatic resets (first frame / resolution change) use the same full seed path as
+    // an explicit CVar reset. Otherwise the first temporal pass reads uninitialized history.
+    ub->TemporalReset = reset ? 1u : 0u;
     params->Cloud = ub;
     // Sampled reads (the noisy march output).
     params->CurrentRadiance = view->cloud_lighting_->radiance.Raw();

@@ -57,7 +57,7 @@ struct CloudUB {
     float  PhaseG;
 
     float  Ambient;
-    float  TemporalAlpha;
+    float  TemporalPad0_ {0.0f};
     uint32_t TemporalReset;
     uint32_t HalfFilmDimensions_X;
 
@@ -68,7 +68,8 @@ struct CloudUB {
 
     float  TemporalForceBlend;
     float  ConeMipScale;
-    glm::vec2 WindPad_ {0.0f, 0.0f};
+    uint32_t HistoryVarianceValid;
+    float  WindPad0_ {0.0f};
 
     glm::vec3 WindVelocityWorld;
     float  WindDeltaTime;
@@ -114,7 +115,7 @@ struct CloudUB {
     float  SilverLiningG;
     float  SilverLiningWeight;
     float  EdgeGate;
-    float  UpscaleColorSigma;
+    float  UpscalePad0_ {0.0f};
 
     float  HighBandShear;
     uint32_t HighBandDetailOctaves;
@@ -159,9 +160,12 @@ constexpr uint32_t kCloudHighBandMips = 12; // 2048 -> 1
 
 // Cloud lighting channel: screen-space ray-marched radiance of the procedural cloud
 // layer (r_cloud.cpp). Kept as an independent channel (like DiffuseDirectLightingData)
-// so a dedicated cloud denoiser can consume it later (denoised_cloud_radiance + a
-// use_denoised switch in the composition, mirroring
-// r.composition.use_denoised_direct_lighting).
+    // so a dedicated cloud denoiser can consume it later (denoised_cloud_radiance + a
+    // use_denoised switch in the composition, mirroring
+    // r.composition.use_denoised_direct_lighting).
+    // Half march/history depths store scaled centroid and first-dense-sample distances.
+    // Full-res composition depths are decoded to world units. The first-dense depth is
+    // used for opaque occlusion; the centroid remains the temporal/aerial reference.
 struct CloudLightingData : public RefCounted<> {
     // RGB = in-scattered cloud radiance, A = transmittance to the march end (clipped at
     // the geometry depth). `radiance` / `depth` are the march output (half-res, noisy).
@@ -171,9 +175,9 @@ struct CloudLightingData : public RefCounted<> {
     // `radiance_full` is the upscaled full-res result consumed by composition.
     // `use_denoised` selects which half-res pair the upscale pass binds (history write pair vs raw march).
     TRef<RDGTexture> radiance;        // march output: noisy half-res radiance+transmittance
-    TRef<RDGTexture> depth;           // march output: half-res cloud depth
+    TRef<RDGTexture> depth;           // march output: half-res centroid + first-dense depth
     TRef<RDGTexture> radiance_full;   // full film resolution (after upscale), consumed by composition
-    TRef<RDGTexture> depth_full;      // full-res cloud march depth (upscale output; aerial perspective in composition)
+    TRef<RDGTexture> depth_full;      // full-res centroid + first-dense depth (aerial and opaque occlusion)
     bool use_denoised { true };       // upscale reads denoised (temporal on) or radiance (temporal off)
 
     void Allocate (RenderGraphBuilder & builder, RendererView * view);
@@ -201,7 +205,6 @@ extern CVar<int> CVar_CloudRenderScale;
 extern CVar<float> CVar_CloudMarchPhaseG;
 extern CVar<float> CVar_CloudMarchAmbient;
 extern CVar<bool> CVar_CloudTemporalEnable;
-extern CVar<float> CVar_CloudTemporalAlpha;
 extern CVar<float> CVar_CloudTemporalForceBlend;
 extern CVar<bool> CVar_CloudTemporalReset;
 // Self-shadowing / multi-scatter light CVars.
@@ -222,7 +225,6 @@ extern CVar<float> CVar_CloudMsPhaseG;
 extern CVar<float> CVar_CloudSilverLiningG;
 extern CVar<float> CVar_CloudSilverLiningWeight;
 extern CVar<float> CVar_CloudEdgeGate;
-extern CVar<float> CVar_CloudUpscaleColorSigma;
 extern CVar<float> CVar_CloudHighBandShear;
 extern CVar<int> CVar_CloudHighBandDetailOctaves;
 // Wind-aligned anisotropic bake lattice (integer shear + base/detail cell counts).

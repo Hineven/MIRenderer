@@ -116,20 +116,18 @@ struct RendererViewPersistentData {
         // each texture purely read OR purely write within the pass. Created once with
         // SetExport(); recreated only on resolution change.
         //
-        // The depth history is R16G16B16A16_FLOAT (not R32): R = cloud march depth, G = the
-        // temporal accumulation count (how many frames this pixel has consecutively
-        // accumulated, capped), B/A unused. Packing the count here avoids a third texture
-        // pair. The count is bilinearly filtered along with the depth during reprojection,
-        // which yields a smooth per-pixel "convergence confidence" — this is desirable at
-        // cloud/sky edges (HDRP does the same with its additional-data texture).
+        // The depth history is R16G16B16A16_FLOAT: R = scaled centroid depth (zero for sky),
+        // G = scaled first-dense-sample depth, B = effective temporal sample count,
+        // A = short-term raw luminance variance for adaptive march sampling.
+        // Packing these values here avoids another texture pair. Count is point-sampled.
         // TODO(later): the RELAX denoiser (r_denoiser.cpp) keeps ONE history texture per
         // channel and feeds it back via FinalUpdate TRef aliasing (prev_X = current_X),
         // letting the RDG pool alias/reclaim the transient current-frame texture between
         // frames instead of holding two persistent textures live. Switching to that pattern
         // here would halve the persistent history VRAM; deferred until the cloud denoiser
         // stabilizes so we don't churn the feedback path mid-iteration.
-        TRef<RDGTexture> history_radiance_;        // half-res R16G16B16A16_FLOAT: denoised radiance + transmittance (read this frame)
-        TRef<RDGTexture> history_depth_;           // half-res R16G16B16A16_FLOAT: R=cloud depth, G=accum count (read this frame)
+        TRef<RDGTexture> history_radiance_;        // half-res R32G32B32A32_FLOAT: denoised radiance + transmittance (read this frame)
+        TRef<RDGTexture> history_depth_;           // half-res R16G16B16A16_FLOAT: depth + temporal metadata (read this frame)
         TRef<RDGTexture> history_radiance_write_;  // half-res: this frame's denoised result (write target this frame)
         TRef<RDGTexture> history_depth_write_;     // half-res: this frame's depth+count (write target this frame)
         bool temporal_valid_ { false };            // history holds valid data (false until first temporal pass completes)

@@ -46,7 +46,7 @@ struct CloudParameters {
     float  PhaseG;
 
     float  Ambient;
-    float  TemporalAlpha;
+    float  TemporalPad0;
     uint   TemporalReset;
     uint   HalfFilmDimensions_X;
 
@@ -57,7 +57,8 @@ struct CloudParameters {
 
     float  TemporalForceBlend;
     float  ConeMipScale;
-    float2 WindPad;
+    uint   HistoryVarianceValid;
+    float  WindPad0;
 
     float3 WindVelocityWorld;
     float  WindDeltaTime;
@@ -103,7 +104,7 @@ struct CloudParameters {
     float  SilverLiningG;
     float  SilverLiningWeight;
     float  EdgeGate;
-    float  UpscaleColorSigma;
+    float  UpscalePad0;
 
     float  HighBandShear;
     uint   HighBandDetailOctaves;

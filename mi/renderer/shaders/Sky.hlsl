@@ -353,7 +353,10 @@ void DynamicSkyIntegrate(uint3 DispatchThreadID : SV_DispatchThreadID) {
 // mu = 0.03 with a uniform grid).
 static const float kTransmittanceLUTWidth  = 256.0f;
 static const float kTransmittanceLUTHeight = 64.0f;
-static const float kMaxOpticalDepth = 65504.0f; // R16F max; exp(-x) = 0
+// Fully occluded paths need zero transmittance, not an FP16-sized optical-depth spike.
+// A finite cap keeps bilinear OD samples across the planet terminator from collapsing
+// into a near-binary seam; exp(-50) is already negligible and exceeds valid grazing ODs.
+static const float kMaxOpticalDepth = 50.0f;
 
 [numthreads(8, 8, 1)]
 void BakeTransmittanceLUT(uint3 DispatchThreadID : SV_DispatchThreadID) {
@@ -544,6 +547,10 @@ void BakeAerialPerspective(uint3 DispatchThreadID : SV_DispatchThreadID) {
     // world position would put the camera 6360 km underground (h ~ -6360000, exp(-h/H)
     // overflows to +Inf, sqrt of negative h in h_frac -> NaN everywhere).
     float3 Origin = NDC2ToCameraOrigin(C, NDC2) + float3(0.0f, Atmosphere.PlanetRadius, 0.0f);
+    // A camera below the world ground has no valid outward integral from the planet interior.
+    // Use the same surface convention as the dynamic-sky path; accepting the negative near
+    // intersection there would otherwise make both the march length and in-scattering negative.
+    Origin.y = max(Origin.y, Atmosphere.PlanetRadius);
 
     // Slice view depth: quadratic distribution (w^2) between the near and far planes.
     float w = (float(DispatchThreadID.z) + 0.5f) / kAerialPerspectiveLUTSize;
@@ -563,7 +570,7 @@ void BakeAerialPerspective(uint3 DispatchThreadID : SV_DispatchThreadID) {
     float t_ground = hits_ground ? (-b - sqrt(b * b - c)) : 1e30f;
     float t_atmosphere = -b + sqrt(max(
         b * b + Atmosphere.AtmosphereRadius * Atmosphere.AtmosphereRadius - dot(Origin, Origin), 0.0f));
-    float t_max = min(t_slice, min(t_ground, t_atmosphere));
+    float t_max = max(min(t_slice, min(t_ground, t_atmosphere)), 0.0f);
 
     float3 InScatteringSingle = 0.0f;
     float3 InScatteringMulti = 0.0f;

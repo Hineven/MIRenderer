@@ -34,10 +34,9 @@ Texture2D<float4> VolumeGridDirectLightingTexture;
 // transmittance to the march end (clipped at the geometry depth). Same compositing
 // semantics as the volume terms: radiance * transmittance + in-scatter.
 Texture2D<float4> CloudRadiance;
-// Full-resolution cloud march depth (upscaled, sentinel 1e9 = no cloud). Used to apply
-// aerial perspective to cloud-over-sky pixels: the visible content of such a pixel ends at
-// the cloud, so the camera-to-content distance for the fog is the CLOUD depth, not infinity.
-Texture2D<float>  CloudDepthFull;
+// Full-resolution cloud depths in metres: R = radiance centroid for temporal/aerial use,
+// G = first dense sample for opaque occlusion. 1e9 marks no cloud.
+Texture2D<float2> CloudDepthFull;
 
 Texture2D<float4> G_Albedo;
 Texture2D<float4> G_Emission;
@@ -113,15 +112,20 @@ void LightingComposition(uint2 DispatchID : SV_DispatchThreadID)
 
     float Transmittance = G_Transmittance.SampleLevel(PointEdgeSampler, UV, 0);
 
-    // Clouds: the march is clipped at the geometry depth (Cloud.hlsl CloudRayMarch), so
-    // the transmittance below only attenuates pixels whose ray actually crossed the cloud
-    // layer in front of the geometry; sky pixels get the cloud composited over the
-    // environment. Kept as a separate channel so a dedicated cloud denoiser can consume
-    // it later (denoised_cloud_radiance + a use_denoised switch, mirroring the direct
-    // lighting channel).
+    // The conservative half-res march may include cloud behind a nearer opaque surface.
+    // Reject it at full resolution using the first dense sample; the centroid remains an
+    // aerial-perspective reference and must not decide visibility of a thick cloud.
     float4 Cloud = CloudRadiance.SampleLevel(PointEdgeSampler, UV, 0);
-    float3 CloudRadianceTerm = UB.EnableCloud != 0 ? Cloud.rgb : 0.0f;
-    float CloudTransmittance = UB.EnableCloud != 0 ? Cloud.a : 1.0f;
+    float2 CloudDepth = CloudDepthFull.Load(uint3(PixelIndex, 0));
+    float GeometryDepth = bIsSky
+        ? 1e9f : ReversedZDepthToLinearDepth(C, G_Depth.Load(uint3(PixelIndex, 0)));
+    bool CloudVisible = UB.EnableCloud != 0;
+    if (!bIsSky && Cloud.a < 0.999f &&
+        CloudDepth.g > GeometryDepth + max(1.0f, GeometryDepth * 1e-4f)) {
+        CloudVisible = false;
+    }
+    float3 CloudRadianceTerm = CloudVisible ? Cloud.rgb : 0.0f;
+    float CloudTransmittance = CloudVisible ? Cloud.a : 1.0f;
 
     float3 VisualizeRadiance = (Emission + VisualizeSurfaceRadiance) * Transmittance * CloudTransmittance + VisualizeVolumeLighting + VisualizeVolumeGridLighting + CloudRadianceTerm;
     float3 Radiance = (Emission + SurfaceRadiance) * Transmittance * CloudTransmittance + VolumeRadiance + VolumeGridRadiance + CloudRadianceTerm;
@@ -142,11 +146,10 @@ void LightingComposition(uint2 DispatchID : SV_DispatchThreadID)
     float AerialWeight = 1.0f;       // geometry: full strength
     if (UB.EnableAerialPerspective != 0) {
         if (!bIsSky) {
-            AerialLinearDepth = ReversedZDepthToLinearDepth(C, G_Depth.Load(uint3(PixelIndex, 0)));
-        } else if (UB.EnableCloud != 0 && CloudTransmittance < 0.999f) {
-            float CloudT = CloudDepthFull.Load(uint3(PixelIndex, 0));
-            if (CloudT < 1e8f) {
-                AerialLinearDepth = CloudT;
+            AerialLinearDepth = GeometryDepth;
+        } else if (CloudVisible && CloudTransmittance < 0.999f) {
+            if (CloudDepth.r < 1e8f) {
+                AerialLinearDepth = CloudDepth.r;
                 AerialWeight = 1.0f - CloudTransmittance; // 0 at barely-cloudy edges -> 1 for opaque cloud
             }
         }

@@ -4,6 +4,7 @@
 // ones are stripped by the compiler.
 
 #include "resources/CommonSamplerResources.hlsl"
+#include "resources/SobolResources.hlsl"
 #include "shared/SharedView.hlsl"
 #include "headers/Camera.hlsl"
 #include "headers/Hash.hlsl"
@@ -11,17 +12,36 @@
 #include "headers/CloudAppearance.hlsl"
 
 Texture2D<float>   G_Depth;              // reversed-Z geometry depth (march clip)
+Texture2D<float4>  SamplingHistoryDepth; // A = previous short-term raw luminance variance
 TextureCube<float4> EnvironmentMap;      // dynamic sky cube (blurred): sky-dome ambient source.
                                          // Convention (AGENTS.md): texel D holds radiance of light
                                          // TRAVELING along D — sky seen "from below at direction w"
                                          // is sampled at -w (daytime sky lives around -Y).
 RWTexture2D<float4> CloudOutput;         // RGB = cloud radiance, A = transmittance
-RWTexture2D<float>  CloudDepthOutput;    // march-end t distance (R32_FLOAT, for temporal reprojection + upscale)
+RWTexture2D<float2> CloudDepthOutput;    // RG32: scaled centroid and first dense sample; zero for sky
 RWTexture3D<float4> CloudDensityOutput;  // shape bake target
 RWTexture3D<float4> CloudDetailOutput;   // detail bake target
 RWTexture2D<float4> CloudCoverageOutput; // coverage bake target (R = coverage)
 RWTexture2D<float4> CloudAuxFieldOutput; // aux per-position fields target (decode: EvaluateCloudDensity)
 RWTexture2D<float4> CloudHighBandOutput; // high-band (cirrus family) slab bake target
+
+// Shared depth encoding for the march, temporal history and bilateral upscale. Power-of-two
+// scaling preserves FP16 relative precision while covering 65504 * 1024 m (~67,000 km), so
+// the FP16 history does not need to represent the linear 1e9 sky sentinel. Zero marks sky.
+float EncodeCloudDepth (float depth) {
+    return depth >= 1e8f ? 0.0f : max(depth, 1e-3f) * (1.0f / 1024.0f);
+}
+
+float DecodeCloudDepth (float encoded) {
+    return encoded > 0.0f ? encoded * 1024.0f : 1e9f;
+}
+
+// Cloud rays use pixel centers rather than the main TAA jitter. Adding the camera jitter
+// here cancels the subtraction in NDC2ToCameraDirectionUnnormalized.
+float2 CloudSampleNDC (CameraParameters C, float2 base_ndc) {
+    if (GetCameraType(C) == CAMERA_TYPE_PERSPECTIVE) return base_ndc + C.Jitter;
+    return base_ndc;
+}
 
 // ------------------------------------------------------------------
 // Density field bake — Nubis layout (Schneider, SIGGRAPH 2015)
@@ -844,7 +864,8 @@ float SampleLightTransmittanceGT (float3 p, float3 sun_dir, float step_density_s
     return exp(-tau);
 }
 
-float SampleLightTransmittance (float3 p, float3 sun_dir, float step_density_scale, uint2 march_pixel, out float tau) {
+float SampleLightTransmittance (float3 p, float3 sun_dir, float step_density_scale,
+                                uint2 march_pixel, uint sample_seed, out float tau) {
     // Accelerations on the fixed midpoint march (a dynamic while-loop with per-cell
     // hopping measured SLOWER: warp divergence + an extra max-mip tap per step):
     //  1) ANALYTIC SLAB CLIP: the density field is identically zero outside
@@ -884,15 +905,15 @@ float SampleLightTransmittance (float3 p, float3 sun_dir, float step_density_sca
     float optical_depth = 0.0f;
     float t = 0.0f;
     float dt = step0;
-    const uint frame_idx = GetViewFrameIndex();
+    const uint frame_idx = sample_seed;
+    const float light_phase = CloudDither(march_pixel, 7919u, frame_idx);
     [loop]
     for (uint i = 0; i < n; i++) {
         if (t >= t_exit) break;
         dt = min(dt, t_exit - t);
-        // FULL-CELL midpoint jitter (same form as the primary march): a fixed midpoint
-        // makes the coarse-step sampling error a STATIC per-pixel alias against the GT;
-        // jittering turns it into zero-mean temporal noise the accumulation averages out.
-        float jitter = CloudDither(march_pixel, 7919u + i, frame_idx);
+        // R1-stratified light samples share one phase per ray and frame. This retains
+        // temporal coverage without independent white-noise draws at every step.
+        float jitter = frac(light_phase + float(i) * 0.61803398875f);
         float3 sp = p + sun_dir * (t + dt * jitter);
         float d = EvaluateCloudDensity(sp, min(ComputeDensityConeMip(dt), mip_clamp), skip_detail);
         optical_depth += d * dt;
@@ -932,8 +953,9 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
     // (which applies the renderer's Y-flip convention: NDC.y = -2*(UV.y-0.5)).
     float2 half_uv = (float2(DispatchThreadID) + 0.5f) / float2(half_dims);
     float2 NDC2 = UVToNDC2(half_uv);
-    float3 ro = NDC2ToCameraOrigin(C, NDC2);
-    float3 rd = NDC2ToCameraDirectionUnnormalized(C, NDC2); // t in meters
+    float2 SampleNDC = CloudSampleNDC(C, NDC2);
+    float3 ro = NDC2ToCameraOrigin(C, SampleNDC);
+    float3 rd = NDC2ToCameraDirectionUnnormalized(C, SampleNDC); // t in meters
 
     // Union-of-slabs intersection (up to 2 bands; the empty 3-9 km gap is NOT marched).
     // With the high band off (amounts ~ 0) exactly one interval comes back and the path
@@ -942,16 +964,24 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
     uint num_segs = IntersectCloudBands(ro, rd, cloud_segs[0], cloud_segs[1]);
     if (num_segs == 0u) {
         CloudOutput[DispatchThreadID] = float4(0.0f, 0.0f, 0.0f, 1.0f);
-        CloudDepthOutput[DispatchThreadID] = 1e9f;
+        CloudDepthOutput[DispatchThreadID] = float2(0.0f, 0.0f);
         return;
     }
 
-    // Sample the full-res geometry depth at the corresponding full-res pixel. Map the
-    // half-res pixel back to full-res coordinates for the depth lookup.
-    float2 full_pixel = half_uv * float2(C.FilmDimensions);
-    float ReversedZDepth = G_Depth.Load(uint3(uint2(full_pixel), 0));
-    // Empty pixels (ReversedZDepth = 0) are treated as infinitely far away (not far plane).
-    float linear_depth = ReversedZDepth == 0 ? 1e9f : ReversedZDepthToLinearDepth(C, ReversedZDepth);
+    // Clip against the farthest surface in the full-res footprint. A sky texel makes the
+    // footprint unclipped. This can over-march behind nearer geometry, but never removes
+    // cloud needed by another covered pixel; full-res reconstruction rejects occluded taps.
+    uint2 depth_scale = (uint2(C.FilmDimensions) + half_dims - 1u) / half_dims;
+    uint2 depth_base = DispatchThreadID * depth_scale;
+    float footprint_depth = 1.0f;
+    for (uint y = 0; y < depth_scale.y; ++y) {
+        for (uint x = 0; x < depth_scale.x; ++x) {
+            uint2 Pixel = min(depth_base + uint2(x, y), uint2(C.FilmDimensions) - 1u);
+            footprint_depth = min(footprint_depth, G_Depth.Load(uint3(Pixel, 0)));
+        }
+    }
+    float linear_depth = footprint_depth == 0.0f
+        ? 1e9f : ReversedZDepthToLinearDepth(C, footprint_depth);
 
     uint MaxSteps = max(Cloud.MarchSteps, 1u);
 
@@ -965,13 +995,19 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
     // fraction of the wall clock. Mode 302 opts out (paired with 300-600 step fine light
     // marches, which 64 reps would make prohibitively slow).
     const uint kProbeInternalReps = 64u;
+    const float kAdaptiveVarianceThreshold = 0.025f;
     uint reps = (Cloud.DebugMode >= 100u && Cloud.DebugMode != 302u) ? kProbeInternalReps : 1u;
+    if (Cloud.DebugMode == 0u && Cloud.HistoryVarianceValid != 0u) {
+        float Variance = SamplingHistoryDepth.Load(uint3(DispatchThreadID, 0)).a;
+        reps = Variance > kAdaptiveVarianceThreshold ? 2u : 1u;
+    }
     float4 acc_out = 0.0f;
     float acc_depth = 0.0f;
+    float acc_entry = 0.0f;
     float acc_depth_w = 0.0f;
     for (uint rep = 0u; rep < reps; rep++) {
-    // Per-rep dither seed: distinct realization per (frame, rep) pair in probe mode; the
-    // normal path (reps == 1) keeps the historical seed sequence bit-identical.
+    // Per-rep dither seed: distinct realization per (frame, rep) pair in probe and
+    // multi-sample modes; the normal single-sample path keeps the historical seed sequence.
     uint RepSeed = (reps > 1u) ? (FrameIdx * kProbeInternalReps + rep) : FrameIdx;
     float3 radiance = 0.0f;
     // fit11: analytic direct accumulates SEPARATELY and is scaled once per pixel after
@@ -984,6 +1020,7 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
     // march-exit depth sits ~2x farther than where the visible light comes from.
     float centroid_w = 0.0f;
     float centroid_t = 0.0f;
+    float first_dense_t = 1e9f;
     // FITCAMPAIGN diagnostics (DebugMode 11/12/14): raw scatter-integration weights and
     // the light-tau they see, for offline LUT fitting against the path-traced reference.
     float sun_w = 0.0f;
@@ -1021,8 +1058,10 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
     const float kMaxStep   = 64.0f;
     const float kStepGrowth = 0.04f;  // step_dt = kMinStep + t*growth (per-meter), clamped to kMaxStep
 
-    // Per-pixel + per-frame phase offset on the START position (HDRP integrationNoise*stepS).
-    float ignPhase = CloudDither(DispatchThreadID, 0u, RepSeed);
+    // Owen-scrambled Sobol distributes the per-pixel phase error as screen-space blue noise.
+    // Mask the time index before its float conversion to preserve the golden-ratio increment.
+    float ignPhase = SampleSobol(int(DispatchThreadID.x), int(DispatchThreadID.y),
+                                 int(RepSeed & 1023u), 0);
     [loop]
     for (uint seg = 0u; seg < num_segs; seg++) {
     // PER-SEGMENT step budget (was: shared across band segments). A shallow ray's low-band
@@ -1059,10 +1098,10 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
         if (last_density > 0.0f) {
             step_dt = min(step_dt, 0.3f / max(last_density * Cloud.Extinction, 1e-4f));
         }
-        // In clear sky, quadruple the step (capped 600 m). The all-or-nothing charge of a
-        // boundary-straddling skip step is a fair roulette estimator — resampling or
-        // rewinding the hit segment measured WORSE vs the noskip reference (REPORT.md).
-        step_dt = wasEmpty ? min(step_dt * 4.0f, 600.0f) : step_dt;
+        // In clear sky, double the step (capped at 300 m). The previous 4x / 600 m skip
+        // made boundary crossings dominate edge variance; 2x plus the 96-step budget
+        // measurably reduces both that noise and far-path truncation.
+        step_dt = wasEmpty ? min(step_dt * 2.0f, 300.0f) : step_dt;
         if (seg_high) step_dt = max(step_dt, Cloud.HighBandMinStep);
         float t_next = t_cur + step_dt;
         if (t_cur >= t_far) break;
@@ -1070,17 +1109,19 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
         // Integrated length for this sample (clamped at boundaries).
         float seg_dt = t_next - max(t_cur, t_near);
 
-        // FULL-CELL midpoint jitter (HDRP-style): the sample lands at a uniformly-random
-        float midJitter = CloudDither(DispatchThreadID, step_i + 100u, RepSeed);
+        // One offset per ray keeps the step samples correlated. Averaging successive offset
+        // sequences still covers the interval while avoiding independent per-step white noise.
+        float midJitter = ignPhase;
         float t_mid = max(t_cur, t_near) + seg_dt * midJitter;
         float3 p = ro + rd * t_mid;
         // Main march: distance LOD (real mips — structure-preserving prefilter).
         float dist_mip = clamp(log2(max(t_mid / 2000.0f, 1.0f)), 0.0f, 1.0f);
         float density = EvaluateCloudDensity(p, dist_mip);
         last_density = density;
-        // Update empty-space skip flag for the NEXT iteration: a non-empty sample means we
+        // Update empty-space skip flag for the NEXT iteration: a non-empty sample means one
         wasEmpty = (density <= 0.0f);
         if (density > 0.0f) {
+            first_dense_t = min(first_dense_t, t_mid);
             float seg_density = density;
             float sigma = seg_density * Cloud.Extinction;
             // EXACT SEGMENT WEIGHT: the scatter weight is the exact segment integral of
@@ -1108,7 +1149,8 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
             } else if (Cloud.DebugMode == 14) {
                 light_beer = SampleLightTransmittanceGT(p, Cloud.SunDirection, 1.0f, light_tau);
             } else if (Cloud.LightSteps > 0u) {
-                light_beer = SampleLightTransmittance(p, Cloud.SunDirection, 1.0f, DispatchThreadID, light_tau);
+                light_beer = SampleLightTransmittance(p, Cloud.SunDirection, 1.0f,
+                                                      DispatchThreadID, RepSeed, light_tau);
             } else {
                 float top_ceil = (p.y >= Cloud.HighBandFloor) ? Cloud.HighBandCeil : Cloud.HeightCeil;
                 float light_dist = (top_ceil - p.y) / max(Cloud.SunDirection.y, 1e-4f);
@@ -1299,13 +1341,22 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
     }
 
     acc_out += float4(out_rgb, transmittance);
-    // Cloud depth for temporal reprojection + bilateral upscale: the RADIANCE-WEIGHTED
-    // centroid, falling back to the march-end t on thin columns; the sky sentinel (1e9)
-    // marks cloud-free pixels.
+    // Keep the radiance-weighted centroid for temporal transport and aerial perspective.
+    // The first dense sample is a separate conservative depth for opaque occlusion tests.
     float out_depth = (centroid_w > 1e-6f) ? (centroid_t / centroid_w) : march_end_t;
     float rep_depth = (transmittance >= 0.999f) ? 1e9f : out_depth;
-    if (rep_depth < 1e8f) { acc_depth += rep_depth; acc_depth_w += 1.0f; }
+    if (rep_depth < 1e8f) {
+        acc_depth += rep_depth;
+        acc_entry += first_dense_t;
+        acc_depth_w += 1.0f;
+    }
     } // rep loop (probe internal averaging)
     CloudOutput[DispatchThreadID] = acc_out / float(reps);
-    CloudDepthOutput[DispatchThreadID] = (acc_depth_w > 0.0f) ? acc_depth / acc_depth_w : 1e9f;
+    if (acc_depth_w > 0.0f) {
+        CloudDepthOutput[DispatchThreadID] = float2(
+            EncodeCloudDepth(acc_depth / acc_depth_w),
+            EncodeCloudDepth(acc_entry / acc_depth_w));
+    } else {
+        CloudDepthOutput[DispatchThreadID] = float2(0.0f, 0.0f);
+    }
 }

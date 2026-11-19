@@ -171,6 +171,15 @@ void TAA_Main(uint2 tid: SV_DispatchThreadID)
     CameraParameters C = GetActiveCamera();
     if(any(tid >= C.FilmDimensions)) return;
     float2 UV = (tid + 0.5f) * C.InvFilmDimensions;
+    float4 RawCurrentSample = CurrentRadianceTexture.Load(uint3(tid, 0));
+
+    // Sky and the clouds composed over it are already evaluated on the unjittered pixel
+    // grid. They bypass TAA history, so reconstructing their current sample with the
+    // raster-jitter kernel below would only reintroduce the Halton-phase displacement.
+    if (RawCurrentSample.w == 0.0f) {
+        RWRadianceTexture[tid] = float4(RawCurrentSample.rgb, 1.0f);
+        return;
+    }
 
     // Reconstruct the current-frame sample AT THE UN-JITTERED PIXEL CENTER by resampling the
     // 3x3 neighborhood with a (truncated, renormalized) Catmull-Rom kernel. Rationale:
@@ -219,12 +228,10 @@ void TAA_Main(uint2 tid: SV_DispatchThreadID)
     // and C.PrevJitter), so for static pixels mv == 0 even while jitter is active.
     float2 mv = GetClosestDepthMotionVector(int2(tid)); // NDC space motion vector
 
-    bool bBypass = CurrentSample.w == 0.f;
-
     // History reset: on the first frame, after a resize, or when TAA was just toggled on, the
     // previous-frame texture holds uninitialized/recycled GPU memory. Reading it spreads NaN/Inf
     // through the feedback loop. Bypass history entirely and seed it with the current sample.
-    if (UB.Reset != 0 || bBypass) {
+    if (UB.Reset != 0) {
         RWRadianceTexture[tid] = float4(CurrentSample.rgb, 1.f);
         return;
     }
