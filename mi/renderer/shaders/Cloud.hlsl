@@ -100,20 +100,23 @@ void BakeCloudDetail (uint3 DispatchThreadID : SV_DispatchThreadID) {
     uint3 res = Cloud.DetailRes.xxx;
     if (any(DispatchThreadID >= res)) return;
 
-    // 1 feature cell per axis per texture period: octave multipliers {1, 2, 4, 8}
-    // give erosion features of tile_size / 1, /2, /4, /8 (prototype parity: the detail
-    // tile is the erosion *feature* scale, ~1/8 of the shape blob scale).
+    // Three feature cells per axis per texture period. Octave multipliers {1, 2, 4, 8}
+    // provide erosion features from tile_size / 3 down to tile_size / 24.
     const float cells = 3.0f; // 3 cells for vertical variation (avoid banding from single-cell repeat)
     float3 q = (float3(DispatchThreadID) + 0.5f) / float(Cloud.DetailRes) * cells
              + float3(0.61f, 0.29f, 0.83f) * float(Cloud.DensitySeed);
 
-    // Periodic domain warp (breaks the regular Worley cell grid). `q * 2` with period
-    // `cells * 2` makes the warp periodic with period `cells`, matching WorleyShape's wrap.
+    // Two periodic warp octaves decorrelate the Worley cells at multiple wavelengths.
+    // The warp periods match the Worley lattice, preserving seamless tiling.
     float3 warp;
     warp.x = PValueNoise(q * 2.0f + float3( 0.0f, 11.3f,  7.9f), (cells * 2.0f).xxx) - 0.5f;
     warp.y = PValueNoise(q * 2.0f + float3(31.7f,  0.0f, 53.1f), (cells * 2.0f).xxx) - 0.5f;
     warp.z = PValueNoise(q * 2.0f + float3(17.9f, 62.4f,  0.0f), (cells * 2.0f).xxx) - 0.5f;
-    float3 qw = q + warp * 0.5f;
+    float3 warp2;
+    warp2.x = PValueNoise(q * 4.0f + float3( 7.3f, 55.9f, 23.8f), (cells * 4.0f).xxx) - 0.5f;
+    warp2.y = PValueNoise(q * 4.0f + float3(83.1f, 19.4f,  0.0f), (cells * 4.0f).xxx) - 0.5f;
+    warp2.z = PValueNoise(q * 4.0f + float3(29.6f,  0.0f, 67.5f), (cells * 4.0f).xxx) - 0.5f;
+    float3 qw = q + warp * 1.5f + warp2 * 0.75f;
 
     // Four Worley erosion octaves {1x, 2x, 4x, 8x}; the march's fBm weights select the mix.
     float4 detail;
@@ -276,15 +279,6 @@ void BakeCloudHighBand (uint2 tid : SV_DispatchThreadID) {
     float d2 = FBMPerlin2Periodic(uv01 * 256.0f, 256.0f, seed + 5u, 1);
     CloudHighBandOutput[tid] = float4(cc_base, ci_base, patches,
                                       d1 * d1 * 0.65f + d2 * d2 * 0.35f);
-}
-
-// Henyey-Greenstein phase function: probability of scattering from direction `wi` into
-// direction `wo`, parameterized by anisotropy g (>0 forward, <0 back, 0 isotropic).
-// Used to weight the single-scatter sun contribution by the view/light angle.
-float HenyeyGreenstein (float cos_theta, float g) {
-    float g2 = g * g;
-    float denom = 1.0f + g2 - 2.0f * g * cos_theta;
-    return (1.0f - g2) / (4.0f * 3.14159265f * max(denom * sqrt(denom), 1e-8f));
 }
 
 // Precomputed slab multi-scatter table used by lighting mode 2.
@@ -513,7 +507,7 @@ static const float3 kDirs[15] = {
 };
 static const float kTapW[15] = { 1.0f, 0.33333f, 0.33333f, 0.33333f, 0.33333f, 0.33333f, 0.33333f,
                                  0.16667f, 0.16667f, 0.16667f, 0.16667f, 0.16667f, 0.16667f,
-                                 1.0f, 1.0f };
+                                 2.0f, 2.0f };
 
 float3 SkyDomeAmbient () {
     // The lowest band (elevations 0-14.5 deg) gets a 6-tap ring: at low sun the bright
@@ -522,7 +516,7 @@ float3 SkyDomeAmbient () {
     [unroll]
     for (int i = 0; i < 15; i++)
         acc += EnvironmentMap.SampleLevel(LinearWrapSampler, -kDirs[i], 0.0f).rgb * kTapW[i];
-    // Each band's mean times its solid-angle share.
+    // Each upper band covers pi/2 sr; each lower-hemisphere tap covers pi sr.
     return acc * (0.25f * 2.0f * 3.14159265f);
 }
 
@@ -684,6 +678,17 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
     // instead of per sample (EvaluateCloudPhase now carries the silver-lining mixture).
     float phase_low = EvaluateCloudPhase(cos_theta, Cloud.HeightFloor);
     float phase_high = EvaluateCloudPhase(cos_theta, Cloud.HighBandFloor);
+    float ms_phase_low[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float ms_phase_high[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (Cloud.MsMode == 1u) {
+        float octave_eccentricity = Cloud.MsEccentricity;
+        [loop]
+        for (uint ms_k = 0u; ms_k < min(Cloud.MsOctaves, 4u); ms_k++) {
+            ms_phase_low[ms_k] = EvaluateCloudPhaseOctave(cos_theta, Cloud.HeightFloor, octave_eccentricity);
+            ms_phase_high[ms_k] = EvaluateCloudPhaseOctave(cos_theta, Cloud.HighBandFloor, octave_eccentricity);
+            octave_eccentricity *= Cloud.MsEccentricity;
+        }
+    }
     float phase_iso = 1.0f / (4.0f * 3.14159265f);
     // Sky-dome ambient or a constant fallback for A/B comparisons.
     float3 sky_ambient_radiance;
@@ -801,14 +806,12 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
             if (Cloud.MsMode == 1u) {
                 // Schneider's octave series approximates successive scattering orders.
                 float tau_k = light_tau * Cloud.MsAttenuation;
-                float g_band = (p.y >= Cloud.HighBandFloor) ? Cloud.PhaseGIce : Cloud.PhaseG;
-                float g_k = g_band * Cloud.MsEccentricity;
                 float w_k = Cloud.MsContribution;
                 e_sun = 0.0f.xxx;
                 for (uint ms_k = 0u; ms_k < Cloud.MsOctaves; ms_k++) {
-                    e_sun += w_k * HenyeyGreenstein(cos_theta, g_k).xxx * exp(-tau_k);
+                    float phase_k = (p.y >= Cloud.HighBandFloor) ? ms_phase_high[ms_k] : ms_phase_low[ms_k];
+                    e_sun += w_k * phase_k.xxx * exp(-tau_k);
                     tau_k *= Cloud.MsAttenuation;
-                    g_k *= Cloud.MsEccentricity;
                     w_k *= Cloud.MsContribution;
                 }
             } else {
@@ -826,7 +829,7 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
             float3 e_direct = phase_p.xxx * exp(-light_tau);
             // Optional second-order scattering experiment.
             if (Cloud.ConeMipScale > 0.0f) {
-                float phase2 = HenyeyGreenstein(cos_theta, Cloud.PhaseG * 0.5f);
+                float phase2 = CloudPhaseHG(cos_theta, Cloud.PhaseG * 0.5f);
                 e_sun += Cloud.ConeMipScale * phase2 * exp(-light_tau * Cloud.Powder);
             }
             // Evaluate sunlight at the altitude of the current cloud band.
@@ -841,7 +844,7 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
             float ambient_occlusion = ((Cloud.AmbientFlags & 2u) != 0u)
                 ? exp(-0.85f * sqrt(max(light_tau, 0.0f) + 0.15f))
                 : light_beer;
-            float3 sky_ambient = sky_ambient_radiance * Cloud.Ambient * phase_iso * 4.0f * ambient_occlusion;
+            float3 sky_ambient = sky_ambient_radiance * Cloud.Ambient * phase_iso * ambient_occlusion;
             float3 scatter = sun_scatter + sky_ambient;
             radiance += seg_w * scatter;
             {

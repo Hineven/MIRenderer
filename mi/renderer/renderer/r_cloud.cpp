@@ -59,7 +59,7 @@ CVar<float> CVar_CloudPhaseBackWeight("r.cloud.march.phase_back_weight", "Backwa
 CVar<float> CVar_CloudPhaseGIce("r.cloud.march.phase_g_ice", "Forward-lobe anisotropy for ice clouds.", 0.85f);
 CVar<float> CVar_CloudPhaseGIceBack("r.cloud.march.phase_g_ice_back", "Broad-lobe anisotropy for ice clouds.", 0.2f);
 CVar<float> CVar_CloudPhaseIceBackWeight("r.cloud.march.phase_ice_back_weight", "Broad-lobe weight for ice clouds.", 0.5f);
-CVar<float> CVar_CloudMarchAmbient("r.cloud.march.ambient", "Scale of ambient sky scattering inside clouds.", 2.2f);
+CVar<float> CVar_CloudMarchAmbient("r.cloud.march.ambient", "Scale of ambient sky scattering inside clouds.", 2.4f);
 CVar<bool> CVar_CloudAmbientUseEnv("r.cloud.march.ambient_use_env", "Use the dynamic sky cubemap for cloud ambient lighting.", true);
 CVar<int> CVar_CloudAmbientShape("r.cloud.march.ambient_shape", "Ambient occlusion mode. 0 uses transmittance; 1 uses a diffusion approximation.", 1);
 CVar<bool> CVar_CloudTemporalEnable("r.cloud.temporal.enable", "Enable temporal cloud reconstruction.", true);
@@ -73,7 +73,7 @@ CVar<float> CVar_CloudLightMipClamp("r.cloud.light.mip_clamp", "Maximum density 
 CVar<float> CVar_CloudLightIntensity("r.cloud.light.intensity", "Scale of sunlight scattered by clouds.", 1.0f);
 CVar<int> CVar_CloudMsMode("r.cloud.light.ms_mode", "Multi-scatter mode. 1 uses an analytic octave series; 2 uses a precomputed slab table.", 1);
 CVar<int> CVar_CloudMsOctaves("r.cloud.light.ms_octaves", "Number of scattering orders in analytic multi-scatter mode.", 2);
-CVar<float> CVar_CloudMsAttenuation("r.cloud.light.ms_attenuation", "Extinction falloff between scattering orders.", 0.5f);
+CVar<float> CVar_CloudMsAttenuation("r.cloud.light.ms_attenuation", "Extinction falloff between scattering orders.", 0.25f);
 CVar<float> CVar_CloudMsContribution("r.cloud.light.ms_contribution", "Energy contribution between scattering orders.", 0.5f);
 CVar<float> CVar_CloudMsEccentricity("r.cloud.light.ms_eccentricity", "Phase anisotropy falloff between scattering orders.", 0.5f);
 CVar<float> CVar_CloudMsSideWeight("r.cloud.light.ms_side_weight", "Weight of side-entry lighting in slab table mode.", 1.1f);
@@ -446,14 +446,17 @@ void Renderer::Render_UpdateCloudDensity(RendererView *view, RenderGraphBuilder 
         cloud.need_lighting_lut_bake_ = false;
     }
 
-    // Coverage amount and bias are baked into the field, so changes require a re-bake.
+    // Coverage amount, feature scales and bias are baked into the field and require a re-bake.
     if (CVar_CloudCoverageSeed.IsDirty() || CVar_CloudDensityCoverage.IsDirty()
         || CVar_CloudDensitySeed.IsDirty() || CVar_CloudDetailTileSize.IsDirty()
+        || CVar_CloudCoverageMapScale.IsDirty() || CVar_CloudCoverageDriftScale.IsDirty()
         || CVar_CloudCoverageBias.IsDirty()) {
         CVar_CloudCoverageSeed.ClearDirty();
         CVar_CloudDensityCoverage.ClearDirty();
         CVar_CloudDensitySeed.ClearDirty();
         CVar_CloudDetailTileSize.ClearDirty();
+        CVar_CloudCoverageMapScale.ClearDirty();
+        CVar_CloudCoverageDriftScale.ClearDirty();
         CVar_CloudCoverageBias.ClearDirty();
         cloud.need_coverage_update_ = true;
     }

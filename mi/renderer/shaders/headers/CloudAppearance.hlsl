@@ -185,6 +185,18 @@ float EvaluateCloudPhase (float cos_theta, float pos_y) {
     return lerp(p_fwd, CloudPhaseHG(cos_theta, g_back), w_back);
 }
 
+// Evaluate the same phase model with every lobe isotropized for a higher scattering order.
+float EvaluateCloudPhaseOctave (float cos_theta, float pos_y, float eccentricity) {
+    float g_fwd, g_back, w_back;
+    GetCloudPhaseLobes(pos_y, g_fwd, g_back, w_back);
+    float p_fwd = CloudPhaseHG(cos_theta, g_fwd * eccentricity);
+    if (Cloud.SilverLiningG > 0.0f) {
+        float w_sl = saturate(Cloud.SilverLiningWeight);
+        p_fwd = lerp(p_fwd, CloudPhaseHG(cos_theta, Cloud.SilverLiningG * eccentricity), w_sl);
+    }
+    return lerp(p_fwd, CloudPhaseHG(cos_theta, g_back * eccentricity), w_back);
+}
+
 // ------------------------------------------------------------------
 // Periodic Worley (cellular) noise
 float HashToUnit (uint h) {

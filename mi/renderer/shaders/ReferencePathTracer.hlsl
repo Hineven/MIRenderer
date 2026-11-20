@@ -808,7 +808,7 @@ void ReferencePathTracerRaygen() {
         {
             if (BounceIndex == 0u) FirstInteractionT = T_CloudScatter;
             float3 ScatterPos = Ray.Origin + Ray.Direction * T_CloudScatter;
-            if (UB.Padding.x != 0u && BounceIndex == 0u) {
+            if (UB.Padding.x != 0u && UB.Padding.x != 6u && BounceIndex == 0u) {
                 // [TSUN-PAIR] first-scatter diagnostic dump (r.pathtracing.debug_mode).
                 // mode 1: (R,G,B) += W*(T_ratio, T_det, 1) — stochastic ratio-tracked vs
                 //   deterministic GT-chain sun transmittance at the SAME event point;
@@ -851,7 +851,10 @@ void ReferencePathTracerRaygen() {
                     }
                 }
             } else {
-                Radiance += Throughput * NEESampleCloudSunLighting(ScatterPos, -Ray.Direction, rng);
+                // Debug mode 6 suppresses only cloud sun NEE for environment-only references.
+                if (UB.Padding.x != 6u) {
+                    Radiance += Throughput * NEESampleCloudSunLighting(ScatterPos, -Ray.Direction, rng);
+                }
             }
             float PhasePdf;
             // Band-aware dual-lobe phase sampling (water low band / ice high band);
@@ -871,8 +874,8 @@ void ReferencePathTracerRaygen() {
         else
         {
             float3 EnvironmentColor = EvaluateEnvironmentMap_Raw(-Ray.Direction, UB.EnvironmentMapLOD, UB.EnvironmentMapMultiplier);
-            if (UB.Padding.x == 0u)
-                Radiance += Throughput * EnvironmentColor;   // [TSUN-PAIR] suppressed in debug modes (see Case A note)
+            if (UB.Padding.x == 0u || UB.Padding.x == 6u)
+                Radiance += Throughput * EnvironmentColor;
             // Terminate directly
             break;
         }
@@ -884,7 +887,7 @@ void ReferencePathTracerRaygen() {
     // an envmap miss stays unfogged since the sky integrates the full atmosphere) matches
     // the compositor's (1 - T)-weighted lerp in expectation. Applied per-frame before the
     // accumulation so the film is never fogged twice; suppressed in debug dump modes.
-    if (UB.Padding.y != 0u && UB.Padding.x == 0u && FirstInteractionT > 0.0f) {
+    if (UB.Padding.y != 0u && (UB.Padding.x == 0u || UB.Padding.x == 6u) && FirstInteractionT > 0.0f) {
         float2 FilmUV = ((float2)RayIndex + 0.5f) / (float2)DispatchSize;
         float FogT = sqrt(saturate((FirstInteractionT - C.NearPlane) / (C.FarPlane - C.NearPlane)));
         float3 FogUVW = float3(FilmUV, FogT);

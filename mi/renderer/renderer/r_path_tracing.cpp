@@ -45,7 +45,7 @@ static CVar<bool> CVar_EnableDLSSRR(
 );
 static CVar<int> CVar_PTDebugMode(
     "r.pathtracing.debug_mode",
-    "PT diagnostic output mode (0=off, 1=first-scatter sun-T pair dump, 2=event depth dump).",
+    "PT diagnostic output mode (0=off, 1=first-scatter sun-T pair dump, 2=event depth dump, 6=cloud environment only).",
     0
 );
 static CVar<bool> CVar_PTAerialPerspective(
@@ -220,7 +220,7 @@ void Renderer::Render_PathTracingAccumulation (RendererView *view, RenderGraphBu
         UB->EnvironmentMapLOD = CVar_EnvironmentLightEvaluateLOD.Get();
         UB->EnvironmentMapMultiplier = CVar_EnvironmentLightMultiplier.Get();
         UB->NumMeshLightInstances = (uint)(device_allocator_->GetMeshLightInstanceUberBuffer()->GetAllocationLimitByteOffset() / sizeof(MeshLightInstance));
-        UB->Padding = {(uint)glm::clamp(CVar_PTDebugMode.Get(), 0, 4),
+        UB->Padding = {(uint)glm::clamp(CVar_PTDebugMode.Get(), 0, 6),
                        (CVar_PTAerialPerspective.Get() && CVar_EnableAerialPerspective.Get()
                         && view->persistent_data_->aerial_perspective_lut_) ? 1u : 0u, 0};
         bool camera_dirty = view->camera_ != view->persistent_data_->prev_camera;
@@ -282,7 +282,7 @@ void Renderer::Render_PathTracingDLSS (RendererView *view, RenderGraphBuilder &b
         UB->EnvironmentMapLOD = CVar_EnvironmentLightEvaluateLOD.Get();
         UB->EnvironmentMapMultiplier = CVar_EnvironmentLightMultiplier.Get();
         UB->NumMeshLightInstances = (uint)(device_allocator_->GetMeshLightInstanceUberBuffer()->GetAllocationLimitByteOffset() / sizeof(MeshLightInstance));
-        UB->Padding = {(uint)glm::clamp(CVar_PTDebugMode.Get(), 0, 4),
+        UB->Padding = {(uint)glm::clamp(CVar_PTDebugMode.Get(), 0, 6),
                        (CVar_PTAerialPerspective.Get() && CVar_EnableAerialPerspective.Get()
                         && view->persistent_data_->aerial_perspective_lut_) ? 1u : 0u, 0};
         CVar_MaxNumBounces.ClearDirty();

@@ -118,8 +118,13 @@ void CloudTemporalMain (uint2 tid : SV_DispatchThreadID) {
             PrevNDC.xy -= GetPreviousCamera().Jitter;
             PreviousUV = NDC2ToUV(PrevNDC.xy);
         } else {
-            // Reversed-Z: the far plane is zero.
-            float3 PrevNDC = ReprojectToPreviousNDCFromNDC(C, float3(CurrentNDC, 0.0f));
+            // Rays that never intersect a cloud band represent infinity. Reproject their
+            // direction without camera translation so ground history cannot cross the horizon.
+            CameraParameters PreviousCamera = GetPreviousCamera();
+            float3 PreviousWorld = PreviousCamera.Position +
+                NDC2ToCameraDirectionUnnormalized(C, SampleNDC);
+            float3 PrevNDC = TransformPoint(PreviousCamera.WorldToNDC, PreviousWorld);
+            PrevNDC.xy -= PreviousCamera.Jitter;
             PreviousUV = NDC2ToUV(PrevNDC.xy);
         }
 
