@@ -11,6 +11,7 @@
 #include "core/util/debug_prof.h"
 #include "rdg/rdg_builder.h"
 #include "rdg/rdg_cmd.h"
+#include "rdg/rdg_helper.h"
 #include "rdg/rdg_shader.h"
 #include "rhi/rhi_buffer.h"
 
@@ -37,6 +38,44 @@ class ImGuiRenderShader : public RDGShader {
 };
 
 IMPLEMENT_RDG_GRAPHICS_SHADER(ImGuiRenderShader, "applications/3d_viewer/shaders/imgui.hlsl", "ImGuiVS", "ImGuiPS");
+
+class SuspendedDisplayShader : public RDGShader {
+    DECLARE_SHADER()
+public:
+    struct SuspendedDisplayUB {
+        glm::vec2 OutputDimensions;
+        glm::vec2 Padding;
+    };
+    BEGIN_SHADER_PARAMETERS(Parameters)
+        SHADER_UNIFORM_BUFFER(SuspendedDisplayUB, UB)
+        SHADER_RESOURCE_PARAMETER(Texture2D, InTexture)
+        SHADER_RESOURCE_PARAMETER(SamplerState, LinearEdgeSampler)
+        SHADER_RENDER_TARGET(PixelFormatType::kB8G8R8A8_SRGB, Output)
+    END_SHADER_PARAMETERS()
+    RDG_SHADER_USE_PARAMETERS(Parameters)
+};
+
+IMPLEMENT_RDG_GRAPHICS_SHADER(
+    SuspendedDisplayShader, "applications/3d_viewer/shaders/SuspendedDisplay.hlsl", "VS_Main", "PS_Main");
+
+void RenderSuspendedDisplay (
+    RenderGraphBuilder & builder, RDGTexture * backbuffer, RDGTexture * scene_color) {
+    auto shader = RDGShaderLibrary::Get().GetShader<SuspendedDisplayShader>();
+    auto params = builder.Allocate<SuspendedDisplayShader::ShaderParameters>();
+    params->UB = builder.Allocate<SuspendedDisplayShader::SuspendedDisplayUB>();
+    auto dimensions = backbuffer->GetDesc().dimensions;
+    params->UB->OutputDimensions = glm::vec2(dimensions.width, dimensions.height);
+    params->InTexture = scene_color;
+    params->LinearEdgeSampler = RHI::Get().GetGlobalSamplers().linear_edge;
+    params->Output = backbuffer;
+    params->Output.load_op = RHILoadOpType::kClear;
+    params->Output.store_op = RHIStoreOpType::kStore;
+    builder.AddPass<SuspendedDisplayShader>(
+        {}, shader, params, [shader, params](RDGPass * pass, RHICommandQueueGraphics & queue) {
+        auto render_pass_info = &SuspendedDisplayShader::GetShaderParamStructInfo()->render_pass_info_;
+        RDGCommandHelper::Draw(queue, shader, pass->GetParameterTableId(), render_pass_info, params, 3);
+    });
+}
 
 
 void RenderImGui (RenderGraphBuilder & builder, RDGTexture * backbuffer) {
@@ -164,12 +203,20 @@ void RenderImGui (RenderGraphBuilder & builder, RDGTexture * backbuffer) {
     })->AddBufferH(index_buffer.Raw(), RHIGPUAccessFlagBits::kIndexRead);
 }
 
-TRef<RendererExports> RenderFrame(RenderGraphBuilder & builder, RendererView * view_state, bool render_scene) {
+TRef<RendererExports> RenderFrame (
+    RenderGraphBuilder & builder, RendererView * view_state, bool render_scene,
+    TRef<RDGTexture> & suspended_scene_color) {
     DEBUG_PROFILE_SECTION(RenderFrameSection);
     auto backbuffer = builder.Import(RHI::Get().GetBackBuffer());
+    auto backbuffer_desc = backbuffer->GetDesc();
+    bool snapshot_matches = suspended_scene_color &&
+        suspended_scene_color->GetDesc().format == backbuffer_desc.format &&
+        suspended_scene_color->GetDesc().dimensions.width == backbuffer_desc.dimensions.width &&
+        suspended_scene_color->GetDesc().dimensions.height == backbuffer_desc.dimensions.height;
 
-    // Clear backbuffer
-    {
+    if (!render_scene && snapshot_matches) {
+        RenderSuspendedDisplay(builder, backbuffer, suspended_scene_color.Raw());
+    } else {
         builder.AddPass("ClearBackBuffer", RDGPassType::kGeneric, {}, {}, {}, {},
             [bf = backbuffer]([[maybe_unused]] RDGPass * pass, RHICommandQueueGraphics & queue) {
             queue.ClearTexture(bf->GetRHI(), {0, 0, 0, 1});
@@ -180,6 +227,16 @@ TRef<RendererExports> RenderFrame(RenderGraphBuilder & builder, RendererView * v
     if (render_scene) {
         auto & renderer = Renderer::Get();
         exports = renderer.Render(view_state, builder);
+
+        if (!snapshot_matches) {
+            suspended_scene_color = RDGTexture::Create2D(
+                backbuffer_desc.dimensions.width, backbuffer_desc.dimensions.height,
+                backbuffer_desc.format,
+                RHITextureUsageFlagBits::kTransfer | RHITextureUsageFlagBits::kShaderResource);
+            suspended_scene_color->SetName("ViewerSuspendedScene");
+            suspended_scene_color->SetExport();
+        }
+        Helpers::CopyTexture(builder, backbuffer, suspended_scene_color.Raw());
     }
 
     ImGui::Render();

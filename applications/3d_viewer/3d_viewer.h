@@ -19,7 +19,8 @@ namespace MI_NAMESPACE {
 MI_NAMESPACE::TRef<MI_NAMESPACE::RendererExports> RenderFrame (
     MI_NAMESPACE::RenderGraphBuilder & builder,
     MI_NAMESPACE::RendererView * view_state,
-    bool render_scene
+    bool render_scene,
+    MI_NAMESPACE::TRef<MI_NAMESPACE::RDGTexture> & suspended_scene_color
 );
 
 #endif //INC_3D_VIEWER_H

@@ -3,6 +3,7 @@
 #include <fstream>
 #include <algorithm>
 #include <ranges>
+#include <thread>
 #include <unordered_map>
 #include "vulkan/vulkan.hpp"
 #include <glfw/glfw3.h>
@@ -1238,7 +1239,7 @@ void ViewerApp::Run(std::unique_ptr<MIInfraInterface>&& infra, const MainLoopSta
             RenderGraphBuilder builder;
             bool should_render_scene = !suspended_ || one_frame_rendering_requested_;
             current_frame_rendered_scene = should_render_scene;
-            exports = RenderFrame(builder, view_.get(), should_render_scene);
+            exports = RenderFrame(builder, view_.get(), should_render_scene, suspended_scene_color_);
             // Clear flag
             one_frame_rendering_requested_ = false;
 
@@ -1464,6 +1465,12 @@ void ViewerApp::Run(std::unique_ptr<MIInfraInterface>&& infra, const MainLoopSta
         fflush(stdout);
         auto cpu_tp_end = std::chrono::steady_clock::now();
         cpu_duration = std::chrono::duration<float>(cpu_tp_end - cpu_tp_start).count();
+
+        if (suspended_) {
+            constexpr auto kSuspendedFrameInterval = std::chrono::duration_cast<
+                std::chrono::steady_clock::duration>(std::chrono::duration<float>(1.0f / 180.0f));
+            std::this_thread::sleep_until(cpu_tp_start + kSuspendedFrameInterval);
+        }
     }
 }
 

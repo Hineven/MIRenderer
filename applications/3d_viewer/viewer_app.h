@@ -227,6 +227,10 @@ public:
     TRef<RDGTexture> tonemapped_color_export_;
     TRef<RDGTexture> tonemapped_path_tracing_export_;
 
+    // Latest scene-only backbuffer, replayed under live ImGui while suspended.
+    // SetExport keeps its dedicated allocation and contents in ImGui-only graphs.
+    TRef<RDGTexture> suspended_scene_color_;
+
     // Named RDG resources marked for export this frame (rdg:<name> requests).
     // TRefs keep the (dedicated, non-aliased) RHI allocations alive until readback.
     // Cleared after the post-execute readback.
