@@ -104,7 +104,7 @@ CVar<float> CVar_CloudHighBandDetailCells("r.cloud.highband.detail_cells", "Deta
 CVar<float> CVar_CloudWindVelX("r.cloud.wind.velocity_x", "Cloud wind velocity along X in meters per second.", 0.0f);
 CVar<float> CVar_CloudWindVelY("r.cloud.wind.velocity_y", "Cloud wind velocity along Y in meters per second.", 0.0f);
 CVar<float> CVar_CloudWindVelZ("r.cloud.wind.velocity_z", "Cloud wind velocity along Z in meters per second.", 0.0f);
-CVar<std::string> CVar_CloudCoverageMapFile("r.cloud.coverage.map_file", "Optional RAW RGBA8 weather map. R stores coverage and G stores cloud type.", "");
+CVar<std::string> CVar_CloudCoverageMapFile("r.cloud.coverage.map_file", "RAW RGBA8 weather map: R coverage, G cloud type, B condensate amplitude (0 uses legacy amplitude 1).", "");
 CVar<std::string> CVar_CloudShapeFile("r.cloud.density.shape_file", "Optional RAW RGBA8 256^3 cloud shape texture.", "");
 CVar<std::string> CVar_CloudDetailFile("r.cloud.detail.file", "Optional RAW RGBA8 64^3 cloud detail texture.", "");
 
@@ -351,7 +351,7 @@ void FillCloudUB(CloudUB & cloud, RendererView *view) {
     cloud.WindDeltaTime = 1.0f / 60.0f;
     cloud.CoverageExtent = kCloudCoverageMapExtent;
     cloud.CoverageRes = kCloudCoverageMapRes;
-    cloud.AuthoredCoverageMap = 0u; // the coverage bake pass overrides this from the active state
+    cloud.AuthoredCoverageMap = view->persistent_data_->cloud_.coverage_map_active_ ? 1u : 0u;
     // Ambient generalization flags (see the CVars above).
     cloud.AmbientFlags = (CVar_CloudAmbientUseEnv.Get() ? 1u : 0u)
                        | (CVar_CloudAmbientShape.Get() != 0 ? 2u : 0u);
@@ -461,11 +461,12 @@ void Renderer::Render_UpdateCloudDensity(RendererView *view, RenderGraphBuilder 
         cloud.need_coverage_update_ = true;
     }
 
-    // An authored weather map replaces the procedural coverage bake until the path is cleared.
+    // An authored weather map owns R/G/B; the bake still refreshes the procedural aux field.
     if (CVar_CloudCoverageMapFile.IsDirty()) {
         CVar_CloudCoverageMapFile.ClearDirty();
         auto path = CVar_CloudCoverageMapFile.Get();
         cloud.coverage_map_active_ = false;
+        cloud.need_coverage_update_ = true;
         if (!path.empty()) {
             std::ifstream file(path, std::ios::binary);
             std::vector<uint8_t> data((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
@@ -481,10 +482,6 @@ void Renderer::Render_UpdateCloudDensity(RendererView *view, RenderGraphBuilder 
                     data.size(), kExpectedSize, path);
             }
         }
-    }
-    if (cloud.coverage_map_active_) {
-        // Authored map owns the texture; suppress the procedural bake for this frame.
-        cloud.need_coverage_update_ = false;
     }
 
     // Authored detail texture upload.

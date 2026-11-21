@@ -180,15 +180,14 @@ void BakeCloudCoverage (uint2 tid : SV_DispatchThreadID) {
     uint2 res = Cloud.CoverageRes.xx;
     if (any(tid >= res)) return;
     float2 uv = (float2(tid) + 0.5f) / float2(res);
-    float2 xz = uv * Cloud.CoverageExtent;
-    float cov; uint cell_id; float cloud_type;
-    EvaluateCoverageField(xz, cov, cell_id, cloud_type);
+    float2 xz = (uv - 0.5f) * Cloud.CoverageExtent;
+    float cov; float cloud_type; float amplitude;
+    EvaluateCoverageField(xz, cov, cloud_type, amplitude);
     // With an authored weather map the file owns the coverage texture — skip its write
     // but still bake the aux fields below (they stay procedural in both modes).
-    // G preserves the authored cloud-type channel in the weather-map layout. The current
-    // low-band density recipe reads only R; aux fields are still baked in both modes.
+    // R = coverage, G = cloud type, B = condensate amplitude.
     if (Cloud.AuthoredCoverageMap == 0u)
-        CloudCoverageOutput[tid] = float4(cov, cloud_type, 0.0f, 1.0f);
+        CloudCoverageOutput[tid] = float4(cov, cloud_type, amplitude, 1.0f);
     // Aux fields MUST stay formula-identical to the decode in EvaluateCloudDensity
     // (CloudAppearance.hlsl) — one bake replaces ~14 Perlin octaves per density sample.
     float tile = Cloud.CoverageExtent;
@@ -532,8 +531,6 @@ float SampleLightTransmittance (float3 p, float3 sun_dir, float step_density_sca
     //  3) GEOMETRIC STEP GROWTH: near-field fine (Beer error is dominated by the near
     //     veil), far-field coarse. Wider far steps sample coarser mips — acceptable
     //     there because a saturated far column reads dark either way (|dT| metric).
-    //  4) NO DETAIL EROSION: light steps span cells much larger than the detail
-    //     wavelength, so erosion averages out; skipping it halves the 3D taps.
     tau = 0.0f;
     uint n = Cloud.LightSteps;
     if (n == 0u) return 1.0f; // caller handles the vertical fallback
@@ -553,9 +550,7 @@ float SampleLightTransmittance (float3 p, float3 sun_dir, float step_density_sca
     if (sun_dir.y > 1e-4f) t_exit = min(t_exit, (band_hi - p.y) / sun_dir.y);
     else if (sun_dir.y < -1e-4f) t_exit = min(t_exit, max(band_lo - p.y, 0.0f) / sun_dir.y);
     const float tau_sat = kCloudLightLUTTauMax + 0.5f;
-    // EXPERIMENT (tmp): a NEGATIVE mip clamp also skips detail erosion in the light march.
-    const bool skip_detail = Cloud.LightMipClamp < 0.0f;
-    const float mip_clamp = abs(Cloud.LightMipClamp);
+    const float mip_clamp = max(Cloud.LightMipClamp, 0.0f);
     const float ext_scale = Cloud.Extinction * step_density_scale;
     const float inv_ext_scale = 1.0f / max(ext_scale, 1e-6f);
     float optical_depth = 0.0f;
@@ -571,7 +566,7 @@ float SampleLightTransmittance (float3 p, float3 sun_dir, float step_density_sca
         // temporal coverage without independent white-noise draws at every step.
         float jitter = frac(light_phase + float(i) * 0.61803398875f);
         float3 sp = p + sun_dir * (t + dt * jitter);
-        float d = EvaluateCloudDensity(sp, min(ComputeDensityConeMip(dt), mip_clamp), skip_detail);
+        float d = EvaluateCloudDensity(sp, min(ComputeDensityConeMip(dt), mip_clamp), false);
         optical_depth += d * dt;
         if (optical_depth * ext_scale > tau_sat) { // tau saturated — deeper is dead
             optical_depth = tau_sat * inv_ext_scale;
@@ -705,7 +700,8 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
     // VIEW-STABLE ADAPTIVE STEP (industry-standard: HDRP / Frostbite / HZD).
     const float kMinStep   = 30.0f;
     const float kMaxStep   = 64.0f;
-    const float kStepGrowth = 0.04f;  // step_dt = kMinStep + t*growth (per-meter), clamped to kMaxStep
+    const float kStepGrowth = 0.04f;  // step_dt = kMinStep + t*growth (per-meter), clamped
+    const float kFarStepStart = 1500.0f;
 
     // Owen-scrambled Sobol distributes the per-pixel phase error as screen-space blue noise.
     // Mask the time index before its float conversion to preserve the golden-ratio increment.
@@ -740,17 +736,16 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
     [loop]
     for (; step_i < MaxSteps; step_i++) {
         // Adaptive step anchored to absolute distance t (view-stable), then empty-space skip.
-        float step_dt = clamp(kMinStep + t_cur * kStepGrowth, kMinStep, kMaxStep);
+        float max_step = kMaxStep + max(t_cur - kFarStepStart, 0.0f) * kStepGrowth;
+        float step_dt = clamp(kMinStep + t_cur * kStepGrowth, kMinStep, max_step);
         // OPTICAL-DEPTH REFINEMENT: cap the per-step tau at ~0.3 (previous sample's density
         // guides the next step) — a 30-64 m step in dense cloud otherwise carries tau ~0.8
         // and the raw transmittance sample goes bimodal under the per-frame jitter.
         if (last_density > 0.0f) {
             step_dt = min(step_dt, 0.3f / max(last_density * Cloud.Extinction, 1e-4f));
         }
-        // In clear sky, double the step (capped at 300 m). The previous 4x / 600 m skip
-        // made boundary crossings dominate edge variance; 2x plus the 96-step budget
-        // measurably reduces both that noise and far-path truncation.
-        step_dt = wasEmpty ? min(step_dt * 2.0f, 300.0f) : step_dt;
+        // In clear sky, double the step (300 m floor, following max_step for shallow rays).
+        step_dt = wasEmpty ? min(step_dt * 2.0f, max(300.0f, max_step)) : step_dt;
         if (seg_high) step_dt = max(step_dt, Cloud.HighBandMinStep);
         float t_next = t_cur + step_dt;
         if (t_cur >= t_far) break;
@@ -763,9 +758,9 @@ void CloudRayMarch (uint2 DispatchThreadID : SV_DispatchThreadID) {
         float midJitter = ignPhase;
         float t_mid = max(t_cur, t_near) + seg_dt * midJitter;
         float3 p = ro + rd * t_mid;
-        // Main march: distance LOD (real mips — structure-preserving prefilter).
-        float dist_mip = clamp(log2(max(t_mid / 2000.0f, 1.0f)), 0.0f, 1.0f);
-        float density = EvaluateCloudDensity(p, dist_mip);
+        // Distance LOD; mip 3+ uses the coarse analytic density.
+        float dist_mip = clamp(log2(max(t_mid / 2000.0f, 1.0f)), 0.0f, 4.0f);
+        float density = EvaluateCloudDensity(p, dist_mip, false, t_mid);
         last_density = density;
         // Update empty-space skip flag for the NEXT iteration: a non-empty sample means one
         wasEmpty = (density <= 0.0f);

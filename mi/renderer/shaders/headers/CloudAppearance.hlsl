@@ -11,7 +11,7 @@
 #include "Hash.hlsl"
 
 // March distance cap: the layer is horizontally unbounded; cap the marched distance.
-static const float kCloudMaxMarchDistance = 20000.0f;
+static const float kCloudMaxMarchDistance = 100000.0f;
 
 struct CloudParameters {
     float3 SunDirection;
@@ -125,7 +125,8 @@ ConstantBuffer<CloudParameters> Cloud;
 
 Texture3D<float4>  CloudDensity;         // 256^3 shape noise (RGB = Worley 1/2/4, A = Perlin-Worley)
 Texture3D<float4>  CloudDetail;          // 128^3 Worley detail (octaves 1/2/4/8) for edge erosion
-Texture2D<float4>  CloudCoverageMap;     // Weather map: R = coverage, G = authored cloud type (reserved)
+Texture2D<float4>  CloudCoverageMap;     // Origin-centered weather: R coverage, G type, B amplitude
+                                         // Authored B = 0 selects the legacy default amplitude of 1
 Texture2D<float4>  CloudAuxField;        // Baked position fields:
                                          // R = base altitude offset, G = cloud-top modulator,
                                          // B = reserved, A = vertical shape warp
@@ -442,80 +443,32 @@ float2 Curl2D (float2 p, float cells, uint seed) {
     return float2(nz1 - nz0, -(nx1 - nx0)) / (2.0f * e);
 }
 
-// Periodic 2D Worley F1 (tiles with integer `cells` per axis). Returns the F1 distance
-// and the hash id of the nearest cell.
-void Worley2DF1Periodic (float2 p, float2 cells, uint seed, out float f1, out uint cell_id) {
-    float2 cell = floor(p);
-    float2 f = frac(p);
-    float best_sq = 1e30f;
-    cell_id = 0u;
-    [unroll]
-    for (int dy = -1; dy <= 1; dy++) {
-        [unroll]
-        for (int dx = -1; dx <= 1; dx++) {
-            float2 neighbor = cell + float2(dx, dy);
-            float2 wrapped = neighbor - floor(neighbor / cells) * cells;
-            uint h0 = pcgHash(uint3(uint2(int2(wrapped)), seed));
-            uint h1 = pcgHash(uint3(h0, h0, h0));
-            float2 feature = float2(dx, dy) + float2(HashToUnit(h0), HashToUnit(h1));
-            float2 d = feature - f;
-            float d2 = dot(d, d);
-            if (d2 < best_sq) {
-                best_sq = d2;
-                cell_id = pcgHash(uint3(h0, h0, seed ^ 0x5F3759DFu));
-            }
-        }
-    }
-    f1 = sqrt(best_sq);
-}
-
-void EvaluateCoverageField (float2 xz, out float cov, out uint cell_id, out float cloud_type) {
-    // Coverage field: a discrete Worley patch envelope (where clouds form) driven
-    // primarily by thresholded patch-scale Perlin iso-contours.
+// Broad drift modulates the local cloud amount; a warped body field forms the silhouettes.
+void EvaluateCoverageField (float2 xz, out float cov, out float cloud_type, out float amplitude) {
     float tile = Cloud.CoverageExtent;
-
-    // Integer lattice cell counts per tile, snapped from the CVar feature scales. The
-    // feature scale only sets the cell count; sampling below always spans exactly `cells`
-    // over [0, tile), which is what guarantees the wrap is seamless.
-    int worley_cells = max(int(round(tile / max(Cloud.CoverageMapScale, 1.0f))), 2);
-    float wc = float(worley_cells);
     float drift_cells = max(round(tile / max(Cloud.CoverageDriftScale, 1.0f)), 1.0f);
-    float patch_cells = max(round(tile / max(Cloud.CoverageMapScale / 1.7f, 1.0f)), 1.0f);
+    float patch_cells = max(round(tile / max(Cloud.CoverageMapScale, 1.0f)), 1.0f);
+    float2 drift_uv = xz / tile * drift_cells;
+    float2 patch_uv = xz / tile * patch_cells;
 
-    // Worley patch cell space (spans exactly [0, wc] over the tile). Domain warp is
-    // periodic Perlin at the same cell scale; the two axes use different seeds (no
-    // non-integer offset — that would break tiling).
-    float2 wuv = xz / tile * wc;
-    float2 warp_off;
-    warp_off.x = FBMPerlin2Periodic(wuv, wc, Cloud.CoverageSeed + 911u, 3) - 0.5f;
-    warp_off.y = FBMPerlin2Periodic(wuv, wc, Cloud.CoverageSeed + 977u, 3) - 0.5f;
-    float f1;
-    Worley2DF1Periodic(wuv + warp_off * 1.2f, wc.xx, Cloud.CoverageSeed, f1, cell_id);
-    float cell = 1.0f - f1;  // kept only for cell_id + a mild discrete boost
+    float2 warp = float2(
+        FBMPerlin2Periodic(patch_uv, patch_cells, Cloud.CoverageSeed + 911u, 2),
+        FBMPerlin2Periodic(patch_uv, patch_cells, Cloud.CoverageSeed + 977u, 2)) - 0.5f;
+    float body = FBMPerlin2Periodic(
+        patch_uv + warp * 1.4f, patch_cells, Cloud.CoverageSeed + 71u, 4);
+    float drift = FBMPerlin2Periodic(drift_uv, drift_cells, Cloud.CoverageSeed + 31u, 3);
 
-    // Broad drift (km scale): modulates cloud CLUSTER density (where decks form), but is
-    // NOT the silhouette driver — too broadband alone, it connects everything into a sheet.
-    float drift = FBMPerlin2Periodic(xz / tile * drift_cells, drift_cells, Cloud.CoverageSeed + 31u, 4) - 0.5f;
-    // Patch-scale Perlin (PRIMARY silhouette driver): its iso-contours are irregular, so
-    // thresholding it carves discrete, organic-edged cloud bodies — NOT circular Worley
-    // domes. Higher octave count gives enough high-frequency detail for varied outlines.
-    float patch = FBMPerlin2Periodic(xz / tile * patch_cells, patch_cells, Cloud.CoverageSeed + 71u, 4) - 0.5f;
+    float coverage_bias = (saturate(Cloud.Coverage) - 0.30f) * 0.9f + Cloud.CoverageBias;
+    float threshold = 0.50f - coverage_bias - (drift - 0.5f) * 0.70f;
+    cov = smoothstep(threshold, threshold + 0.18f, body);
 
-    // Patch-scale Perlin PRIMARY silhouette: thresholding its irregular iso-contours carves
-    // discrete, organic-edged cloud bodies. The bias shifts the threshold (coverage amount).
-    float cov_bias = (saturate(Cloud.Coverage) - 0.30f) * 0.9f + Cloud.CoverageBias;
-    float envelope = patch + 0.35f * drift + 0.20f * cell + cov_bias;
-    cov = smoothstep(0.10f, 0.40f, envelope);
-    cov = saturate(cov);
+    float type_field = FBMPerlin2Periodic(drift_uv, drift_cells, Cloud.CoverageSeed + 201u, 3);
+    cloud_type = smoothstep(0.36f, 0.64f, type_field);
 
-    // Cloud type (coverage map G channel): a convective-instability proxy. Where the
-    // patch-scale Perlin dominates the broad drift, active updraft cores grow into
-    // towering Cb (type -> 1); broad drift-dominated decks stay stratus (type -> 0);
-    // the mid range is ordinary cumulus (type ~ 0.5 = legacy shape). A per-cell hash
-    // jitter keeps neighboring cells from collapsing onto one morphological class.
-    float instability = patch - 0.5f * drift;
-    float cell_jitter = (HashToUnit(cell_id ^ 0xA53A9D1Bu) - 0.5f) * 0.25f;
-    cloud_type = saturate(smoothstep(-0.15f, 0.25f, instability) + cell_jitter);
+    float amplitude_cells = max(round(drift_cells * 2.0f), 1.0f);
+    float amplitude_field = FBMPerlin2Periodic(
+        xz / tile * amplitude_cells, amplitude_cells, Cloud.CoverageSeed + 301u, 2);
+    amplitude = lerp(0.45f, 1.0f, smoothstep(0.30f, 0.70f, amplitude_field));
 }
 
 // ------------------------------------------------------------------
@@ -540,14 +493,21 @@ float FinishCarvedCumulusDensity (float density, float nh) {
     return density * (0.10f + 0.90f * smoothstep(0.20f, 0.70f, nh));
 }
 
+float CloudTopFalloff (float nh, float cloud_type) {
+    float start = lerp(1.0f, 0.65f, cloud_type);
+    float end = start + max(lerp(0.0f, 0.60f, cloud_type), 1e-3f);
+    return 1.0f - smoothstep(start, end, nh);
+}
+
 // Coarse LOD follows the same coverage, height carve and edge lift as the full path.
 // The threshold uses the mean base-field approximation to avoid a second 3D texture tap.
-float CoarseLodDensity (float coverage, float height_frac, float top_frac) {
-    float nh = saturate(height_frac / max(top_frac, 0.05f));
-    if (nh >= 1.0f) return 0.0f;
+float CoarseLodDensity (float coverage, float height_frac, float top_frac,
+                        float cloud_type, float amplitude) {
+    float nh = height_frac / max(top_frac, 0.05f);
+    if (CloudTopFalloff(nh, cloud_type) <= 0.0f) return 0.0f;
     float thresholded = saturate((2.0f * coverage - 1.0f) / max(coverage, 1e-4f));
     float carved = CarveCumulusHeight(thresholded, nh);
-    return FinishCarvedCumulusDensity(carved, nh);
+    return FinishCarvedCumulusDensity(carved, nh) * CloudTopFalloff(nh, cloud_type) * amplitude;
 }
 
 // ------------------------------------------------------------------
@@ -616,10 +576,18 @@ float EvaluateHighBandDensity (float3 world, float density_mip) {
     return d * Cloud.HighBandDensityScale;
 }
 
+// Detail erosion only carves the cloud/air boundary band. Each octave fades by its own
+// resolvable distance: A (12.5 m), B (25 m), G (50 m); R (100 m) never fades.
+static const float2 kDetailFadeA = float2(2500.0f, 5000.0f);
+static const float2 kDetailFadeB = float2(5000.0f, 11000.0f);
+static const float2 kDetailFadeG = float2(9000.0f, 18000.0f);
+
 // Compose the low-band density from a Perlin-Worley body, a coverage threshold,
-// subtractive height shaping and density-protected detail erosion. The high band has
+// subtractive height shaping and boundary-localized detail erosion. The high band has
 // its own thin-slab recipe above; both bands share this entry point with the path tracer.
-float EvaluateCloudDensity (float3 world, float density_mip = 0.0f, bool skip_detail = false) {
+// detail_distance is the view distance in meters; 0 keeps every octave.
+float EvaluateCloudDensity (float3 world, float density_mip = 0.0f, bool skip_detail = false,
+                            float detail_distance = 0.0f) {
     if (world.y >= Cloud.HighBandFloor) return EvaluateHighBandDensity(world, density_mip);
     if (world.y > Cloud.HeightCeil + 300.0f) return 0.0f;
 
@@ -630,24 +598,34 @@ float EvaluateCloudDensity (float3 world, float density_mip = 0.0f, bool skip_de
                                Cloud.DensityTileSize * cells_xz);
 
     float coverage = saturate(Cloud.Coverage);
+    float cloud_type = 0.5f;
+    float amplitude = 1.0f;
+    float2 coverage_uv = world.xz / Cloud.CoverageExtent + 0.5f;
     if (Cloud.UseCoverageMap != 0) {
-        coverage = CloudCoverageMap.SampleLevel(
-            LinearWrapSampler, world.xz / Cloud.CoverageExtent, 0).r;
+        if (any(coverage_uv < 0.0f) || any(coverage_uv > 1.0f)) return 0.0f;
+        float4 weather = CloudCoverageMap.SampleLevel(
+            LinearEdgeSampler, coverage_uv, 0);
+        coverage = weather.r;
+        cloud_type = weather.g;
+        amplitude = weather.b;
+        if (Cloud.AuthoredCoverageMap != 0u && amplitude <= (1.0f / 255.0f))
+            amplitude = 1.0f;
     }
     if (coverage <= 0.005f) return 0.0f;
 
     // One baked tap supplies condensation offset, local top and vertical shape warp.
-    float4 aux = CloudAuxField.SampleLevel(LinearWrapSampler, world.xz / Cloud.CoverageExtent, 0);
+    float4 aux = CloudAuxField.SampleLevel(LinearEdgeSampler, coverage_uv, 0);
     float base_offset = (aux.r - 0.5f) * 600.0f;
     float height_frac = (world.y - Cloud.HeightFloor - base_offset) / layer_thickness;
     if (height_frac <= 0.0f || height_frac >= 1.0f) return 0.0f;
-    float top_frac = lerp(0.10f, 0.55f, smoothstep(0.25f, 0.85f, coverage))
+    float top_frac = lerp(0.12f, 0.55f, cloud_type)
+                   * lerp(0.55f, 1.0f, amplitude)
                    * (0.85f + 0.30f * aux.g);
-    float nh = saturate(height_frac / max(top_frac, 0.05f));
+    float nh = height_frac / max(top_frac, 0.05f);
 
     float lod_factor = saturate(density_mip / 3.0f);
     if (lod_factor >= 0.99f)
-        return CoarseLodDensity(coverage, height_frac, top_frac) * Cloud.DensityScale;
+        return CoarseLodDensity(coverage, height_frac, top_frac, cloud_type, amplitude) * Cloud.DensityScale;
 
     float3 shape_uv = world / tile_scale;
     shape_uv.y += (aux.a - 0.5f) * 0.04f;
@@ -668,23 +646,37 @@ float EvaluateCloudDensity (float3 world, float density_mip = 0.0f, bool skip_de
     }
 
     density = CarveCumulusHeight(density, nh);
-    if (nh >= 1.0f) return 0.0f;
+    float top_falloff = CloudTopFalloff(nh, cloud_type);
+    if (top_falloff <= 0.0f) return 0.0f;
 
     if (Cloud.UseDetail != 0 && !skip_detail && density > 0.0f) {
-        float3 detail_coord = world / Cloud.DetailTileSize;
-        float4 detail = CloudDetail.SampleLevel(LinearWrapSampler, detail_coord, density_mip);
-        float protection = lerp(1.0f, 1.0f - density * density, Cloud.DetailCoreProtection);
-        float detail_fade = 0.60f
-            + 0.20f * smoothstep(0.85f, 1.0f, 1.0f - nh)
-            - 0.35f * smoothstep(0.05f, 0.50f, nh);
-        float erosion = (0.33f * detail.r * detail.r
-                       + 0.40f * detail.a * detail.a * detail_fade)
-                      * Cloud.DetailErosion * protection;
-        density = max(density - erosion, 0.0f);
+        // Far clouds need a deeper, wider-spaced carve: the same shell projects to far
+        // fewer pixels. Depth (cut/strength) and feature spacing both grow with distance.
+        float far_t = saturate((detail_distance - 1000.0f) / 7000.0f);
+        float edge_cut = lerp(0.65f, 0.45f, Cloud.DetailCoreProtection) + 0.25f * far_t;
+        float edge_weight = 1.0f - smoothstep(edge_cut - 0.15f, edge_cut, density);
+        float vertical = smoothstep(0.0f, 0.25f, nh) * (1.0f - smoothstep(0.85f, 1.15f, nh));
+        float class_weight = lerp(0.55f, 1.0f, cloud_type) * lerp(0.35f, 1.0f, amplitude);
+        float detail_weight = edge_weight * vertical * class_weight;
+        if (detail_weight > 1e-3f) {
+            float spacing = 1.0f + 2.0f * saturate((detail_distance - 2000.0f) / 8000.0f);
+            float3 detail_coord = world / (Cloud.DetailTileSize * spacing);
+            float4 detail = CloudDetail.SampleLevel(LinearWrapSampler, detail_coord, density_mip);
+            float fade_a = 1.0f - smoothstep(kDetailFadeA.x, kDetailFadeA.y, detail_distance);
+            float fade_b = 1.0f - smoothstep(kDetailFadeB.x, kDetailFadeB.y, detail_distance);
+            float fade_g = 1.0f - smoothstep(kDetailFadeG.x, kDetailFadeG.y, detail_distance);
+            float octaves = 0.26f * detail.r * detail.r
+                          + 0.11f * detail.g * detail.g * fade_g
+                          + 0.11f * detail.b * detail.b * fade_b
+                          + 0.28f * detail.a * detail.a * fade_a;
+            float erosion = octaves * Cloud.DetailErosion * detail_weight;
+            erosion *= 1.0f + 1.5f * far_t;
+            density = max(density - erosion, 0.0f);
+        }
     }
 
     density = FinishCarvedCumulusDensity(density, nh);
-    return density * Cloud.DensityScale;
+    return density * top_falloff * amplitude * Cloud.DensityScale;
 }
 
 // ------------------------------------------------------------------

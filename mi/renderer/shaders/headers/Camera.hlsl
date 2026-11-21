@@ -74,6 +74,18 @@ float3 ReprojectToPreviousNDCFromNDC (CameraParameters C, float3 NDC) {
     return TransformPoint(C.Reprojection, NDC);
 }
 
+// Reproject an unjittered current-frame NDC point through the shared matrix, which is
+// built from double-precision camera matrices without temporal jitter.
+float2 ReprojectToPreviousUVFromNDC (CameraParameters C, float3 NDC) {
+    return NDC2ToUV(ReprojectToPreviousNDCFromNDC(C, NDC).xy);
+}
+
+// A homogeneous w of zero transforms only the ray direction, excluding camera translation.
+float2 ReprojectToPreviousUVFromDirection (CameraParameters C, float2 NDC) {
+    float4 PreviousNDC = mul(C.Reprojection, float4(NDC, 1.0f, 0.0f));
+    return NDC2ToUV(PreviousNDC.xy / PreviousNDC.w);
+}
+
 float PerspectiveZDepthToLinearDepth(float Near, float Far, float ZDepth)
 {
     return Far * Near / (Far - ZDepth * (Far - Near));

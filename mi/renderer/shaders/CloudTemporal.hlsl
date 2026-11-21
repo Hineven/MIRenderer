@@ -7,6 +7,9 @@
 // Minimal cloud temporal reconstruction with a bounded effective history. Low-confidence
 // current samples receive a spatial prefilter; converged pixels use the raw march estimate
 // so spatial filtering does not become permanent feedback blur.
+// Samples store in-scattered radiance and transmittance. Cloudy current samples use ordinary
+// accumulation; clear ones scale history by its transmittance so cloudy history cannot
+// repaint revealed sky. Transport depth is separate from that content rule.
 
 #include "resources/CommonSamplerResources.hlsl"
 #include "shared/SharedView.hlsl"
@@ -96,8 +99,8 @@ void CloudTemporalMain (uint2 tid : SV_DispatchThreadID) {
         float2 SampleNDC = CloudSampleNDC(C, CurrentNDC);
         float TransportDepth = CurrentCloudDepth;
         if (CurrentCloudDepth > 1e8f) {
-            // A finite layer-exit depth keeps clear pixels adjacent to clouds on the same
-            // transport scale as their neighbors instead of switching to infinite depth.
+            // A finite layer-exit depth keeps clear pixels on the neighbors' transport scale.
+            // CurrentCloudDepth stays infinite and still marks the sample as clear.
             float3 RayOrigin = NDC2ToCameraOrigin(C, SampleNDC);
             float3 RayDirection = NDC2ToCameraDirectionUnnormalized(C, SampleNDC);
             float2 CloudSegments[2];
@@ -110,22 +113,18 @@ void CloudTemporalMain (uint2 tid : SV_DispatchThreadID) {
         }
         float2 PreviousUV;
         if (TransportDepth < 1e8f) {
-            float3 World = RecoverWorldPositionNDC2(C, SampleNDC, TransportDepth);
-            World -= Cloud.WindVelocityWorld * Cloud.WindDeltaTime;
-            float3 PrevNDC = TransformPoint(GetPreviousCamera().WorldToNDC, World);
-            // WorldToNDC applies +PreviousJitter in projection. Cloud rays on both frames
-            // use unjittered pixel centers, so transport in the same raw-camera UV space.
-            PrevNDC.xy -= GetPreviousCamera().Jitter;
-            PreviousUV = NDC2ToUV(PrevNDC.xy);
+            float PerspectiveDepth = LinearDepthToPerspectiveZDepth(
+                C.NearPlane, C.FarPlane, TransportDepth);
+            float3 CurrentPointNDC = float3(CurrentNDC, PerspectiveDepth);
+            if (dot(Cloud.WindVelocityWorld, Cloud.WindVelocityWorld) > 0.0f) {
+                float3 World = RecoverWorldPositionNDC2(C, SampleNDC, TransportDepth);
+                World -= Cloud.WindVelocityWorld * Cloud.WindDeltaTime;
+                CurrentPointNDC = TransformPoint(C.WorldToNDC, World);
+                CurrentPointNDC.xy -= C.Jitter;
+            }
+            PreviousUV = ReprojectToPreviousUVFromNDC(C, CurrentPointNDC);
         } else {
-            // Rays that never intersect a cloud band represent infinity. Reproject their
-            // direction without camera translation so ground history cannot cross the horizon.
-            CameraParameters PreviousCamera = GetPreviousCamera();
-            float3 PreviousWorld = PreviousCamera.Position +
-                NDC2ToCameraDirectionUnnormalized(C, SampleNDC);
-            float3 PrevNDC = TransformPoint(PreviousCamera.WorldToNDC, PreviousWorld);
-            PrevNDC.xy -= PreviousCamera.Jitter;
-            PreviousUV = NDC2ToUV(PrevNDC.xy);
+            PreviousUV = ReprojectToPreviousUVFromDirection(C, CurrentNDC);
         }
 
         if (all(PreviousUV >= 0.0f) && all(PreviousUV <= 1.0f)) {
@@ -143,6 +142,10 @@ void CloudTemporalMain (uint2 tid : SV_DispatchThreadID) {
                                  Identity ? kMaxStaticHistoryCount : kMaxHistoryCount);
 
             Weight = 1.0f / (HistoryCount + 1.0f);
+            // A clear current ray must not inherit opaque cloud radiance merely because
+            // its transport lands on a cloudy texel. Cloudy samples keep ordinary history.
+            if (CurrentCloudDepth > 1e8f)
+                Weight = lerp(1.0f, Weight, saturate(HistorySample.a));
             if (Cloud.TemporalForceBlend >= 0.0f) Weight = saturate(Cloud.TemporalForceBlend);
             HasHistory = true;
         }

@@ -13,9 +13,9 @@
 
 MI_NAMESPACE_BEGIN
 
-// Baked coverage (weather) map: resolution and the world extent it tiles over. The
-// coverage field is evaluated once into this 2D texture by a GPU bake pass and sampled by
-// the march (replacing the old per-sample procedural Worley+Perlin evaluation).
+// Baked coverage (weather) map: one origin-centered world-space tile. The coverage field
+// is evaluated once into this 2D texture by a GPU bake pass and sampled by the march;
+// positions outside the tile have no low-band clouds.
 constexpr uint32_t kCloudCoverageMapRes = 1024;
 constexpr float kCloudCoverageMapExtent = 16000.0f;   // >= 2x the coverage drift scale (8 km)
 
