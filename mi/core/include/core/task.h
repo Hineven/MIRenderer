@@ -346,6 +346,9 @@ public:
     }
 
     static TaskGraph & Get ();
+    // True when the singleton exists. Lets offline tools fall back to serial
+    // execution without triggering Get()'s assertion.
+    static bool IsInitialized () { return instance_ != nullptr; }
     static void InitializeSingleton (int num_low_performance_threads, int num_high_performance_threads) ;
     static void DestroySingleton () ;
 

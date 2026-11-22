@@ -78,7 +78,8 @@ struct BlockDefinition {
     // - State parser for connected blocks (fences, walls)
 };
 
-// Builtin block IDs (Phase 1)
+// Builtin block IDs (Phase 1). IDs must match the registration order in
+// BlockRegistry::RegisterBuiltinBlocks (sequential allocation from 1).
 namespace BuiltinBlocks {
     static constexpr BlockId kAirId = 0;
     static constexpr BlockId kStoneId = 1;
@@ -87,6 +88,8 @@ namespace BuiltinBlocks {
     static constexpr BlockId kBedrockId = 4;
     static constexpr BlockId kSandId = 5;
     static constexpr BlockId kWaterId = 6;
+    static constexpr BlockId kSnowId = 7;
+    static constexpr BlockId kSandstoneId = 8;
 }
 
 MACROMC_REGISTRY_NAMESPACE_END

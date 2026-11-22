@@ -52,6 +52,8 @@ constexpr std::array<NamedTileColor, MACROMC_REGISTRY_NAMESPACE::AtlasTiles::kBu
         {MACROMC_REGISTRY_NAMESPACE::AtlasTiles::kWater, {60, 110, 200, 255}},
         {MACROMC_REGISTRY_NAMESPACE::AtlasTiles::kGrassTop, {110, 180, 80, 255}},
         {MACROMC_REGISTRY_NAMESPACE::AtlasTiles::kGrassSide, {130, 100, 60, 255}},
+        {MACROMC_REGISTRY_NAMESPACE::AtlasTiles::kSnow, {235, 240, 245, 255}},
+        {MACROMC_REGISTRY_NAMESPACE::AtlasTiles::kSandstone, {190, 160, 100, 255}},
     }};
 
 constexpr Color kDefaultTileColor {128, 128, 128, 255};

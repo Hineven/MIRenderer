@@ -152,6 +152,28 @@ void BlockRegistry::RegisterBuiltinBlocks() {
         water.face_render[i] = true;
     }
     RegisterBlock("water", water);
+
+    // Snow: permanent cover on cold / high terrain.
+    BlockDefinition snow;
+    snow.id = BuiltinBlocks::kSnowId;
+    snow.name = "snow";
+    snow.solid = true;
+    snow.transparent = false;
+    snow.render = true;
+    snow.SetUniformTexture(AtlasTiles::kSnow);
+    snow.SetAllFacesSolid();
+    RegisterBlock("snow", snow);
+
+    // Sandstone: sedimentary strata from the terrain lithology map.
+    BlockDefinition sandstone;
+    sandstone.id = BuiltinBlocks::kSandstoneId;
+    sandstone.name = "sandstone";
+    sandstone.solid = true;
+    sandstone.transparent = false;
+    sandstone.render = true;
+    sandstone.SetUniformTexture(AtlasTiles::kSandstone);
+    sandstone.SetAllFacesSolid();
+    RegisterBlock("sandstone", sandstone);
 }
 
 // Global registry singleton

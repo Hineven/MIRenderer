@@ -71,8 +71,10 @@ int ResolveFrameRateHz(GLFWwindow* window) {
     return 60;
 }
 
-// Spawn pose for the bring-up player.
-constexpr glm::dvec3 kInitialPlayerPosition {0.0, 130.0, 0.0};
+// Spawn pose for the bring-up player: above sea level (500m) so the fly camera
+// never starts underwater while the macro terrain is still generating. The
+// terrain-aware spawn replaces it in S0 once the macro data is published.
+constexpr glm::dvec3 kInitialPlayerPosition {0.0, 600.0, 0.0};
 
 // ActionState -> PlayerIntent. This is the single translation point; gameplay
 // libraries receive action events, never physical input or held state.
@@ -162,6 +164,15 @@ void MacroMCApp::InitWorldSubsystems() {
     block_registry_ = &GetGlobalBlockRegistry();
     block_registry_->RegisterBuiltinBlocks();
 
+    // Macro terrain: async generation (or binary cache load) on the TaskGraph.
+    // Chunk workers block on the readiness gate until the data is published;
+    // S0 resolves the terrain-aware spawn once it lands.
+    {
+        macromc::MacroTerrainConfig terrain_config;
+        terrain_config.seed = 12345;
+        terrain_worldgen_.Initialize(terrain_config, "cache/macro_terrain_12345.bin");
+    }
+
     // WorldData owns the chunk data; ChunkRegistry only tracks state. Create the
     // primary terrain shell now — generated chunks land in it via the install
     // sink wired below.
@@ -191,7 +202,7 @@ void MacroMCApp::InitWorldSubsystems() {
     // Wire worldgens into the registry. Each ChunkGeneratorFn adapts the
     // Worldgen::GenerateChunk(shell, coord, data) virtual down to the 2-arg
     // (coord, data) signature the registry's worker calls. The shell arg is
-    // nullptr: current generators (simple terrain, empty) ignore it. It exists
+    // nullptr: current generators (macro terrain, empty) ignore it. It exists
     // for future structure-placement generators that need shell context.
     // The fn objects are stored as app members (stable addresses); the registry
     // only holds non-owning pointers to them.
@@ -519,6 +530,25 @@ void MacroMCApp::StageS0_Registry() {
     // Sync-gate A happens conceptually before S1: after this returns, the
     // chunk set + active set is stable for the tick.
     if (!chunk_registry_ || !streamer_) return;
+
+    // One-shot terrain-aware spawn: place the player on a gentle land column
+    // near the origin as soon as the macro terrain is published. Until then the
+    // player hovers at the fallback pose above sea level.
+    //
+    // Streaming is gated on macro readiness: chunk workers block in
+    // MacroTerrainWorldgen::WaitReady, and if they were launched while the macro
+    // task still needs TaskGraph threads for its parallel row passes, the two
+    // would starve each other. Holding the streamer until the data is published
+    // keeps the pool free for generation.
+    if (!terrain_spawn_resolved_) {
+        auto macro = terrain_worldgen_.TryGetMacroData();
+        if (!macro) return;
+        float sx = 0.0f, sy = 0.0f, sz = 0.0f;
+        if (macro->FindSpawn(0.0f, 0.0f, 50000.0f, sx, sy, sz)) {
+            player_->SnapTo(glm::dvec3(sx, sy, sz));
+        }
+        terrain_spawn_resolved_ = true;
+    }
 
     // Compute the player chunk and drive the streamer. The streamer does
     // envelope diff, graceful unload, worldgen harvest, and dirty-set

@@ -24,7 +24,9 @@ namespace AtlasTiles {
     inline constexpr uint16_t kWater = 5;
     inline constexpr uint16_t kGrassTop = 6;
     inline constexpr uint16_t kGrassSide = 7;
-    inline constexpr uint16_t kBuiltinTileCount = 8;
+    inline constexpr uint16_t kSnow = 8;
+    inline constexpr uint16_t kSandstone = 9;
+    inline constexpr uint16_t kBuiltinTileCount = 10;
 } // namespace AtlasTiles
 
 MACROMC_REGISTRY_NAMESPACE_END

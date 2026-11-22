@@ -29,7 +29,7 @@
 #include "meshing/types.h"
 #include "registry/block_registry.h"
 #include "profiler/profiler.h"
-#include "worldgen/simple_terrain_worldgen.h"
+#include "worldgen/macro_terrain_worldgen.h"
 #include "worldgen/empty_worldgen.h"
 #include "render_command.h"
 #include "render_thread_context.h"
@@ -297,7 +297,8 @@ private:
     // ChunkGeneratorFn(coord, data) signature the registry expects — the shell
     // arg is passed as nullptr (current worldgens ignore it; it exists for
     // future structure-placement generators that need shell context).
-    macromc::SimpleTerrainWorldgen terrain_worldgen_{12345};  // fixed seed for now
+    macromc::MacroTerrainWorldgen terrain_worldgen_;  // initialized in InitWorldSubsystems
+    bool terrain_spawn_resolved_ = false;             // one-shot spawn placement in S0
     macromc::EmptyWorldgen empty_worldgen_;
     ChunkGeneratorFn terrain_gen_fn_;
     ChunkGeneratorFn empty_gen_fn_;
