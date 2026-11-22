@@ -18,6 +18,7 @@
 #include "renderer/mi_renderer_fwd.h"
 #include "renderer/mi_renderer_view.h"
 #include "renderer/mi_renderer_export.h"
+#include "renderer/mi_async_streamer.h"
 #include "renderer/mi_camera.h"
 #include "renderer/mi_console.h"
 #include "renderer/mi_renderer_fwd.h"
@@ -63,6 +64,10 @@ public:
 
     FORCEINLINE DeviceBindlessResourceAllocator * GetDeviceAllocator () {
         return device_allocator_.Raw();
+    }
+
+    FORCEINLINE AsyncStreamer & GetAsyncStreamer () {
+        return async_streamer_;
     }
 
     Console& GetConsole() { return console_; }
@@ -357,6 +362,7 @@ protected:
 
     TRef<DeviceBindlessResourceAllocator> device_allocator_;
     TRef<RDGResourcePool> pool_;
+    AsyncStreamer async_streamer_;
 
     // Sampling related resources
     TRef<RHITexture> blue_noise_128x128_;

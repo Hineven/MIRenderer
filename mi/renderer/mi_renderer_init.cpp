@@ -38,6 +38,7 @@ void Renderer::Init(DeviceBindlessResourceAllocator * allocator, RDGResourcePool
     (void)g_builtin_renderable_class_anchors;
     device_allocator_ = allocator;
     pool_ = pool;
+    async_streamer_.Init();
     // Initialize blue noise texture
     {
         blue_noise_128x128_ = RHI::Get().CreateTexture(RHITextureType::k2D, {128, 128, 1}, PixelFormatType::kR32_FLOAT,

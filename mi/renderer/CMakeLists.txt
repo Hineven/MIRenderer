@@ -14,6 +14,7 @@ set(SOURCES
         mi_renderable.cpp
         mi_scene.cpp
         mi_renderer_view.cpp
+        mi_async_streamer.cpp
         mi_renderer.cpp
         mi_renderer_init.cpp
         mi_buffer_heap.cpp

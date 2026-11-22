@@ -1150,6 +1150,7 @@ void ViewerApp::Run(std::unique_ptr<MIInfraInterface>&& infra, const MainLoopSta
     while (!glfwWindowShouldClose(window_)) {
         glfwPollEvents();
         auto cpu_tp_start = std::chrono::steady_clock::now();
+        Renderer::Get().GetAsyncStreamer().Tick();
 
         FrameInternalDelayedOps ops {};
 
@@ -1461,6 +1462,7 @@ void ViewerApp::Run(std::unique_ptr<MIInfraInterface>&& infra, const MainLoopSta
         pending_profiling_context = current_profiling_context;
         pending_profiling_scene = current_frame_rendered_scene;
 
+        Renderer::Get().GetAsyncStreamer().Flush();
         previous_frame_future = rhi.AdvanceFrame(previous_frame_sync_point.Raw());
         fflush(stdout);
         auto cpu_tp_end = std::chrono::steady_clock::now();

@@ -137,6 +137,7 @@ void RenderThreadContext::DumpDebugInfo() {
 }
 
 void RenderThreadContext::TickRender() {
+    mi::Renderer::Get().GetAsyncStreamer().Tick();
     // 1. Apply queued gameplay commands (chunk uploads, shell lifecycle).
     //    Bypass mode drains the same queue on the main thread.
     DrainCommands();
@@ -166,6 +167,7 @@ void RenderThreadContext::TickRender() {
     if (auto *alloc = mi::Renderer::Get().GetDeviceAllocator())
         alloc->AdvanceFrameForDelayedDestruction();
 
+    mi::Renderer::Get().GetAsyncStreamer().Flush();
     previous_frame_future_ = rhi_->AdvanceFrame(previous_frame_sync_point_.Raw());
 }
 

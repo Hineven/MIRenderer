@@ -72,6 +72,18 @@ if(WIN32 AND MI_ENABLE_AFTERMATH AND DEFINED MI_AFTERMATH_DLL)
 endif()
 add_test(NAME rhi COMMAND rhi_test)
 
+add_executable(renderer_async_streamer_test renderer/test_async_streamer.cpp)
+target_link_libraries(renderer_async_streamer_test PRIVATE renderer infra core ${GTEST_LIBRARIES})
+mi_apply_app_manifest(renderer_async_streamer_test)
+if(WIN32 AND MI_ENABLE_AFTERMATH AND DEFINED MI_AFTERMATH_DLL)
+    add_custom_command(TARGET renderer_async_streamer_test POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${MI_AFTERMATH_DLL}" $<TARGET_FILE_DIR:renderer_async_streamer_test>
+        COMMENT "Copying GFSDK_Aftermath_Lib.x64.dll to test output directory"
+    )
+endif()
+add_test(NAME renderer_async_streamer COMMAND renderer_async_streamer_test)
+
 # RDG
 add_executable(rdg_test rdg/rdg_test.cpp)
 # Create custom commands to copy the shader file at build time
