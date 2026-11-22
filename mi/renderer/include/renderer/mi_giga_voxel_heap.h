@@ -191,7 +191,9 @@ public:
 
     // Allocate a header slot and a cold/hot range for a new chunk. A hot request
     // never grows the buffer; valid==false means the hot region or the header
-    // slot pool is exhausted. A cold request grows the backing buffer on demand.
+    // slot pool is exhausted. A cold request grows the backing buffer on demand,
+    // which can fail while the owning allocator gates growth during streaming;
+    // treat that as a retryable condition.
     GigaVoxelChunkHandle AllocateChunk(uint32_t vertex_count, uint32_t index_count,
                                        GigaVoxelChunkResidency residency);
 

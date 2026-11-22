@@ -84,6 +84,21 @@ if(WIN32 AND MI_ENABLE_AFTERMATH AND DEFINED MI_AFTERMATH_DLL)
 endif()
 add_test(NAME renderer_async_streamer COMMAND renderer_async_streamer_test)
 
+# Renderer - GigaVoxel streaming (headless GPU: cold bring-in, TFC eviction /
+# host restoration, replacement, stale pending, remove-in-flight; dedicated
+# transfer queue and forced fallback variants inside the binary)
+add_executable(renderer_giga_voxel_streaming_test renderer/test_giga_voxel_streaming.cpp)
+target_link_libraries(renderer_giga_voxel_streaming_test PRIVATE renderer infra core ${GTEST_LIBRARIES})
+mi_apply_app_manifest(renderer_giga_voxel_streaming_test)
+if(WIN32 AND MI_ENABLE_AFTERMATH AND DEFINED MI_AFTERMATH_DLL)
+    add_custom_command(TARGET renderer_giga_voxel_streaming_test POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${MI_AFTERMATH_DLL}" $<TARGET_FILE_DIR:renderer_giga_voxel_streaming_test>
+        COMMENT "Copying GFSDK_Aftermath_Lib.x64.dll to test output directory"
+    )
+endif()
+add_test(NAME renderer_giga_voxel_streaming COMMAND renderer_giga_voxel_streaming_test)
+
 # RDG
 add_executable(rdg_test rdg/rdg_test.cpp)
 # Create custom commands to copy the shader file at build time

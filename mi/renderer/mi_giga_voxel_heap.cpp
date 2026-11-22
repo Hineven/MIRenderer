@@ -117,17 +117,25 @@ GigaVoxelGeometryHeap::GigaVoxelGeometryHeap(RHIBufferUsageFlags vertex_usage,
     cold_index_arena_ = std::make_unique<GigaVoxelRegionArena>(
         kGigaVoxelHotIndexElements, index_capacity - kGigaVoxelHotIndexElements,
         std::vector<uint32_t>(kColdIndexClasses), true);
-    gpu_vertex_buffer_ = RHI::Get().CreateBuffer(
-        vertex_capacity * sizeof(VertexT), vertex_usage_);
+    // The geometry / chunk-header buffers receive streamed uploads through the
+    // transfer queue; concurrent sharing keeps that legal when the transfer
+    // queue is dedicated. Growth preserves the mode (GrowRHIBufferGPU).
+    gpu_vertex_buffer_ = RHI::Get().CreateBuffer(RHIBufferDesc {
+        vertex_capacity * sizeof(VertexT), vertex_usage_,
+        RHIBufferQueueSharingMode::kConcurrent
+    });
     gpu_vertex_buffer_->SetName("GigaVoxelGeometryVertexBuffer");
-    gpu_index_buffer_ = RHI::Get().CreateBuffer(
-        index_capacity * sizeof(IndexT), index_usage_);
+    gpu_index_buffer_ = RHI::Get().CreateBuffer(RHIBufferDesc {
+        index_capacity * sizeof(IndexT), index_usage_,
+        RHIBufferQueueSharingMode::kConcurrent
+    });
     gpu_index_buffer_->SetName("GigaVoxelGeometryIndexBuffer");
     // Fixed per-chunk header buffer (rows capped by the 16-bit RT custom index;
     // see kMaxNumChunkHeaderSlots).
     gpu_chunk_header_buffer_ = RHI::Get().CreateBuffer(
         {kMaxNumChunkHeaderSlots * sizeof(GigaVoxelChunkHeader),
-         RHIBufferUsageFlagBits::kStorage});
+         RHIBufferUsageFlagBits::kStorage,
+         RHIBufferQueueSharingMode::kConcurrent});
     gpu_chunk_header_buffer_->SetName("GigaVoxelGeometryChunkHeaderBuffer");
     mi_check(gpu_vertex_buffer_ && gpu_index_buffer_ && gpu_chunk_header_buffer_,
              "GigaVoxelGeometryHeap: failed to create the backing buffers.");
@@ -138,7 +146,9 @@ GigaVoxelGeometryHeap::~GigaVoxelGeometryHeap() = default;
 // Growth replaces the RHI buffer and copies the old contents at the same
 // offsets, so no offset rewrite follows. The copy and its destination barrier
 // are recorded back-to-back inside GrowRHIBufferGPU; no offset-consuming
-// command is recorded between them.
+// command is recorded between them. While streaming uploads may still write
+// the old buffer, the owning allocator gates the replacement; the growth copy
+// is submitted independently and tracked so later growth waits for it.
 bool GigaVoxelGeometryHeap::GrowVertexCapacity(size_t required_cold) {
     constexpr size_t kHot = kGigaVoxelHotVertexElements;
     const size_t current_total = cold_vertex_arena_->GetEnd();
@@ -147,10 +157,15 @@ bool GigaVoxelGeometryHeap::GrowVertexCapacity(size_t required_cold) {
     const size_t next_total = NextGigaVoxelCapacity(
         current_total, required_total, sizeof(VertexT));
     if (next_total == 0) return false;
+    if (allocator_ && !allocator_->CanGrowGigaVoxelStreamingBuffers()) return false;
+    RHIQueueCheckpoint growth_checkpoint;
     if (!GrowRHIBufferGPU(gpu_vertex_buffer_, next_total * sizeof(VertexT), vertex_usage_,
                           RHI::Get().GetGraphicsCommandQueue(),
-                          "GigaVoxelGeometryVertexBuffer")) {
+                          "GigaVoxelGeometryVertexBuffer", &growth_checkpoint)) {
         return false;
+    }
+    if (allocator_) {
+        allocator_->TrackGigaVoxelStreamingBufferGrowth(growth_checkpoint);
     }
     cold_vertex_arena_->GrowCapacity(next_total - kHot);
     return true;
@@ -164,10 +179,15 @@ bool GigaVoxelGeometryHeap::GrowIndexCapacity(size_t required_cold) {
     const size_t next_total = NextGigaVoxelCapacity(
         current_total, required_total, sizeof(IndexT));
     if (next_total == 0) return false;
+    if (allocator_ && !allocator_->CanGrowGigaVoxelStreamingBuffers()) return false;
+    RHIQueueCheckpoint growth_checkpoint;
     if (!GrowRHIBufferGPU(gpu_index_buffer_, next_total * sizeof(IndexT), index_usage_,
                           RHI::Get().GetGraphicsCommandQueue(),
-                          "GigaVoxelGeometryIndexBuffer")) {
+                          "GigaVoxelGeometryIndexBuffer", &growth_checkpoint)) {
         return false;
+    }
+    if (allocator_) {
+        allocator_->TrackGigaVoxelStreamingBufferGrowth(growth_checkpoint);
     }
     cold_index_arena_->GrowCapacity(next_total - kHot);
     return true;

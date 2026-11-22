@@ -80,14 +80,17 @@ public:
         Push(std::move(cmd));
     }
 
-    // Destroy one chunk's GPU mesh.
-    void DestroyChunk(ChunkCoord coord) {
-        if (!queue_) return;
+    // Destroy one chunk's GPU mesh (host record). Returns false when the
+    // command queue is full so the caller can retry next tick; uploaded_ book-
+    // keeping is only updated once the command is actually queued.
+    bool DestroyChunk(ChunkCoord coord) {
+        if (!queue_) return false;
         DestroyChunkMeshCmd cmd;
         cmd.shell = shell_;
         cmd.coord = coord;
+        if (!Push(std::move(cmd))) return false;
         uploaded_.erase(coord);
-        Push(std::move(cmd));
+        return true;
     }
 
     // Tear down the whole shell: destroy every uploaded chunk, then the asset.

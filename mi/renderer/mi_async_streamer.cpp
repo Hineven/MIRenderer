@@ -43,6 +43,11 @@ struct AsyncStreamRequest::State {
 
 AsyncStreamRequest::~AsyncStreamRequest() = default;
 
+void AsyncStreamRequest::ReleaseResources() {
+    state_->ReleaseDestinations();
+    lifetime_guards_.clear();
+}
+
 struct AsyncStreamer::State {
     struct StagingPage {
         TRef<RHIBuffer> buffer;
@@ -71,14 +76,14 @@ AsyncStreamer::AsyncStreamer() : state_(std::make_unique<State>()) {}
 AsyncStreamer::~AsyncStreamer() {
     if (state_->current_batch) {
         for (auto & request : state_->current_batch->requests)
-            request->state_->ReleaseDestinations();
+            request->ReleaseResources();
     }
     for (auto & batch : state_->in_flight_batches) {
         for (auto & request : batch->requests)
-            request->state_->ReleaseDestinations();
+            request->ReleaseResources();
     }
     for (auto & request : state_->cached_requests)
-        request->state_->ReleaseDestinations();
+        request->ReleaseResources();
 }
 
 void AsyncStreamer::Init(const AsyncStreamerDesc & desc) {
@@ -200,7 +205,7 @@ void AsyncStreamer::Tick() {
                       "AsyncStreamer batch completion accounting underflow.");
             if (--request.state_->active_batch_count == 0 && request.state_->AllStaged()) {
                 request.ready_ = true;
-                request.state_->ReleaseDestinations();
+                request.ReleaseResources();
             }
         }
         state_->free_pages.push_back(batch.page_index);

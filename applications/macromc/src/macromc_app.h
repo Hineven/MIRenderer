@@ -273,6 +273,11 @@ private:
     std::unordered_set<ChunkCoord, ChunkCoordHash> mesh_requests_;
     std::unordered_set<ChunkCoord, ChunkCoordHash> meshes_in_flight_;
     std::unordered_map<ChunkCoord, RenderCommand, ChunkCoordHash> pending_uploads_;
+    // Chunks whose grace unload happened (S0, from the streamer): their stale
+    // gameplay-side results are dropped and a DestroyChunkMeshCmd is flushed at
+    // the boundary to remove the renderer-side host record. Device residency
+    // stays owned by the renderer; this only retires the host record.
+    std::unordered_set<ChunkCoord, ChunkCoordHash> pending_removals_;
 
     // The block registry is a global singleton; we hold a convenience pointer.
     BlockRegistry* block_registry_ = nullptr;

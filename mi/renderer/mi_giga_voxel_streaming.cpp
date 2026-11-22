@@ -1,0 +1,496 @@
+/*
+ * Created: 2026/11/22
+ * Author:  hineven
+ * See LICENSE for licensing.
+ */
+
+#include <renderer/mi_giga_voxel.h>
+
+#include <algorithm>
+#include <cfloat>
+
+#include <renderer/mi_async_streamer.h>
+#include <renderer/mi_buffer_heap.h>
+#include <renderer/mi_renderer.h>
+#include <rhi/rhi.h>
+#include <rhi/rhi_as.h>
+#include <rhi/rhi_buffer.h>
+
+MI_NAMESPACE_BEGIN
+
+namespace {
+
+template<typename T>
+std::span<const std::byte> AsBytes(const T & value) {
+    return {reinterpret_cast<const std::byte *>(&value), sizeof(T)};
+}
+
+template<typename T>
+std::span<const std::byte> AsBytes(const std::vector<T> & values) {
+    return {reinterpret_cast<const std::byte *>(values.data()), values.size() * sizeof(T)};
+}
+
+class StreamingUploadSession final : public RefCounted<> {
+public:
+    explicit StreamingUploadSession(DeviceBindlessResourceAllocator * allocator) : allocator_(allocator) {}
+    ~StreamingUploadSession() override { allocator_->EndGigaVoxelStreamingUpload(); }
+private:
+    DeviceBindlessResourceAllocator * allocator_;
+};
+
+} // namespace
+
+size_t GigaVoxelHostMesh::GetSourceBytes() const {
+    return subchunk_vertex_offsets.size() * sizeof(uint32_t)
+        + subchunk_index_offsets.size() * sizeof(uint32_t)
+        + subchunk_metadata.size() * sizeof(GigaVoxelSubchunkMetadata)
+        + vertices.size() * sizeof(GigaVoxelVertex)
+        + indices.size() * sizeof(uint32_t)
+        + triangle_materials.size() * sizeof(uint32_t);
+}
+
+bool GigaVoxel::HasPendingStreaming() const {
+    for (const auto & [id, record] : chunk_records_) {
+        if (record.pending) return true;
+        if (!record.host.IsEmpty() && record.residency_required
+            && (!record.current || record.current->revision != record.host.revision))
+            return true;
+    }
+    return false;
+}
+
+const std::vector<GigaVoxelSubchunkDrawRange> * GigaVoxel::GetChunkSubchunkDrawRanges(
+    GigaVoxelChunkId id) const {
+    auto it = chunk_records_.find(id);
+    return it != chunk_records_.end() && it->second.current
+        ? &it->second.current->subchunks.draw_ranges : nullptr;
+}
+
+GigaVoxelChunkDebugInfo GigaVoxel::GetChunkDebugInfo(GigaVoxelChunkId id) const {
+    GigaVoxelChunkDebugInfo info {};
+    auto it = chunk_records_.find(id);
+    if (it == chunk_records_.end()) return info;
+    const auto & record = it->second;
+    info.valid = true;
+    info.device_valid = record.current != nullptr;
+    info.stream_state = record.stream_state;
+    info.generation = record.generation;
+    info.host_revision = record.host.revision;
+    info.representation = record.target_representation;
+    if (const auto partition = chunk_partitions_.find(id); partition != chunk_partitions_.end()) {
+        info.representation = partition->second.representation;
+        info.partition_id = partition->second.id;
+    }
+    if (record.current) info.residency = record.current->handle.residency;
+    return info;
+}
+
+GigaVoxelUpdateResult GigaVoxel::StartChunkUpload(GigaVoxelChunkId, ChunkRecord & record) {
+    if (record.pending || record.host.IsEmpty()) return GigaVoxelUpdateResult::kStreamingBusy;
+    auto * allocator = Renderer::Get().GetDeviceAllocator();
+    auto * heap = GetGlobalGeometryHeap();
+    const auto & host = record.host;
+
+    TRef<DevicePayload> payload(new DevicePayload());
+    payload->revision = host.revision;
+    payload->local_aabb = host.local_aabb;
+    payload->handle = heap->AllocateChunk(
+        static_cast<uint32_t>(host.vertices.size()),
+        static_cast<uint32_t>(host.indices.size()), GigaVoxelChunkResidency::kCold);
+    if (!payload->handle.valid) {
+        return allocator->CanGrowGigaVoxelStreamingBuffers()
+            ? GigaVoxelUpdateResult::kOutOfMemory : GigaVoxelUpdateResult::kStreamingBusy;
+    }
+    payload->handle.coord = record.coord;
+
+    const uint32_t source_subchunk_count = static_cast<uint32_t>(host.subchunk_metadata.size());
+    uint32_t subchunk_count = 0;
+    for (uint32_t i = 0; i < source_subchunk_count; ++i) {
+        const uint32_t v_offset = host.subchunk_vertex_offsets[i];
+        const uint32_t i_offset = host.subchunk_index_offsets[i];
+        const uint32_t v_end = i + 1 < source_subchunk_count ? host.subchunk_vertex_offsets[i + 1]
+            : static_cast<uint32_t>(host.vertices.size());
+        const uint32_t i_end = i + 1 < source_subchunk_count ? host.subchunk_index_offsets[i + 1]
+            : static_cast<uint32_t>(host.indices.size());
+        if (v_end > v_offset && i_end > i_offset) ++subchunk_count;
+    }
+    payload->subchunks.subchunks_device = GetChunkNonEmptySubchunkMetadataBuffer()
+        ->AllocateRefCounted(subchunk_count).first;
+    payload->subchunks.materials_device = GetChunkMaterialBuffer()
+        ->AllocateRefCounted(static_cast<uint32_t>(host.triangle_materials.size())).first;
+    if (!payload->subchunks.subchunks_device || !payload->subchunks.materials_device)
+        return GigaVoxelUpdateResult::kStreamingBusy;
+
+    payload->subchunks.subchunks.reserve(subchunk_count);
+    payload->subchunks.draw_ranges.reserve(subchunk_count);
+    std::vector<GigaVoxelChunkNonEmptySubchunkMetadata> device_meta;
+    device_meta.reserve(subchunk_count);
+    for (uint32_t i = 0; i < source_subchunk_count; ++i) {
+        const uint32_t v_offset = host.subchunk_vertex_offsets[i];
+        const uint32_t i_offset = host.subchunk_index_offsets[i];
+        const uint32_t v_count = (i + 1 < source_subchunk_count ? host.subchunk_vertex_offsets[i + 1]
+            : static_cast<uint32_t>(host.vertices.size())) - v_offset;
+        const uint32_t i_count = (i + 1 < source_subchunk_count ? host.subchunk_index_offsets[i + 1]
+            : static_cast<uint32_t>(host.indices.size())) - i_offset;
+        if (v_count == 0 || i_count == 0) continue;
+        const auto & source = host.subchunk_metadata[i];
+        payload->subchunks.subchunks.push_back({
+            v_offset, v_count, v_count, i_offset, i_count, i_count,
+            source.subchunk_index, source.opaque
+        });
+        payload->subchunks.draw_ranges.push_back({
+            v_offset, v_count, i_offset, i_count,
+            static_cast<uint32_t>(payload->subchunks.draw_ranges.size())
+        });
+        GigaVoxelChunkNonEmptySubchunkMetadata meta {};
+        meta.SubchunkVertexOffset = v_offset;
+        meta.SubchunkIndexOffset = i_offset;
+        meta.SubchunkVertexCount = v_count;
+        meta.SubchunkIndexCount = i_count;
+        device_meta.push_back(meta);
+    }
+    payload->subchunks.last_update_frame = RHI::Get().GetFrameIndex();
+
+    GigaVoxelChunkHeader header {};
+    header.VertexOffset = payload->handle.vertex_offset;
+    header.IndexOffset = payload->handle.index_offset;
+    header.VertexCount = payload->handle.vertex_count;
+    header.IndexCount = payload->handle.index_count;
+    header.ChunkOrigin = GigaVoxelChunkWorldOrigin(record.coord);
+    const auto meta_offset = payload->subchunks.subchunks_device->GetElementOffset();
+    mi_check(meta_offset <= 0x7FFFFFu, "GigaVoxel subchunk metadata offset exceeds the header field.");
+    header.NonEmptySubchunkMetadataListOffset_Count = PackNonEmptySubchunkMetadataListOffset_Count(
+        meta_offset, subchunk_count);
+    header.MaterialTableOffset = payload->subchunks.materials_device->GetElementOffset();
+
+    const AsyncUploadDesc uploads[] = {
+        {{heap->GetGPUVertexBuffer(), payload->handle.vertex_offset * sizeof(GigaVoxelVertex),
+          host.vertices.size() * sizeof(GigaVoxelVertex)}, AsBytes(host.vertices)},
+        {{heap->GetGPUIndexBuffer(), payload->handle.index_offset * sizeof(uint32_t),
+          host.indices.size() * sizeof(uint32_t)}, AsBytes(host.indices)},
+        {payload->subchunks.subchunks_device->GetRHI(0), AsBytes(device_meta)},
+        {payload->subchunks.materials_device->GetRHI(0), AsBytes(host.triangle_materials)},
+        {{heap->GetGPUChunkHeaderBuffer(),
+          payload->handle.chunk_header_index * sizeof(GigaVoxelChunkHeader), sizeof(header)}, AsBytes(header)}
+    };
+    payload->source_bytes = host.vertices.size() * sizeof(GigaVoxelVertex)
+        + (host.indices.size() + host.triangle_materials.size()) * sizeof(uint32_t)
+        + device_meta.size() * sizeof(GigaVoxelChunkNonEmptySubchunkMetadata)
+        + sizeof(GigaVoxelChunkHeader);
+
+    if (!allocator->CanStartGigaVoxelStreamingUpload())
+        return GigaVoxelUpdateResult::kStreamingBusy;
+    allocator->BeginGigaVoxelStreamingUpload();
+    auto request = Renderer::Get().GetAsyncStreamer().TryUpload(uploads);
+    if (!request) {
+        allocator->EndGigaVoxelStreamingUpload();
+        return GigaVoxelUpdateResult::kStreamingBusy;
+    }
+    request->AddLifetimeGuard(payload.Raw());
+    request->AddLifetimeGuard(TRef<RefCounted<>>(new StreamingUploadSession(allocator)));
+    record.pending = std::move(payload);
+    record.upload = std::move(request);
+    record.pending_generation = record.generation;
+    record.stream_state = GigaVoxelDeviceStreamState::kUploading;
+    ++streaming_stats_.uploads_started;
+    return GigaVoxelUpdateResult::kSuccess;
+}
+
+void GigaVoxel::RetireDevicePayload(GigaVoxelChunkId id, ChunkRecord & record) {
+    if (!record.current) return;
+    chunk_blas_dirty_.erase(id);
+    chunk_handles_.erase(id);
+    ReleaseChunkPartition(id);
+    record.current = {};
+    record.stream_state = record.pending ? GigaVoxelDeviceStreamState::kEvicting
+                                         : GigaVoxelDeviceStreamState::kHostOnly;
+    aabb_dirty_ = true;
+    BumpInstancesRevision();
+    SetDirty();
+}
+
+void GigaVoxel::EvictDevice(GigaVoxelChunkId id, ChunkRecord & record) {
+    ++record.generation;
+    record.residency_required = false;
+    RetireDevicePayload(id, record);
+    ++streaming_stats_.chunks_evicted;
+}
+
+void GigaVoxel::PublishDevicePayload(
+    GigaVoxelChunkId id, ChunkRecord & record, TRef<DevicePayload> payload) {
+    RetireDevicePayload(id, record);
+    UpdateChunkPartition(id, record.coord, record.target_representation);
+    record.current = std::move(payload);
+    chunk_handles_[id] = record.current->handle;
+    if (record.pending == record.current) {
+        record.pending = {};
+        record.upload = {};
+    }
+    record.stream_state = record.pending ? GigaVoxelDeviceStreamState::kUploading
+                                         : GigaVoxelDeviceStreamState::kResident;
+    chunk_blas_dirty_.insert(id);
+    aabb_dirty_ = true;
+    ++streaming_stats_.uploads_published;
+    BumpInstancesRevision();
+    SetDirty();
+}
+
+void GigaVoxel::RecomputeAABB() {
+    aabb_ = AABB::Empty();
+    for (const auto & [id, record] : chunk_records_) {
+        if (!record.current) continue;
+        const glm::vec3 origin = GigaVoxelChunkWorldOrigin(record.coord);
+        aabb_.Encapsulate(AABB(record.current->local_aabb.min + origin,
+                               record.current->local_aabb.max + origin));
+    }
+    aabb_dirty_ = false;
+}
+
+void GigaVoxel::UpdateStreamingStats() {
+    auto & stats = streaming_stats_;
+    stats.host_only_chunks = stats.uploading_chunks = stats.resident_chunks = stats.evicting_chunks = 0;
+    stats.resident_vc_chunks = stats.resident_tfc_chunks = 0;
+    stats.host_bytes = stats.resident_bytes = stats.pending_bytes = 0;
+    for (const auto & [id, record] : chunk_records_) {
+        stats.host_bytes += record.host.GetSourceBytes();
+        switch (record.stream_state) {
+            case GigaVoxelDeviceStreamState::kHostOnly: ++stats.host_only_chunks; break;
+            case GigaVoxelDeviceStreamState::kUploading: ++stats.uploading_chunks; break;
+            case GigaVoxelDeviceStreamState::kResident: ++stats.resident_chunks; break;
+            case GigaVoxelDeviceStreamState::kEvicting: ++stats.evicting_chunks; break;
+        }
+        if (record.current) {
+            stats.resident_bytes += record.current->source_bytes;
+            if (record.current->blas) stats.resident_bytes += record.current->blas->GetSize();
+            const auto partition = chunk_partitions_.find(id);
+            if (partition != chunk_partitions_.end()
+                && partition->second.representation == GigaVoxelChunkRepresentation::kTFC)
+                ++stats.resident_tfc_chunks;
+            else
+                ++stats.resident_vc_chunks;
+        }
+        if (record.pending) stats.pending_bytes += record.pending->source_bytes;
+    }
+}
+
+void GigaVoxel::ReplaceHostSubchunk(
+    ChunkRecord & record, uint32_t subchunk_index, bool opaque,
+    const std::vector<GigaVoxelVertex> & vertices,
+    const std::vector<uint32_t> & indices,
+    const std::vector<uint32_t> & triangle_materials) {
+    GigaVoxelHostMesh updated;
+    updated.revision = record.host.revision + 1;
+    updated.local_aabb = AABB::Empty();
+    for (uint32_t index = 0; index < GIGA_VOXEL_MAX_SUBCHUNKS_PER_CHUNK; ++index) {
+        const auto old = std::find_if(record.host.subchunk_metadata.begin(),
+            record.host.subchunk_metadata.end(), [index](const auto & value) {
+                return value.subchunk_index == index;
+            });
+        const bool replace = index == subchunk_index;
+        if (!replace && old == record.host.subchunk_metadata.end()) continue;
+
+        const uint32_t old_index = old == record.host.subchunk_metadata.end() ? 0
+            : static_cast<uint32_t>(old - record.host.subchunk_metadata.begin());
+        const uint32_t old_v_offset = replace ? 0 : record.host.subchunk_vertex_offsets[old_index];
+        const uint32_t old_i_offset = replace ? 0 : record.host.subchunk_index_offsets[old_index];
+        const uint32_t old_v_offset_end = replace ? 0 : old_index + 1 < record.host.subchunk_metadata.size()
+            ? record.host.subchunk_vertex_offsets[old_index + 1] : static_cast<uint32_t>(record.host.vertices.size());
+        const uint32_t old_i_offset_end = replace ? 0 : old_index + 1 < record.host.subchunk_metadata.size()
+            ? record.host.subchunk_index_offsets[old_index + 1] : static_cast<uint32_t>(record.host.indices.size());
+        const uint32_t v_count = replace ? static_cast<uint32_t>(vertices.size()) : old_v_offset_end - old_v_offset;
+        const uint32_t i_count = replace ? static_cast<uint32_t>(indices.size()) : old_i_offset_end - old_i_offset;
+
+        updated.subchunk_vertex_offsets.push_back(static_cast<uint32_t>(updated.vertices.size()));
+        updated.subchunk_index_offsets.push_back(static_cast<uint32_t>(updated.indices.size()));
+        updated.subchunk_metadata.push_back({index, replace ? opaque : old->opaque});
+        if (replace) {
+            updated.vertices.insert(updated.vertices.end(), vertices.begin(), vertices.end());
+            updated.indices.insert(updated.indices.end(), indices.begin(), indices.end());
+            updated.triangle_materials.insert(updated.triangle_materials.end(),
+                triangle_materials.begin(), triangle_materials.end());
+        } else {
+            updated.vertices.insert(updated.vertices.end(), record.host.vertices.begin() + old_v_offset,
+                record.host.vertices.begin() + old_v_offset + v_count);
+            updated.indices.insert(updated.indices.end(), record.host.indices.begin() + old_i_offset,
+                record.host.indices.begin() + old_i_offset + i_count);
+            updated.triangle_materials.insert(updated.triangle_materials.end(),
+                record.host.triangle_materials.begin() + old_i_offset / 3,
+                record.host.triangle_materials.begin() + old_i_offset / 3 + i_count / 3);
+        }
+        const uint32_t first = static_cast<uint32_t>(updated.vertices.size()) - v_count;
+        for (uint32_t i = first; i < updated.vertices.size(); ++i)
+            updated.local_aabb.Encapsulate(updated.vertices[i].position);
+    }
+    record.host = std::move(updated);
+    ++record.generation;
+    if (record.current) {
+        record.current->revision = record.host.revision;
+        record.current->local_aabb = record.host.local_aabb;
+    }
+    aabb_dirty_ = true;
+}
+
+void GigaVoxel::TickChunkStreaming(const glm::vec3 & camera_position, const Transform & instance_transform) {
+    const uint64_t frame = RHI::Get().GetFrameIndex();
+    if (last_streaming_tick_frame_ == frame) return;
+    last_streaming_tick_frame_ = frame;
+    streaming_stats_.uploads_started = 0;
+    streaming_stats_.uploads_published = 0;
+    streaming_stats_.chunks_evicted = 0;
+
+    const glm::vec3 half_chunk(kGigaVoxelChunkSizeX * 0.5f,
+        kGigaVoxelChunkSizeY * 0.5f, kGigaVoxelChunkSizeZ * 0.5f);
+    for (auto & [id, record] : chunk_records_) {
+        const glm::vec3 center = instance_transform.TransformPoint(
+            GigaVoxelChunkWorldOrigin(record.coord) + half_chunk);
+        record.distance_to_camera = glm::length(center - camera_position);
+        if (streaming_config_.enable_lod) {
+            if (record.target_representation == GigaVoxelChunkRepresentation::kVC) {
+                if (record.distance_to_camera > streaming_config_.vc_distance
+                    + streaming_config_.representation_hysteresis)
+                    record.target_representation = GigaVoxelChunkRepresentation::kTFC;
+            } else if (record.distance_to_camera < streaming_config_.vc_distance
+                - streaming_config_.representation_hysteresis) {
+                record.target_representation = GigaVoxelChunkRepresentation::kVC;
+            }
+
+            if (record.host.IsEmpty()) {
+                record.residency_required = false;
+            } else if (record.target_representation == GigaVoxelChunkRepresentation::kVC) {
+                record.residency_required = true;
+            } else if (record.current || record.pending) {
+                record.residency_required = record.distance_to_camera
+                    <= streaming_config_.tfc_distance + streaming_config_.residency_margin;
+            } else {
+                record.residency_required = record.distance_to_camera <= streaming_config_.tfc_distance;
+            }
+        } else {
+            record.residency_required = !record.host.IsEmpty();
+        }
+
+        if (record.current) {
+            bool representation_ready = true;
+            if (record.target_representation == GigaVoxelChunkRepresentation::kTFC
+                && record.current->handle.residency == GigaVoxelChunkResidency::kHot) {
+                representation_ready = DemoteChunkToCold(id);
+            }
+            const auto partition = chunk_partitions_.find(id);
+            if (representation_ready && partition != chunk_partitions_.end()
+                && partition->second.representation != record.target_representation) {
+                UpdateChunkPartition(id, record.coord, record.target_representation);
+                BumpInstancesRevision();
+                SetDirty();
+            }
+        }
+        if (!record.residency_required && record.current)
+            EvictDevice(id, record);
+    }
+
+    size_t tfc_bytes = 0;
+    for (const auto & [id, record] : chunk_records_) {
+        if (record.current) {
+            const auto partition = chunk_partitions_.find(id);
+            if (partition != chunk_partitions_.end()
+                && partition->second.representation == GigaVoxelChunkRepresentation::kTFC)
+                tfc_bytes += record.current->source_bytes
+                    + (record.current->blas ? record.current->blas->GetSize() : 0);
+        }
+        if (record.pending && record.target_representation == GigaVoxelChunkRepresentation::kTFC)
+            tfc_bytes += record.pending->source_bytes;
+    }
+    if (tfc_bytes > streaming_config_.tfc_device_budget_bytes) {
+        std::vector<std::pair<GigaVoxelChunkId, ChunkRecord *>> victims;
+        for (auto & [id, record] : chunk_records_) {
+            if (record.target_representation == GigaVoxelChunkRepresentation::kTFC)
+                victims.emplace_back(id, &record);
+        }
+        std::sort(victims.begin(), victims.end(), [](const auto & a, const auto & b) {
+            return a.second->distance_to_camera > b.second->distance_to_camera;
+        });
+        for (const auto & [id, record] : victims) {
+            if (tfc_bytes <= streaming_config_.tfc_device_budget_bytes) break;
+            const size_t current_bytes = record->current ? record->current->source_bytes
+                + (record->current->blas ? record->current->blas->GetSize() : 0) : 0;
+            if (record->pending) ++record->generation;
+            if (record->current) {
+                EvictDevice(id, *record);
+                tfc_bytes -= std::min(tfc_bytes, current_bytes);
+            }
+        }
+    }
+
+    uint32_t published = 0;
+    for (auto & [id, record] : chunk_records_) {
+        if (!record.pending || !record.upload || !record.upload->IsReady()) continue;
+        if (record.pending_generation != record.generation || !record.residency_required) {
+            record.pending = {};
+            record.upload = {};
+            record.stream_state = record.current ? GigaVoxelDeviceStreamState::kResident
+                                                 : GigaVoxelDeviceStreamState::kHostOnly;
+            continue;
+        }
+        if (published >= streaming_config_.max_blas_builds_per_frame) continue;
+        auto payload = record.pending;
+        PublishDevicePayload(id, record, std::move(payload));
+        ++published;
+    }
+
+    std::vector<std::pair<GigaVoxelChunkId, ChunkRecord *>> candidates;
+    for (auto & [id, record] : chunk_records_) {
+        if (record.residency_required && !record.pending && !record.host.IsEmpty()
+            && (!record.current || record.current->revision != record.host.revision))
+            candidates.emplace_back(id, &record);
+    }
+    std::sort(candidates.begin(), candidates.end(), [](const auto & a, const auto & b) {
+        return a.second->distance_to_camera < b.second->distance_to_camera;
+    });
+    size_t upload_bytes = 0;
+    uint32_t uploads = 0;
+    for (const auto & [id, record] : candidates) {
+        if (uploads >= streaming_config_.max_uploads_per_frame
+            || upload_bytes >= streaming_config_.max_upload_bytes_per_frame)
+            break;
+        const size_t source_bytes = record->host.GetSourceBytes();
+        if (uploads > 0 && upload_bytes + source_bytes > streaming_config_.max_upload_bytes_per_frame)
+            continue;
+        if (record->target_representation == GigaVoxelChunkRepresentation::kTFC
+            && tfc_bytes + source_bytes > streaming_config_.tfc_device_budget_bytes)
+            continue;
+        const auto result = StartChunkUpload(id, *record);
+        if (result == GigaVoxelUpdateResult::kStreamingBusy) break;
+        if (result != GigaVoxelUpdateResult::kSuccess) continue;
+        upload_bytes += source_bytes;
+        ++uploads;
+        if (record->target_representation == GigaVoxelChunkRepresentation::kTFC)
+            tfc_bytes += source_bytes;
+    }
+
+    if (aabb_dirty_) RecomputeAABB();
+    UpdateStreamingStats();
+}
+
+void GigaVoxel::UpdateOnDevice(DeviceBindlessResourceAllocator * alloc) {
+    const auto saved_config = streaming_config_;
+    streaming_config_.enable_lod = false;
+    streaming_config_.vc_distance = streaming_config_.tfc_distance = FLT_MAX;
+    streaming_config_.representation_hysteresis = 0.0f;
+    streaming_config_.residency_margin = 0.0f;
+    streaming_config_.tfc_device_budget_bytes = SIZE_MAX;
+    streaming_config_.max_upload_bytes_per_frame = SIZE_MAX;
+    streaming_config_.max_uploads_per_frame = UINT32_MAX;
+    streaming_config_.max_blas_builds_per_frame = UINT32_MAX;
+    auto & streamer = Renderer::Get().GetAsyncStreamer();
+    TickChunkStreaming(glm::vec3(0.0f), Transform{});
+    while (HasPendingStreaming()) {
+        TickChunkStreaming(glm::vec3(0.0f), Transform{});
+        streamer.Flush();
+        RHI::Get().AdvanceFrame().wait();
+        streamer.Tick();
+    }
+    streaming_config_ = saved_config;
+    auto & queue = RHI::Get().GetGraphicsCommandQueue();
+    BuildDirtyChunkBLAS_Async(alloc, queue);
+    queue.WaitForIdle("GigaVoxel::UpdateOnDevice");
+}
+
+MI_NAMESPACE_END

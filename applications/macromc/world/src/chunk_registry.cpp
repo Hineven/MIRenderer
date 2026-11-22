@@ -222,6 +222,14 @@ size_t ChunkRegistry::GetEntryCount() const {
     return chunks_.size();
 }
 
+size_t ChunkRegistry::GetLoadingCount() const {
+    size_t count = 0;
+    for (const auto & [coord, entry] : chunks_) {
+        if (entry.presence == ChunkPresence::kLoading) ++count;
+    }
+    return count;
+}
+
 ChunkRegistry::ActiveSnapshot ChunkRegistry::GetActiveSnapshot() const {
     ActiveSnapshot snap;
     for (const auto& [coord, entry] : chunks_) {

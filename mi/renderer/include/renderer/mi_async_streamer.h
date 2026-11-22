@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <vector>
 
 #include <core/base.h>
 #include <core/refcounted.h>
@@ -35,11 +36,19 @@ public:
     // Ready is published by AsyncStreamer::Tick after every slice has completed.
     bool IsReady() const { return ready_; }
 
+    // Keep renderer-side payload allocations alive until the transfer is ready.
+    void AddLifetimeGuard(TRef<RefCounted<>> guard) {
+        if (!ready_) lifetime_guards_.emplace_back(std::move(guard));
+    }
+
 private:
     friend class AsyncStreamer;
     struct State;
 
+    void ReleaseResources();
+
     std::unique_ptr<State> state_;
+    std::vector<TRef<RefCounted<>>> lifetime_guards_;
     bool ready_ {false};
 };
 

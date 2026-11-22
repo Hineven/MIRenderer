@@ -81,9 +81,12 @@ struct UpdateSubchunkMeshCmd {
     std::vector<uint32_t> triangle_materials;
 };
 
-// Explicitly remove a chunk's GPU-side mesh data, used during shell teardown.
-// Gameplay streaming unload does not send this command; renderer residency is
-// managed independently by GigaVoxel.
+// Explicitly remove a chunk's render-side mesh data (host record + geometry
+// heap slot). Sent during shell teardown, and after gameplay streaming's grace
+// unload actually drops a chunk — the gameplay side must retire its host record
+// so stale meshes don't accumulate. Device-side residency timing stays owned by
+// the renderer (delayed frees); gameplay voxel lifetime and renderer device
+// residency remain independent lifecycles. Idempotent on the render side.
 struct DestroyChunkMeshCmd {
     ShellId shell = kInvalidShellId;
     ChunkCoord coord {};

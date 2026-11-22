@@ -81,6 +81,11 @@ protected:
     // Scene releases them through the delayed queue ticked after the previous-
     // frame GPU fence. This covers submissions that still use the previous PTLAS
     // contents while their owners stream or replace chunk / mesh BLAS objects.
+    //
+    // An empty gathered instance set tears the PTLAS down entirely (PTLAS_
+    // released, all BLAS references retired through the same delayed queue);
+    // a zero-instance PTLAS build is not legal, and keeping the previous build
+    // would let rays hit retired chunks.
     TRef<RHIPartitionedTLAS> PTLAS_;
     struct PTLASBLASReference {
         TRef<RHIAccelerationStructure> reference;
@@ -89,7 +94,13 @@ protected:
     std::unordered_map<RHIAccelerationStructure *, PTLASBLASReference> ptlas_blas_references_;
     uint64_t ptlas_blas_reference_generation_ {0};
     bool ptlas_allocated_ {false};  // whether PTLAS backing buffers exist
-    uint32_t ptlas_partition_count_ {0};  // capacity tracking for rebuild decisions
+    // Exact counts of the last PTLAS build. The renderer forces a full rebuild
+    // (fresh PTLAS, src == nullptr initial build) whenever either value
+    // CHANGES — growth exceeds the old capacity, and a shrink must not take
+    // the in-place update path because instances beyond the new set and
+    // members of vacated partitions would survive as stale traceable
+    // geometry. Equal counts keep the cheap in-place update.
+    uint32_t ptlas_partition_count_ {0};
     uint32_t ptlas_instance_count_ {0};
 
     // Track last built TLAS instance count to decide Build vs Update.

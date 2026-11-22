@@ -410,6 +410,21 @@ TEST_F(MeshingSchedulerTest, DistancePriorityMeshesNearestFirst) {
     SUCCEED() << "All distance-ordered chunks meshed successfully";
 }
 
+TEST_F(MeshingSchedulerTest, RepeatedMeshConsumptionDoesNotExhaustTaskPool) {
+    const ChunkCoord center{0, 1, 0};
+    ctx_->RegisterChunk(center, mi::Create<ChunkData>(center));
+    RegisterMissingAirFaceNeighbors(center);
+
+    // More iterations than the fixed TaskGraph capacity. Consuming each result
+    // must release the completed task instead of retaining it per resident chunk.
+    for (int i = 0; i < 17000; ++i) {
+        auto task = ctx_->RequestMesh(center, center);
+        ASSERT_NE(task, nullptr) << "dispatch failed at iteration " << i;
+        mi::TaskGraph::Get().WaitForTask(task);
+        ASSERT_NE(ctx_->GetResult(center), nullptr) << "missing result at iteration " << i;
+    }
+}
+
 int main(int argc, char** argv) {
     testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

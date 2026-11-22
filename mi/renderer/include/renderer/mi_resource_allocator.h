@@ -17,6 +17,7 @@
 #include <core/base.h>
 #include <rdg/rdg_builder.h>
 #include <rdg/rdg_shader.h>
+#include <rhi/rhi_thread.h>
 
 #include <renderer/mi_delayed_destruction.h>
 #include <renderer/mi_scene.h>
@@ -290,7 +291,37 @@ public:
 
     PartitionAllocator * GetPartitionAllocator();
 
+    // ---- GigaVoxel streaming coordination (render-thread-only) ----
+    // Coordinates async GigaVoxel streaming uploads (transfer queue) against
+    // graphics-queue growth of the shared GigaVoxel buffers. Growth replaces
+    // the backing RHI buffer, so it must wait until every in-flight upload that
+    // still writes the old buffer has completed.
+    //
+    // Contract:
+    //   if (allocator->CanStartGigaVoxelStreamingUpload()) {
+    //       allocator->BeginGigaVoxelStreamingUpload();
+    //       ... stage uploads into the shared buffers ...
+    //       ... wait until every staged upload completed on the GPU ...
+    //       allocator->EndGigaVoxelStreamingUpload();
+    //   }
+    // Buffer growth inside an upload session fails (returns false) and the
+    // caller retries later. Polling never blocks and never waits for idle.
+    bool CanStartGigaVoxelStreamingUpload();
+    // Growth gate: open upload sessions and unfinished growth submissions both
+    // block growth. Polls and clears completed growth checkpoints first.
+    bool CanGrowGigaVoxelStreamingBuffers();
+    void BeginGigaVoxelStreamingUpload();
+    // Close an upload session. Call only after the session's uploads completed
+    // on the GPU, otherwise a subsequent growth may race the pending writes.
+    void EndGigaVoxelStreamingUpload();
+    // Track an independent graphics submission whose checkpoint covers a
+    // shared-buffer growth. Growth stays blocked until the checkpoint completes.
+    void TrackGigaVoxelStreamingBufferGrowth(RHIQueueCheckpoint checkpoint);
+
 protected:
+    // Drop growth checkpoints the GPU has completed. Non-blocking.
+    void PollGigaVoxelGrowthCheckpoints();
+
     // Underlying buffer holding the material headers. This is updated on a per-frame basis.
     // Allocated a proper size upon construction.
     TRef<RHIBuffer> material_header_buffer_;
@@ -360,6 +391,12 @@ protected:
     // Central delayed destruction ring.
     // Stores resources whose refcount already reached 0 and are safe to delete after N frames.
     DelayedDestructionQueue delayed_destruction_ {2};
+
+    // GigaVoxel streaming coordination state (render-thread-only).
+    // Checkpoints of shared-buffer growth submissions still running on the GPU.
+    std::vector<RHIQueueCheckpoint> giga_voxel_growth_checkpoints_;
+    // Number of open streaming upload sessions (Begin without matching End).
+    uint32_t giga_voxel_streaming_uploads_active_ {0};
 };
 
 MI_NAMESPACE_END

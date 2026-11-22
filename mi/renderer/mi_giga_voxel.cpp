@@ -110,21 +110,19 @@ GigaVoxel::ChunkPartition GigaVoxel::AllocateChunkPartition() {
 
 void GigaVoxel::UpdateChunkPartition(GigaVoxelChunkId id, GigaVoxelChunkCoord coord,
                                      GigaVoxelChunkRepresentation representation) {
-    const auto old_representation = chunk_representations_.find(id);
-    const auto old_coord = chunk_coords_.find(id);
+    const auto old = chunk_partitions_.find(id);
     if (representation == GigaVoxelChunkRepresentation::kTFC &&
-        old_representation != chunk_representations_.end() &&
-        old_representation->second == GigaVoxelChunkRepresentation::kTFC &&
-        old_coord != chunk_coords_.end()) {
+        old != chunk_partitions_.end() &&
+        old->second.representation == GigaVoxelChunkRepresentation::kTFC) {
         const auto group_coord = GetGigaVoxelTFCPartitionGroupCoord(coord);
-        if (GetGigaVoxelTFCPartitionGroupCoord(old_coord->second) == group_coord) {
-            // A whole-mesh replacement within one group keeps both membership and
-            // the partition id stable. Also repair a missing per-chunk reference
-            // without disturbing the other members.
+        if (GetGigaVoxelTFCPartitionGroupCoord(old->second.coord) == group_coord) {
             auto & group = tfc_partition_groups_[group_coord];
             if (group.members.empty()) group.partition = AllocateChunkPartition();
             group.members.insert(id);
-            chunk_partitions_[id] = group.partition;
+            auto partition = group.partition;
+            partition.representation = representation;
+            partition.coord = coord;
+            chunk_partitions_[id] = std::move(partition);
             return;
         }
     }
@@ -138,46 +136,26 @@ void GigaVoxel::UpdateChunkPartition(GigaVoxelChunkId id, GigaVoxelChunkCoord co
     } else {
         new_partition = AllocateChunkPartition();
     }
+    new_partition.representation = representation;
+    new_partition.coord = coord;
 
-    // Acquire the replacement first. Releasing the old VC entry or TFC
-    // membership afterwards cannot transiently destroy the new partition.
     ReleaseChunkPartition(id);
     chunk_partitions_[id] = std::move(new_partition);
 }
 
 void GigaVoxel::ReleaseChunkPartition(GigaVoxelChunkId id) {
-    const auto representation = chunk_representations_.find(id);
-    const auto coord = chunk_coords_.find(id);
-    if (representation != chunk_representations_.end() &&
-        representation->second == GigaVoxelChunkRepresentation::kTFC &&
-        coord != chunk_coords_.end()) {
-        const auto group_coord = GetGigaVoxelTFCPartitionGroupCoord(coord->second);
+    const auto old = chunk_partitions_.find(id);
+    if (old == chunk_partitions_.end()) return;
+    if (old->second.representation == GigaVoxelChunkRepresentation::kTFC) {
+        const auto group_coord = GetGigaVoxelTFCPartitionGroupCoord(old->second.coord);
         auto group = tfc_partition_groups_.find(group_coord);
         if (group != tfc_partition_groups_.end()) {
             group->second.members.erase(id);
-            if (group->second.members.empty()) {
-                // Erasing the group drops its owning keeper. Per-chunk TRefs may
-                // extend that keeper briefly; final id release remains delayed.
+            if (group->second.members.empty())
                 tfc_partition_groups_.erase(group);
-            }
         }
     }
-    chunk_partitions_.erase(id);
-}
-
-GigaVoxelChunkDebugInfo GigaVoxel::GetChunkDebugInfo(GigaVoxelChunkId id) const {
-    GigaVoxelChunkDebugInfo info {};
-    const auto handle = chunk_handles_.find(id);
-    if (handle == chunk_handles_.end() || !handle->second.valid) return info;
-    info.valid = true;
-    info.residency = handle->second.residency;
-    if (const auto it = chunk_representations_.find(id); it != chunk_representations_.end()) {
-        info.representation = it->second;
-    }
-    if (const auto it = chunk_partitions_.find(id); it != chunk_partitions_.end()) {
-        info.partition_id = it->second.id;
-    }
-    return info;
+    chunk_partitions_.erase(old);
 }
 
 // Epsilon for geometry validity guards. Degenerate triangles (area below this)
@@ -306,23 +284,6 @@ static void CopyGigaVoxelMaterialRange(RHICommandQueueGraphics & queue,
     CopyGigaVoxelRange(queue, src, dst);
 }
 
-// Recompute the full asset world AABB from all live chunks' local AABBs (each
-// translated to world by its chunk origin). This is the last-resort fallback
-// for incremental maintenance; prefer the incremental path in UploadChunk /
-// RemoveChunk. Operates purely on the per-chunk local AABBs + coords (no vertex
-// scan), so it does NOT depend on the geometry heap.
-static void RecomputeAABB(const std::unordered_map<GigaVoxelChunkId, AABB> & local_aabbs,
-                          const std::unordered_map<GigaVoxelChunkId, GigaVoxelChunkCoord> & coords,
-                          AABB & out) {
-    out = AABB::Empty();
-    for (const auto & [id, local] : local_aabbs) {
-        auto cit = coords.find(id);
-        if (cit == coords.end()) continue;
-        glm::vec3 origin = GigaVoxelChunkWorldOrigin(cit->second);
-        out.Encapsulate(AABB(local.min + origin, local.max + origin));
-    }
-}
-
 GigaVoxelUpdateResult GigaVoxel::UploadChunk_Async(
     GigaVoxelChunkId id,
     GigaVoxelChunkCoord coord,
@@ -335,7 +296,7 @@ GigaVoxelUpdateResult GigaVoxel::UploadChunk_Async(
     GigaVoxelChunkResidency residency) {
     return UploadChunkInternal(id, coord, subchunk_vertex_offsets, subchunk_index_offsets,
                                subchunk_meta, vertices, indices, triangle_materials,
-                               GigaVoxelChunkRepresentation::kVC, residency);
+                               GigaVoxelChunkRepresentation::kVC, residency, false);
 }
 
 GigaVoxelUpdateResult GigaVoxel::UploadTFC_Async(
@@ -350,7 +311,7 @@ GigaVoxelUpdateResult GigaVoxel::UploadTFC_Async(
     return UploadChunkInternal(id, coord, subchunk_vertex_offsets, subchunk_index_offsets,
                                subchunk_meta, vertices, indices, triangle_materials,
                                GigaVoxelChunkRepresentation::kTFC,
-                               GigaVoxelChunkResidency::kCold);
+                               GigaVoxelChunkResidency::kCold, true);
 }
 
 GigaVoxelUpdateResult GigaVoxel::UploadChunkInternal(GigaVoxelChunkId id,
@@ -362,7 +323,8 @@ GigaVoxelUpdateResult GigaVoxel::UploadChunkInternal(GigaVoxelChunkId id,
                                              const std::vector<uint32_t>& indices,
                                              const std::vector<uint32_t>& triangle_materials,
                                              GigaVoxelChunkRepresentation representation,
-                                             GigaVoxelChunkResidency residency) {
+                                             GigaVoxelChunkResidency residency,
+                                             bool force_representation) {
     if (in_subchunk_metadata.size() != subchunk_vertex_offsets.size() ||
         in_subchunk_metadata.size() != subchunk_index_offsets.size()) {
         return GigaVoxelUpdateResult::kInvalidArgument;
@@ -380,10 +342,17 @@ GigaVoxelUpdateResult GigaVoxel::UploadChunkInternal(GigaVoxelChunkId id,
     // renderer degenerate triangles — a BLAS over them can hard-hang the driver.
     // Release builds trust the contract (no per-upload filtering cost).
     DebugAssertChunkGeometryValid(vertices, indices, triangle_materials);
-    // Empty results are revision updates too: remove any previous geometry and
-    // avoid sending zero-sized ranges through the geometry/metadata allocators.
     if (vertices.empty()) {
-        RemoveChunk(id);
+        auto [it, inserted] = chunk_records_.try_emplace(id);
+        auto & record = it->second;
+        record.coord = coord;
+        if (inserted || force_representation) record.target_representation = representation;
+        const uint64_t revision = record.host.revision + 1;
+        record.host = {};
+        record.host.revision = revision;
+        ++record.generation;
+        record.residency_required = false;
+        EvictDevice(id, record);
         return GigaVoxelUpdateResult::kSuccess;
     }
 
@@ -455,6 +424,28 @@ GigaVoxelUpdateResult GigaVoxel::UploadChunkInternal(GigaVoxelChunkId id,
     }
     if (hot && (hot_vertex_capacity > UINT32_MAX || hot_index_capacity > UINT32_MAX)) {
         return GigaVoxelUpdateResult::kInvalidArgument;
+    }
+
+    if (!hot) {
+        auto [record_it, inserted] = chunk_records_.try_emplace(id);
+        ChunkRecord & record = record_it->second;
+        record.coord = coord;
+        if (inserted || force_representation) record.target_representation = representation;
+        record.host.subchunk_vertex_offsets = subchunk_vertex_offsets;
+        record.host.subchunk_index_offsets = subchunk_index_offsets;
+        record.host.subchunk_metadata = in_subchunk_metadata;
+        record.host.vertices = vertices;
+        record.host.indices = indices;
+        record.host.triangle_materials = triangle_materials;
+        record.host.local_aabb = AABB::Empty();
+        for (const auto & v : vertices) record.host.local_aabb.Encapsulate(v.position);
+        ++record.host.revision;
+        ++record.generation;
+        record.residency_required = true;
+        record.stream_state = record.pending ? GigaVoxelDeviceStreamState::kUploading
+            : record.current ? GigaVoxelDeviceStreamState::kResident
+                             : GigaVoxelDeviceStreamState::kHostOnly;
+        return GigaVoxelUpdateResult::kSuccess;
     }
 
     const uint32_t alloc_vertex_count = hot
@@ -605,78 +596,31 @@ GigaVoxelUpdateResult GigaVoxel::UploadChunkInternal(GigaVoxelChunkId id,
             s.subchunk_index_offset, s.subchunk_index_count,
             static_cast<uint32_t>(i)});
     }
-    // Capture the old bounds before overwriting them. The old chunk stays alive
-    // until the new version is fully allocated and uploaded, so a failed upload
-    // leaves the previous contents untouched.
-    AABB old_chunk_world_aabb = AABB::Empty();
-    const bool had_old = chunk_aabbs_.count(id) && chunk_coords_.count(id);
-    if (had_old) {
-        glm::vec3 old_origin = GigaVoxelChunkWorldOrigin(chunk_coords_[id]);
-        AABB old_local = chunk_aabbs_[id];
-        old_chunk_world_aabb = AABB(old_local.min + old_origin, old_local.max + old_origin);
-    }
-    // Per-chunk local AABB from the uploaded vertices; the PTLAS world AABB
-    // adds the chunk's world origin.
-    AABB chunk_local_aabb {};
-    if (!vertices.empty()) {
-        chunk_local_aabb.min = vertices[0].position;
-        chunk_local_aabb.max = vertices[0].position;
-        for (const auto & v : vertices) {
-            chunk_local_aabb.min = glm::min(chunk_local_aabb.min, v.position);
-            // auto xx = glm::max(chunk_local_aabb.max, v.position);
-            chunk_local_aabb.max = glm::max(chunk_local_aabb.max, v.position);
-        }
-    }
+    auto [record_it, inserted] = chunk_records_.try_emplace(id);
+    ChunkRecord & record = record_it->second;
+    record.coord = coord;
+    if (inserted || force_representation) record.target_representation = representation;
+    record.host.subchunk_vertex_offsets = subchunk_vertex_offsets;
+    record.host.subchunk_index_offsets = subchunk_index_offsets;
+    record.host.subchunk_metadata = in_subchunk_metadata;
+    record.host.vertices = vertices;
+    record.host.indices = indices;
+    record.host.triangle_materials = triangle_materials;
+    record.host.local_aabb = AABB::Empty();
+    for (const auto & v : vertices) record.host.local_aabb.Encapsulate(v.position);
+    ++record.host.revision;
+    ++record.generation;
+    record.residency_required = true;
 
-    // Partition assignment is part of publication. It can retain a TFC group,
-    // acquire a new group, or allocate a fresh VC partition without disturbing
-    // the old geometry before every allocation above has succeeded.
-    UpdateChunkPartition(id, coord, representation);
-
-    // Publish the new version and retire the old one. Its geometry range and
-    // header slot are released through the delayed keepers.
-    if (auto old = chunk_handles_.find(id); old != chunk_handles_.end()) {
-        heap->FreeChunk(old->second);
-        chunk_handles_.erase(old);
-        chunk_BLAS_.erase(id);
-    }
-    chunk_handles_[id] = h;
-    chunk_coords_[id] = coord;
-    chunk_representations_[id] = representation;
-    auto & stored_meta = chunk_subchunks_[id];
-    stored_meta = std::move(meta_list);
-
-    // Publish the chunk header row.
-    heap->UpdateChunkHeader(h, stored_meta.subchunks_device.Raw(),
-                            stored_meta.materials_device.Raw(), &upload_queue);
-
-    // The partition was assigned before publication. The instance revision bump
-    // below makes GigaVoxelInstance refresh its cached RT instances.
-    chunk_aabbs_[id] = chunk_local_aabb;
-    glm::vec3 origin = GigaVoxelChunkWorldOrigin(coord);
-    AABB chunk_world_aabb(chunk_local_aabb.min + origin, chunk_local_aabb.max + origin);
-    // This chunk's geometry changed -> its BLAS must be (re)built.
-    chunk_blas_dirty_.insert(id);
-    auto min_aabb_border = glm::equal(old_chunk_world_aabb.min, aabb_.min);
-    auto max_aabb_border = glm::equal(old_chunk_world_aabb.max, aabb_.max);
-    if (had_old && (glm::any(min_aabb_border) || glm::any(max_aabb_border))) {
-        auto greater_min = glm::lessThan(old_chunk_world_aabb.min, chunk_world_aabb.min);
-        auto smaller_max = glm::lessThan(chunk_world_aabb.max, old_chunk_world_aabb.max);
-        if (glm::any(min_aabb_border & greater_min) || glm::any(max_aabb_border & smaller_max)) {
-            // The chunk shrank but the old aabb border was shared -> need to
-            // check all other chunks to find the new border (can't just shrink
-            // the asset aabb by the delta).
-            RecomputeAABB(chunk_aabbs_, chunk_coords_, aabb_);
-        } else {
-            // The chunk grew beyond the old aabb border -> just expand the asset aabb.
-            aabb_.Encapsulate(chunk_world_aabb);
-        }
-    } else {
-        // Just incremental update.
-        aabb_.Encapsulate(chunk_world_aabb);
-    }
-    BumpInstancesRevision();
-    SetDirty();
+    TRef<DevicePayload> payload(new DevicePayload());
+    payload->handle = h;
+    payload->subchunks = std::move(meta_list);
+    payload->local_aabb = record.host.local_aabb;
+    payload->revision = record.host.revision;
+    payload->source_bytes = record.host.GetSourceBytes();
+    heap->UpdateChunkHeader(payload->handle, payload->subchunks.subchunks_device.Raw(),
+                            payload->subchunks.materials_device.Raw(), &upload_queue);
+    PublishDevicePayload(id, record, std::move(payload));
     return GigaVoxelUpdateResult::kSuccess;
 }
 
@@ -716,14 +660,16 @@ GigaVoxelUpdateResult GigaVoxel::RebuildHotChunk(
         return GigaVoxelUpdateResult::kInvalidArgument;
     }
     auto hit = chunk_handles_.find(id);
-    auto mit = chunk_subchunks_.find(id);
-    if (hit == chunk_handles_.end() || mit == chunk_subchunks_.end()) {
+    auto record_it = chunk_records_.find(id);
+    if (hit == chunk_handles_.end() || record_it == chunk_records_.end()
+        || !record_it->second.current) {
         return GigaVoxelUpdateResult::kInvalidArgument;
     }
+    auto & record = record_it->second;
     DebugAssertSubchunkGeometryValid(vertices, indices, triangle_materials);
 
     GigaVoxelChunkHandle & old_h = hit->second;
-    auto & meta = mit->second;
+    auto & meta = record.current->subchunks;
 
     struct Entry {
         uint32_t subchunk_index {};
@@ -912,17 +858,14 @@ GigaVoxelUpdateResult GigaVoxel::RebuildHotChunk(
                             meta.materials_device.Raw(), &queue);
 
     hit->second = new_h;
+    record.current->handle = new_h;
 
-    auto cit = chunk_coords_.find(id);
-    if (cit != chunk_coords_.end()) {
-        AABB & local = chunk_aabbs_[id];
-        for (const auto & e : entries) {
-            if (e.gpu_source) continue;
-            for (const auto & v : e.vertices) local.Encapsulate(v.position);
-        }
-        glm::vec3 origin = GigaVoxelChunkWorldOrigin(cit->second);
-        aabb_.Encapsulate(AABB(local.min + origin, local.max + origin));
-    }
+    const auto edited = std::find_if(entries.begin(), entries.end(), [](const auto & entry) {
+        return !entry.gpu_source;
+    });
+    mi_assert(edited != entries.end(), "Missing hot-edit host payload.");
+    ReplaceHostSubchunk(record, subchunk_index, opaque, edited->vertices,
+                        edited->indices, edited->materials);
 
     chunk_blas_dirty_.insert(id);
     BumpInstancesRevision();
@@ -945,13 +888,15 @@ GigaVoxelUpdateResult GigaVoxel::UpdateSubchunk_Async(
     DebugAssertSubchunkGeometryValid(vertices, indices, triangle_materials);
 
     auto hit = chunk_handles_.find(id);
-    auto mit = chunk_subchunks_.find(id);
-    if (hit == chunk_handles_.end() || mit == chunk_subchunks_.end()) {
+    auto record_it = chunk_records_.find(id);
+    if (hit == chunk_handles_.end() || record_it == chunk_records_.end()
+        || !record_it->second.current) {
         return GigaVoxelUpdateResult::kInvalidArgument;
     }
-    if (const auto representation = chunk_representations_.find(id);
-        representation != chunk_representations_.end() &&
-        representation->second == GigaVoxelChunkRepresentation::kTFC) {
+    auto & record = record_it->second;
+    if (const auto partition = chunk_partitions_.find(id);
+        partition != chunk_partitions_.end() &&
+        partition->second.representation == GigaVoxelChunkRepresentation::kTFC) {
         // TFC stays cold and uses whole-chunk replacement. The VC cold-edit path
         // below deliberately promotes to hot and is therefore not valid here.
         return GigaVoxelUpdateResult::kInvalidArgument;
@@ -968,8 +913,8 @@ GigaVoxelUpdateResult GigaVoxel::UpdateSubchunk_Async(
         return std::find_if(subchunks.begin(), subchunks.end(),
             [subchunk_index](const auto & s) { return s.subchunk_index == subchunk_index; });
     };
-    auto sub_it = find_subchunk(mit->second.subchunks);
-    if (sub_it == mit->second.subchunks.end() ||
+    auto sub_it = find_subchunk(record.current->subchunks.subchunks);
+    if (sub_it == record.current->subchunks.subchunks.end() ||
         vertices.size() > sub_it->subchunk_vertex_capacity ||
         indices.size() > sub_it->subchunk_index_capacity) {
         return RebuildHotChunk(id, subchunk_index, opaque,
@@ -978,7 +923,7 @@ GigaVoxelUpdateResult GigaVoxel::UpdateSubchunk_Async(
     }
 
     GigaVoxelChunkHandle & h = hit->second;
-    auto & meta = mit->second;
+    auto & meta = record.current->subchunks;
 
     auto & queue = RHI::Get().GetGraphicsCommandQueue();
     auto * heap = GetGlobalGeometryHeap();
@@ -1027,14 +972,7 @@ GigaVoxelUpdateResult GigaVoxel::UpdateSubchunk_Async(
     heap->UpdateChunkHeader(h, meta.subchunks_device.Raw(),
                             meta.materials_device.Raw(), &queue);
 
-    // Conservative AABB expansion; a shrinking edit leaves a larger bound.
-    auto cit = chunk_coords_.find(id);
-    if (cit != chunk_coords_.end()) {
-        AABB & local = chunk_aabbs_[id];
-        for (const auto & v : vertices) local.Encapsulate(v.position);
-        glm::vec3 origin = GigaVoxelChunkWorldOrigin(cit->second);
-        aabb_.Encapsulate(AABB(local.min + origin, local.max + origin));
-    }
+    ReplaceHostSubchunk(record, subchunk_index, opaque, vertices, indices, triangle_materials);
 
     chunk_blas_dirty_.insert(id);
     BumpInstancesRevision();
@@ -1044,10 +982,12 @@ GigaVoxelUpdateResult GigaVoxel::UpdateSubchunk_Async(
 
 bool GigaVoxel::DemoteChunkToCold(GigaVoxelChunkId id) {
     auto hit = chunk_handles_.find(id);
-    auto mit = chunk_subchunks_.find(id);
-    if (hit == chunk_handles_.end() || mit == chunk_subchunks_.end()) return false;
+    auto record_it = chunk_records_.find(id);
+    if (hit == chunk_handles_.end() || record_it == chunk_records_.end()
+        || !record_it->second.current) return false;
     GigaVoxelChunkHandle & old_h = hit->second;
-    auto & meta = mit->second;
+    auto & record = record_it->second;
+    auto & meta = record.current->subchunks;
     if (!old_h.valid || old_h.IsEmpty() ||
         old_h.residency != GigaVoxelChunkResidency::kHot) {
         return true;
@@ -1112,6 +1052,7 @@ bool GigaVoxel::DemoteChunkToCold(GigaVoxelChunkId id) {
                             meta.materials_device.Raw(), &queue);
 
     hit->second = new_h;
+    record.current->handle = new_h;
     chunk_blas_dirty_.insert(id);
     BumpInstancesRevision();
     SetDirty();
@@ -1128,10 +1069,10 @@ void GigaVoxel::EvictHotChunks(GigaVoxelChunkId pinned, size_t max_count) {
                 h.residency != GigaVoxelChunkResidency::kHot) {
                 continue;
             }
-            auto it = chunk_subchunks_.find(id);
-            if (it == chunk_subchunks_.end()) continue;
-            if (it->second.last_update_frame < oldest) {
-                oldest = it->second.last_update_frame;
+            auto record = chunk_records_.find(id);
+            if (record == chunk_records_.end() || !record->second.current) continue;
+            if (record->second.current->subchunks.last_update_frame < oldest) {
+                oldest = record->second.current->subchunks.last_update_frame;
                 victim = id;
             }
         }
@@ -1169,58 +1110,39 @@ void GigaVoxel::TickChunkResidency() {
             h.residency != GigaVoxelChunkResidency::kHot) {
             continue;
         }
-        auto it = chunk_subchunks_.find(id);
-        if (it == chunk_subchunks_.end()) continue;
-        if (frame < it->second.last_update_frame + kHotChunkIdleFrames) continue;
+        auto record = chunk_records_.find(id);
+        if (record == chunk_records_.end() || !record->second.current) continue;
+        if (frame < record->second.current->subchunks.last_update_frame + kHotChunkIdleFrames) continue;
         if (DemoteChunkToCold(id)) ++cooled;
     }
 }
 
 void GigaVoxel::RemoveChunk(GigaVoxelChunkId id) {
-    auto it = chunk_handles_.find(id);
-    if (it == chunk_handles_.end()) return;
-    GetGlobalGeometryHeap()->FreeChunk(it->second);
-    chunk_handles_.erase(it);
-    chunk_BLAS_.erase(id);
-    // World AABB of the removed chunk (local AABB translated by its origin).
-    AABB removed_world_aabb = AABB::Empty();
-    auto lit = chunk_aabbs_.find(id);
-    auto cit = chunk_coords_.find(id);
-    if (lit != chunk_aabbs_.end() && cit != chunk_coords_.end()) {
-        glm::vec3 origin = GigaVoxelChunkWorldOrigin(cit->second);
-        removed_world_aabb = AABB(lit->second.min + origin, lit->second.max + origin);
-    }
-    ReleaseChunkPartition(id);
-    chunk_aabbs_.erase(id);
-    chunk_coords_.erase(id);
-    chunk_representations_.erase(id);
-    chunk_blas_dirty_.erase(id);
-    chunk_subchunks_.erase(id);
-    {
-        // If the removed chunk touched the asset AABB border, we need to check
-        // all other chunks to find the new border
-        auto min_aabb_border = glm::equal(removed_world_aabb.min, aabb_.min);
-        auto max_aabb_border = glm::equal(removed_world_aabb.max, aabb_.max);
-        if (glm::any(min_aabb_border) || glm::any(max_aabb_border)) {
-            RecomputeAABB(chunk_aabbs_, chunk_coords_, aabb_);
-        }
-    }
+    auto it = chunk_records_.find(id);
+    if (it == chunk_records_.end()) return;
+    RetireDevicePayload(id, it->second);
+    it->second.pending = {};
+    it->second.upload = {};
+    chunk_records_.erase(it);
+    aabb_dirty_ = true;
     BumpInstancesRevision();
     SetDirty();
 }
 
 void GigaVoxel::ClearAllChunks() {
-    for (auto & [id, h] : chunk_handles_) GetGlobalGeometryHeap()->FreeChunk(h);
+    for (auto & [id, record] : chunk_records_) {
+        RetireDevicePayload(id, record);
+        record.pending = {};
+        record.upload = {};
+    }
+    chunk_records_.clear();
     chunk_handles_.clear();
-    chunk_BLAS_.clear();
     chunk_blas_dirty_.clear();
-    chunk_subchunks_.clear();
-    chunk_aabbs_.clear();
-    chunk_coords_.clear();
-    chunk_representations_.clear();
     chunk_partitions_.clear();
     tfc_partition_groups_.clear();
     aabb_ = AABB::Empty();
+    aabb_dirty_ = false;
+    UpdateStreamingStats();
     BumpInstancesRevision();
     SetDirty();
 }
@@ -1255,17 +1177,15 @@ void GigaVoxel::BuildDirtyChunkBLAS_Async(DeviceBindlessResourceAllocator * allo
         auto gpu_ibuf = GetGlobalGeometryHeap()->GetGPUIndexBuffer();
         for (GigaVoxelChunkId id : chunk_blas_dirty_) {
             auto it = chunk_handles_.find(id);
-            if (it == chunk_handles_.end()) {
-                chunk_BLAS_.erase(id);
-                continue;          // was removed
-            }
-            const GigaVoxelChunkHandle & h = it->second;
-            if (!h.valid || h.IsEmpty()) {
-                chunk_BLAS_.erase(id);          // was removed
+            auto record_it = chunk_records_.find(id);
+            if (it == chunk_handles_.end() || record_it == chunk_records_.end()
+                || !record_it->second.current)
                 continue;
-            }
-            const auto & subchunk_meta = chunk_subchunks_.find(id)->second.subchunks;
-            TRef<RHIAccelerationStructure> & blas_slot = chunk_BLAS_[id];
+            const GigaVoxelChunkHandle & h = it->second;
+            if (!h.valid || h.IsEmpty()) continue;
+            auto & payload = *record_it->second.current;
+            const auto & subchunk_meta = payload.subchunks.subchunks;
+            TRef<RHIAccelerationStructure> & blas_slot = payload.blas;
             auto num_subchunks = static_cast<uint32_t>(subchunk_meta.size());
             auto as_geom = queue.Allocate<RHIASGeometry[]>(num_subchunks);
             // Each subchunk is a geometry.
@@ -1331,12 +1251,6 @@ void GigaVoxel::BuildDirtyChunkBLAS_Async(DeviceBindlessResourceAllocator * allo
     SetDirty(false);
 }
 
-void GigaVoxel::UpdateOnDevice(DeviceBindlessResourceAllocator * alloc) {
-    auto & queue = RHI::Get().GetGraphicsCommandQueue();
-    BuildDirtyChunkBLAS_Async(alloc, queue);
-    queue.WaitForIdle("GigaVoxel::UpdateOnDevice");
-}
-
 // ============================ GigaVoxelInstance =============================
 GigaVoxelInstance::GigaVoxelInstance(Scene * scene)
     : Renderable(RenderableType::kGigaVoxelInstance, scene) {
@@ -1394,14 +1308,14 @@ void GigaVoxelInstance::RebuildCachedInstances() {
     // relocates every chunk consistently.
     const Transform & instance_transform = GetTransform();
     for (const auto & [id, h] : giga_voxel_->chunk_handles_) {
-        auto bit = giga_voxel_->chunk_BLAS_.find(id);
-        if (bit == giga_voxel_->chunk_BLAS_.end() || !bit->second) continue;  // BLAS not built yet
+        const auto record_it = giga_voxel_->chunk_records_.find(id);
+        if (record_it == giga_voxel_->chunk_records_.end() || !record_it->second.current) continue;
+        const auto & record = record_it->second;
+        const auto & blas = record.current->blas;
+        if (!blas) continue;
         auto pit = giga_voxel_->chunk_partitions_.find(id);
-        auto cit = giga_voxel_->chunk_coords_.find(id);
-        auto lit = giga_voxel_->chunk_aabbs_.find(id);
-        glm::vec3 origin = (cit != giga_voxel_->chunk_coords_.end())
-                               ? GigaVoxelChunkWorldOrigin(cit->second) : glm::vec3(0.0f);
-        AABB local_aabb = (lit != giga_voxel_->chunk_aabbs_.end()) ? lit->second : GigaVoxelChunkLocalAABB();
+        const glm::vec3 origin = GigaVoxelChunkWorldOrigin(record.coord);
+        const AABB & local_aabb = record.current->local_aabb;
         AABB chunk_local_aabb(local_aabb.min + origin, local_aabb.max + origin);
         instance_local_aabb.Encapsulate(chunk_local_aabb);
         // PTLAS uses world-space bounds. Transform every corner so rotation and
@@ -1409,7 +1323,7 @@ void GigaVoxelInstance::RebuildCachedInstances() {
         AABB world_aabb = chunk_local_aabb.Transformed(instance_transform);
 
         RenderableBLASInstance inst {};
-        inst.blas = bit->second.Raw();
+        inst.blas = blas.Raw();
         // Vertices are chunk-local: the per-chunk TLAS instance transform carries
         // the chunk's world placement (further transformed by the instance
         // transform). RT hit shaders read it via ObjectToWorld3x4().
@@ -1453,6 +1367,7 @@ void GigaVoxelInstance::Update([[maybe_unused]] RendererView * view, [[maybe_unu
     // frame the asset changed. HasDirtyBLAS() short-circuits the common case so
     // the per-frame cost is negligible.
     auto * alloc = Renderer::Get().GetDeviceAllocator();
+    if (giga_voxel_) giga_voxel_->TickChunkStreaming(view->camera_.position, GetTransform());
     // Local idle cooling runs before the dirty-BLAS build so a demoted chunk's
     // BLAS rebuild sees the new cold range in the same frame.
     if (giga_voxel_) giga_voxel_->TickChunkResidency();

@@ -24,12 +24,18 @@ class RHIBuffer;
 
 // Replace `buffer` with a larger RHI buffer, copying the old contents on the GPU.
 // The copy is recorded on `queue`; the old buffer is retired by RHI delayed
-// destruction. The new buffer keeps the old name unless `name` is provided.
-// Returns false when the larger buffer could not be created.
+// destruction. The new buffer keeps the old name unless `name` is provided and
+// inherits the old buffer's queue sharing mode. Returns false when the larger
+// buffer could not be created.
+// When `growth_checkpoint` is provided and growth commands were recorded, they
+// are submitted as one independent submission on `queue` and its checkpoint is
+// returned, so the caller can wait for / poll the copy completion. Otherwise
+// the commands stay on the queue (submitted with the frame).
 bool GrowRHIBufferGPU(TRef<RHIBuffer> & buffer, size_t new_size,
                       RHIBufferUsageFlags usage,
                       RHICommandQueueGraphics & queue,
-                      const char * name = nullptr);
+                      const char * name = nullptr,
+                      RHIQueueCheckpoint * growth_checkpoint = nullptr);
 
 // Interface for resource level buffer allocator. The buffer heap is a collection of buffer blocks
 // that can allocate buffer spans and free them.
@@ -107,6 +113,9 @@ struct DeviceUberBufferArrayDesc {
     RHIBufferUsageFlags usage {};
     uint32_t element_size {};
     const char * name {};
+    // Stream buffers written from the transfer queue (async streaming) must use
+    // kConcurrent when the transfer queue is dedicated; kExclusive otherwise.
+    RHIBufferQueueSharingMode queue_sharing {RHIBufferQueueSharingMode::kExclusive};
 };
 
 class DeviceUberBufferArrayAllocation : public DelayedDestructionResource {
@@ -379,6 +388,9 @@ protected:
         TRef<RHIBuffer> buffer;
     };
 
+    // Grow every stream buffer within a single graphics submission. Returns
+    // false (leaving the array unchanged) when the owning allocator gates
+    // growth during GigaVoxel streaming, or when a new buffer cannot be created.
     bool ResizeBuffers(uint32_t new_num_elements);
 
     std::vector<StreamBuffer> buffers_;

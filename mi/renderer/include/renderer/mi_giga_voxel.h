@@ -29,6 +29,60 @@
 MI_NAMESPACE_BEGIN
 
 class Scene;
+class AsyncStreamRequest;
+
+struct GigaVoxelSubchunkMetadata {
+    uint32_t subchunk_index: 31;
+    uint32_t opaque : 1;
+};
+
+struct GigaVoxelHostMesh {
+    std::vector<uint32_t> subchunk_vertex_offsets;
+    std::vector<uint32_t> subchunk_index_offsets;
+    std::vector<GigaVoxelSubchunkMetadata> subchunk_metadata;
+    std::vector<GigaVoxelVertex> vertices;
+    std::vector<uint32_t> indices;
+    std::vector<uint32_t> triangle_materials;
+    AABB local_aabb {};
+    uint64_t revision {};
+
+    bool IsEmpty() const { return vertices.empty() || indices.empty(); }
+    size_t GetSourceBytes() const;
+};
+
+enum class GigaVoxelDeviceStreamState : uint8_t {
+    kHostOnly,
+    kUploading,
+    kResident,
+    kEvicting,
+};
+
+struct GigaVoxelStreamingConfig {
+    bool enable_lod = true;
+    float vc_distance = 128.0f;
+    float tfc_distance = 512.0f;
+    float representation_hysteresis = 32.0f;
+    float residency_margin = 128.0f;
+    size_t tfc_device_budget_bytes = 2ull * 1024 * 1024 * 1024;
+    size_t max_upload_bytes_per_frame = 32 * 1024 * 1024;
+    uint32_t max_uploads_per_frame = 8;
+    uint32_t max_blas_builds_per_frame = 4;
+};
+
+struct GigaVoxelStreamingStats {
+    uint32_t host_only_chunks {};
+    uint32_t uploading_chunks {};
+    uint32_t resident_chunks {};
+    uint32_t evicting_chunks {};
+    uint32_t resident_vc_chunks {};
+    uint32_t resident_tfc_chunks {};
+    size_t host_bytes {};
+    size_t resident_bytes {};
+    size_t pending_bytes {};
+    uint32_t uploads_started {};
+    uint32_t uploads_published {};
+    uint32_t chunks_evicted {};
+};
 
 // =============================================================================
 // GigaVoxel device-side data layer.
@@ -72,13 +126,6 @@ protected:
     TRef<DeviceBindlessResourceAllocator::SlotKeeper> slot_;
 
     friend class GigaVoxel;
-};
-
-struct GigaVoxelSubchunkMetadata {
-    // Linear subchunk index within the chunk, ranging from 0 to 15.
-    uint32_t subchunk_index: 31;
-    // 1 if the subchunk is opaque (no alpha testing)
-    uint32_t opaque : 1;
 };
 
 // -----------------------------------------------------------------------------
@@ -155,8 +202,12 @@ FORCEINLINE GigaVoxelTFCPartitionGroupCoord GetGigaVoxelTFCPartitionGroupCoord(
 struct GigaVoxelChunkDebugInfo {
     GigaVoxelChunkRepresentation representation {GigaVoxelChunkRepresentation::kVC};
     GigaVoxelChunkResidency residency {GigaVoxelChunkResidency::kCold};
+    GigaVoxelDeviceStreamState stream_state {GigaVoxelDeviceStreamState::kHostOnly};
+    uint64_t generation {};
+    uint64_t host_revision {};
     uint32_t partition_id {};
     bool valid {};
+    bool device_valid {};
 };
 
 // Result of a whole-chunk or subchunk upload.
@@ -168,6 +219,8 @@ enum class GigaVoxelUpdateResult : uint8_t {
     kHotPressure,
     // Cold buffer growth or a per-chunk metadata/material allocation failed.
     kOutOfMemory,
+    // A shared-buffer growth is pending or another cold upload is being replaced.
+    kStreamingBusy,
     // Malformed upload data or an unknown chunk id.
     kInvalidArgument,
 };
@@ -230,8 +283,12 @@ public:
     // cached_instances_ from and lazily rebuilds when this differs. Mirrors the
     // global_instances_dirty_ scheme on StaticMeshInstance.
     FORCEINLINE uint64_t GetInstancesRevision() const { return instances_revision_; }
-    size_t GetChunkCount() const { return chunk_handles_.size(); }
+    size_t GetChunkCount() const { return chunk_records_.size(); }
     size_t GetTFCPartitionGroupCount() const { return tfc_partition_groups_.size(); }
+    const GigaVoxelStreamingStats & GetStreamingStats() const { return streaming_stats_; }
+    const GigaVoxelStreamingConfig & GetStreamingConfig() const { return streaming_config_; }
+    void SetStreamingConfig(const GigaVoxelStreamingConfig & config) { streaming_config_ = config; }
+    bool HasPendingStreaming() const;
     GigaVoxelChunkDebugInfo GetChunkDebugInfo(GigaVoxelChunkId id) const;
 
     // ---- Chunk geometry (heap-backed; O(1) alloc/free + incremental upload) ----
@@ -292,8 +349,7 @@ public:
     // waiting for upload.
 
     FORCEINLINE DeviceGigaVoxel * GetDeviceGigaVoxel() const { return device_giga_voxel_.Raw(); }
-    // GetGeometryHeap() now returns the global heap (see static accessor above).
-    FORCEINLINE bool IsEmpty() const { return chunk_handles_.empty(); }
+    FORCEINLINE bool IsEmpty() const { return chunk_records_.empty(); }
     FORCEINLINE AABB GetAABB() const { return aabb_; }
 
     // Read-only access to the chunk id->handle map. Used by the renderer to
@@ -306,10 +362,7 @@ public:
     // Per-subchunk raster ranges for a chunk, in GPU metadata order. Returns
     // nullptr when the chunk has no live subchunk metadata.
     const std::vector<GigaVoxelSubchunkDrawRange> * GetChunkSubchunkDrawRanges(
-        GigaVoxelChunkId id) const {
-        auto it = chunk_subchunks_.find(id);
-        return it == chunk_subchunks_.end() ? nullptr : &it->second.draw_ranges;
-    }
+        GigaVoxelChunkId id) const;
 
     // True if any chunk's BLAS needs (re)building. Polled by
     // GigaVoxelInstance::Update to decide whether to emit the BLAS-build pass.
@@ -354,13 +407,16 @@ protected:
         const std::vector<uint32_t>& indices,
         const std::vector<uint32_t>& triangle_materials,
         GigaVoxelChunkRepresentation representation,
-        GigaVoxelChunkResidency residency);
+        GigaVoxelChunkResidency residency,
+        bool force_representation);
 
     // Partition lifecycle. TFC members share a group-owned delayed keeper; the
     // group releases its id only after its last member leaves.
     struct ChunkPartition {
         uint32_t id {};
         TRef<DelayedDestructionResource> keeper;
+        GigaVoxelChunkRepresentation representation {GigaVoxelChunkRepresentation::kVC};
+        GigaVoxelChunkCoord coord {};
     };
     ChunkPartition AllocateChunkPartition();
     void UpdateChunkPartition(GigaVoxelChunkId id, GigaVoxelChunkCoord coord,
@@ -389,19 +445,10 @@ protected:
     // Local idle + high-watermark cooling. Global VRAM pressure coordination is a
     // later system; this keeps the fixed hot budget from filling up.
     void TickChunkResidency();
+    void TickChunkStreaming(const glm::vec3 & camera_position, const Transform & instance_transform);
 
-    TRef<DeviceGigaVoxel> device_giga_voxel_;
-    // NOTE: geometry heap is now global (GetGlobalGeometryHeap). Kept here only
-    // as the static storage owner; do not add a per-asset member.
-
-    // chunk id -> live handle. Drives the heap and the per-chunk BLAS span.
-    std::unordered_map<GigaVoxelChunkId, GigaVoxelChunkHandle> chunk_handles_;
-    // chunk id -> per-chunk BLAS. Built lazily in BuildDirtyChunkBLAS_Async.
-    std::unordered_map<GigaVoxelChunkId, TRef<RHIAccelerationStructure>> chunk_BLAS_;
-    // chunk ids whose BLAS needs (re)building this frame.
-    std::unordered_set<GigaVoxelChunkId> chunk_blas_dirty_;
     struct ChunkNonEmptySubchunkMetadataList {
-        struct ChunkNonEmptySubchunkMetadata { // Non-empty subchunks
+        struct ChunkNonEmptySubchunkMetadata {
             uint32_t subchunk_vertex_offset;
             uint32_t subchunk_vertex_count;
             uint32_t subchunk_vertex_capacity;
@@ -414,14 +461,58 @@ protected:
         std::vector<ChunkNonEmptySubchunkMetadata> subchunks;
         std::vector<GigaVoxelSubchunkDrawRange> draw_ranges;
         TRef<DeviceUberBufferArrayAllocation> subchunks_device;
-        // Per-triangle material table for the whole chunk (one uint per triangle,
-        // in chunk index-buffer order). Kept alive with the subchunk list.
         TRef<DeviceUberBufferArrayAllocation> materials_device;
         uint64_t last_update_frame {};
     };
+
+    struct DevicePayload : RefCounted<> {
+        GigaVoxelChunkHandle handle;
+        ChunkNonEmptySubchunkMetadataList subchunks;
+        TRef<RHIAccelerationStructure> blas;
+        AABB local_aabb {};
+        uint64_t revision {};
+        size_t source_bytes {};
+    };
+
+    struct ChunkRecord {
+        GigaVoxelChunkCoord coord {};
+        GigaVoxelHostMesh host;
+        GigaVoxelChunkRepresentation target_representation {GigaVoxelChunkRepresentation::kVC};
+        GigaVoxelDeviceStreamState stream_state {GigaVoxelDeviceStreamState::kHostOnly};
+        uint64_t generation {};
+        bool residency_required {false};
+        TRef<DevicePayload> current;
+        TRef<DevicePayload> pending;
+        TRef<AsyncStreamRequest> upload;
+        uint64_t pending_generation {};
+        float distance_to_camera {};
+    };
+
+    GigaVoxelUpdateResult StartChunkUpload(GigaVoxelChunkId id, ChunkRecord & record);
+    void PublishDevicePayload(GigaVoxelChunkId id, ChunkRecord & record, TRef<DevicePayload> payload);
+    void RetireDevicePayload(GigaVoxelChunkId id, ChunkRecord & record);
+    void EvictDevice(GigaVoxelChunkId id, ChunkRecord & record);
+    void RecomputeAABB();
+    void UpdateStreamingStats();
+    void ReplaceHostSubchunk(ChunkRecord & record, uint32_t subchunk_index, bool opaque,
+                             const std::vector<GigaVoxelVertex> & vertices,
+                             const std::vector<uint32_t> & indices,
+                             const std::vector<uint32_t> & triangle_materials);
     void UploadSubchunkMetadata(ChunkNonEmptySubchunkMetadataList & meta_list,
                                 RHICommandQueueGraphics & queue);
-    std::unordered_map<GigaVoxelChunkId, ChunkNonEmptySubchunkMetadataList> chunk_subchunks_;
+
+    std::unordered_map<GigaVoxelChunkId, ChunkRecord> chunk_records_;
+    GigaVoxelStreamingConfig streaming_config_ {};
+    GigaVoxelStreamingStats streaming_stats_ {};
+    uint64_t last_streaming_tick_frame_ {static_cast<uint64_t>(-1)};
+    bool aabb_dirty_ {true};
+    TRef<DeviceGigaVoxel> device_giga_voxel_;
+
+    // chunk id -> currently visible handle. Host records and pending payloads
+    // live in chunk_records_ and never enter this index before publication.
+    std::unordered_map<GigaVoxelChunkId, GigaVoxelChunkHandle> chunk_handles_;
+    // chunk ids whose current payload BLAS needs rebuilding this frame.
+    std::unordered_set<GigaVoxelChunkId> chunk_blas_dirty_;
     // chunk id -> partition id. VC entries are unique; TFC entries share the
     // keeper owned by their group below.
     std::unordered_map<GigaVoxelChunkId, ChunkPartition> chunk_partitions_;
@@ -431,15 +522,6 @@ protected:
     };
     std::unordered_map<GigaVoxelTFCPartitionGroupCoord, TFCPartitionGroup,
                        GigaVoxelTFCPartitionGroupCoordHash> tfc_partition_groups_;
-    std::unordered_map<GigaVoxelChunkId, GigaVoxelChunkRepresentation> chunk_representations_;
-    // chunk id -> chunk-local AABB (the chunk's geometry bounds in chunk-local
-    // space, i.e. local origin = the chunk's world corner). Maintained for
-    // incremental aabb updates and per-chunk world AABB derivation (local AABB
-    // translated by GigaVoxelChunkWorldOrigin).
-    std::unordered_map<GigaVoxelChunkId, AABB> chunk_aabbs_;
-    // chunk id -> 2D grid coordinate. Drives the per-chunk world placement
-    // (chunk-local vertices -> world via GigaVoxelChunkWorldOrigin(coord)).
-    std::unordered_map<GigaVoxelChunkId, GigaVoxelChunkCoord> chunk_coords_;
     // Monotonic revision. Bumped whenever the cached per-chunk BLAS instance
     // list would change. Attached GigaVoxelInstances compare against their last
     // seen revision and lazily rebuild.

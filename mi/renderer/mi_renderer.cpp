@@ -355,7 +355,40 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
     {
         auto scene_ds = view->scene_->GetDeviceScene();
         uint32_t instance_count = (uint32_t)gathered_instances.size();
-        if (instance_count > 0 && should_update_tlas) {
+        if (instance_count == 0) {
+            // Empty instance set: the last visible ray-traced renderable went
+            // away (e.g. every GigaVoxel chunk evicted from device memory, or
+            // the instance hidden/removed). A zero-instance PTLAS build is not
+            // legal, so instead of leaving the previous PTLAS and its BLAS
+            // reference set alive (rays would keep hitting retired chunks),
+            // tear both down. RT passes then run exactly like they do for a
+            // scene that never had a PTLAS. Checked against the state, not
+            // should_update_tlas, so this also holds if a 32-bit VRT hash
+            // collision hides the empty transition.
+            if (scene_ds->PTLAS_ || scene_ds->ptlas_allocated_) {
+                // Dropping the TRef routes the PTLAS through the RHI delayed
+                // destruction queue: safe while in-flight submissions still
+                // reference it.
+                scene_ds->PTLAS_ = nullptr;
+                scene_ds->ptlas_allocated_ = false;
+                scene_ds->ptlas_partition_count_ = 0;
+                scene_ds->ptlas_instance_count_ = 0;
+            }
+            if (!scene_ds->ptlas_blas_references_.empty()) {
+                std::vector<TRef<RHIAccelerationStructure>> retired_references;
+                retired_references.reserve(scene_ds->ptlas_blas_references_.size());
+                for (auto & entry : scene_ds->ptlas_blas_references_) {
+                    retired_references.emplace_back(std::move(entry.second.reference));
+                }
+                scene_ds->ptlas_blas_references_.clear();
+                ++scene_ds->ptlas_blas_reference_generation_;
+                // Keep the retired BLAS objects alive through Scene's
+                // fence-paced delayed-destruction queue (same path as partial
+                // reference removal below).
+                view->scene_->EnqueueForDelayedDestruction(
+                    new RetiredPTLASBLASReferences(std::move(retired_references)));
+            }
+        } else if (should_update_tlas) {
             // Derive PTLAS capacity directly from the two gathered vectors.
             // global_gathered feeds max_instance_in_global_partition_count;
             // partitioned_gathered feeds partition_count via the max partition index.
@@ -380,11 +413,20 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
             ptlas_instances_input.partition_count = partition_count;
             ptlas_instances_input.max_instance_in_global_partition_count = global_instance_count;
 
-            // Capacity grew: replace the PTLAS.
+            // Any capacity change — growth OR shrink — replaces the PTLAS.
+            // Growth exceeds the old capacity (the build would write out of
+            // range). A shrink must also rebuild: an in-place update
+            // (src == dst) only rewrites the instances covered by this frame's
+            // WRITE_INSTANCE op batch; instances beyond the new smaller set
+            // and members of vacated partitions survive as stale traceable
+            // geometry (e.g. a GigaVoxel chunk evicted from device memory, or
+            // the last member leaving a TFC partition group). Equal counts
+            // (transform-only or same-size membership swaps) keep the cheap
+            // in-place update path, which rewrites every instance anyway.
             ptlas_need_rebuild = !scene_ds->PTLAS_
                 || !scene_ds->ptlas_allocated_
-                || scene_ds->ptlas_partition_count_ < partition_count
-                || scene_ds->ptlas_instance_count_ < instance_count;
+                || scene_ds->ptlas_partition_count_ != partition_count
+                || scene_ds->ptlas_instance_count_ != instance_count;
 
             if (ptlas_need_rebuild) {
                 auto sizes = RHI::Get().GetPartitionedTLASBuildSizes(ptlas_instances_input);
@@ -553,6 +595,8 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
     // non-partitioned instances (StaticMesh etc.) use the GLOBAL partition.
     // Built via direct RHI queue access (bypassing RDG). Single-buffered:
     // updates are applied in-place (src == dst is permitted by the NV spec).
+    // instance_count == 0 never reaches a build here: the empty set is torn
+    // down in the prepare block above (zero-instance builds are illegal).
     {
         auto scene_ds = view->scene_->GetDeviceScene();
         uint32_t instance_count = (uint32_t)gathered_instances.size();

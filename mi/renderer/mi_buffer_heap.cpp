@@ -14,15 +14,21 @@
 
 MI_NAMESPACE_BEGIN
 
-bool GrowRHIBufferGPU(TRef<RHIBuffer> & buffer, size_t new_size,
-                      RHIBufferUsageFlags usage,
-                      RHICommandQueueGraphics & queue,
-                      const char * name) {
-    mi_check(buffer, "GrowRHIBufferGPU requires an existing buffer.");
+// Shared growth recording used by GrowRHIBufferGPU and multi-stream array
+// growth. Replaces the buffer and records the copy on `queue` without
+// submitting. Sets `recorded` when commands were actually recorded.
+static bool RecordRHIBufferGrowth(TRef<RHIBuffer> & buffer, size_t new_size,
+                                  RHIBufferUsageFlags usage,
+                                  RHICommandQueueGraphics & queue,
+                                  const char * name, bool & recorded) {
+    mi_check(buffer, "RecordRHIBufferGrowth requires an existing buffer.");
     const size_t old_size = buffer->GetBufferSize();
     if (new_size <= old_size) return true;
 
-    auto new_buffer = RHI::Get().CreateBuffer(new_size, usage);
+    // Preserve the old buffer's queue sharing: growth must not silently drop
+    // concurrent access needed by cross-queue writers.
+    RHIBufferDesc desc {new_size, usage, buffer->GetDesc().queue_sharing};
+    auto new_buffer = RHI::Get().CreateBuffer(desc);
     if (!new_buffer) return false;
     if (name && name[0] != '\0') {
         new_buffer->SetName(name);
@@ -43,6 +49,26 @@ bool GrowRHIBufferGPU(TRef<RHIBuffer> & buffer, size_t new_size,
         RHIGPUAccessFlagBits::kTransferWrite, RHIGPUAccessFlagBits::kAll
     );
     buffer = std::move(new_buffer);
+    recorded = true;
+    return true;
+}
+
+bool GrowRHIBufferGPU(TRef<RHIBuffer> & buffer, size_t new_size,
+                      RHIBufferUsageFlags usage,
+                      RHICommandQueueGraphics & queue,
+                      const char * name,
+                      RHIQueueCheckpoint * growth_checkpoint) {
+    bool recorded = false;
+    if (!RecordRHIBufferGrowth(buffer, new_size, usage, queue, name, recorded)) {
+        return false;
+    }
+    if (growth_checkpoint && recorded) {
+        auto submission = queue.EnqueueTranslateAndSubmit(RHIQueueSubmitDesc {
+            .debug_name = "GrowRHIBufferGPU",
+            .recycle_resources = true
+        });
+        *growth_checkpoint = submission.checkpoint;
+    }
     return true;
 }
 
@@ -327,7 +353,11 @@ SimpleDeviceUberBufferArray::SimpleDeviceUberBufferArray(
         mi_check(desc.element_size > 0, "DeviceUberBufferArray stream element size must be positive.");
         StreamBuffer stream {};
         stream.desc = desc;
-        stream.buffer = RHI::Get().CreateBuffer(size_t(initial_num_elements) * desc.element_size, desc.usage);
+        stream.buffer = RHI::Get().CreateBuffer(RHIBufferDesc {
+            size_t(initial_num_elements) * desc.element_size,
+            desc.usage,
+            desc.queue_sharing
+        });
         if (desc.name && desc.name[0] != '\0') {
             stream.buffer->SetName(desc.name);
         }
@@ -343,7 +373,16 @@ SimpleDeviceUberBufferArray::~SimpleDeviceUberBufferArray() {
 }
 
 bool SimpleDeviceUberBufferArray::ResizeBuffers(uint32_t new_num_elements) {
+    // Growth replaces the backing buffers while streaming uploads may still
+    // write them through the transfer queue; the owning allocator gates the
+    // replacement until those uploads and previous growth copies complete.
+    if (allocator_ && !allocator_->CanGrowGigaVoxelStreamingBuffers()) {
+        return false;
+    }
     auto & queue = RHI::Get().GetGraphicsCommandQueue();
+    // Every stream grows within one recording + one submission so the array is
+    // never observed with mixed stream capacities or a half-tracked growth.
+    bool recorded = false;
     for (auto & stream : buffers_) {
         std::string stream_name;
         const char * name = nullptr;
@@ -354,10 +393,20 @@ bool SimpleDeviceUberBufferArray::ResizeBuffers(uint32_t new_num_elements) {
             name = stream.desc.name;
         }
         const size_t new_size = size_t(new_num_elements) * stream.desc.element_size;
-        if (!GrowRHIBufferGPU(stream.buffer, new_size, stream.desc.usage, queue, name)) {
+        bool stream_recorded = false;
+        if (!RecordRHIBufferGrowth(stream.buffer, new_size, stream.desc.usage, queue,
+                                   name, stream_recorded)) {
             MI_WARN("SimpleDeviceUberBufferArray: failed to grow a stream buffer.");
             return false;
         }
+        recorded = recorded || stream_recorded;
+    }
+    if (allocator_ && recorded) {
+        auto submission = queue.EnqueueTranslateAndSubmit(RHIQueueSubmitDesc {
+            .debug_name = "DeviceUberBufferArray growth",
+            .recycle_resources = true
+        });
+        allocator_->TrackGigaVoxelStreamingBufferGrowth(submission.checkpoint);
     }
     segments_.ExpandTo(new_num_elements);
     return true;

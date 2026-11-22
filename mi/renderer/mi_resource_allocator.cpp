@@ -184,10 +184,13 @@ volume_grid_slots_(kMaxNumVolumeGrids){
     );
     giga_voxel_instance_rt_header_buffer_->SetName("GigaVoxelInstanceRTHeaderBuffer");
     {
+        // Concurrent sharing: these chunk-streaming destinations are written
+        // from the transfer queue while the graphics queue reads them.
         auto desc = DeviceUberBufferArrayDesc {
             RHIBufferUsageFlagBits::kStorage | RHIBufferUsageFlagBits::kTransferSrc,
             sizeof(GigaVoxelChunkNonEmptySubchunkMetadata),
-            "GigaVoxelChunkNonEmptySubchunkMetadataBuffer"
+            "GigaVoxelChunkNonEmptySubchunkMetadataBuffer",
+            RHIBufferQueueSharingMode::kConcurrent
         };
         giga_voxel_chunk_non_empty_subchunk_metadata_buffer_ = Create<DefaultDeviceUberBufferArray>(
             std::vector{desc},
@@ -200,7 +203,8 @@ volume_grid_slots_(kMaxNumVolumeGrids){
         auto desc = DeviceUberBufferArrayDesc {
             RHIBufferUsageFlagBits::kStorage | RHIBufferUsageFlagBits::kTransferSrc,
             sizeof(uint32_t),
-            "GigaVoxelChunkMaterialBuffer"
+            "GigaVoxelChunkMaterialBuffer",
+            RHIBufferQueueSharingMode::kConcurrent
         };
         giga_voxel_chunk_material_buffer_ = Create<DefaultDeviceUberBufferArray>(
             std::vector{desc},
@@ -277,6 +281,52 @@ void DeviceBindlessResourceAllocator::ForceFlushDelayedDestruction() {
 
 PartitionAllocator * DeviceBindlessResourceAllocator::GetPartitionAllocator() {
     return partition_allocator_.Raw();
+}
+
+// Non-blocking completion poll. The submission context publishes its completed
+// value only when the RHI thread polls it, so while checkpoints remain pending
+// we also enqueue one fire-and-forget query task (all growth checkpoints share
+// the graphics submission context; refreshing one refreshes the context).
+void DeviceBindlessResourceAllocator::PollGigaVoxelGrowthCheckpoints() {
+    std::erase_if(giga_voxel_growth_checkpoints_, [](const RHIQueueCheckpoint & checkpoint) {
+        return IsRHIQueueCheckpointComplete(checkpoint);
+    });
+    if (!giga_voxel_growth_checkpoints_.empty()) {
+        (void)EnqueueRHIQueueCheckpointQueryTask(giga_voxel_growth_checkpoints_.back());
+    }
+}
+
+bool DeviceBindlessResourceAllocator::CanStartGigaVoxelStreamingUpload() {
+    PollGigaVoxelGrowthCheckpoints();
+    // Active upload sessions may continue; only unfinished growth blocks a new one.
+    return giga_voxel_growth_checkpoints_.empty();
+}
+
+bool DeviceBindlessResourceAllocator::CanGrowGigaVoxelStreamingBuffers() {
+    PollGigaVoxelGrowthCheckpoints();
+    return giga_voxel_streaming_uploads_active_ == 0
+        && giga_voxel_growth_checkpoints_.empty();
+}
+
+void DeviceBindlessResourceAllocator::BeginGigaVoxelStreamingUpload() {
+    mi_assert(CanStartGigaVoxelStreamingUpload(),
+              "BeginGigaVoxelStreamingUpload without CanStartGigaVoxelStreamingUpload.");
+    ++giga_voxel_streaming_uploads_active_;
+}
+
+void DeviceBindlessResourceAllocator::EndGigaVoxelStreamingUpload() {
+    mi_assert(giga_voxel_streaming_uploads_active_ > 0,
+              "EndGigaVoxelStreamingUpload without a matching Begin.");
+    if (giga_voxel_streaming_uploads_active_ > 0) {
+        --giga_voxel_streaming_uploads_active_;
+    }
+}
+
+void DeviceBindlessResourceAllocator::TrackGigaVoxelStreamingBufferGrowth(
+    RHIQueueCheckpoint checkpoint) {
+    if (checkpoint.IsValid()) {
+        giga_voxel_growth_checkpoints_.push_back(checkpoint);
+    }
 }
 
 size_t DeviceBindlessResourceAllocator::GetTotalAllocatedDeviceSize() const {

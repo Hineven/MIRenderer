@@ -43,12 +43,12 @@
 using namespace macromc;
 
 namespace {
-// Small radius so tests stay fast. R=2 gives a 7x7 XZ envelope and five Y
-// layers (three active plus two borderline layers).
+// Small radius so tests stay fast. The registry envelope includes the
+// simulation region, its halo, and one additional mesh-only outer ring.
 constexpr int kTestRadius = 2;
-constexpr int kTestVerticalLayers = 5;
+constexpr int kTestVerticalLayers = 6;
 constexpr size_t EnvelopeSizeFor(int radius) {
-    const auto side = 2 * radius + 3;
+    const auto side = 2 * radius + 5;
     return size_t(side) * size_t(side) * kTestVerticalLayers;
 }
 
@@ -84,6 +84,19 @@ std::unordered_set<ChunkCoord, ChunkCoordHash> RunTicksAndDrain(
     auto d = streamer.ConsumeDirtySet();
     all_dirty.insert(d.begin(), d.end());
     return all_dirty;
+}
+
+// Streamer config from integer chunk-layer radii. `visual_layers` <= sim
+// layers (+ halo) collapses the visual ring to nothing (sim-only envelope);
+// visual_layers > sim layers + 1 extends the union envelope with kInactive
+// visual-only chunks.
+ChunkStreamer::Config MakeConfigLayers(int sim_layers, int visual_layers, double grace_seconds) {
+    ChunkStreamer::Config cfg;
+    cfg.horizontal_sim_distance = sim_layers * static_cast<int>(kChunkSizeX);
+    cfg.vertical_sim_distance = static_cast<int>(kChunkSizeY);
+    cfg.horizontal_visual_distance = visual_layers * static_cast<int>(kChunkSizeX);
+    cfg.unload_grace_seconds = grace_seconds;
+    return cfg;
 }
 } // namespace
 
@@ -140,6 +153,9 @@ protected:
         ChunkStreamer::Config cfg;
         cfg.horizontal_sim_distance = kTestRadius * static_cast<int>(kChunkSizeX);
         cfg.vertical_sim_distance = static_cast<int>(kChunkSizeY);
+        // Keep the fixture's visual radius inside the simulation halo so the
+        // existing tests only add the common mesh-only outer ring.
+        cfg.horizontal_visual_distance = cfg.horizontal_sim_distance;
         cfg.unload_grace_seconds = 0.05;  // short, so grace tests can sleep briefly
         streamer_ = ChunkStreamer::Create(cfg);
         streamer_->SetRegistry(registry_.Raw());
@@ -286,12 +302,9 @@ TEST_F(StreamingStressTest, JitterAcrossBorder_NoThrashLoad) {
 // ============================================================================
 TEST_F(StreamingStressTest, OrphanChunk_KLoadingExitIsTracked) {
     // Use a fresh streamer with zero grace so we can deterministically force an
-    // unload right after exit, regardless of wall-clock timing.
-    ChunkStreamer::Config cfg;
-    cfg.horizontal_sim_distance = kTestRadius * static_cast<int>(kChunkSizeX);
-    cfg.vertical_sim_distance = static_cast<int>(kChunkSizeY);
-    cfg.unload_grace_seconds = 0.0;  // unload immediately on FlushGraceQueue
-    auto fast_streamer = ChunkStreamer::Create(cfg);
+    // unload right after exit, regardless of wall-clock timing. Sim-only
+    // envelope (visual <= sim radius) to keep this test's original semantics.
+    auto fast_streamer = ChunkStreamer::Create(MakeConfigLayers(kTestRadius, kTestRadius, 0.0));
     fast_streamer->SetRegistry(registry_.Raw());
     fast_streamer->SetMeshingContext(ctx_.Raw());
 
@@ -353,7 +366,7 @@ TEST_F(StreamingStressTest, VerticalSimulationUsesThreeLayersAndReconcilesOverla
 TEST_F(StreamingStressTest, VerticalEnvelopeClipsAtWorldBounds) {
     last_cam_ = {0, 0, 0};
     streamer_->Tick(last_cam_);
-    EXPECT_EQ(streamer_->GetEnvelopeSize(), size_t(2 * kTestRadius + 3) * (2 * kTestRadius + 3) * 3);
+    EXPECT_EQ(streamer_->GetEnvelopeSize(), size_t(2 * kTestRadius + 5) * (2 * kTestRadius + 5) * 4);
     EXPECT_FALSE(registry_->Has({0, -1, 0}));
     EXPECT_EQ(registry_->GetSimState({0, 0, 0}), ChunkSim::kActive);
     EXPECT_EQ(registry_->GetSimState({0, 1, 0}), ChunkSim::kActive);
@@ -361,11 +374,177 @@ TEST_F(StreamingStressTest, VerticalEnvelopeClipsAtWorldBounds) {
 
     last_cam_ = {0, static_cast<int>(kWorldChunkCountY) - 1, 0};
     streamer_->Tick(last_cam_);
-    EXPECT_EQ(streamer_->GetEnvelopeSize(), size_t(2 * kTestRadius + 3) * (2 * kTestRadius + 3) * 3);
+    EXPECT_EQ(streamer_->GetEnvelopeSize(), size_t(2 * kTestRadius + 5) * (2 * kTestRadius + 5) * 4);
     EXPECT_FALSE(registry_->Has({0, static_cast<int>(kWorldChunkCountY), 0}));
     EXPECT_EQ(registry_->GetSimState({0, 62, 0}), ChunkSim::kActive);
     EXPECT_EQ(registry_->GetSimState({0, 63, 0}), ChunkSim::kActive);
     EXPECT_EQ(registry_->GetSimState({0, 61, 0}), ChunkSim::kBorderline);
+}
+
+// ============================================================================
+// Visual envelope: an independent visual (render) radius larger than the sim
+// radius extends the union envelope with kInactive visual-only chunks. Sim
+// states degrade kActive -> kBorderline -> kInactive as the player walks away
+// instead of unloading, and only exits of the FULL union envelope grace-unload
+// (reporting coords so the app can issue renderer host-record removals).
+// Config: sim 1 XZ layer (32m), visual 3 XZ layers (96m), vertical 1 layer.
+// Union envelope = XZ radius max(3, 1+1)+1=4, Y radius 1+2=3.
+// At camera cy=2 the lower mesh-only layer is clipped, giving 9x9x6 = 486.
+// ============================================================================
+TEST_F(StreamingStressTest, VisualEnvelope_UnionExtendsEnvelopeAndDegradesSimStates) {
+    auto streamer = ChunkStreamer::Create(MakeConfigLayers(1, 3, 0.05));
+    streamer->SetRegistry(registry_.Raw());
+    streamer->SetMeshingContext(ctx_.Raw());
+
+    streamer->Tick({0, 2, 0});
+    (void)streamer->ConsumeDirtySet();
+
+    EXPECT_EQ(streamer->GetEnvelopeSize(), size_t(9) * 9 * 6);
+
+    // Sim classification is positional and applied at load request time, so it
+    // is observable before worldgen finishes.
+    EXPECT_EQ(registry_->GetSimState({0, 2, 0}), ChunkSim::kActive);      // core
+    EXPECT_EQ(registry_->GetSimState({1, 2, 1}), ChunkSim::kActive);      // core, XZ+Y edge
+    EXPECT_EQ(registry_->GetSimState({2, 2, 0}), ChunkSim::kBorderline);  // sim halo ring (R+1=2) kept
+    EXPECT_EQ(registry_->GetSimState({0, 4, 0}), ChunkSim::kBorderline);  // vertical halo layer (RY+1=2)
+    EXPECT_EQ(registry_->GetSimState({3, 2, 0}), ChunkSim::kInactive);    // visual-only (halo < xz <= RV)
+    EXPECT_EQ(registry_->GetSimState({3, 4, 0}), ChunkSim::kInactive);    // visual-only at halo Y edge
+
+    // Visual-only chunks are real registry loads. The next ring exists only
+    // for meshing neighbor reads, and anything beyond it is outside.
+    EXPECT_TRUE(registry_->Has({3, 2, 0}));
+    EXPECT_FALSE(streamer->IsMeshHalo({3, 2, 0}));
+    EXPECT_TRUE(registry_->Has({4, 2, 0}));
+    EXPECT_TRUE(streamer->IsMeshHalo({4, 2, 0}));
+    EXPECT_FALSE(streamer->IsInEnvelope({5, 2, 0}));
+
+    // The dirty set spans the whole union envelope (visual-only chunks mesh
+    // through the same S2 pipeline as sim chunks).
+    auto dirty = RunTicksAndDrain(*streamer, {0, 2, 0}, 2);
+    EXPECT_GT(dirty.count(ChunkCoord{3, 2, 0}), 0u)
+        << "visual-only chunk should be marked dirty once ready";
+}
+
+TEST_F(StreamingStressTest, VisualToMeshHaloRemovesRendererHostWithoutRegistryUnload) {
+    auto streamer = ChunkStreamer::Create(MakeConfigLayers(1, 3, 10.0));
+    streamer->SetRegistry(registry_.Raw());
+    streamer->SetMeshingContext(ctx_.Raw());
+
+    streamer->Tick({0, 2, 0});
+    (void)streamer->ConsumeDirtySet();
+    (void)streamer->ConsumeUnloadedChunks();
+
+    const ChunkCoord trailing_visual{-3, 2, 0};
+    streamer->Tick({1, 2, 0});
+    auto removals = streamer->ConsumeUnloadedChunks();
+    EXPECT_EQ(std::count(removals.begin(), removals.end(), trailing_visual), 1);
+    EXPECT_TRUE(streamer->IsMeshHalo(trailing_visual));
+    EXPECT_TRUE(registry_->Has(trailing_visual))
+        << "visual removal must not tear down the meshing halo's voxel data";
+
+    streamer->Tick({0, 2, 0});
+    auto dirty = streamer->ConsumeDirtySet();
+    EXPECT_GT(dirty.count(trailing_visual), 0u)
+        << "re-entering visual must restore a mesh without another worldgen completion";
+}
+
+TEST_F(StreamingStressTest, GenerationBudgetDrainsWithoutCameraMovement) {
+    auto config = MakeConfigLayers(1, 3, 0.05);
+    config.max_inflight_generations = 64;
+    auto streamer = ChunkStreamer::Create(config);
+    streamer->SetRegistry(registry_.Raw());
+    streamer->SetMeshingContext(ctx_.Raw());
+
+    constexpr size_t envelope_size = size_t(9) * 9 * 6;
+    streamer->Tick({0, 2, 0});
+    EXPECT_EQ(registry_->GetEntryCount(), size_t(64));
+    for (size_t tick = 0; tick < 16 && registry_->GetEntryCount() < envelope_size; ++tick) {
+        const size_t previous = registry_->GetEntryCount();
+        WaitForPendingTasks();
+        streamer->Tick({0, 2, 0});
+        EXPECT_EQ(streamer->GetEnvelopeSize(), envelope_size);
+        EXPECT_GE(registry_->GetEntryCount(), previous);
+        (void)streamer->ConsumeDirtySet();
+    }
+    EXPECT_EQ(registry_->GetEntryCount(), envelope_size);
+    EXPECT_TRUE(registry_->Has({4, 2, 0}));
+}
+
+TEST_F(StreamingStressTest, VisualOnlyChunk_StaysResidentAfterLeavingSimHalo) {
+    auto streamer = ChunkStreamer::Create(MakeConfigLayers(1, 3, 0.05));
+    streamer->SetRegistry(registry_.Raw());
+    streamer->SetMeshingContext(ctx_.Raw());
+
+    last_cam_ = {0, 2, 0};
+    RunTicksAndDrain(*streamer, last_cam_, 2);
+    ASSERT_TRUE(registry_->Has({0, 2, 0}));
+
+    // Walk away: the chunk behind us degrades core -> halo -> visual-only but
+    // never exits the union envelope, so it must never unload.
+    last_cam_ = {2, 2, 0};
+    streamer->Tick(last_cam_);
+    (void)streamer->ConsumeUnloadedChunks();
+    ASSERT_TRUE(streamer->IsInEnvelope({0, 2, 0}));
+    EXPECT_EQ(registry_->GetSimState({0, 2, 0}), ChunkSim::kBorderline);
+
+    last_cam_ = {3, 2, 0};
+    streamer->Tick(last_cam_);
+    (void)streamer->ConsumeUnloadedChunks();
+    ASSERT_TRUE(streamer->IsInEnvelope({0, 2, 0}));
+    EXPECT_EQ(registry_->GetSimState({0, 2, 0}), ChunkSim::kInactive);
+
+    // Past the grace window (0.05s) the chunk must STILL be resident: leaving
+    // the sim halo is a sim-state demotion, not an unload. Chunks that did exit
+    // the union envelope on the way (the x=-3..-2 columns) flush here instead.
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    streamer->Tick(last_cam_);
+    auto unloaded = streamer->ConsumeUnloadedChunks();
+    EXPECT_TRUE(registry_->Has({0, 2, 0})) << "visual-only chunk must not grace-unload";
+    EXPECT_FALSE(streamer->IsPendingUnload({0, 2, 0}));
+    EXPECT_EQ(std::count(unloaded.begin(), unloaded.end(), ChunkCoord{0, 2, 0}), 0);
+}
+
+TEST_F(StreamingStressTest, LeaveVisualEnvelope_GraceUnloadReportsCoordsForRendererRemoval) {
+    // Zero grace: exits flush on the very tick they are queued, deterministic.
+    auto streamer = ChunkStreamer::Create(MakeConfigLayers(1, 3, 0.0));
+    streamer->SetRegistry(registry_.Raw());
+    streamer->SetMeshingContext(ctx_.Raw());
+
+    streamer->Tick({0, 2, 0});
+    (void)streamer->ConsumeDirtySet();
+    ASSERT_TRUE(registry_->Has({0, 2, 0}));  // sim core
+    ASSERT_TRUE(registry_->Has({2, 2, 0}));  // sim halo
+    ASSERT_TRUE(registry_->Has({3, 2, 0}));  // visual-only
+    const size_t envelope_before = streamer->GetEnvelopeSize();
+    ASSERT_EQ(envelope_before, size_t(9) * 9 * 6);
+
+    // Jump far beyond the visual radius: every envelope chunk exits and (zero
+    // grace) flushes on the same tick.
+    const ChunkCoord far_cam{100, 2, 0};
+    streamer->Tick(far_cam);
+    (void)streamer->ConsumeDirtySet();
+
+    // App-side replica of MacroMCApp::StageS0's unload drain: every reported
+    // coord becomes a renderer host-record removal (DestroyChunkMeshCmd).
+    std::unordered_set<ChunkCoord, ChunkCoordHash> pending_removals;
+    for (const auto& coord : streamer->ConsumeUnloadedChunks()) {
+        pending_removals.insert(coord);
+    }
+
+    // Every exited chunk is reported exactly once — sim core, halo ring, and
+    // visual-only alike — and none survive in the registry.
+    EXPECT_EQ(pending_removals.size(), envelope_before);
+    EXPECT_EQ(pending_removals.count({0, 2, 0}), 1u);
+    EXPECT_EQ(pending_removals.count({2, 2, 0}), 1u);
+    EXPECT_EQ(pending_removals.count({3, 2, 0}), 1u);
+    EXPECT_FALSE(registry_->Has({0, 2, 0}));
+    EXPECT_FALSE(registry_->Has({3, 2, 0}));
+    // The new envelope loaded instead and is not part of the removal output.
+    EXPECT_TRUE(registry_->Has(far_cam));
+    EXPECT_EQ(pending_removals.count(far_cam), 0u);
+
+    // Drain-once semantics: a second consume returns nothing new.
+    EXPECT_TRUE(streamer->ConsumeUnloadedChunks().empty());
 }
 
 // ============================================================================
@@ -502,11 +681,8 @@ TEST_F(StreamingStressTest, PerformanceProfile_WorldgenThroughputAndTickTime) {
 
     // Standalone streamer with the realistic radius (the fixture's streamer_
     // uses kTestRadius=2 for the correctness tests; reuse its registry/ctx).
-    ChunkStreamer::Config cfg;
-    cfg.horizontal_sim_distance = kRealisticRadius * static_cast<int>(kChunkSizeX);
-    cfg.vertical_sim_distance = static_cast<int>(kChunkSizeY);
-    cfg.unload_grace_seconds = 0.05;
-    auto streamer = ChunkStreamer::Create(cfg);
+    // Sim-only envelope keeps this profile's original 11x11x5 workload.
+    auto streamer = ChunkStreamer::Create(MakeConfigLayers(kRealisticRadius, kRealisticRadius, 0.05));
     streamer->SetRegistry(registry_.Raw());
     streamer->SetMeshingContext(ctx_.Raw());
 

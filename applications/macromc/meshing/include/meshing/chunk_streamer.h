@@ -11,6 +11,7 @@
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 #include "meshing/common.h"
 #include "world/chunk_data.h"
@@ -27,8 +28,22 @@ MACROMC_MESHING_NAMESPACE_BEGIN
 //
 // Owns the S0-stage streaming logic per TICK_PACING §3.1 + CHUNK_REGISTRY_DESIGN
 // §5: given a player chunk each tick, it keeps the ChunkRegistry's resident set
-// in sync with a 3D envelope (active core + borderline neighbour ring), drives graceful (grace-timed) unload of chunks that left the
-// envelope, harvests finished async worldgen, and marks the dirty set for S2.
+// in sync with a 3D envelope, drives graceful (grace-timed) unload of chunks
+// that left the envelope, harvests finished async worldgen, and marks the dirty
+// set for S2.
+//
+// The envelope is the UNION of two concentric regions (both anchored at the
+// camera chunk, both clipped to the world height):
+//   - Simulation region: XZ Chebyshev radius R (horizontal_sim_distance) plus
+//     ONE halo ring (the mesher's single-ring neighbour requirement) whose
+//     entries stay ChunkSim::kBorderline, and Y radius RY + one halo layer.
+//   - Visual region: XZ Chebyshev radius RV at the simulation region's Y
+//     extent, plus one mesh-only halo ring. Entries outside the simulation
+//     halo are ChunkSim::kInactive. The outer ring is registered for neighbor
+//     reads but is not meshed or uploaded to the renderer.
+// Gameplay voxel lifetime and render visibility are therefore decoupled: a
+// chunk leaving the simulation halo degrades to kInactive instead of unloading,
+// and only leaves the registry once it exits the full union envelope.
 //
 // Design notes:
 //   - Decoupled from the renderer. The caller computes cam_chunk from whatever
@@ -60,6 +75,21 @@ public:
         int horizontal_sim_distance = 128;
         int vertical_sim_distance = 64;
 
+        // Visual (render) distance in world meters, converted to an XZ
+        // Chebyshev chunk radius. The envelope is the union of the simulation
+        // region (plus its single halo ring) and this radius, sharing the
+        // simulation region's Y extent: chunks between the simulation halo and
+        // this radius load and mesh but stay ChunkSim::kInactive. Horizontal
+        // only — vertical extent follows vertical_sim_distance. Default 512m
+        // (16 layers), matching the TFC render band.
+        int horizontal_visual_distance = 512;
+
+        // Maximum worldgen tasks allowed in flight together. Remaining envelope
+        // entries stay queued and are dispatched by later Tick calls, even when
+        // the camera does not move. The app caps mesh dispatch separately so
+        // both producers retain headroom in the shared fixed TaskGraph pool.
+        size_t max_inflight_generations = 4096;
+
         // Grace period before a chunk that left the envelope is actually
         // unloaded. Prevents load/unload thrash when the player jitters across
         // a chunk border.
@@ -84,7 +114,8 @@ public:
     //   1. UpdateEnvelope(cam_chunk) — only if cam_chunk changed since last tick.
     //      Issues RequestLoad / SetSimState for new entries, queues exits into
     //      pending_unloads_ (grace).
-    //   2. FlushGraceQueue() — unloads chunks whose grace expired.
+    //   2. FlushGraceQueue() — unloads chunks whose grace expired; their coords
+    //      are recorded for ConsumeUnloadedChunks.
     //   3. registry_->Advance() — harvests finished worldgen; newly-ready chunks
     //      + their resident face neighbors are added to the dirty set.
     void Tick(ChunkCoord cam_chunk);
@@ -93,11 +124,21 @@ public:
     // which chunks to RegisterChunk + RequestMesh. The set is cleared on read.
     std::unordered_set<ChunkCoord, ChunkCoordHash> ConsumeDirtySet();
 
+    // Drain renderer host-removal events. A chunk is reported when it leaves
+    // the visual envelope (including a transition into the mesh-only halo), or
+    // when its registry grace unload completes. The app drops stale gameplay
+    // results and queues DestroyChunkMeshCmd; registry lifetime remains governed
+    // by the full envelope and grace queue. Duplicate events are harmless.
+    std::vector<ChunkCoord> ConsumeUnloadedChunks();
+
     // --- Query surface (for tests + console introspection) ---
     size_t GetPendingUnloadCount() const { return pending_unloads_.size(); }
     size_t GetEnvelopeSize() const { return envelope_.size(); }
     size_t GetDirtySetSize() const { return dirty_set_.size(); }
     bool IsInEnvelope(ChunkCoord c) const { return envelope_.count(c) > 0; }
+    // True for the outer mesh-only ring. The app registers these chunks for
+    // neighbor reads and skips RequestMesh / renderer upload for them.
+    bool IsMeshHalo(ChunkCoord c) const;
     bool IsPendingUnload(ChunkCoord c) const { return pending_unloads_.count(c) > 0; }
     bool IsDirty(ChunkCoord c) const { return dirty_set_.count(c) > 0; }
 
@@ -106,6 +147,8 @@ private:
 
     // Reconcile the envelope against cam_chunk (no-op if cam_chunk unchanged).
     void UpdateEnvelope(ChunkCoord cam_chunk);
+    // Dispatch queued loads up to the configured TaskGraph budget.
+    void DispatchLoads();
     // Unload grace-expired chunks (cancels their meshing + drops the entry).
     void FlushGraceQueue();
 
@@ -116,11 +159,23 @@ private:
     // Chunks currently inside the envelope (active + borderline). Authoritative
     // record of "what we asked the registry to load". Diffed tick-to-tick.
     std::unordered_set<ChunkCoord, ChunkCoordHash> envelope_;
+    // Inner subset that may be meshed and uploaded. Leaving this subset emits
+    // a renderer removal even while the chunk remains registered as mesh halo.
+    std::unordered_set<ChunkCoord, ChunkCoordHash> visual_envelope_;
     // Last cam_chunk the envelope was built around. nullopt = not built yet.
     std::optional<ChunkCoord> envelope_cam_chunk_;
+    struct LoadRequest {
+        ChunkSim sim {};
+        mi::TaskPriority priority {};
+    };
+    // Desired state and near-first priority for every current envelope entry.
+    std::unordered_map<ChunkCoord, LoadRequest, ChunkCoordHash> load_requests_;
     // Chunks that left the envelope, awaiting grace-expired unload.
     std::unordered_map<ChunkCoord, std::chrono::steady_clock::time_point,
                        ChunkCoordHash> pending_unloads_;
+    // Renderer removal events, including visual-to-halo transitions and
+    // grace-expired registry unloads. Drained by ConsumeUnloadedChunks.
+    std::vector<ChunkCoord> unloaded_chunks_;
     // Chunks needing (re-)mesh, drained by the app's S2.
     std::unordered_set<ChunkCoord, ChunkCoordHash> dirty_set_;
 };

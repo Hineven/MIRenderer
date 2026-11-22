@@ -337,6 +337,7 @@ public:
     template<typename Func>
     inline TaskInitializer CreateTask (Func&& task_lambda) {
         auto task = task_allocator_.Allocate();
+        mi_check(task, "TaskGraph task capacity exhausted.");
         new (task) Task(); // Placement new to call constructor
         task->task_function_ = std::forward<Func>(task_lambda);
         task->created_thread_id_ = std::this_thread::get_id();

@@ -409,6 +409,7 @@ void MacroMCApp::Destroy() {
     profiler_ = nullptr;
     shell_handles_.clear();    // drops game-side handles (commands already flushed)
     pending_uploads_.clear();   // drop shared_ptr refs before meshing context goes
+    pending_removals_.clear();
     meshes_in_flight_.clear();
     meshing_context_ = nullptr;
     event_bus_ = nullptr;
@@ -531,6 +532,18 @@ void MacroMCApp::StageS0_Registry() {
     }
     streamer_->Tick(cam_chunk);
 
+    // A visual exit (including visual -> mesh-only halo) or a completed grace
+    // unload retires the renderer host record and stale gameplay results. Full
+    // registry teardown still belongs only to the grace path in ChunkStreamer.
+    if (auto unloaded = streamer_->ConsumeUnloadedChunks(); !unloaded.empty()) {
+        for (const auto& coord : unloaded) {
+            mesh_requests_.erase(coord);
+            meshes_in_flight_.erase(coord);
+            pending_uploads_.erase(coord);
+            pending_removals_.insert(coord);
+        }
+    }
+
     // Drop region inboxes whose region has no resident chunk anymore, so the
     // EventBus doesn't accumulate inboxes forever as the player explores. This
     // is an EventBus concern (not the streamer's), so it stays in the app's S0.
@@ -601,10 +614,15 @@ void MacroMCApp::StageS2_Derivation() {
         cam_chunk = BlockWorldToChunkCoord(cam_block);
     }
 
+    // Keep mesh tasks bounded alongside the streamer's worldgen budget. Requests
+    // left in mesh_requests_ are retried by later ticks after results are harvested.
+    constexpr size_t kMaxMeshesInFlight = 2048;
+
     // Register each ready chunk before requesting its mesh. RequestMesh rejects
     // an incomplete six-face neighborhood, leaving the request queued until the
     // missing neighbors become ready in this or a later tick.
     for (auto it = mesh_requests_.begin(); it != mesh_requests_.end();) {
+        if (meshes_in_flight_.size() >= kMaxMeshesInFlight) break;
         const ChunkCoord coord = *it;
         if (!chunk_registry_->Find(coord)) {
             it = mesh_requests_.erase(it);
@@ -626,6 +644,10 @@ void MacroMCApp::StageS2_Derivation() {
         }
 
         meshing_context_->RegisterChunk(coord, chunk);
+        if (streamer_->IsMeshHalo(coord)) {
+            it = mesh_requests_.erase(it);
+            continue;
+        }
         if (meshing_context_->RequestMesh(coord, cam_chunk)) {
             // A completed command from an older revision is superseded now.
             pending_uploads_.erase(coord);
@@ -639,19 +661,27 @@ void MacroMCApp::StageS2_Derivation() {
 
 void MacroMCApp::StageBoundary() {
     auto stage_scope = profiler_ ? profiler_->Scope("stage.boundary") : Profiler::ScopeHandle{};
-    if (pending_uploads_.empty() || primary_terrain_shell_ == kInvalidShellId) return;
+    if (primary_terrain_shell_ == kInvalidShellId) return;
     auto shell_it = shell_handles_.find(primary_terrain_shell_);
     if (shell_it == shell_handles_.end()) return;
 
     // The queue takes ownership only on a successful push. A full queue leaves
     // both the current command and the remaining commands intact for next tick.
-    constexpr size_t kMaxUploadsPerTick = 32;
-    size_t uploads_this_tick = 0;
+    // Removals flush independently of uploads: an empty pending_uploads_ must
+    // not skip the destroy commands queued by this tick's grace unloads.
+    constexpr size_t kMaxCommandsPerTick = 32;
+    size_t commands_this_tick = 0;
+    for (auto it = pending_removals_.begin(); it != pending_removals_.end();) {
+        if (commands_this_tick >= kMaxCommandsPerTick) break;
+        if (!shell_it->second.DestroyChunk(*it)) break;
+        it = pending_removals_.erase(it);
+        ++commands_this_tick;
+    }
     for (auto it = pending_uploads_.begin(); it != pending_uploads_.end();) {
-        if (uploads_this_tick >= kMaxUploadsPerTick) break;
+        if (commands_this_tick >= kMaxCommandsPerTick) break;
         if (!shell_it->second.UploadChunk(it->second)) break;
         it = pending_uploads_.erase(it);
-        ++uploads_this_tick;
+        ++commands_this_tick;
     }
 }
 
@@ -1107,12 +1137,14 @@ void MacroMCApp::DumpGameplayDebugInfo() {
     const ChunkCoord chunk = BlockWorldToChunkCoord(block);
     MI_LOG(MIInfraLogType::kInfo,
            "MacroMC gameplay stream_position=({:.3f}, {:.3f}, {:.3f}) chunk=({}, {}, {}) "
-           "registry={} envelope={} dirty={} mesh_requests={} in_flight={} pending_uploads={}",
+           "registry={} envelope={} dirty={} mesh_requests={} in_flight={} pending_uploads={} "
+           "pending_removals={}",
            position.x, position.y, position.z, chunk.x, chunk.y, chunk.z,
            chunk_registry_ ? chunk_registry_->GetEntryCount() : 0,
            streamer_ ? streamer_->GetEnvelopeSize() : 0,
            streamer_ ? streamer_->GetDirtySetSize() : 0,
-           mesh_requests_.size(), meshes_in_flight_.size(), pending_uploads_.size());
+           mesh_requests_.size(), meshes_in_flight_.size(), pending_uploads_.size(),
+           pending_removals_.size());
 }
 
 void MacroMCApp::SetMenuOpen(bool open) {

@@ -146,6 +146,7 @@ public:
     ChunkSim GetSimState(const ChunkCoord& coord) const;
     bool Has(const ChunkCoord& coord) const;
     size_t GetEntryCount() const;
+    size_t GetLoadingCount() const;
 
     // Snapshot of all kActive chunks (coord + non-owning ptr), for S1
     // checkerboard scheduling. Stable for the tick (registry does not mutate

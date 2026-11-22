@@ -49,9 +49,9 @@ struct ChunkMeshState {
 //      locks on the hot path.
 //   2. Distance-based priority: RequestMesh() computes priority from the camera
 //      chunk; nearer chunks get higher priority so the world loads near->far.
-//   3. Per-chunk TaskGroup: each chunk's mesh job(s) live in a TaskGroup, so a
-//      whole chunk's pending work can be cancelled (chunk unloaded) or
-//      re-prioritized (camera moved) atomically.
+//   3. Per-chunk TaskGroup: each chunk's current mesh job lives in a TaskGroup,
+//      so its pending work can be cancelled (chunk unloaded) or re-prioritized
+//      (camera moved) atomically. Completed groups are released with the result.
 //
 // Threading contract (TICK_PACING):
 //   - All public mutating methods (RegisterChunk / UnregisterChunk / RequestMesh /
@@ -98,7 +98,9 @@ public:
 
     // Take a mesh result if the chunk has finished meshing. Returns nullptr otherwise.
     // The returned shared_ptr keeps the result alive independent of later re-mesh.
-    std::shared_ptr<VoxelMeshJobResult> GetResult(MACROMC_WORLD_NAMESPACE::ChunkCoord coord) const;
+    // A successful read releases the completed task and its group; the result
+    // remains available through the entry until the next re-mesh.
+    std::shared_ptr<VoxelMeshJobResult> GetResult(MACROMC_WORLD_NAMESPACE::ChunkCoord coord);
 
     // Stop all mesh work and wait for workers before destroying the mesher.
     void CancelAndWaitAll();

@@ -114,6 +114,23 @@ void GigaVoxelShellRegistry::DumpDebugInfo() const {
                transform.rotation.x, transform.rotation.y, transform.rotation.z,
                transform.scale.x, transform.scale.y, transform.scale.z);
         MI_LOG(mi::MIInfraLogType::kInfo,
+               "  streaming host_only={} uploading={} resident={} evicting={} vc={} tfc={} "
+               "host_bytes={} resident_bytes={} pending_bytes={} uploads_started={} "
+               "uploads_published={} chunks_evicted={} partition_groups={}",
+               asset ? asset->GetStreamingStats().host_only_chunks : 0,
+               asset ? asset->GetStreamingStats().uploading_chunks : 0,
+               asset ? asset->GetStreamingStats().resident_chunks : 0,
+               asset ? asset->GetStreamingStats().evicting_chunks : 0,
+               asset ? asset->GetStreamingStats().resident_vc_chunks : 0,
+               asset ? asset->GetStreamingStats().resident_tfc_chunks : 0,
+               asset ? asset->GetStreamingStats().host_bytes : 0,
+               asset ? asset->GetStreamingStats().resident_bytes : 0,
+               asset ? asset->GetStreamingStats().pending_bytes : 0,
+               asset ? asset->GetStreamingStats().uploads_started : 0,
+               asset ? asset->GetStreamingStats().uploads_published : 0,
+               asset ? asset->GetStreamingStats().chunks_evicted : 0,
+               asset ? asset->GetTFCPartitionGroupCount() : 0);
+        MI_LOG(mi::MIInfraLogType::kInfo,
                "  local_aabb=({:.3f}, {:.3f}, {:.3f})..({:.3f}, {:.3f}, {:.3f}) "
                "world_aabb=({:.3f}, {:.3f}, {:.3f})..({:.3f}, {:.3f}, {:.3f})",
                local.min.x, local.min.y, local.min.z, local.max.x, local.max.y, local.max.z,

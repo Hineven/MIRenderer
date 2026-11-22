@@ -134,6 +134,12 @@ mi::TaskRef ChunkMeshingContext::RequestMesh(ChunkCoord coord, ChunkCoord camera
         snapshot.emplace(nc, nit->second.chunk);
     }
 
+    // The previous task is terminal here. Replace its group so completed tasks
+    // return their TaskGraph slots instead of accumulating for the chunk's
+    // entire residency lifetime.
+    entry.pending_task = nullptr;
+    entry.task_group = mi::Create<mi::TaskGroup>();
+
     GreedyMesher* mesher_raw = mesher_.Raw();
     // The previous result may still be read by the render thread.
     auto result_ptr = std::make_shared<VoxelMeshJobResult>();
@@ -204,12 +210,16 @@ void ChunkMeshingContext::UpdatePriorities(ChunkCoord camera_chunk, uint32_t max
     }
 }
 
-std::shared_ptr<VoxelMeshJobResult> ChunkMeshingContext::GetResult(ChunkCoord coord) const {
-    // Single-threaded: no lock.
+std::shared_ptr<VoxelMeshJobResult> ChunkMeshingContext::GetResult(ChunkCoord coord) {
+    // Single-threaded: no lock. Reading a result also retires its task handles;
+    // idle resident chunks must not pin slots in the fixed TaskGraph pool.
     auto it = chunks_.find(coord);
     if (it == chunks_.end()) return nullptr;
-    if (!it->second.done->load(std::memory_order_acquire)) return nullptr;
-    return it->second.result;
+    auto & entry = it->second;
+    if (!entry.done->load(std::memory_order_acquire)) return nullptr;
+    entry.pending_task = nullptr;
+    entry.task_group = nullptr;
+    return entry.result;
 }
 
 void ChunkMeshingContext::CancelAndWaitAll() {
