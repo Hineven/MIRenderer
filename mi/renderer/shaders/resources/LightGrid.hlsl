@@ -48,7 +48,7 @@ struct DirectLightingUB {
     uint FrameIndex;
     float ShadowRayTMax;
     float ShadowRayLengthMultiplier;
-    uint Unused;
+    uint UseVisibilityWorldPosition;
 };
 
 // returns the wold grid min

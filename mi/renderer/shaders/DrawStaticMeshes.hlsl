@@ -112,6 +112,8 @@ RWTexture2D<float4> RWEmission;
 RWTexture2D<float2> RWMetallicRoughness;
 [[vk::image_format("rg32f")]]
 RWTexture2D<float2> RWMotionVector;
+[[vk::image_format("rgba32f")]]
+RWTexture2D<float4> RWWorldPosition;
 Texture2D<uint4> VisibilityTexture;
 Texture2D<float> DepthTexture;
 
@@ -150,6 +152,7 @@ void DecodeWriteIntersectionToGBuffers(uint2 PixelCoords,
     RWEmission[PixelCoords] = float4(Intersection.Emission, 1);
     RWMetallicRoughness[PixelCoords] = Intersection.MetallicRoughness;
     RWMotionVector[PixelCoords] = Motion;
+    RWWorldPosition[PixelCoords] = float4(Intersection.WorldPosition, 1.f);
 }
 
 [numthreads(TILE_SIZE, TILE_SIZE, 1)]
@@ -213,7 +216,7 @@ void DecodeVisibility (uint2 DispatchID : SV_DispatchThreadID) {
     float2 CurrNDC = CurrClip.xy / max(CurrClip.w, 1e-8f);
     CurrNDC.xy -= C.Jitter;
     float2 Motion = ValidHistory ? (CurrNDC - PrevNDC) : 0;
-    float3 ViewDirection = -NDC2ToCameraDirection(C, CurrNDC.xy);
+    float3 ViewDirection = -NDC2ToCameraDirection(C, ScreenCoordsToNDC2(C, PixelCoords));
 
     DecodeWriteIntersectionToGBuffers(PixelCoords, Intersection, ViewDirection, Motion);
 }

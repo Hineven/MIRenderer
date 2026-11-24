@@ -15,6 +15,7 @@
 
 #include <glm/glm.hpp>
 #include <glm/gtc/matrix_transform.hpp>
+#include <xxhash.h>
 
 #include "core/thr.h"
 #include "core/task.h"
@@ -27,6 +28,8 @@
 #include "renderer/mi_cvar.h"
 #include "rdg/rdg_pool.h"
 #include "rdg/rdg_shader.h"
+#include "rdg/rdg_helper.h"
+#include "rdg/rdg_cmd.h"
 #include "rhi/rhi.h"
 #include "rhi/vk/vk_export.h"
 
@@ -59,6 +62,47 @@ CVar<bool> CVar_PhysicsStrictTick(
     "r.physics.strict_tick",
     "Clamp the physics step to one game tick (default: up to two)",
     false);
+
+class MacroMCSuspendedDisplayShader : public RDGShader {
+    DECLARE_SHADER()
+public:
+    struct SuspendedDisplayUB {
+        glm::vec2 OutputDimensions;
+        glm::vec2 Padding;
+    };
+    BEGIN_SHADER_PARAMETERS(Parameters)
+        SHADER_UNIFORM_BUFFER(SuspendedDisplayUB, UB)
+        SHADER_RESOURCE_PARAMETER(Texture2D, InTexture)
+        SHADER_RESOURCE_PARAMETER(SamplerState, LinearEdgeSampler)
+        SHADER_RENDER_TARGET(PixelFormatType::kB8G8R8A8_SRGB, Output)
+    END_SHADER_PARAMETERS()
+    RDG_SHADER_USE_PARAMETERS(Parameters)
+};
+
+IMPLEMENT_RDG_GRAPHICS_SHADER(
+    MacroMCSuspendedDisplayShader,
+    "applications/macromc/shaders/SuspendedDisplay.hlsl", "VS_Main", "PS_Main");
+
+void RenderSuspendedDisplay(RenderGraphBuilder& builder, RDGTexture* backbuffer,
+                            RDGTexture* scene_color) {
+    auto shader = RDGShaderLibrary::Get().GetShader<MacroMCSuspendedDisplayShader>();
+    auto params = builder.Allocate<MacroMCSuspendedDisplayShader::ShaderParameters>();
+    params->UB = builder.Allocate<MacroMCSuspendedDisplayShader::SuspendedDisplayUB>();
+    const auto dimensions = backbuffer->GetDesc().dimensions;
+    params->UB->OutputDimensions = glm::vec2(dimensions.width, dimensions.height);
+    params->InTexture = scene_color;
+    params->LinearEdgeSampler = RHI::Get().GetGlobalSamplers().linear_edge;
+    params->Output = backbuffer;
+    params->Output.load_op = RHILoadOpType::kClear;
+    params->Output.store_op = RHIStoreOpType::kStore;
+    builder.AddPass<MacroMCSuspendedDisplayShader>(
+        {}, shader, params, [shader, params](RDGPass* pass, RHICommandQueueGraphics& queue) {
+            const auto* render_pass_info =
+                &MacroMCSuspendedDisplayShader::GetShaderParamStructInfo()->render_pass_info_;
+            RDGCommandHelper::Draw(
+                queue, shader, pass->GetParameterTableId(), render_pass_info, params, 3);
+        });
+}
 
 // Target rate for the frame loops: the window monitor's refresh rate.
 // FramePacer itself is platform-agnostic. Falls back to 60 Hz.
@@ -95,7 +139,7 @@ gameplay::PlayerIntent PlayerIntentFromActions(const input::ActionState& actions
 }
 
 // ---- GigaVoxel bridge helpers ----------------------------------------------
-// VoxelVertex -> GigaVoxelVertex flattening and the placeholder atlas live in
+// VoxelVertex -> GigaVoxelVertex flattening and the block atlas bakers live in
 // macromc_gigavoxel_bridge (shared with 3d_viewer).
 
 } // namespace
@@ -119,10 +163,10 @@ void RunMacroMC(std::unique_ptr<MIInfraInterface> infra, const MacroMCStartConfi
 void MacroMCApp::StartWindow(const MacroMCStartConfig& cfg) {
     glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
     glfwWindowHint(GLFW_RESIZABLE, GLFW_FALSE);
+    const int scaled_width = static_cast<int>(std::lround(cfg.window_width * cfg.window_scale));
+    const int scaled_height = static_cast<int>(std::lround(cfg.window_height * cfg.window_scale));
     window_ = glfwCreateWindow(
-        static_cast<int>(cfg.window_width),
-        static_cast<int>(cfg.window_height),
-        cfg.window_name.c_str(), nullptr, nullptr);
+        scaled_width, scaled_height, cfg.window_name.c_str(), nullptr, nullptr);
     if (!window_) {
         throw std::runtime_error("MacroMC: failed to create GLFW window");
     }
@@ -167,9 +211,11 @@ void MacroMCApp::InitWorldSubsystems() {
     // Macro terrain: async generation (or binary cache load) on the TaskGraph.
     // Chunk workers block on the readiness gate until the data is published;
     // S0 resolves the terrain-aware spawn once it lands.
+    uint64_t terrain_generator_identity = 0;
     {
-        macromc::MacroTerrainConfig terrain_config;
+        macromc::MacroTerrainConfig terrain_config {};
         terrain_config.seed = 12345;
+        terrain_generator_identity = macromc::MacroTerrainGenerator::ConfigHash(terrain_config);
         terrain_worldgen_.Initialize(terrain_config, "cache/macro_terrain_12345.bin");
     }
 
@@ -230,6 +276,7 @@ void MacroMCApp::InitWorldSubsystems() {
             auto shell = world_data_->GetShell(primary_terrain_shell_);
             if (!shell) return nullptr;
             ChunkData* raw = chunk.Raw();
+            if (lfc_service_) lfc_service_->SaveExact(coord, chunk, 1);
             shell->SetChunk(coord, std::move(chunk));
             return raw;
         });
@@ -237,12 +284,16 @@ void MacroMCApp::InitWorldSubsystems() {
         [this](const ChunkCoord& coord) {
             if (primary_terrain_shell_ == kInvalidShellId || !world_data_) return;
             auto shell = world_data_->GetShell(primary_terrain_shell_);
-            if (shell) shell->RemoveChunk(coord);
+            if (shell) {
+                if (lfc_service_) lfc_service_->SaveExact(coord, shell->GetChunk(coord), 1);
+                shell->RemoveChunk(coord);
+            }
         });
 
-    // Set the global block atlas (shared by all GigaVoxel assets). Placeholder
-    // for now; real atlas baking lands later.
-    GigaVoxel::SetGlobalAtlas(BuildPlaceholderAtlas());
+    // Set the global block atlas (shared by all GigaVoxel assets), baked from
+    // the extracted vanilla block textures. Missing assets fall back to the
+    // placeholder colors inside the baker.
+    GigaVoxel::SetGlobalAtlas(BuildBlockAtlas());
 
     // Create the game-side shell handle for the terrain shell and request its
     // render-side asset. The handle pushes commands into the render queue.
@@ -256,14 +307,45 @@ void MacroMCApp::InitWorldSubsystems() {
             it->second.Create(ShellCategory::kTerrain);
         }
     }
+
+    LFCGenerationService::Config lfc_config;
+    lfc_config.database_path = "cache/macromc_world.sqlite3";
+    lfc_config.shell = primary_terrain_shell_;
+    constexpr char kRegistryIdentity[] = "macromc.builtin-blocks.v1";
+    lfc_config.identity = {
+        terrain_generator_identity,
+        XXH64(kRegistryIdentity, sizeof(kRegistryIdentity) - 1, 0)
+    };
+    lfc_config.content_revision = 2;
+
+    lfc_service_ = std::make_unique<LFCGenerationService>();
+    if (!lfc_service_->Initialize(std::move(lfc_config), chunk_registry_.Raw(),
+        &terrain_gen_fn_, block_registry_, &render_ctx_->Queue())) {
+        MI_WARN("MacroMC LFC service is disabled because its archive could not be opened.");
+        lfc_service_.reset();
+    } else {
+        chunk_registry_->SetChunkExternalLoadSink(
+            [this](const ChunkCoord & coord, ShellCategory category, TaskPriority priority,
+                   uint64_t load_generation) {
+                return lfc_service_ && lfc_service_->RequestExactLoad(
+                    coord, category, priority, load_generation);
+            });
+    }
 }
 
 // =============================================================================
 // Initialize
 // =============================================================================
 void MacroMCApp::Initialize(std::unique_ptr<MIInfraInterface> infra, const MacroMCStartConfig& cfg) {
+    main_thread_id_ = std::this_thread::get_id();
     TransferInfra(std::move(infra));
     GetInfra().Init();
+    config_path_ = std::filesystem::current_path() / "macromc_config.json";
+    const auto config_result = LoadMacroMCConfig(config_path_, config_);
+    if (!config_result.message.empty()
+        && config_result.status != MacroMCConfigStatus::kMissing) {
+        MI_WARN("MacroMC config: {}", config_result.message);
+    }
 
     SetCurrentThreadType(ThreadType::kRenderThread);
     InitializePlatformMainThreadContext();
@@ -292,15 +374,19 @@ void MacroMCApp::Initialize(std::unique_ptr<MIInfraInterface> infra, const Macro
     if (glfwCreateWindowSurface(handles->instance, window_, nullptr, &surface) != VK_SUCCESS) {
         throw std::runtime_error("MacroMC: failed to create window surface");
     }
-    rhi.InitializeSwapChain(&surface, cfg.window_width, cfg.window_height);
+    int framebuffer_width = 0;
+    int framebuffer_height = 0;
+    glfwGetFramebufferSize(window_, &framebuffer_width, &framebuffer_height);
+    rhi.InitializeSwapChain(&surface, static_cast<uint32_t>(framebuffer_width),
+                            static_cast<uint32_t>(framebuffer_height));
 
     InitRenderer();
 
     view_->film_width_ = cfg.window_width;
     view_->film_height_ = cfg.window_height;
     view_->camera_.fov_Y = view_fov_y_rad_;
-    view_->camera_.near_plane = 0.1f;
-    view_->camera_.far_plane = 1000.0f;
+    view_->camera_.near_plane = view_near_plane_;
+    view_->camera_.far_plane = view_far_plane_;
 
     // Fly-camera player. The initial orientation matches the old fixed camera
     // (looking down -Z at ~26.6 degrees). The camera itself is published after
@@ -325,7 +411,9 @@ void MacroMCApp::Initialize(std::unique_ptr<MIInfraInterface> infra, const Macro
     render_ctx_ = std::make_unique<RenderThreadContext>();
     render_ctx_->Initialize(rhi, scene_.get(), [this] {
         RenderFrame();
-    }, bypass_render_thread_);
+    }, [this] {
+        return IsRenderSuspended();
+    }, ResolveFrameRateHz(window_), bypass_render_thread_);
 
     // Publish the initial view for the render thread and the streaming position
     // before any thread starts.
@@ -336,22 +424,53 @@ void MacroMCApp::Initialize(std::unique_ptr<MIInfraInterface> infra, const Macro
 
     InitWorldSubsystems();
 
-    if (bypass_render_thread_) {
-        ui_ = std::make_unique<ui::UiHost>();
-        ui::UiConfig ui_config;
-        ui_config.show_console = true;
-        if (ui_->Initialize(window_, ui_config)) {
-            auto* console = ui_->AddPanel<ui::ConsolePanel>();
-            console->SetVisible(ui_config.show_console);
-            auto* status = ui_->AddPanel<ui::StatusPanel>();
-            status->SetProvider([this] { return MakeUiStatus(); });
-        } else {
-            MI_WARN("MacroMC: failed to initialize the UI; continuing without it.");
-            ui_.reset();
-        }
+#if MACROMC_ENABLE_DEBUG_UI
+    ui_ = std::make_unique<ui::UiHost>();
+    ui::UiConfig ui_config;
+    ui_config.show_console = config_.show_console;
+    ui_config.display_scale = cfg.window_scale;
+    if (ui_->Initialize(window_, ui_config)) {
+        auto* console = ui_->AddPanel<ui::ConsolePanel>();
+        console->SetVisible(config_.show_console);
+        console->SetHistory(config_.console_history);
+        debug_panel_ = ui_->AddPanel<ui::DebugPanel>();
+        debug_panel_->SetVisible(config_.show_debug);
+        debug_panel_->SetProvider([this] { return MakeDebugPanelSnapshot(); });
+        debug_panel_->on_toggle_suspend = [this] { SetRenderSuspended(!IsRenderSuspended()); };
+        debug_panel_->on_step = [this](uint32_t count) { RequestDebugFrames(count); };
+        debug_panel_->on_reload_shaders = [this] { RequestShaderReload(); };
+        debug_panel_->on_dump_diagnostics = [this] { RequestDebugDump(); };
+        debug_panel_->on_save_bookmark = [this](const std::string& name) {
+            (void)SaveCameraBookmark(name);
+        };
+        debug_panel_->on_apply_bookmark = [this](size_t index) {
+            (void)ApplyCameraBookmark(index);
+        };
+        debug_panel_->on_update_bookmark = [this](size_t index) {
+            (void)UpdateCameraBookmark(index);
+        };
+        debug_panel_->on_delete_bookmark = [this](size_t index) {
+            (void)DeleteCameraBookmark(index);
+        };
+        auto* status = ui_->AddPanel<ui::StatusPanel>();
+        status->SetProvider([this] { return MakeUiStatus(); });
+        ui_->SetCommandDispatcher([this](std::string_view line) -> mi::CommandExecuteResult {
+            auto match = mi::CommandRegistry::Get().Match(line);
+            if (!match || match->kind != mi::CommandMatchKind::kFull) {
+                return {false,
+                    match && match->command ? "Bad arguments:\n" + match->command->ToString()
+                                            : "Unknown command: " + std::string(line),
+                    {}};
+            }
+            auto result = ExecuteConsoleCommand(*match);
+            PersistConfig();
+            return result;
+        });
     } else {
-        MI_WARN("MacroMC: UI is only enabled in bypass mode for now.");
+        MI_WARN("MacroMC: failed to initialize the UI; continuing without it.");
+        ui_.reset();
     }
+#endif
 
     RegisterMacroMCCommands(*this);
 
@@ -380,10 +499,10 @@ void MacroMCApp::Initialize(std::unique_ptr<MIInfraInterface> infra, const Macro
             // No console in the split model: run the command through the
             // registry directly so headless/automated startup stays usable.
             auto match = mi::CommandRegistry::Get().Match(cfg.startup_command);
-            if (!match) {
-                MI_WARN("MacroMC: startup command matched no registered command.");
+            if (!match || match->kind != mi::CommandMatchKind::kFull) {
+                MI_WARN("MacroMC: startup command did not match an executable command.");
             } else {
-                const auto result = match->command->Execute(*match);
+                const auto result = ExecuteConsoleCommand(*match);
                 if (!result.message.empty()) {
                     MI_LOG(MIInfraLogType::kInfo, "{}", result.message);
                 }
@@ -414,6 +533,10 @@ void MacroMCApp::Destroy() {
     // objects and the global profiler alive until every task has finished.
     if (chunk_registry_) chunk_registry_->CancelAndWaitAll();
     if (meshing_context_) meshing_context_->CancelAndWaitAll();
+    if (lfc_service_) {
+        lfc_service_->Close();
+        lfc_service_.reset();
+    }
 
     streamer_ = nullptr;  // release first: it holds raw ptrs to the below.
     Profiler::SetGlobal(nullptr);  // workers must not reach a dangling profiler.
@@ -426,6 +549,8 @@ void MacroMCApp::Destroy() {
     event_bus_ = nullptr;
     chunk_registry_ = nullptr;  // drops non-owning ChunkData* refs
     world_data_ = nullptr;      // releases the owning TRef<ChunkData> storage
+
+    PersistConfig();
 
     // Input adapter first: unhook it before the window/UI go away. Its GLFW
     // thunks stay installed but become no-ops once the instance is removed.
@@ -523,6 +648,30 @@ void MacroMCApp::TickGameplay(float physics_dt) {
         MI_PROF_GAUGE(pending_uploads, pending_uploads_.size());
         profiler_->MergeFrame();
     }
+
+    GameplayDebugSnapshot snapshot;
+    snapshot.tick_index = tick_index_;
+    snapshot.registry_entries = chunk_registry_ ? chunk_registry_->GetEntryCount() : 0;
+    snapshot.envelope = streamer_ ? streamer_->GetEnvelopeSize() : 0;
+    snapshot.pending_unloads = streamer_ ? streamer_->GetPendingUnloadCount() : 0;
+    snapshot.dirty = streamer_ ? streamer_->GetDirtySetSize() : 0;
+    snapshot.mesh_requests = mesh_requests_.size();
+    snapshot.meshes_in_flight = meshes_in_flight_.size();
+    snapshot.pending_uploads = pending_uploads_.size();
+    snapshot.pending_removals = pending_removals_.size();
+    if (lfc_service_) {
+        snapshot.lfc_cached = lfc_service_->GetCachedNodeCount();
+        snapshot.lfc_jobs = lfc_service_->GetInflightJobCount();
+        snapshot.lfc_pending_commands = lfc_service_->GetPendingCommandCount();
+        snapshot.lfc_exact_hits = lfc_service_->GetExactHitCount();
+        snapshot.lfc_exact_misses = lfc_service_->GetExactMissCount();
+        snapshot.lfc_lod_hits = lfc_service_->GetLodHitCount();
+        snapshot.lfc_generated_nodes = lfc_service_->GetGeneratedNodeCount();
+    }
+    {
+        std::lock_guard lock(gameplay_debug_mutex_);
+        gameplay_debug_snapshot_ = std::move(snapshot);
+    }
 }
 
 void MacroMCApp::StageS0_Registry() {
@@ -561,6 +710,11 @@ void MacroMCApp::StageS0_Registry() {
         cam_chunk = BlockWorldToChunkCoord(cam_block);
     }
     streamer_->Tick(cam_chunk);
+
+    if (lfc_service_ && render_ctx_) {
+        const auto requests = render_ctx_->ConsumeLFCRequests();
+        lfc_service_->Tick(cam_chunk, requests);
+    }
 
     // A visual exit (including visual -> mesh-only halo) or a completed grace
     // unload retires the renderer host record and stale gameplay results. Full
@@ -731,10 +885,14 @@ void MacroMCApp::RenderFrame() {
     view_->camera_.direction = snap.forward;
     view_->camera_.up = snap.up;
     view_->camera_.fov_Y = snap.fov_y_rad;
+    view_->camera_.near_plane = snap.near_plane;
+    view_->camera_.far_plane = snap.far_plane;
 
     std::vector<std::string> frame_export_requests;
     if (zmq_server_) frame_export_requests = zmq_server_->PollEvents();
-    if (zmq_server_ && zmq_server_->ConsumeReloadShadersRequest()) {
+    const bool zmq_reload_requested = zmq_server_ && zmq_server_->ConsumeReloadShadersRequest();
+    const bool ui_reload_requested = debug_shader_reload_requested_.exchange(false);
+    if (zmq_reload_requested || ui_reload_requested) {
         RHI::Get().WaitForIdle();
         RDGShaderLibrary::Get().RecompileUpdatedCachedShaders();
         std::vector<AppZmqServer::ShaderReloadError> errors;
@@ -742,20 +900,47 @@ void MacroMCApp::RenderFrame() {
             errors.push_back({info.shader_name, info.source_location, info.error_message});
         }
         const bool reload_ok = errors.empty();
-        zmq_server_->ReplyReloadShaders(reload_ok, std::move(errors));
+        if (zmq_reload_requested && zmq_server_)
+            zmq_server_->ReplyReloadShaders(reload_ok, std::move(errors));
+    }
+    uint32_t debug_steps = debug_step_frames_remaining_.load(std::memory_order_acquire);
+    bool consume_debug_step = false;
+    if (debug_steps > 0) {
+        consume_debug_step = debug_step_frames_remaining_.compare_exchange_strong(
+            debug_steps, debug_steps - 1, std::memory_order_acq_rel);
     }
     const bool should_render_scene = !render_suspended_.load(std::memory_order_acquire)
-        || one_frame_rendering_requested_.exchange(false, std::memory_order_acq_rel);
+        || one_frame_rendering_requested_.exchange(false, std::memory_order_acq_rel)
+        || consume_debug_step;
 
     RenderGraphBuilder builder;
     auto backbuffer = builder.Import(RHI::Get().GetBackBuffer());
-    builder.AddPass("ClearBackBuffer", RDGPassType::kGeneric, {}, {}, {}, {},
-        [bf = backbuffer]([[maybe_unused]] RDGPass* pass, RHICommandQueueGraphics& queue) {
-            queue.ClearTexture(bf->GetRHI(), {0, 0, 0, 1});
-        })->AddTextureH(backbuffer, RDGTextureUsageType::kTransferWrite);
+    const auto backbuffer_desc = backbuffer->GetDesc();
+    const bool snapshot_matches = suspended_scene_color_
+        && suspended_scene_color_->GetDesc().format == backbuffer_desc.format
+        && suspended_scene_color_->GetDesc().dimensions.width == backbuffer_desc.dimensions.width
+        && suspended_scene_color_->GetDesc().dimensions.height == backbuffer_desc.dimensions.height;
+    if (!should_render_scene && snapshot_matches) {
+        RenderSuspendedDisplay(builder, backbuffer, suspended_scene_color_.Raw());
+    } else {
+        builder.AddPass("ClearBackBuffer", RDGPassType::kGeneric, {}, {}, {}, {},
+            [bf = backbuffer]([[maybe_unused]] RDGPass* pass, RHICommandQueueGraphics& queue) {
+                queue.ClearTexture(bf->GetRHI(), {0, 0, 0, 1});
+            })->AddTextureH(backbuffer, RDGTextureUsageType::kTransferWrite);
+    }
 
     TRef<RendererExports> exports;
-    if (should_render_scene) exports = Renderer::Get().Render(view_.get(), builder);
+    if (should_render_scene) {
+        exports = Renderer::Get().Render(view_.get(), builder);
+        if (!snapshot_matches) {
+            suspended_scene_color_ = RDGTexture::Create2D(
+                backbuffer_desc.dimensions.width, backbuffer_desc.dimensions.height,
+                backbuffer_desc.format,
+                RHITextureUsageFlagBits::kTransfer | RHITextureUsageFlagBits::kShaderResource);
+            suspended_scene_color_->SetName("MacroMCSuspendedScene");
+        }
+        Helpers::CopyTexture(builder, backbuffer, suspended_scene_color_.Raw());
+    }
 
     auto find_binding = [](const std::string& name) -> const AppZmqExportBinding* {
         for (const auto& binding : GetMacroMCFrameExportBindings()) {
@@ -766,6 +951,12 @@ void MacroMCApp::RenderFrame() {
 
     bool any_export_requests_pending = false;
     tonemapped_color_export_ = {};
+    const bool wants_backbuffer = std::ranges::any_of(frame_export_requests,
+        [](const std::string& name) { return name == "backbuffer"; });
+    if (wants_backbuffer) {
+        backbuffer->SetExport();
+        any_export_requests_pending = true;
+    }
     if (exports && !frame_export_requests.empty()) {
         const bool wants_color = std::ranges::any_of(frame_export_requests, [](const std::string& name) {
             return name == "color";
@@ -798,7 +989,7 @@ void MacroMCApp::RenderFrame() {
         }
 
         for (const auto& name : frame_export_requests) {
-            if (name.rfind("rdg:", 0) == 0) continue;
+            if (name == "backbuffer" || name.rfind("rdg:", 0) == 0) continue;
             const auto* binding = find_binding(name);
             if (!binding) continue;
             if (binding->is_tonemapped) {
@@ -860,7 +1051,7 @@ void MacroMCApp::RenderFrame() {
     auto graph = builder.Compile("MacroMCFrame");
     graph->Execute(pool_.Raw());
 
-    if (any_export_requests_pending && exports) {
+    if (any_export_requests_pending) {
         RHI::Get().WaitForIdle();
         exported_render_results_.clear();
         std::vector<std::string> skipped_exports;
@@ -869,10 +1060,13 @@ void MacroMCApp::RenderFrame() {
             const auto* binding = find_binding(name);
             RDGTexture* texture = nullptr;
             PixelFormatType format = PixelFormatType::kUnknown;
-            if (binding && binding->is_tonemapped) {
+            if (name == "backbuffer") {
+                texture = backbuffer;
+                format = backbuffer->GetDesc().format;
+            } else if (binding && binding->is_tonemapped) {
                 texture = tonemapped_color_export_.Raw();
                 format = PixelFormatType::kB8G8R8A8_SRGB;
-            } else if (binding) {
+            } else if (binding && exports) {
                 texture = exports->GetTexture(binding->export_id);
                 if (texture) format = texture->GetDesc().format;
             }
@@ -937,7 +1131,7 @@ void MacroMCApp::RunSingleThreaded() {
     auto last_tick_wall = std::chrono::steady_clock::now() -
         std::chrono::duration_cast<std::chrono::steady_clock::duration>(
             std::chrono::duration<double>(kFixedTickDt));
-    while (!glfwWindowShouldClose(window_)) {
+    while (!stop_requested_.load(std::memory_order_relaxed) && !glfwWindowShouldClose(window_)) {
         const float frame_dt = pacer.BeginFrame();
         // Clear app-level key edges before GLFW fills them this frame.
         if (input_) input_->BeginFrame();
@@ -946,6 +1140,9 @@ void MacroMCApp::RunSingleThreaded() {
         // Esc toggles the menu (cursor + player input).
         if (input_ && input_->WasKeyPressed(input::Key::kEscape)) {
             ToggleMenu();
+        }
+        if (input_ && input_->WasKeyPressed(input::Key::kGrave)) {
+            ToggleConsole();
         }
 
         // Input arbitration: any focused/hovered ImGui panel owns the keyboard
@@ -957,15 +1154,7 @@ void MacroMCApp::RunSingleThreaded() {
             input_->SetGameplayEnabled(!menu_open_ && !ui_owns_input);
         }
 
-        if (ui_) {
-            ui_frame_ms_ = pacer.GetLastWorkSeconds() * 1000.0f;
-            const float fps = frame_dt > 0.0f ? 1.0f / frame_dt : 0.0f;
-            ui_fps_ = ui_fps_ > 0.0f ? ui_fps_ * 0.9f + fps * 0.1f : fps;
-            ui_->BeginFrame(frame_dt);
-            ui_->TickPanels();
-            ui_->DrawPanels();
-            ui_->EndFrame();
-        }
+        TickUi(frame_dt);
 
         // Player input controller: consumes this frame's input, applies look,
         // and publishes the intent for the client tick and the gameplay thread.
@@ -1027,7 +1216,7 @@ void MacroMCApp::RunMultiThreaded() {
     // controller runs here and publishes its view every frame, so a slow
     // gameplay tick cannot freeze it.
     FramePacer pacer(ResolveFrameRateHz(window_));
-    while (!glfwWindowShouldClose(window_)) {
+    while (!stop_requested_.load(std::memory_order_relaxed) && !glfwWindowShouldClose(window_)) {
         const float frame_dt = pacer.BeginFrame();
         if (input_) input_->BeginFrame();
         glfwPollEvents();
@@ -1036,6 +1225,17 @@ void MacroMCApp::RunMultiThreaded() {
         if (input_ && input_->WasKeyPressed(input::Key::kEscape)) {
             ToggleMenu();
         }
+        if (input_ && input_->WasKeyPressed(input::Key::kGrave)) {
+            ToggleConsole();
+        }
+
+        if (input_) {
+            const bool ui_owns_input = ui_ &&
+                (ui_->WantCaptureKeyboard() ||
+                 (!input_->IsMouseCaptured() && ui_->WantCaptureMouse()));
+            input_->SetGameplayEnabled(!menu_open_ && !ui_owns_input);
+        }
+        TickUi(frame_dt);
 
         // Commands the gameplay thread posted to the main thread.
         gameplay_to_main_.Drain();
@@ -1143,6 +1343,8 @@ void MacroMCApp::PublishPlayerView() {
     view.forward = player_->GetForward();
     view.up = glm::vec3(0.0f, 1.0f, 0.0f);
     view.fov_y_rad = view_fov_y_rad_;
+    view.near_plane = view_near_plane_;
+    view.far_plane = view_far_plane_;
     render_ctx_->PublishView(view);
 }
 
@@ -1175,6 +1377,15 @@ void MacroMCApp::DumpGameplayDebugInfo() {
            streamer_ ? streamer_->GetDirtySetSize() : 0,
            mesh_requests_.size(), meshes_in_flight_.size(), pending_uploads_.size(),
            pending_removals_.size());
+    if (lfc_service_) {
+        MI_LOG(MIInfraLogType::kInfo,
+            "MacroMC LFC service cached={} jobs={} pending_commands={} exact_hits={} "
+            "exact_misses={} lod_hits={} generated_nodes={}",
+            lfc_service_->GetCachedNodeCount(), lfc_service_->GetInflightJobCount(),
+            lfc_service_->GetPendingCommandCount(), lfc_service_->GetExactHitCount(),
+            lfc_service_->GetExactMissCount(), lfc_service_->GetLodHitCount(),
+            lfc_service_->GetGeneratedNodeCount());
+    }
 }
 
 void MacroMCApp::SetMenuOpen(bool open) {
@@ -1185,7 +1396,10 @@ void MacroMCApp::SetMenuOpen(bool open) {
         input_->SetGameplayEnabled(!open);
         if (open) (void) input_->ConsumeViewDelta();
     }
-    if (ui_) SetConsoleVisible(open);
+    if (ui_) {
+        SetConsoleVisible(open);
+        SetDebugVisible(open);
+    }
     MI_LOG(MIInfraLogType::kInfo, "MacroMC: menu {}", open ? "open" : "closed");
 }
 
@@ -1205,27 +1419,241 @@ bool MacroMCApp::PostToMainThread(ThreadCommandQueue::Command command) {
     return false;
 }
 
+mi::CommandExecuteResult MacroMCApp::ExecuteConsoleCommand(const mi::CommandMatchResult& match) {
+    if (!match.command) return {false, "invalid command", {}};
+    const bool on_main = std::this_thread::get_id() == main_thread_id_;
+    const bool on_gameplay = GetCurrentThreadType() == ThreadType::kGameplayThread;
+    const bool on_render = GetCurrentThreadType() == ThreadType::kRenderThread;
+    const std::string_view name = match.command->GetName();
+    const bool main_command = name.starts_with("mc.player.") || name.starts_with("mc.ui.")
+        || name.starts_with("mc.camera.") || name == "mc.menu";
+    const bool gameplay_command = name.starts_with("mc.profiler.");
+    const bool thread_safe_command = name == "mc.debug.dump" || name == "mc.quit";
+
+    auto execute = [this, match] {
+        const auto result = match.command->Execute(match);
+        if (!result.message.empty()) {
+            MI_LOG(result.ok ? MIInfraLogType::kInfo : MIInfraLogType::kWarning,
+                "{}", result.message);
+        }
+    };
+    if (bypass_render_thread_ || thread_safe_command
+        || (main_command && on_main) || (gameplay_command && on_gameplay)
+        || (!main_command && !gameplay_command && on_render)) {
+        return match.command->Execute(match);
+    }
+
+    bool queued = false;
+    std::string target;
+    if (main_command) {
+        target = "main";
+        queued = PostToMainThread(std::move(execute));
+    } else if (gameplay_command) {
+        target = "gameplay";
+        queued = PostToGameplayThread(std::move(execute));
+    } else if (render_ctx_) {
+        target = "render";
+        queued = render_ctx_->ExecuteOnRenderThread(std::move(execute));
+    }
+    if (!queued) return {false, "failed to queue command", {}};
+    return {true, "queued on " + target + " thread", {}};
+}
+
 // =============================================================================
 // UI panel data
 // =============================================================================
+void MacroMCApp::TickUi(float frame_dt) {
+    if (!ui_) return;
+    ui_frame_ms_ = frame_dt * 1000.0f;
+    const float fps = frame_dt > 0.0f ? 1.0f / frame_dt : 0.0f;
+    ui_fps_ = ui_fps_ > 0.0f ? ui_fps_ * 0.9f + fps * 0.1f : fps;
+    ui_->BeginFrame(frame_dt);
+    ui_->TickPanels();
+    ui_->DrawPanels();
+    ui_->EndFrame();
+}
+
+void MacroMCApp::ToggleConsole() {
+    if (!ui_) return;
+    const bool visible = !IsConsoleVisible();
+    SetConsoleVisible(visible);
+    if (!input_) return;
+    if (visible) {
+        input_->SetMouseCaptured(false);
+        input_->SetGameplayEnabled(false);
+        (void) input_->ConsumeViewDelta();
+    } else {
+        input_->SetMouseCaptured(!menu_open_);
+        input_->SetGameplayEnabled(!menu_open_);
+    }
+}
+
 ui::UiStatus MacroMCApp::MakeUiStatus() const {
     ui::UiStatus status;
     status.fps = ui_fps_;
     status.frame_ms = ui_frame_ms_;
-    status.frame_index = render_frame_count_;
-    status.tick_index = tick_index_;
-    if (chunk_registry_) {
-        status.chunks = static_cast<uint32_t>(chunk_registry_->GetEntryCount());
+    status.frame_index = render_frame_count_.load(std::memory_order_relaxed);
+    GameplayDebugSnapshot snapshot;
+    {
+        std::lock_guard lock(gameplay_debug_mutex_);
+        snapshot = gameplay_debug_snapshot_;
     }
-    status.uploads_pending = static_cast<uint32_t>(pending_uploads_.size());
-    status.meshes_in_flight = static_cast<uint32_t>(meshes_in_flight_.size());
+    status.tick_index = snapshot.tick_index;
+    status.chunks = static_cast<uint32_t>(snapshot.registry_entries);
+    status.uploads_pending = static_cast<uint32_t>(snapshot.pending_uploads);
+    status.meshes_in_flight = static_cast<uint32_t>(snapshot.meshes_in_flight);
     return status;
 }
 
+ui::DebugPanelSnapshot MacroMCApp::MakeDebugPanelSnapshot() {
+    ui::DebugPanelSnapshot result;
+    if (player_) {
+        result.camera.position = player_->GetPosition();
+        result.camera.yaw_degrees = glm::degrees(player_->GetYaw());
+        result.camera.pitch_degrees = glm::degrees(player_->GetPitch());
+    }
+    result.camera.fov_y_degrees = glm::degrees(view_fov_y_rad_);
+    result.camera.near_plane = view_near_plane_;
+    result.camera.far_plane = view_far_plane_;
+    result.render_suspended = IsRenderSuspended();
+    result.bookmark_names = GetCameraBookmarkNames();
+    {
+        std::lock_guard lock(gameplay_debug_mutex_);
+        const auto& s = gameplay_debug_snapshot_;
+        result.streaming.registry_chunks = static_cast<uint32_t>(s.registry_entries);
+        result.streaming.envelope_chunks = static_cast<uint32_t>(s.envelope);
+        result.streaming.pending_uploads = static_cast<uint32_t>(s.pending_uploads);
+        result.streaming.meshes_in_flight = static_cast<uint32_t>(s.meshes_in_flight);
+        result.streaming.lfc_generation_jobs = static_cast<uint32_t>(s.lfc_jobs);
+        result.streaming.lfc_cached_nodes = static_cast<uint32_t>(s.lfc_cached);
+    }
+    if (render_ctx_) {
+        const auto snapshot = render_ctx_->GetDebugSnapshot();
+        const auto& s = snapshot.shells.lfc;
+        result.render.registered_nodes = s.registered_nodes;
+        result.render.host_nodes = s.host_nodes;
+        result.render.resident_nodes = s.resident_nodes;
+        result.render.uploading_nodes = s.uploading_nodes;
+        result.render.pending_requests = s.pending_requests;
+        result.render.raster_nodes = s.raster_nodes;
+        result.render.rt_nodes = s.rt_nodes;
+        result.render.raster_fallback_nodes = s.raster_fallback_nodes;
+        result.render.rt_fallback_nodes = s.rt_fallback_nodes;
+        result.render.rt_revision = s.rt_instances_revision;
+    }
+    return result;
+}
+
+MacroMCCameraBookmark MacroMCApp::CaptureCameraBookmark(std::string name) const {
+    MacroMCCameraBookmark bookmark;
+    bookmark.name = std::move(name);
+    if (player_) {
+        bookmark.position = player_->GetPosition();
+        bookmark.direction = player_->GetForward();
+    }
+    bookmark.fov_y = view_fov_y_rad_;
+    bookmark.near_plane = view_near_plane_;
+    bookmark.far_plane = view_far_plane_;
+    return bookmark;
+}
+
+void MacroMCApp::PersistConfig() {
+    if (config_path_.empty()) return;
+    if (ui_) {
+        if (auto* console = ui_->Console()) config_.console_history = console->GetHistory();
+        config_.show_console = IsConsoleVisible();
+        config_.show_debug = IsDebugVisible();
+    }
+    const auto result = SaveMacroMCConfig(config_path_, config_);
+    if (!result.ok()) MI_WARN("MacroMC config save failed: {}", result.message);
+}
+
+bool MacroMCApp::SaveCameraBookmark(std::string name) {
+    if (name.empty()) {
+        size_t suffix = config_.bookmarks.size() + 1;
+        do {
+            name = "camera_" + std::to_string(suffix++);
+        } while (std::ranges::any_of(config_.bookmarks,
+            [&](const auto& b) { return b.name == name; }));
+    }
+    if (std::ranges::any_of(config_.bookmarks, [&](const auto& b) { return b.name == name; })) {
+        MI_WARN("Camera bookmark '{}' already exists.", name);
+        return false;
+    }
+    config_.bookmarks.push_back(CaptureCameraBookmark(name));
+    PersistConfig();
+    MI_INFO("Saved camera bookmark '{}'.", name);
+    return true;
+}
+
+bool MacroMCApp::ApplyCameraBookmark(size_t index) {
+    if (index >= config_.bookmarks.size() || !player_) return false;
+    const auto& bookmark = config_.bookmarks[index];
+    player_->SnapTo(bookmark.position);
+    const glm::vec3 direction = glm::normalize(bookmark.direction);
+    player_->SetViewAngles(std::atan2(direction.x, -direction.z),
+        std::asin(std::clamp(direction.y, -1.0f, 1.0f)));
+    view_fov_y_rad_ = bookmark.fov_y;
+    view_near_plane_ = bookmark.near_plane;
+    view_far_plane_ = bookmark.far_plane;
+    PublishPlayerView();
+    MI_INFO("Applied camera bookmark '{}'.", bookmark.name);
+    return true;
+}
+
+bool MacroMCApp::ApplyCameraBookmark(const std::string& name) {
+    for (size_t i = 0; i < config_.bookmarks.size(); ++i) {
+        if (config_.bookmarks[i].name == name) return ApplyCameraBookmark(i);
+    }
+    return false;
+}
+
+bool MacroMCApp::UpdateCameraBookmark(size_t index) {
+    if (index >= config_.bookmarks.size()) return false;
+    const std::string name = config_.bookmarks[index].name;
+    config_.bookmarks[index] = CaptureCameraBookmark(name);
+    PersistConfig();
+    MI_INFO("Updated camera bookmark '{}'.", name);
+    return true;
+}
+
+bool MacroMCApp::UpdateCameraBookmark(const std::string& name) {
+    for (size_t i = 0; i < config_.bookmarks.size(); ++i) {
+        if (config_.bookmarks[i].name == name) return UpdateCameraBookmark(i);
+    }
+    return false;
+}
+
+bool MacroMCApp::DeleteCameraBookmark(size_t index) {
+    if (index >= config_.bookmarks.size()) return false;
+    const std::string name = config_.bookmarks[index].name;
+    config_.bookmarks.erase(config_.bookmarks.begin() + index);
+    PersistConfig();
+    MI_INFO("Deleted camera bookmark '{}'.", name);
+    return true;
+}
+
+bool MacroMCApp::DeleteCameraBookmark(const std::string& name) {
+    for (size_t i = 0; i < config_.bookmarks.size(); ++i) {
+        if (config_.bookmarks[i].name == name) return DeleteCameraBookmark(i);
+    }
+    return false;
+}
+
+std::vector<std::string> MacroMCApp::GetCameraBookmarkNames() const {
+    std::vector<std::string> names;
+    names.reserve(config_.bookmarks.size());
+    for (const auto& bookmark : config_.bookmarks) names.push_back(bookmark.name);
+    return names;
+}
+
 void MacroMCApp::SetConsoleVisible(bool visible) {
-    if (!ui_) return;
-    if (auto* console = ui_->Console()) {
-        console->SetVisible(visible);
+    if (ui_) {
+        if (auto* console = ui_->Console()) console->SetVisible(visible);
+    }
+    if (config_.show_console != visible) {
+        config_.show_console = visible;
+        PersistConfig();
     }
 }
 
@@ -1235,6 +1663,18 @@ bool MacroMCApp::IsConsoleVisible() const {
         return console->IsVisible();
     }
     return false;
+}
+
+void MacroMCApp::SetDebugVisible(bool visible) {
+    if (debug_panel_) debug_panel_->SetVisible(visible);
+    if (config_.show_debug != visible) {
+        config_.show_debug = visible;
+        PersistConfig();
+    }
+}
+
+bool MacroMCApp::IsDebugVisible() const {
+    return debug_panel_ && debug_panel_->IsVisible();
 }
 
 MACROMC_NAMESPACE_END

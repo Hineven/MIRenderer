@@ -6,6 +6,7 @@ add_library(macromc_world STATIC
     src/palette.cpp
     src/sub_chunk.cpp
     src/chunk_data.cpp
+    src/chunk_codec.cpp
     src/shell_data.cpp
     src/world_data.cpp
     src/chunk_registry.cpp
@@ -22,6 +23,7 @@ target_link_libraries(macromc_world PUBLIC
     macromc_prof
     macromc_public_headers
     glm::glm
+    xxHash::xxhash
 )
 
 # Fix MSVC parallel compilation PDB lock

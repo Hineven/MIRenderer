@@ -139,10 +139,14 @@ bool ParseArgs(int argc, char** argv, Options& opt) {
             if (mode == "d8") opt.config.erosion_flow_mode = 0;
             else if (mode == "dinf") opt.config.erosion_flow_mode = 1;
             else if (mode == "sd8") opt.config.erosion_flow_mode = 2;
+            else if (mode == "mfd") opt.config.erosion_flow_mode = 3;
             else {
-                std::fprintf(stderr, "unknown flow mode: %s (expected d8, dinf or sd8)\n", v);
+                std::fprintf(stderr, "unknown flow mode: %s (expected d8, dinf, sd8 or mfd)\n", v);
                 return false;
             }
+        } else if (arg == "--mfd-exp") {
+            if (!(v = need_value(i))) return false;
+            opt.config.mfd_slope_exponent = static_cast<float>(std::atof(v));
         } else if (arg == "--k") {
             if (!(v = need_value(i))) return false;
             opt.config.spl_k_base = static_cast<float>(std::atof(v));
@@ -166,6 +170,12 @@ bool ParseArgs(int argc, char** argv, Options& opt) {
         } else if (arg == "--uplift-variation") {
             if (!(v = need_value(i))) return false;
             opt.config.orogen_uplift_variation = static_cast<float>(std::atof(v));
+        } else if (arg == "--uplift-detail") {
+            if (!(v = need_value(i))) return false;
+            opt.config.orogen_uplift_detail_amplitude = static_cast<float>(std::atof(v));
+        } else if (arg == "--uplift-detail-wl") {
+            if (!(v = need_value(i))) return false;
+            opt.config.orogen_uplift_detail_wavelength_m = static_cast<float>(std::atof(v));
         } else if (arg == "--fault-segment") {
             if (!(v = need_value(i))) return false;
             opt.config.fault_segment_length_m = static_cast<float>(std::atof(v));
@@ -211,9 +221,10 @@ bool ParseArgs(int argc, char** argv, Options& opt) {
             std::printf("usage: macromc_terrain_tool [--preset local|full|final] "
                         "[--seed N] [--iterations N] "
                         "[--dt YEARS] [--stride N] [--diffusion-substeps N] "
-                        "[--diffusion F] [--sc F] [--flow-mode d8|dinf|sd8] [--jitter M] [--jitter-wl M] "
+                        "[--diffusion F] [--sc F] [--flow-mode d8|dinf|sd8|mfd] [--mfd-exp F] [--jitter M] [--jitter-wl M] "
                         "[--k F] [--uplift F] [--advection F] [--advection-stride N] [--advection-bilinear] "
                         "[--pro-width M] [--retro-width M] [--uplift-variation F] "
+                        "[--uplift-detail F] [--uplift-detail-wl M] "
                         "[--fault-segment M] [--layer-thickness M] "
                         "[--initial-detail M] [--river-area M2] [--extent M] [--cell M] "
                         "[--center-x M] [--center-z M] [--cache PATH|--no-cache] "

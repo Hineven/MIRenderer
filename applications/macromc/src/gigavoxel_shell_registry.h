@@ -35,6 +35,11 @@ MACROMC_NAMESPACE_BEGIN
 // Threading: all methods are render-thread-only (called from
 // RenderThreadContext::ApplyCommand / the render loop).
 // =============================================================================
+struct GigaVoxelShellDebugStats {
+    mi::GigaVoxelStreamingStats streaming {};
+    mi::GigaVoxelLFCStreamingStats lfc {};
+};
+
 class GigaVoxelShellRegistry : public mi::NonCopyable, public mi::NonMovable {
 public:
     explicit GigaVoxelShellRegistry(mi::Scene * scene);
@@ -50,9 +55,13 @@ public:
     bool HandleCommand(UploadChunkMeshCmd & cmd, bool log_failure = true);
     void HandleCommand(UpdateSubchunkMeshCmd & cmd);
     void HandleCommand(const DestroyChunkMeshCmd & cmd);
+    void HandleCommand(const RegisterLFCNodeCmd & cmd);
+    void HandleCommand(const UploadLFCHostCmd & cmd);
+    void ConsumeLFCRequests(std::vector<GigaVoxelLFCRequestEnvelope> & out);
 
     bool Has(ShellId shell) const { return shells_.count(shell) > 0; }
     size_t GetShellCount() const { return shells_.size(); }
+    GigaVoxelShellDebugStats GetDebugStats() const;
     void DumpDebugInfo() const;
 
 private:

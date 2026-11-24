@@ -88,6 +88,7 @@ BEGIN_SHADER_PARAMETERS(DirectLightingShaderParameters)
     SHADER_RESOURCE_PARAMETER(RWStructuredBuffer, RWRayToTraceDirectionBuffer)
     SHADER_RESOURCE_PARAMETER(RWStructuredBuffer, RWRayToTraceStateBuffer)
     SHADER_RESOURCE_PARAMETER(RWStructuredBuffer, RWRayToTraceOriginScreenCoordBuffer)
+    SHADER_RESOURCE_PARAMETER(RWStructuredBuffer, RWRayToTraceOriginBuffer)
 
     SHADER_RESOURCE_PARAMETER(RWStructuredBuffer, RWShadowRayToTraceTMaxBuffer)
     SHADER_RESOURCE_PARAMETER(StructuredBuffer, ShadowRayToTraceTMaxBuffer)
@@ -98,6 +99,7 @@ BEGIN_SHADER_PARAMETERS(DirectLightingShaderParameters)
     SHADER_RESOURCE_PARAMETER(Texture2D, G_DepthTexture)
     SHADER_RESOURCE_PARAMETER(Texture2D, G_NormalTexture)
     SHADER_RESOURCE_PARAMETER(Texture2D, G_GeometryNormal)
+    SHADER_RESOURCE_PARAMETER(Texture2D, G_WorldPosition)
     SHADER_RESOURCE_PARAMETER(Texture2D, G_HiZBuffer)
     SHADER_RESOURCE_PARAMETER(Texture2D, G_HistoryDepthTexture)
     SHADER_RESOURCE_PARAMETER(Texture2D, G_FlagsTexture)
@@ -192,6 +194,7 @@ void Renderer::Render_ComputeDiffuseDirectLighting(RendererView *view, RenderGra
     ini.optional_macros = ini_macros;
 
     auto params = builder.Allocate<DirectLightingShaderParameters>();
+    bool use_visibility_world_position = false;
 
     uint32_t num_screen_pixels = view->film_width_ * view->film_height_;
 
@@ -209,6 +212,8 @@ void Renderer::Render_ComputeDiffuseDirectLighting(RendererView *view, RenderGra
     ray_to_trace_state->SetName("RayToTraceState");
     auto ray_to_trace_origin_screen_coords = builder.CreateBuffer<glm::uvec2>(num_screen_pixels);
     ray_to_trace_origin_screen_coords->SetName("RayToTraceOriginScreenCoord");
+    auto ray_to_trace_origin = builder.CreateBuffer<float>(num_screen_pixels * 3);
+    ray_to_trace_origin->SetName("RayToTraceOrigin");
 
     auto direct_lighting_radiance_estimate_texture = builder.CreateTexture2D(
         view->film_width_, view->film_height_, PixelFormatType::kR16G16B16A16_FLOAT
@@ -236,6 +241,7 @@ void Renderer::Render_ComputeDiffuseDirectLighting(RendererView *view, RenderGra
 
         auto DI_UB = builder.Allocate<DirectLightingUB>();
         FillUniformBufferForDirectLighting(view, DI_UB);
+        use_visibility_world_position = DI_UB->UseVisibilityWorldPosition != 0;
         params->DirectLighting_UB = DI_UB;
         auto directional_light_ub = builder.Allocate<DirectionalLightUniform>();
         FillUniformBufferForDirectionalLight(view, directional_light_ub);
@@ -269,6 +275,7 @@ void Renderer::Render_ComputeDiffuseDirectLighting(RendererView *view, RenderGra
         params->RWRayToTraceDirectionBuffer = ray_to_trace_direction.Raw();
         params->RWRayToTraceStateBuffer = ray_to_trace_state.Raw();
         params->RWRayToTraceOriginScreenCoordBuffer = ray_to_trace_origin_screen_coords.Raw();
+        params->RWRayToTraceOriginBuffer = ray_to_trace_origin.Raw();
 
         params->RWShadowRayToTraceTMaxBuffer = shadow_ray_to_trace_tmax.Raw();
         params->ShadowRayToTraceTMaxBuffer = shadow_ray_to_trace_tmax.Raw();
@@ -278,6 +285,7 @@ void Renderer::Render_ComputeDiffuseDirectLighting(RendererView *view, RenderGra
         params->G_DepthTexture = view->g_buffer_->G_depth_.Raw();
         params->G_NormalTexture = view->g_buffer_->G_normal_.Raw();
         params->G_GeometryNormal = view->g_buffer_->G_geometry_normal_.Raw();
+        params->G_WorldPosition = view->g_buffer_->G_world_position_.Raw();
         params->G_HiZBuffer = view->hzb_.Raw();
         params->G_HistoryDepthTexture = view->persistent_data_->g_buffer_data_->prev_G_depth_.Raw();
         params->G_FlagsTexture = view->g_buffer_->G_flags_.Raw();
@@ -341,8 +349,8 @@ void Renderer::Render_ComputeDiffuseDirectLighting(RendererView *view, RenderGra
             ray_to_trace_list.Raw(),
             ray_to_trace_direction.Raw(),
             ray_to_trace_state.Raw(),
-            ray_to_trace_origin_screen_coords.Raw(),
-            nullptr,
+            use_visibility_world_position ? nullptr : ray_to_trace_origin_screen_coords.Raw(),
+            use_visibility_world_position ? ray_to_trace_origin.Raw() : nullptr,
             shadow_ray_to_trace_tmax.Raw(),
             shadow_ray_to_trace_transmittance.Raw()
         );

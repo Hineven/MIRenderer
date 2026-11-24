@@ -33,7 +33,8 @@ StructuredBuffer<GigaVoxelInstanceRTHeader> GigaVoxelInstanceRTHeaderBuffer;
 StructuredBuffer<GigaVoxelChunkNonEmptySubchunkMetadata> GigaVoxelChunkNonEmptySubchunkMetadataBuffer;
 
 // Per-triangle material table (one uint per triangle, chunk index-buffer order).
-// Low 16 bits: atlas tile index. High 16 bits: reserved material flags.
+// Atlas mode uses the low 16 bits as a tile index. Direct RGB8 mode stores R,
+// G and B in bits 0..23 and the opaque flag in bit 31.
 StructuredBuffer<uint> GigaVoxelMaterialBuffer;
 
 // =============================================================================
@@ -114,6 +115,24 @@ float4 SampleGigaVoxelBlockAtlas(
     return GetBindlessSRV(GV.AtlasBindlessIndex).SampleLevel(PointWrapSampler, AtlasUV, 0);
 }
 
+float4 SampleGigaVoxelChunkMaterial(
+    GigaVoxelHeader GV,
+    GigaVoxelChunkHeader CH,
+    uint MaterialEntry,
+    float3 ChunkLocalPosition,
+    float3 FaceNormal
+) {
+    if (CH.MaterialMode == GIGA_VOXEL_MATERIAL_MODE_DIRECT_RGB8) {
+        float3 Color = float3(MaterialEntry & 0xFFu,
+                              (MaterialEntry >> 8) & 0xFFu,
+                              (MaterialEntry >> 16) & 0xFFu) / 255.0;
+        float Opacity = (MaterialEntry & GIGA_VOXEL_DIRECT_COLOR_OPAQUE_MASK) != 0 ? 1.0 : 0.0;
+        return float4(Color, Opacity);
+    }
+    return SampleGigaVoxelBlockAtlas(
+        GV, ChunkLocalPosition, FaceNormal, GigaVoxelAtlasTileOriginUV(MaterialEntry & 0xFFFFu));
+}
+
 // =============================================================================
 // Evaluate a GigaVoxel RT hit into an IntersectionMaterial.
 //
@@ -159,7 +178,6 @@ IntersectionMaterial EvaluateGigaVoxelRenderableIntersectionMaterial (
     // index-slot order.
     uint MaterialEntry = GigaVoxelMaterialBuffer[
         CH.MaterialTableOffset + SubchunkIndexOffset / 3 + PrimitiveIndex];
-    uint TileIndex = MaterialEntry & 0xFFFFu;
     uint IndexOffset = CH.IndexOffset + SubchunkIndexOffset + SubchunkPrimitiveIndex * 3;
     // Index values are subchunk-local; add both vertex bases.
     uint VertexBase = CH.VertexOffset + Subchunk.SubchunkVertexOffset;
@@ -194,8 +212,8 @@ IntersectionMaterial EvaluateGigaVoxelRenderableIntersectionMaterial (
 
     // One atlas tile per block, derived from the chunk-local position and face
     // normal; the tile index comes from the per-triangle material table.
-    float4 AlbedoOpacity = SampleGigaVoxelBlockAtlas(
-        GV, LocalPosition, LocalGeoNormal, GigaVoxelAtlasTileOriginUV(TileIndex));
+    float4 AlbedoOpacity = SampleGigaVoxelChunkMaterial(
+        GV, CH, MaterialEntry, LocalPosition, LocalGeoNormal);
     Intersection.Albedo = AlbedoOpacity.rgb;
     Intersection.Opacity = AlbedoOpacity.a;
 
@@ -241,7 +259,6 @@ IntersectionMaterial EvaluateGigaVoxelRenderableIntersectionMaterial (
     // index-slot order.
     uint MaterialEntry = GigaVoxelMaterialBuffer[
         CH.MaterialTableOffset + SubchunkIndexOffset / 3 + PrimitiveIndex];
-    uint TileIndex = MaterialEntry & 0xFFFFu;
     uint IndexOffset = CH.IndexOffset + SubchunkIndexOffset + SubchunkPrimitiveIndex * 3;
     // Index values are subchunk-local; add both vertex bases.
     uint VertexBase = CH.VertexOffset + Subchunk.SubchunkVertexOffset;
@@ -272,8 +289,8 @@ IntersectionMaterial EvaluateGigaVoxelRenderableIntersectionMaterial (
     Intersection.ShadingNormal  = Intersection.GeometryNormal;
 
     // One atlas tile per block; the tile index comes from the per-triangle table.
-    float4 AlbedoOpacity = SampleGigaVoxelBlockAtlas(
-        GV, LocalPosition, LocalGeoNormal, GigaVoxelAtlasTileOriginUV(TileIndex));
+    float4 AlbedoOpacity = SampleGigaVoxelChunkMaterial(
+        GV, CH, MaterialEntry, LocalPosition, LocalGeoNormal);
     Intersection.Albedo = AlbedoOpacity.rgb;
     Intersection.Opacity = AlbedoOpacity.a;
 
@@ -327,7 +344,6 @@ IntersectionMaterial EvaluateGigaVoxelVisibilityIntersectionMaterial (
     // Per-triangle material. The table is stored in chunk index-slot order.
     uint MaterialEntry = GigaVoxelMaterialBuffer[
         CH.MaterialTableOffset + Subchunk.SubchunkIndexOffset / 3 + ChunkPrimitiveIndex];
-    uint TileIndex = MaterialEntry & 0xFFFFu;
 
     // Resolve the triangle's 3 indices. Index values are subchunk-local; add
     // both the chunk and subchunk vertex bases.
@@ -361,8 +377,8 @@ IntersectionMaterial EvaluateGigaVoxelVisibilityIntersectionMaterial (
     Intersection.GeometryNormal = GeometryNormal;
     Intersection.ShadingNormal  = GeometryNormal;
 
-    float4 AlbedoOpacity = SampleGigaVoxelBlockAtlas(
-        GV, LocalPosition, LocalGeoNormal, GigaVoxelAtlasTileOriginUV(TileIndex));
+    float4 AlbedoOpacity = SampleGigaVoxelChunkMaterial(
+        GV, CH, MaterialEntry, LocalPosition, LocalGeoNormal);
     Intersection.Albedo = AlbedoOpacity.rgb;
     Intersection.Opacity = AlbedoOpacity.a;
 

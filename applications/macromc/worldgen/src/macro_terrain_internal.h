@@ -76,6 +76,8 @@ struct TerrainScratch {
     // the complement. Allocated only by the experimental erosion routing mode.
     std::vector<int32_t> secondary_receiver;
     std::vector<float> secondary_weight;
+    // Eight slope-weighted fractions per cell for the experimental MFD router.
+    std::vector<float> flow_weights;
     std::vector<float> spl_snapshot;  // start-of-iteration height for parallel SPL
     MacroTerrainTrace* trace = nullptr; // optional generation-only diagnostics
 

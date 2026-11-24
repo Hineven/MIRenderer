@@ -11,6 +11,8 @@ set(SOURCES
         mi_volume_grid.cpp
         mi_giga_voxel.cpp
         mi_giga_voxel_streaming.cpp
+        mi_giga_voxel_lod.cpp
+        mi_giga_voxel_lod_streaming.cpp
         mi_giga_voxel_heap.cpp
         mi_renderable.cpp
         mi_scene.cpp

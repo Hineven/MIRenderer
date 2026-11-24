@@ -92,12 +92,31 @@ struct DestroyChunkMeshCmd {
     ChunkCoord coord {};
 };
 
+struct RegisterLFCNodeCmd {
+    ShellId shell = kInvalidShellId;
+    mi::GigaVoxelLFCNodeKey key {};
+    mi::GigaVoxelLFCNodeDesc desc {};
+};
+
+struct UploadLFCHostCmd {
+    ShellId shell = kInvalidShellId;
+    mi::GigaVoxelLFCNodeKey key {};
+    mi::GigaVoxelHostMesh mesh {};
+};
+
+struct GigaVoxelLFCRequestEnvelope {
+    ShellId shell = kInvalidShellId;
+    mi::GigaVoxelLFCRequest request {};
+};
+
 using RenderCommand = std::variant<
     CreateGigaVoxelShellCmd,
     DestroyGigaVoxelShellCmd,
     UploadChunkMeshCmd,
     UpdateSubchunkMeshCmd,
-    DestroyChunkMeshCmd>;
+    DestroyChunkMeshCmd,
+    RegisterLFCNodeCmd,
+    UploadLFCHostCmd>;
 
 // SPSC lock-free ring. gameplay = single producer, render = single consumer.
 // Budget 16384 matches the RHI resource-recycle queue (rhi.h) — generous for a

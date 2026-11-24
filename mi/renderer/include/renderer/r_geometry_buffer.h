@@ -32,6 +32,8 @@ struct GeometryBufferData : public RefCounted<> {
     TRef<RDGTexture> G_emission_;
     TRef<RDGTexture> G_metallic_roughness_;
     TRef<RDGTexture> G_motion_vector_;
+    // Exact decoded surface position from Visibility + barycentrics.
+    TRef<RDGTexture> G_world_position_;
 
     // Flags (R8Uint)
     TRef<RDGTexture> G_flags_;

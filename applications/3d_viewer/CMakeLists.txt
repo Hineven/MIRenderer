@@ -31,6 +31,7 @@ find_package(argparse CONFIG REQUIRED)
 add_resources(3d_viewer shaders "shaders/*.hlsl")
 add_resources(3d_viewer assets  "assets/*")
 add_resources(3d_viewer scene_config "viewer_scene.json")
+add_resources(3d_viewer lfc_scene_config "viewer_lfc_test.json")
 
 target_link_libraries(3d_viewer PUBLIC infra core rhi rdg renderer util glfw app_zmq PRIVATE argparse::argparse macromc_meshing macromc_worldgen macromc_gigavoxel_bridge)
 

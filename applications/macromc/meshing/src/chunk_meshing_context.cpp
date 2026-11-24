@@ -222,6 +222,12 @@ std::shared_ptr<VoxelMeshJobResult> ChunkMeshingContext::GetResult(ChunkCoord co
     return entry.result;
 }
 
+void ChunkMeshingContext::WaitForAll() {
+    for (auto& [coord, entry] : chunks_) {
+        if (entry.task_group) entry.task_group->WaitAll();
+    }
+}
+
 void ChunkMeshingContext::CancelAndWaitAll() {
     for (auto& [coord, entry] : chunks_) {
         if (entry.task_group) entry.task_group->CancelAll();

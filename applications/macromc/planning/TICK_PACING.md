@@ -159,7 +159,8 @@ S4 是唯一越界的 runner,与 N+1 各 stage 在网格上逐行验证无写冲
 
 | 子系统 | 主 stage | 附带 stage | 说明 |
 |---|---|---|---|
-| **Streaming**(load/unload) | S0 | — | 单线程 registry 变更,~100/tick |
+| **Streaming**(load/unload) | S0 | — | 单线程 registry 变更；`ChunkRegistry` 先尝试 Archive，miss 后恢复原 worldgen task |
+| **Archive / LFC service** | S0 | — | 收割数据库 completion 和 LOD worker 结果，合并 render 请求并投递渲染命令 |
 | **Gameplay**(tick) | S1 | — | checkerboard 并行,权威 voxel RW + event |
 | **Inventory**(gameplay) | S1 | — | owner 串行 tick + 跨 owner event,无物理 |
 | **Meshing**(greedy mesh) | S2 | S3(poll→pending) | 读 S1 稳定 voxel,产出 mesh;S3 轮询 GetResult 入 host pending-upload 队列(原始 VoxelMeshJobResult,延后转换)。GPU upload 留 GigaVoxel 阶段 |
@@ -170,6 +171,8 @@ S4 是唯一越界的 runner,与 N+1 各 stage 在网格上逐行验证无写冲
 | **Entity — physics**(Jolt body) | S4(跨 tick) | S1(只读位置) | step physics,intent 经 ⊥ swap |
 | **Entity — lifecycle**(出生/死亡) | — | S0 | 注册/反注册进 S0 registry phase |
 | **Rendering**(consume) | S3 之后 | — | 消费 GPU mesh + GigaVoxel LOD,纯 render thread |
+
+LFC worker 在 TaskGraph 上生成体素和网格，完成后只写自己的结果槽。S0 统一收割结果并保存 Archive，render 请求则通过独立 SPSC 队列进入 gameplay。Archive 配额、LOD job 数、命令 ring 和每 tick 投递数共同形成背压；未接受的请求与命令留在原队列，后续 tick 重试。
 
 ## 5. 相关文档
 

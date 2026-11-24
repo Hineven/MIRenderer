@@ -5,6 +5,7 @@
  */
 
 #include <gtest/gtest.h>
+#include "registry/atlas_tiles.h"
 #include "registry/block_registry.h"
 
 using namespace macromc;
@@ -74,6 +75,29 @@ TEST_F(BlockRegistryTest, BlockDefinitionPerFaceTexture) {
     for (int i = 0; i < static_cast<int>(BlockFace::kCount); ++i) {
         EXPECT_EQ(stone_def->face_textures[i], 0);
     }
+}
+
+TEST_F(BlockRegistryTest, SandstoneTopSideBottomMapping) {
+    auto& reg = GetGlobalBlockRegistry();
+    auto* def = reg.GetDefinition(BuiltinBlocks::kSandstoneId);
+    ASSERT_NE(def, nullptr);
+
+    // Sandstone uses the vanilla top/side/bottom split: smooth top, carved
+    // side, flat bottom. Tile ids must be the appended ones; older ids are
+    // not renumbered.
+    EXPECT_EQ(def->GetFaceTexture(BlockFace::kPosY), AtlasTiles::kSandstoneTop);
+    EXPECT_EQ(def->GetFaceTexture(BlockFace::kNegY), AtlasTiles::kSandstoneBottom);
+    EXPECT_EQ(def->GetFaceTexture(BlockFace::kPosX), AtlasTiles::kSandstoneSide);
+    EXPECT_EQ(def->GetFaceTexture(BlockFace::kNegX), AtlasTiles::kSandstoneSide);
+    EXPECT_EQ(def->GetFaceTexture(BlockFace::kPosZ), AtlasTiles::kSandstoneSide);
+    EXPECT_EQ(def->GetFaceTexture(BlockFace::kNegZ), AtlasTiles::kSandstoneSide);
+
+    // Appended ids keep the legacy slots stable and grow the builtin count.
+    EXPECT_EQ(AtlasTiles::kSandstone, 9);
+    EXPECT_EQ(AtlasTiles::kSandstoneTop, 10);
+    EXPECT_EQ(AtlasTiles::kSandstoneSide, 11);
+    EXPECT_EQ(AtlasTiles::kSandstoneBottom, 12);
+    EXPECT_EQ(AtlasTiles::kBuiltinTileCount, 13);
 }
 
 int main(int argc, char** argv) {

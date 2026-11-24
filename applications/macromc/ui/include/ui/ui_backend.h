@@ -25,6 +25,7 @@ namespace macromc::ui {
 
 struct UiBackendConfig {
     std::string window_title;
+    float display_scale = 1.0f;
 };
 
 struct UiFrameInfo {

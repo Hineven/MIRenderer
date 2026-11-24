@@ -52,18 +52,11 @@ constexpr size_t EnvelopeSizeFor(int radius) {
     return size_t(side) * size_t(side) * kTestVerticalLayers;
 }
 
-// Wait for all in-flight tasks on the TaskGraph to finish (worldgen workers
-// drain). TaskGraph has no WaitAll (that's a TaskGroup method), so we poll
-// GetPendingTaskCount, which returns to 0 once every task — including
-// cancelled ones — has been popped by a worker (see task.cpp:345-356).
-// Bounded by a generous timeout so a misbehaving test fails fast instead of
-// hanging the suite.
-void WaitForPendingTasks(std::chrono::milliseconds timeout = std::chrono::seconds(30)) {
-    auto deadline = std::chrono::steady_clock::now() + timeout;
-    while (mi::TaskGraph::Get().GetPendingTaskCount() > 0) {
-        if (std::chrono::steady_clock::now() > deadline) break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
+// Pending-count only tracks queued work. TaskGroup completion waits also cover
+// workers that have dequeued a task but are still writing its result.
+void WaitForPendingTasks(ChunkRegistry & registry, ChunkMeshingContext & ctx) {
+    registry.WaitForAll();
+    ctx.WaitForAll();
 }
 
 // Run the streamer for a few ticks, letting the TaskGraph's worldgen workers
@@ -71,14 +64,15 @@ void WaitForPendingTasks(std::chrono::milliseconds timeout = std::chrono::second
 // Returns the list of chunks that became dirty over those ticks (so a test can
 // assert on mesh readiness without coupling to exact worldgen timing).
 std::unordered_set<ChunkCoord, ChunkCoordHash> RunTicksAndDrain(
-    ChunkStreamer& streamer, ChunkCoord cam_chunk, int ticks) {
+    ChunkStreamer& streamer, ChunkRegistry & registry, ChunkMeshingContext & ctx,
+    ChunkCoord cam_chunk, int ticks) {
     std::unordered_set<ChunkCoord, ChunkCoordHash> all_dirty;
     for (int i = 0; i < ticks; ++i) {
         streamer.Tick(cam_chunk);
         auto d = streamer.ConsumeDirtySet();
         all_dirty.insert(d.begin(), d.end());
     }
-    WaitForPendingTasks();
+    WaitForPendingTasks(registry, ctx);
     // One more tick to harvest any generation that finished during the wait.
     streamer.Tick(cam_chunk);
     auto d = streamer.ConsumeDirtySet();
@@ -172,7 +166,7 @@ protected:
         // worldgen/mesh tasks reach into the registry + the global profiler; if
         // they're still running when we destroy those, it's a use-after-free.
         // (Some tests dispatch work without waiting — e.g. JitterAcrossBorder.)
-        WaitForPendingTasks();
+        WaitForPendingTasks(*registry_, *ctx_);
         Profiler::SetGlobal(nullptr);
         profiler_ = nullptr;
         streamer_ = nullptr;
@@ -192,7 +186,7 @@ protected:
             streamer_->Tick(last_cam_);
             (void)streamer_->ConsumeDirtySet();
         }
-        WaitForPendingTasks();
+        WaitForPendingTasks(*registry_, *ctx_);
         streamer_->Tick(last_cam_);
         (void)streamer_->ConsumeDirtySet();
         return registry_->GetEntryCount();
@@ -219,7 +213,7 @@ protected:
 TEST_F(StreamingStressTest, WalksInLine_ChunksLoadAndUnloadGracefully) {
     // Seed the initial envelope and let worldgen settle.
     last_cam_ = {0, 2, 0};
-    RunTicksAndDrain(*streamer_, last_cam_, 3);
+    RunTicksAndDrain(*streamer_, *registry_, *ctx_, last_cam_, 3);
 
     // The envelope should be the full chebyshev ball around the camera.
     EXPECT_EQ(streamer_->GetEnvelopeSize(), EnvelopeSizeFor(kTestRadius));
@@ -274,7 +268,7 @@ TEST_F(StreamingStressTest, WalksInLine_ChunksLoadAndUnloadGracefully) {
 // ============================================================================
 TEST_F(StreamingStressTest, JitterAcrossBorder_NoThrashLoad) {
     last_cam_ = {0, 2, 0};
-    RunTicksAndDrain(*streamer_, last_cam_, 3);
+    RunTicksAndDrain(*streamer_, *registry_, *ctx_, last_cam_, 3);
     size_t entries_before = registry_->GetEntryCount();
 
     // Bounce between (0,0) and (1,0) 20 times. With grace=0.05s this is far
@@ -420,7 +414,7 @@ TEST_F(StreamingStressTest, VisualEnvelope_UnionExtendsEnvelopeAndDegradesSimSta
 
     // The dirty set spans the whole union envelope (visual-only chunks mesh
     // through the same S2 pipeline as sim chunks).
-    auto dirty = RunTicksAndDrain(*streamer, {0, 2, 0}, 2);
+    auto dirty = RunTicksAndDrain(*streamer, *registry_, *ctx_, {0, 2, 0}, 2);
     EXPECT_GT(dirty.count(ChunkCoord{3, 2, 0}), 0u)
         << "visual-only chunk should be marked dirty once ready";
 }
@@ -460,7 +454,7 @@ TEST_F(StreamingStressTest, GenerationBudgetDrainsWithoutCameraMovement) {
     EXPECT_EQ(registry_->GetEntryCount(), size_t(64));
     for (size_t tick = 0; tick < 16 && registry_->GetEntryCount() < envelope_size; ++tick) {
         const size_t previous = registry_->GetEntryCount();
-        WaitForPendingTasks();
+        WaitForPendingTasks(*registry_, *ctx_);
         streamer->Tick({0, 2, 0});
         EXPECT_EQ(streamer->GetEnvelopeSize(), envelope_size);
         EXPECT_GE(registry_->GetEntryCount(), previous);
@@ -476,7 +470,7 @@ TEST_F(StreamingStressTest, VisualOnlyChunk_StaysResidentAfterLeavingSimHalo) {
     streamer->SetMeshingContext(ctx_.Raw());
 
     last_cam_ = {0, 2, 0};
-    RunTicksAndDrain(*streamer, last_cam_, 2);
+    RunTicksAndDrain(*streamer, *registry_, *ctx_, last_cam_, 2);
     ASSERT_TRUE(registry_->Has({0, 2, 0}));
 
     // Walk away: the chunk behind us degrades core -> halo -> visual-only but
@@ -554,7 +548,7 @@ TEST_F(StreamingStressTest, LeaveVisualEnvelope_GraceUnloadReportsCoordsForRende
 TEST_F(StreamingStressTest, NewlyReadyMarksNeighboursDirty) {
     last_cam_ = {0, 2, 0};
     // Tick once to issue loads; drain worldgen so everything becomes ready.
-    auto dirty = RunTicksAndDrain(*streamer_, last_cam_, 1);
+    auto dirty = RunTicksAndDrain(*streamer_, *registry_, *ctx_, last_cam_, 1);
 
     // The center chunk (0,2,0) became ready this pass -> it's dirty.
     EXPECT_TRUE(dirty.count(ChunkCoord{0, 2, 0}) > 0);
@@ -572,7 +566,7 @@ TEST_F(StreamingStressTest, NewlyReadyMarksNeighboursDirty) {
 // ============================================================================
 TEST_F(StreamingStressTest, ConsumeDirtySetDrainsUntilNextHarvest) {
     last_cam_ = {0, 2, 0};
-    auto dirty = RunTicksAndDrain(*streamer_, last_cam_, 1);
+    auto dirty = RunTicksAndDrain(*streamer_, *registry_, *ctx_, last_cam_, 1);
     ASSERT_FALSE(dirty.empty());
     // After consuming, the streamer's dirty set is empty.
     EXPECT_EQ(streamer_->GetDirtySetSize(), 0u);
@@ -593,7 +587,7 @@ TEST_F(StreamingStressTest, ConsumeDirtySetDrainsUntilNextHarvest) {
 TEST_F(StreamingStressTest, S3PollsCompletedMeshesFromS2) {
     last_cam_ = {0, 2, 0};
     // S0: produce some ready + dirty chunks.
-    auto dirty = RunTicksAndDrain(*streamer_, last_cam_, 2);
+    auto dirty = RunTicksAndDrain(*streamer_, *registry_, *ctx_, last_cam_, 2);
     ASSERT_FALSE(dirty.empty());
 
     // S2 (replica): register + request mesh for each dirty chunk, track coords.
@@ -711,7 +705,7 @@ TEST_F(StreamingStressTest, PerformanceProfile_WorldgenThroughputAndTickTime) {
         profiler_->MergeFrame();  // fold this step's worker data in
     }
     // Final drain so all in-flight worldgen completes and gets counted.
-    WaitForPendingTasks();
+    WaitForPendingTasks(*registry_, *ctx_);
     streamer->Tick(cam);
     (void)streamer->ConsumeDirtySet();
     profiler_->MergeFrame();
@@ -764,6 +758,91 @@ TEST_F(StreamingStressTest, PerformanceProfile_WorldgenThroughputAndTickTime) {
     // Only sanity-check that work happened; numbers are informational.
     EXPECT_GT(wg_calls, 0u);
     EXPECT_GT(chunks_ready, 0u);
+}
+
+TEST_F(StreamingStressTest, ExternalArchiveLoadInstallsThroughRegistry) {
+    const ChunkCoord coord {0, 2, 0};
+    bool claimed = false;
+    uint64_t load_generation = 0;
+    registry_->SetChunkExternalLoadSink(
+        [&](const ChunkCoord & requested, ShellCategory, mi::TaskPriority, uint64_t generation) {
+            claimed = requested == coord;
+            load_generation = generation;
+            return true;
+        });
+    registry_->RequestLoad(coord, ShellCategory::kTerrain);
+    ASSERT_TRUE(claimed);
+    EXPECT_EQ(registry_->GetPresence(coord), ChunkPresence::kLoading);
+
+    auto chunk = mi::Create<ChunkData>(coord);
+    chunk->SetBlock(1, 2, 3, GetGlobalBlockRegistry().GetBlockId("stone"));
+    ASSERT_TRUE(registry_->CompleteExternalLoad(coord, load_generation, chunk));
+    const auto ready = registry_->Advance();
+    EXPECT_TRUE(std::ranges::find(ready, coord) != ready.end());
+    ASSERT_TRUE(registry_->Find(coord));
+    EXPECT_EQ(registry_->Find(coord)->GetBlock(1, 2, 3).id, chunk->GetBlock(1, 2, 3).id);
+}
+
+TEST_F(StreamingStressTest, ExternalArchiveMissResumesWorldgen) {
+    const ChunkCoord coord {0, 2, 0};
+    uint64_t load_generation = 0;
+    registry_->SetChunkExternalLoadSink(
+        [&](const ChunkCoord &, ShellCategory, mi::TaskPriority, uint64_t generation) {
+            load_generation = generation;
+            return true;
+        });
+    registry_->RequestLoad(coord, ShellCategory::kTerrain);
+    ASSERT_EQ(registry_->GetPresence(coord), ChunkPresence::kLoading);
+    registry_->ResumeGeneration(coord, load_generation, mi::TaskPriorities::kNormal);
+    WaitForPendingTasks(*registry_, *ctx_);
+    const auto ready = registry_->Advance();
+    EXPECT_TRUE(std::ranges::find(ready, coord) != ready.end());
+    EXPECT_EQ(registry_->GetPresence(coord), ChunkPresence::kReady);
+}
+
+TEST_F(StreamingStressTest, ExternalLoadUnloadedBeforeHarvestDoesNotEmitDirtyChunk) {
+    const ChunkCoord coord {0, 2, 0};
+    uint64_t load_generation = 0;
+    registry_->SetChunkExternalLoadSink(
+        [&](const ChunkCoord &, ShellCategory, mi::TaskPriority, uint64_t generation) {
+            load_generation = generation;
+            return true;
+        });
+    registry_->RequestLoad(coord, ShellCategory::kTerrain);
+    auto chunk = mi::Create<ChunkData>(coord);
+    ASSERT_TRUE(registry_->CompleteExternalLoad(coord, load_generation, chunk));
+    registry_->RequestUnload(coord);
+    const auto ready = registry_->Advance();
+    EXPECT_TRUE(std::ranges::find(ready, coord) == ready.end());
+    EXPECT_FALSE(registry_->Has(coord));
+}
+
+TEST_F(StreamingStressTest, ExternalLoadGenerationRejectsStaleCompletion) {
+    const ChunkCoord coord {0, 2, 0};
+    std::vector<uint64_t> generations;
+    registry_->SetChunkExternalLoadSink(
+        [&](const ChunkCoord &, ShellCategory, mi::TaskPriority, uint64_t generation) {
+            generations.push_back(generation);
+            return true;
+        });
+    registry_->RequestLoad(coord, ShellCategory::kTerrain);
+    registry_->RequestUnload(coord);
+    registry_->RequestLoad(coord, ShellCategory::kTerrain);
+    ASSERT_EQ(generations.size(), 2u);
+
+    auto stale = mi::Create<ChunkData>(coord);
+    stale->Fill(GetGlobalBlockRegistry().GetBlockId("stone"));
+    EXPECT_FALSE(registry_->CompleteExternalLoad(coord, generations[0], stale));
+    EXPECT_EQ(registry_->GetPresence(coord), ChunkPresence::kLoading);
+    registry_->ResumeGeneration(coord, generations[0], mi::TaskPriorities::kNormal);
+    EXPECT_EQ(registry_->GetLoadingCount(), 1u);
+
+    auto current = mi::Create<ChunkData>(coord);
+    current->Fill(GetGlobalBlockRegistry().GetBlockId("snow"));
+    ASSERT_TRUE(registry_->CompleteExternalLoad(coord, generations[1], current));
+    registry_->Advance();
+    ASSERT_TRUE(registry_->Find(coord));
+    EXPECT_EQ(registry_->Find(coord)->GetBlock(0, 0, 0).id, current->GetBlock(0, 0, 0).id);
 }
 
 int main(int argc, char** argv) {

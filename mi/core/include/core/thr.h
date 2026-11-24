@@ -32,6 +32,9 @@ enum class ThreadType {
     // dispatch). NEVER touches the RHI layer — all GPU work goes through the
     // render command queue to the render thread. See THREAD_MODEL.md.
     kGameplayThread = 5,
+    // Only 1 archive thread per ChunkArchive instance. Owns the SQLite
+    // connection and serializes database transactions.
+    kArchiveThread = 6,
     Max
 };
 
@@ -54,6 +57,9 @@ FORCEINLINE bool IsTaskGraphWorkerThread () {
 }
 FORCEINLINE bool IsGameplayThread () {
     return GetCurrentThreadType() == ThreadType::kGameplayThread;
+}
+FORCEINLINE bool IsArchiveThread () {
+    return GetCurrentThreadType() == ThreadType::kArchiveThread;
 }
 
 void SetCurrentThreadType(ThreadType type);

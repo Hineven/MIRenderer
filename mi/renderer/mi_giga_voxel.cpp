@@ -325,6 +325,7 @@ GigaVoxelUpdateResult GigaVoxel::UploadChunkInternal(GigaVoxelChunkId id,
                                              GigaVoxelChunkRepresentation representation,
                                              GigaVoxelChunkResidency residency,
                                              bool force_representation) {
+    if (FindLFCNode(id)) return GigaVoxelUpdateResult::kInvalidArgument;
     if (in_subchunk_metadata.size() != subchunk_vertex_offsets.size() ||
         in_subchunk_metadata.size() != subchunk_index_offsets.size()) {
         return GigaVoxelUpdateResult::kInvalidArgument;
@@ -894,11 +895,9 @@ GigaVoxelUpdateResult GigaVoxel::UpdateSubchunk_Async(
         return GigaVoxelUpdateResult::kInvalidArgument;
     }
     auto & record = record_it->second;
-    if (const auto partition = chunk_partitions_.find(id);
-        partition != chunk_partitions_.end() &&
-        partition->second.representation == GigaVoxelChunkRepresentation::kTFC) {
-        // TFC stays cold and uses whole-chunk replacement. The VC cold-edit path
-        // below deliberately promotes to hot and is therefore not valid here.
+    if (record.target_representation != GigaVoxelChunkRepresentation::kVC) {
+        // TFC and LFC stay cold and use whole-chunk replacement. The VC cold-edit
+        // path below deliberately promotes to hot and is therefore not valid here.
         return GigaVoxelUpdateResult::kInvalidArgument;
     }
     // Cold chunks become hot on the first edit. Build the hot layout directly
@@ -1118,6 +1117,10 @@ void GigaVoxel::TickChunkResidency() {
 }
 
 void GigaVoxel::RemoveChunk(GigaVoxelChunkId id) {
+    if (FindLFCNode(id)) {
+        RemoveLFCNode(lfc_id_to_key_.at(id));
+        return;
+    }
     auto it = chunk_records_.find(id);
     if (it == chunk_records_.end()) return;
     RetireDevicePayload(id, it->second);
@@ -1130,6 +1133,7 @@ void GigaVoxel::RemoveChunk(GigaVoxelChunkId id) {
 }
 
 void GigaVoxel::ClearAllChunks() {
+    ClearLFCNodes();
     for (auto & [id, record] : chunk_records_) {
         RetireDevicePayload(id, record);
         record.pending = {};
@@ -1172,18 +1176,18 @@ void GigaVoxel::BuildDirtyChunkBLAS_Async(DeviceBindlessResourceAllocator * allo
     // the handle). Indices are subchunk-local. The BLAS RHI object is created
     // lazily on the CPU (valid immediately); the build commands are recorded
     // for GPU execution.
+    bool regular_rt_changed = false;
     if (ray_traced_) {
         auto gpu_vbuf = GetGlobalGeometryHeap()->GetGPUVertexBuffer();
         auto gpu_ibuf = GetGlobalGeometryHeap()->GetGPUIndexBuffer();
         for (GigaVoxelChunkId id : chunk_blas_dirty_) {
             auto it = chunk_handles_.find(id);
-            auto record_it = chunk_records_.find(id);
-            if (it == chunk_handles_.end() || record_it == chunk_records_.end()
-                || !record_it->second.current)
+            auto * record = FindChunkRecord(id);
+            if (it == chunk_handles_.end() || !record || !record->current)
                 continue;
             const GigaVoxelChunkHandle & h = it->second;
             if (!h.valid || h.IsEmpty()) continue;
-            auto & payload = *record_it->second.current;
+            auto & payload = *record->current;
             const auto & subchunk_meta = payload.subchunks.subchunks;
             TRef<RHIAccelerationStructure> & blas_slot = payload.blas;
             auto num_subchunks = static_cast<uint32_t>(subchunk_meta.size());
@@ -1241,13 +1245,17 @@ void GigaVoxel::BuildDirtyChunkBLAS_Async(DeviceBindlessResourceAllocator * allo
                 RHIPipelineStageFlagBits::kRayTracing | RHIPipelineStageFlagBits::kAccelerationStructureBuild,
                 RHIGPUAccessFlagBits::kAccelerationStructureWrite,
                 RHIGPUAccessFlagBits::kAccelerationStructureRW);
+            if (FindLFCNode(id)) {
+                if (IsChunkRTVisible(id)) ++lfc_rt_instances_revision_;
+            } else {
+                regular_rt_changed = true;
+            }
         }
     }
     chunk_blas_dirty_.clear();
-    // Chunks may have gained/lost their BLAS this build -> bump the revision so
-    // attached GigaVoxelInstances lazily rebuild their cached instance list and
-    // TLAS gathering sees the up-to-date set.
-    BumpInstancesRevision();
+    // Only BLASes participating in an RT coverage set invalidate the cached
+    // instances. Raster-only LFC uploads and fallback changes stay out of PTLAS.
+    if (regular_rt_changed) BumpInstancesRevision();
     SetDirty(false);
 }
 
@@ -1308,14 +1316,14 @@ void GigaVoxelInstance::RebuildCachedInstances() {
     // relocates every chunk consistently.
     const Transform & instance_transform = GetTransform();
     for (const auto & [id, h] : giga_voxel_->chunk_handles_) {
-        const auto record_it = giga_voxel_->chunk_records_.find(id);
-        if (record_it == giga_voxel_->chunk_records_.end() || !record_it->second.current) continue;
-        const auto & record = record_it->second;
-        const auto & blas = record.current->blas;
+        if (!giga_voxel_->IsChunkRTVisible(id)) continue;
+        const auto * record = giga_voxel_->FindChunkRecord(id);
+        if (!record || !record->current) continue;
+        const auto & blas = record->current->blas;
         if (!blas) continue;
         auto pit = giga_voxel_->chunk_partitions_.find(id);
-        const glm::vec3 origin = GigaVoxelChunkWorldOrigin(record.coord);
-        const AABB & local_aabb = record.current->local_aabb;
+        const glm::vec3 origin = GigaVoxelChunkWorldOrigin(record->coord);
+        const AABB & local_aabb = record->current->local_aabb;
         AABB chunk_local_aabb(local_aabb.min + origin, local_aabb.max + origin);
         instance_local_aabb.Encapsulate(chunk_local_aabb);
         // PTLAS uses world-space bounds. Transform every corner so rotation and
@@ -1353,6 +1361,7 @@ void GigaVoxelInstance::RebuildCachedInstances() {
         cached_instances_.push_back(inst);
     }
     instances_revision_seen_ = giga_voxel_->instances_revision_;
+    lfc_rt_instances_revision_seen_ = giga_voxel_->lfc_rt_instances_revision_;
     aabb_ = instance_local_aabb;
 }
 
@@ -1368,6 +1377,7 @@ void GigaVoxelInstance::Update([[maybe_unused]] RendererView * view, [[maybe_unu
     // the per-frame cost is negligible.
     auto * alloc = Renderer::Get().GetDeviceAllocator();
     if (giga_voxel_) giga_voxel_->TickChunkStreaming(view->camera_.position, GetTransform());
+    if (giga_voxel_) giga_voxel_->TickLFCStreaming(view, GetTransform());
     // Local idle cooling runs before the dirty-BLAS build so a demoted chunk's
     // BLAS rebuild sees the new cold range in the same frame.
     if (giga_voxel_) giga_voxel_->TickChunkResidency();
@@ -1384,6 +1394,7 @@ void GigaVoxelInstance::Update([[maybe_unused]] RendererView * view, [[maybe_unu
     // gather) instead of lazily in GetPartitionedBLASInstances. This must run
     // AFTER BuildDirtyChunkBLAS_Async so the revision bump from the build is seen.
     if (giga_voxel_ && (instances_revision_seen_ != giga_voxel_->instances_revision_
+                        || lfc_rt_instances_revision_seen_ != giga_voxel_->lfc_rt_instances_revision_
                         || IsTransformDirty())) {
         RebuildCachedInstances();
     }
@@ -1446,7 +1457,7 @@ uint32_t GigaVoxelInstance::GetInstanceCustomIndex() const {
 }
 
 bool GigaVoxelInstance::IsEmpty() const {
-    return !giga_voxel_ || giga_voxel_->IsEmpty();
+    return !giga_voxel_ || (giga_voxel_->chunk_records_.empty() && giga_voxel_->lfc_nodes_.empty());
 }
 
 MI_NAMESPACE_END

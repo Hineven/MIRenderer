@@ -8,10 +8,15 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cmath>
 #include <iostream>
 
+#include <argparse/argparse.hpp>
 #include <cpptrace/cpptrace.hpp>
 #include <windows.h>
+
+#include "core/platform.h"
+#include "renderer/mi_cvar.h"
 
 #if MI_ENABLE_SHADER_DEBUGGING
 #include "infra_impl/infra.h"
@@ -40,6 +45,33 @@ int main(int argc, char** argv) {
     SetUnhandledExceptionFilter(MacroMCCrashHandler);
 
     macromc::MacroMCStartConfig cfg {};
+    argparse::ArgumentParser program("MacroMC");
+    program.add_argument("--scale")
+        .help("Window and UI scale; scene rendering keeps the base 1280x720 resolution")
+        .default_value(cfg.window_scale)
+        .scan<'f', float>();
+    program.add_argument("--no-shader-popup")
+        .help("Disable modal shader-compilation error popups")
+        .default_value(false)
+        .implicit_value(true);
+    try {
+        program.parse_args(argc, argv);
+        cfg.window_scale = program.get<float>("--scale");
+        if (!std::isfinite(cfg.window_scale) || cfg.window_scale <= 0.0f) {
+            throw std::runtime_error("--scale must be a finite positive number");
+        }
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << std::endl;
+        std::cerr << program;
+        return -1;
+    }
+    if (program.get<bool>("--no-shader-popup")) {
+        SetPlatformBlockingPopupsEnabled(false);
+        if (auto* cvar = CVarRegistry::GetInstance().GetCVar<bool>("r.shader.error_popup")) {
+            cvar->Set(false);
+        }
+    }
+
     if (const char* startup_command = std::getenv("MACROMC_STARTUP_COMMAND")) {
         cfg.startup_command = startup_command;
     }

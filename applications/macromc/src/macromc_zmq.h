@@ -32,6 +32,7 @@ protected:
     void SetSuspended(bool value) override;
     void RequestOneFrameRendering() override;
     void AppendApplicationRpcHandlers(std::vector<RpcHandler>& table) override;
+    mi::CommandExecuteResult ExecuteConsoleCommand(const mi::CommandMatchResult& match) override;
 
 private:
     MacroMCApp* app_;

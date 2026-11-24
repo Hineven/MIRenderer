@@ -101,6 +101,17 @@ public:
     using ChunkRemoveSink = std::function<void(const ChunkCoord& coord)>;
     void SetChunkRemoveSink(ChunkRemoveSink sink);
 
+    // An external asynchronous loader may claim a load before worldgen starts.
+    // It completes through CompleteExternalLoad, or resumes worldgen on a miss.
+    using ChunkExternalLoadSink = std::function<bool(
+        const ChunkCoord& coord, ShellCategory category, mi::TaskPriority priority,
+        uint64_t load_generation)>;
+    void SetChunkExternalLoadSink(ChunkExternalLoadSink sink);
+    bool CompleteExternalLoad(const ChunkCoord& coord, uint64_t load_generation,
+                              mi::TRef<ChunkData> chunk);
+    void ResumeGeneration(const ChunkCoord& coord, uint64_t load_generation,
+                          mi::TaskPriority priority);
+
     // --- Registration / deregistration (S0 single-thread) ---
 
     // Request a chunk be loaded. Immediately steps presence kAbsent -> kLoading
@@ -131,6 +142,8 @@ public:
     // kReady this tick (callers use it to mark dirty for S2 derivation).
     std::vector<ChunkCoord> Advance();
 
+    // Wait for all current generation tasks without cancelling them.
+    void WaitForAll();
     // Cancel generation and wait for workers before generator teardown.
     void CancelAndWaitAll();
 
@@ -192,6 +205,7 @@ private:
         GenHandle gen_handle;                        // valid when presence == kLoading
         ShellCategory pending_category = ShellCategory::kEmpty;
         ChunkSim pending_sim = ChunkSim::kInactive;  // sim to apply once generation lands
+        uint64_t load_generation = 0;
     };
 
     // Launch the generation task for an entry (presence kAbsent -> kLoading).
@@ -208,6 +222,9 @@ private:
     ChunkInstallSink install_sink_;
     // Ownership remove sink — drops the owning ref from the container on unload.
     ChunkRemoveSink remove_sink_;
+    ChunkExternalLoadSink external_load_sink_;
+    std::vector<ChunkCoord> externally_ready_;
+    uint64_t next_load_generation_ = 1;
 };
 
 MACROMC_WORLD_NAMESPACE_END

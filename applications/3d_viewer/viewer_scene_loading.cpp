@@ -521,6 +521,15 @@ bool ViewerApp::ApplySceneConfig(const nlohmann::json& scene_config, bool clear_
             return;
         }
 
+        if (loading_format == "gigavoxel_lfc_test") {
+            auto instance = CreateGigaVoxelLFCTest(scene_.get(), resource_allocator_.Raw());
+            if (instance) {
+                instance->SetTransform(object_transform);
+                register_non_gltf_renderable(instance.Raw());
+            }
+            return;
+        }
+
         if (loading_format == "gigavoxel" || loading_format == "macromc_terrain" ||
             loading_format == "gigavoxel_tfc") {
             // Bring-up: generate a small voxel terrain in-process and upload it

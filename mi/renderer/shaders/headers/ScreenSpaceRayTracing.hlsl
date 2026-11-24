@@ -225,7 +225,9 @@ void ScreenSpaceRayTrace(
         float HitZDepth  = 1 - ReversedTileZ;
         float CurrZDepth = 1 - CurrentUVZ.z;
 
-        bHit = bEverAboveSurface
+        bool bValidHitDepth = CurrentUVZ.z > 0.0f && CurrentUVZ.z < 1.0f
+            && ReversedTileZ > 0.0f && ReversedTileZ <= 1.0f;
+        bHit = bEverAboveSurface && bValidHitDepth
             && abs(CurrZDepth - HitZDepth) < RelTexelThickness * max(HitZDepth, .00001f);
 
         if (!bHit)

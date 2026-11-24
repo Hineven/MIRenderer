@@ -6,6 +6,7 @@
 #include <glm/geometric.hpp>
 
 #include "viewer_app.h"
+#include "renderer/mi_giga_voxel.h"
 
 MI_NAMESPACE_BEGIN
 
@@ -286,6 +287,76 @@ void ViewerZmqServer::AppendApplicationRpcHandlers(std::vector<RpcHandler>& tabl
             }
             if (!ok) return RpcOutcome::Err("load_scene_failed", error.empty() ? "load_scene_failed" : error);
             return RpcOutcome::Ok();
+        }
+    });
+    table.push_back({
+        "get_gigavoxel_lfc_stats", "Get independent raster / RT LFC selections and streaming diagnostics.", "no params",
+        [this, no_viewer](const json&) -> RpcOutcome {
+            if (!viewer_ || !viewer_->scene_) return no_viewer();
+            json assets = json::array();
+            const auto selection_to_json = [](const std::vector<GigaVoxelLFCNodeKey> & selection) {
+                json result = json::array();
+                for (const auto & key : selection) {
+                    result.push_back({{"level", key.level}, {"x", key.base_leaf_coord.x},
+                        {"y", key.base_leaf_coord.y}, {"z", key.base_leaf_coord.z}});
+                }
+                return result;
+            };
+            for (auto * renderable : viewer_->scene_->GetRenderables()) {
+                const auto * instance = renderable ? renderable->As<GigaVoxelInstance>() : nullptr;
+                const auto * gv = instance ? instance->GetGigaVoxel() : nullptr;
+                if (!gv || gv->GetLFCStreamingStats().registered_nodes == 0) continue;
+                const auto & stats = gv->GetLFCStreamingStats();
+                assets.push_back({
+                    {"registered_nodes", stats.registered_nodes}, {"host_nodes", stats.host_nodes},
+                    {"uploading_nodes", stats.uploading_nodes}, {"resident_nodes", stats.resident_nodes},
+                    {"raster_nodes", stats.raster_nodes}, {"rt_nodes", stats.rt_nodes},
+                    {"raster_fallback_nodes", stats.raster_fallback_nodes},
+                    {"rt_fallback_nodes", stats.rt_fallback_nodes}, {"pending_requests", stats.pending_requests},
+                    {"host_bytes", stats.host_bytes}, {"resident_bytes", stats.resident_bytes},
+                    {"pending_bytes", stats.pending_bytes}, {"rt_instances_revision", stats.rt_instances_revision},
+                    {"raster_selection", selection_to_json(gv->GetLFCRasterSelection())},
+                    {"rt_selection", selection_to_json(gv->GetLFCRTSelection())}
+                });
+            }
+            return RpcOutcome::Ok({{"assets", std::move(assets)}});
+        }
+    });
+    table.push_back({
+        "evict_gigavoxel_lfc_host", "Drop one LFC host mesh to exercise parent fallback and request feedback.",
+        "level: int; x: int; y: int; z: int",
+        [this, no_viewer](const json& args) -> RpcOutcome {
+            if (!viewer_ || !viewer_->scene_) return no_viewer();
+            const GigaVoxelLFCNodeKey key {{args.value("x", 0), args.value("y", 0), args.value("z", 0)},
+                static_cast<uint8_t>(args.value("level", 0))};
+            uint32_t evicted = 0;
+            for (auto * renderable : viewer_->scene_->GetRenderables()) {
+                auto * instance = renderable ? renderable->As<GigaVoxelInstance>() : nullptr;
+                auto * gv = instance ? instance->GetGigaVoxel() : nullptr;
+                if (!gv || gv->GetLFCChunkId(key) == kInvalidGigaVoxelChunkId) continue;
+                gv->EvictLFCHost(key);
+                ++evicted;
+            }
+            return RpcOutcome::Ok({{"evicted", evicted}});
+        }
+    });
+    table.push_back({
+        "set_gigavoxel_lfc_budgets", "Set LFC host / device budgets for forced eviction tests.",
+        "host_bytes?: int; device_bytes?: int",
+        [this, no_viewer](const json& args) -> RpcOutcome {
+            if (!viewer_ || !viewer_->scene_) return no_viewer();
+            uint32_t updated = 0;
+            for (auto * renderable : viewer_->scene_->GetRenderables()) {
+                auto * instance = renderable ? renderable->As<GigaVoxelInstance>() : nullptr;
+                auto * gv = instance ? instance->GetGigaVoxel() : nullptr;
+                if (!gv || gv->GetLFCStreamingStats().registered_nodes == 0) continue;
+                auto config = gv->GetLFCStreamingConfig();
+                if (args.contains("host_bytes")) config.host_budget_bytes = args["host_bytes"].get<size_t>();
+                if (args.contains("device_bytes")) config.device_budget_bytes = args["device_bytes"].get<size_t>();
+                gv->SetLFCStreamingConfig(config);
+                ++updated;
+            }
+            return RpcOutcome::Ok({{"updated", updated}});
         }
     });
 }

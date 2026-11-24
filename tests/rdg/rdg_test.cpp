@@ -60,6 +60,8 @@ TEST(RDGTest, RDGShaderParams) {
         TransferInfra(std::make_unique<MyInfra>());
         GetInfra().Init();
 
+        TestParamInnerStruct::InitParamStructInfo();
+        TestParamsInnerStructRef::InitParamStructInfo();
         auto meta_test_inner = *TestParamInnerStruct::GetParamStructInfo();
         EXPECT_EQ(meta_test_inner.cpp_members.size(), 2);
         EXPECT_EQ(meta_test_inner.cpp_members[0].name, "TestInteger1");

@@ -4,6 +4,8 @@ set(SOURCES
     macromc_app.cpp
     macromc_app.h
     macromc_app_commands.cpp
+    macromc_config.cpp
+    macromc_config.h
     macromc_zmq.cpp
     macromc_zmq.h
     render_thread_context.cpp
@@ -12,26 +14,30 @@ set(SOURCES
     gigavoxel_shell_registry.cpp
     gigavoxel_shell_registry.h
     gigavoxel_shell_handle.h
+    lfc_generation_service.cpp
+    lfc_generation_service.h
 )
 
 add_executable(macromc_app ${SOURCES})
 mi_apply_app_manifest(macromc_app)
 
-# MacroMC has its own shaders eventually; none for the skeleton yet.
-# add_resources(macromc_app shaders "shaders/*.hlsl")
+add_resources(macromc_app shaders "../shaders/*.hlsl")
 
 # Crash stack traces (headless debugging without an attached debugger).
 find_package(cpptrace CONFIG REQUIRED)
+find_package(argparse CONFIG REQUIRED)
 
 target_link_libraries(macromc_app PUBLIC
     infra core rhi rdg renderer util glfw app_zmq
     macromc_registry macromc_world macromc_worldgen macromc_meshing
     macromc_gigavoxel_bridge
+    macromc_archive macromc_lod
     macromc_input
     macromc_gameplay
     macromc_ui
     macromc_public_headers
     cpptrace::cpptrace
+    argparse::argparse
 )
 
 # Expose the bypass flag to the preprocessor (defined in parent CMakeLists).

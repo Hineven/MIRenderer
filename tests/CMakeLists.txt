@@ -19,6 +19,7 @@ add_test(NAME core_task COMMAND core_task_test)
 # Core - Command Line Test
 add_executable(core_command_line_test core/test_command_line.cpp)
 target_link_libraries(core_command_line_test core infra ${GTEST_LIBRARIES})
+mi_apply_app_manifest(core_command_line_test)
 add_test(NAME core_command_line COMMAND core_command_line_test)
 
 # Core - SizeClassAllocator Test
@@ -30,6 +31,7 @@ add_test(NAME core_size_class_allocator COMMAND core_size_class_allocator_test)
 # Infra
 add_executable(infra_test infra/infra_test.cpp)
 target_link_libraries(infra_test infra core ${GTEST_LIBRARIES})
+mi_apply_app_manifest(infra_test)
 add_test(NAME infra COMMAND infra_test)
 
 # RHI
@@ -129,11 +131,13 @@ add_custom_command(
 target_sources(rdg_test PRIVATE ${RDG_TEST_SHADER_FILES})
 target_include_directories(rdg_test PRIVATE ${Stb_INCLUDE_DIR})
 target_link_libraries(rdg_test PRIVATE cpptrace::cpptrace infra rhi rdg core ${GTEST_LIBRARIES})
+mi_apply_app_manifest(rdg_test)
 add_test(NAME rdg COMMAND rdg_test)
 
 # Util
 add_executable(util_test util/util_test.cpp util/test_fixed_allocator.cpp)
 target_link_libraries(util_test PRIVATE cpptrace::cpptrace infra rhi rdg util core ${GTEST_LIBRARIES})
+mi_apply_app_manifest(util_test)
 add_test(NAME util COMMAND util_test)
 
 # Renderer - Light Cluster Hierarchy
@@ -172,21 +176,25 @@ endif()
 add_dependencies(renderer_light_cluster_test copy_renderer_resources)
 
 target_link_libraries(renderer_light_cluster_test PRIVATE renderer util ${GTEST_LIBRARIES})
+mi_apply_app_manifest(renderer_light_cluster_test)
 add_test(NAME renderer_light_cluster COMMAND renderer_light_cluster_test)
 
 # Renderer - KD-Tree
 add_executable(renderer_kd_tree_test renderer/test_kd_tree.cpp)
 target_link_libraries(renderer_kd_tree_test PRIVATE renderer util ${GTEST_LIBRARIES})
+mi_apply_app_manifest(renderer_kd_tree_test)
 add_test(NAME renderer_kd_tree COMMAND renderer_kd_tree_test)
 
 # Renderer - GigaVoxel TFC partition grouping
 add_executable(renderer_giga_voxel_partition_test renderer/test_giga_voxel_partition.cpp)
 target_link_libraries(renderer_giga_voxel_partition_test PRIVATE renderer util ${GTEST_LIBRARIES})
+mi_apply_app_manifest(renderer_giga_voxel_partition_test)
 add_test(NAME renderer_giga_voxel_partition COMMAND renderer_giga_voxel_partition_test)
 
 # MacroMC - World (chunk / palette / subchunk / worldgen)
-add_executable(macromc_world_test macromc/world_test.cpp)
-target_link_libraries(macromc_world_test PRIVATE macromc_world macromc_worldgen macromc_registry core ${GTEST_LIBRARIES})
+add_executable(macromc_world_test macromc/world_test.cpp macromc/macro_terrain_test.cpp)
+target_link_libraries(macromc_world_test PRIVATE macromc_world macromc_worldgen macromc_registry core infra ${GTEST_LIBRARIES})
+mi_apply_app_manifest(macromc_world_test)
 add_test(NAME macromc_world COMMAND macromc_world_test)
 
 # MacroMC - Registry
@@ -200,6 +208,13 @@ target_link_libraries(macromc_greedy_meshing_test PRIVATE
     macromc_meshing macromc_world macromc_registry macromc_gigavoxel_bridge core infra ${GTEST_LIBRARIES})
 mi_apply_app_manifest(macromc_greedy_meshing_test)
 add_test(NAME macromc_greedy_meshing COMMAND macromc_greedy_meshing_test)
+
+# MacroMC - Archive (SQLite world storage, async exact / LOD records)
+find_package(unofficial-sqlite3 CONFIG REQUIRED)
+add_executable(macromc_archive_test macromc/archive_test.cpp)
+target_link_libraries(macromc_archive_test PRIVATE macromc_archive macromc_world core unofficial::sqlite3::sqlite3 GTest::gtest_main ${GTEST_LIBRARIES})
+mi_apply_app_manifest(macromc_archive_test)
+add_test(NAME macromc_archive COMMAND macromc_archive_test)
 
 # MacroMC - Streaming (envelope driver + registry + meshing, headless stress)
 add_executable(macromc_streaming_test macromc/streaming_test.cpp)
@@ -235,3 +250,10 @@ target_link_libraries(macromc_player_entity_test PRIVATE
     macromc_gameplay ${GTEST_LIBRARIES})
 mi_apply_app_manifest(macromc_player_entity_test)
 add_test(NAME macromc_player_entity COMMAND macromc_player_entity_test)
+
+# MacroMC - LOD (hierarchy keys, deterministic simplification, LOD meshing)
+add_executable(macromc_lod_test macromc/lod_test.cpp)
+target_link_libraries(macromc_lod_test PRIVATE
+    macromc_lod core infra GTest::gtest_main)
+mi_apply_app_manifest(macromc_lod_test)
+add_test(NAME macromc_lod COMMAND macromc_lod_test)

@@ -24,6 +24,8 @@ public:
     void Build(UiBuilder& builder) override;
 
     void ClearLogs();
+    const std::vector<std::string>& GetHistory() const { return history_; }
+    void SetHistory(std::vector<std::string> history);
 
 private:
     struct DisplayLine {

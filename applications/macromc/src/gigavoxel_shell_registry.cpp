@@ -8,6 +8,7 @@
 
 #include "gigavoxel_bridge/gigavoxel_bridge.h"
 
+#include <algorithm>
 #include <core/infra.h>
 #include <utility>
 
@@ -99,6 +100,76 @@ void GigaVoxelShellRegistry::HandleCommand(const DestroyChunkMeshCmd & cmd) {
     it->second->GetGigaVoxel()->RemoveChunk(EncodeGigaVoxelChunkId(cmd.coord));
 }
 
+void GigaVoxelShellRegistry::HandleCommand(const RegisterLFCNodeCmd & cmd) {
+    auto it = shells_.find(cmd.shell);
+    if (it == shells_.end()) return;
+    if (!it->second->GetGigaVoxel()->RegisterLFCNode(cmd.key, cmd.desc)) {
+        MI_WARN("Invalid LFC node registration: shell={} level={} coord=({}, {}, {})",
+            static_cast<uint32_t>(cmd.shell), cmd.key.level, cmd.key.base_leaf_coord.x,
+            cmd.key.base_leaf_coord.y, cmd.key.base_leaf_coord.z);
+    }
+}
+
+void GigaVoxelShellRegistry::HandleCommand(const UploadLFCHostCmd & cmd) {
+    auto it = shells_.find(cmd.shell);
+    if (it == shells_.end()) return;
+    const auto result = it->second->GetGigaVoxel()->UploadLFC_Async(cmd.key, cmd.mesh);
+    if (result != mi::GigaVoxelUpdateResult::kSuccess) {
+        MI_WARN("LFC host upload failed: shell={} level={} result={}",
+            static_cast<uint32_t>(cmd.shell), cmd.key.level, static_cast<int>(result));
+    }
+}
+
+void GigaVoxelShellRegistry::ConsumeLFCRequests(std::vector<GigaVoxelLFCRequestEnvelope> & out) {
+    for (auto & [shell, instance] : shells_) {
+        if (!instance) continue;
+        auto requests = instance->GetGigaVoxel()->ConsumeLFCRequests();
+        out.reserve(out.size() + requests.size());
+        for (auto & request : requests) out.push_back({shell, std::move(request)});
+    }
+}
+
+GigaVoxelShellDebugStats GigaVoxelShellRegistry::GetDebugStats() const {
+    GigaVoxelShellDebugStats total;
+    for (const auto& [shell, instance] : shells_) {
+        if (!instance) continue;
+        const auto* asset = instance->GetGigaVoxel();
+        if (!asset) continue;
+        const auto& s = asset->GetStreamingStats();
+        total.streaming.host_only_chunks += s.host_only_chunks;
+        total.streaming.uploading_chunks += s.uploading_chunks;
+        total.streaming.resident_chunks += s.resident_chunks;
+        total.streaming.evicting_chunks += s.evicting_chunks;
+        total.streaming.resident_vc_chunks += s.resident_vc_chunks;
+        total.streaming.resident_tfc_chunks += s.resident_tfc_chunks;
+        total.streaming.host_bytes += s.host_bytes;
+        total.streaming.resident_bytes += s.resident_bytes;
+        total.streaming.pending_bytes += s.pending_bytes;
+        total.streaming.uploads_started += s.uploads_started;
+        total.streaming.uploads_published += s.uploads_published;
+        total.streaming.chunks_evicted += s.chunks_evicted;
+
+        const auto& l = asset->GetLFCStreamingStats();
+        total.lfc.registered_nodes += l.registered_nodes;
+        total.lfc.host_nodes += l.host_nodes;
+        total.lfc.uploading_nodes += l.uploading_nodes;
+        total.lfc.resident_nodes += l.resident_nodes;
+        total.lfc.ready_uploading_nodes += l.ready_uploading_nodes;
+        total.lfc.stale_uploading_nodes += l.stale_uploading_nodes;
+        total.lfc.required_uploading_nodes += l.required_uploading_nodes;
+        total.lfc.raster_nodes += l.raster_nodes;
+        total.lfc.rt_nodes += l.rt_nodes;
+        total.lfc.raster_fallback_nodes += l.raster_fallback_nodes;
+        total.lfc.rt_fallback_nodes += l.rt_fallback_nodes;
+        total.lfc.pending_requests += l.pending_requests;
+        total.lfc.host_bytes += l.host_bytes;
+        total.lfc.resident_bytes += l.resident_bytes;
+        total.lfc.pending_bytes += l.pending_bytes;
+        total.lfc.rt_instances_revision = std::max(total.lfc.rt_instances_revision, l.rt_instances_revision);
+    }
+    return total;
+}
+
 void GigaVoxelShellRegistry::DumpDebugInfo() const {
     for (const auto& [shell, instance] : shells_) {
         if (!instance) continue;
@@ -130,6 +201,19 @@ void GigaVoxelShellRegistry::DumpDebugInfo() const {
                asset ? asset->GetStreamingStats().uploads_published : 0,
                asset ? asset->GetStreamingStats().chunks_evicted : 0,
                asset ? asset->GetTFCPartitionGroupCount() : 0);
+        MI_LOG(mi::MIInfraLogType::kInfo,
+               "  lfc registered={} host={} uploading={} resident={} raster={} rt={} "
+               "fallback_raster={} fallback_rt={} requests={} rt_revision={}",
+               asset ? asset->GetLFCStreamingStats().registered_nodes : 0,
+               asset ? asset->GetLFCStreamingStats().host_nodes : 0,
+               asset ? asset->GetLFCStreamingStats().uploading_nodes : 0,
+               asset ? asset->GetLFCStreamingStats().resident_nodes : 0,
+               asset ? asset->GetLFCStreamingStats().raster_nodes : 0,
+               asset ? asset->GetLFCStreamingStats().rt_nodes : 0,
+               asset ? asset->GetLFCStreamingStats().raster_fallback_nodes : 0,
+               asset ? asset->GetLFCStreamingStats().rt_fallback_nodes : 0,
+               asset ? asset->GetLFCStreamingStats().pending_requests : 0,
+               asset ? asset->GetLFCStreamingStats().rt_instances_revision : 0);
         MI_LOG(mi::MIInfraLogType::kInfo,
                "  local_aabb=({:.3f}, {:.3f}, {:.3f})..({:.3f}, {:.3f}, {:.3f}) "
                "world_aabb=({:.3f}, {:.3f}, {:.3f})..({:.3f}, {:.3f}, {:.3f})",

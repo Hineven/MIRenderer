@@ -139,6 +139,10 @@ bool AppZmqServer::ValidateRequestedExportChannels(
 
 void AppZmqServer::AppendApplicationRpcHandlers(std::vector<RpcHandler>&) {}
 
+CommandExecuteResult AppZmqServer::ExecuteConsoleCommand(const CommandMatchResult& match) {
+    return match.command->Execute(match);
+}
+
 std::vector<AppZmqServer::RpcHandler> AppZmqServer::BuildRpcTable() {
     using nlohmann::json;
     std::vector<RpcHandler> table;
@@ -157,11 +161,11 @@ std::vector<AppZmqServer::RpcHandler> AppZmqServer::BuildRpcTable() {
         "console_execute",
         "Execute a console command line. Prefer typed RPCs where one exists; use list_commands for discovery.",
         "line: string",
-        [](const json& args) -> RpcOutcome {
+        [this](const json& args) -> RpcOutcome {
             const auto line = args.value("line", std::string{});
             auto match = CommandRegistry::Get().Match(line);
             if (match.has_value() && match->kind == CommandMatchKind::kFull) {
-                auto result = match->command->Execute(match.value());
+                auto result = ExecuteConsoleCommand(match.value());
                 RpcOutcome o;
                 o.ok = result.ok;
                 json r = json::object();

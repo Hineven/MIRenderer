@@ -112,6 +112,7 @@ RWStructuredBuffer<uint>   RWScreenProbeUpdateRayCountsBuffer;
 RWStructuredBuffer<float3> RWScreenProbeUpdateRayDirectionBuffer;
 RWStructuredBuffer<uint>   RWScreenProbeUpdateRayStateBuffer;
 RWStructuredBuffer<uint>   RWScreenProbeUpdateRayOriginScreenCoordsBuffer;
+RWStructuredBuffer<float3> RWScreenProbeUpdateRayOriginBuffer;
 RWStructuredBuffer<uint>   RWScreenProbeUpdateRayAllocator; // Number of all rays to be traced
 
 // Ray trace results
@@ -145,6 +146,7 @@ RWStructuredBuffer<uint> RWDebugTracedRayStates;
 Texture2D<float> G_Depth;
 Texture2D<float3> G_Normal;
 Texture2D<uint> G_GeometryNormal;
+Texture2D<float4> G_WorldPosition;
 
 Texture2D<float> PreviousDepthTexture;
 Texture2D<float3> PreviousNormalTexture;
@@ -355,7 +357,7 @@ void ReprojectScreenProbes (uint2 GroupID : SV_GroupID, uint LocalID : SV_GroupT
         float LinearDepth = ReversedZDepthToLinearDepth(C, ReversedZDepth);
         float ZDepth = 1 - ReversedZDepth;
         float3 NDC = float3(UVToNDC2(UV), ZDepth);
-        float3 WorldPosition = RecoverWorldPositionNDC2(C, NDC.xy, LinearDepth);
+        float3 WorldPosition = G_WorldPosition.Load(uint3(PixelCoords, 0)).xyz;
 
         float SearchSize = LinearDepth * UB.ProbeReprojectionSearchSize 
             * max(C.FilmPixelWorldSize.x, C.FilmPixelWorldSize.y);
@@ -396,9 +398,8 @@ void ReprojectScreenProbes (uint2 GroupID : SV_GroupID, uint LocalID : SV_GroupT
     if (SelectedSrcProbeThread != 0xFFFFu)
     {
         float SelectedPixelReversedZDepth = G_Depth.Load(int3(SelectedPixelCoords, 0)).x;
-        float SelectedPixelLinearDepth = ReversedZDepthToLinearDepth(C, SelectedPixelReversedZDepth);
         float2 SelectedPixelUV = ScreenCoordsToUV(C, SelectedPixelCoords);
-        float3 SelectedPixelWorldPosition = RecoverWorldPositionPixelCoords(C, SelectedPixelCoords, SelectedPixelLinearDepth);
+        float3 SelectedPixelWorldPosition = G_WorldPosition.Load(uint3(SelectedPixelCoords, 0)).xyz;
         float3 SelectedPixelWorldNormal = normalize(G_Normal.SampleLevel(PointEdgeSampler, SelectedPixelUV, 0).rgb * 2 - 1);
         // Recovering the results from the selected pixel. No need for boundary checks as we've found it's a valid probe 
         // in the previous step.
@@ -740,7 +741,7 @@ void ReconstructRadiance_SampleSpawnScreenProbeUpdateRays_LocateCacheEntries (ui
     // Properties of the newly spawned probe
     float2 UV = (Header.PixelCoords + 0.5f) * C.InvFilmDimensions;
     float LinearDepth = ReversedZDepthToLinearDepth(C, G_Depth.SampleLevel(PointEdgeSampler, UV, 0).x);
-    float3 WorldPosition = RecoverWorldPositionNDC2(C, UVToNDC2(UV), LinearDepth);
+    float3 WorldPosition = G_WorldPosition.Load(uint3(Header.PixelCoords, 0)).xyz;
     float3 Normal = normalize(G_Normal.SampleLevel(PointEdgeSampler, UV, 0) * 2 - 1);
     float3 Tangent, Bitangent;
     GetOrthoVectors(Normal, Tangent, Bitangent);
@@ -753,8 +754,7 @@ void ReconstructRadiance_SampleSpawnScreenProbeUpdateRays_LocateCacheEntries (ui
     float3 ReprojectedProbeNormal = 0;
     if(ReprojectedProbe.bValid) {
         float2 ReprojectedProbeUV = (ReprojectedProbe.PixelCoords + 0.5f) * C.InvFilmDimensions;
-        float ReprojectedProbeLinearDepth = ReversedZDepthToLinearDepth(C, G_Depth.SampleLevel(PointEdgeSampler, ReprojectedProbeUV, 0).x);
-        ReprojectedProbeWorldPos = RecoverWorldPositionNDC2(C, UVToNDC2(ReprojectedProbeUV), ReprojectedProbeLinearDepth);
+        ReprojectedProbeWorldPos = G_WorldPosition.Load(uint3(ReprojectedProbe.PixelCoords, 0)).xyz;
         ReprojectedProbeNormal = normalize(G_Normal.SampleLevel(PointEdgeSampler, ReprojectedProbeUV, 0).rgb * 2 - 1);
     }
 
@@ -772,8 +772,7 @@ void ReconstructRadiance_SampleSpawnScreenProbeUpdateRays_LocateCacheEntries (ui
             ScreenProbeHeader NeighborHeader = UnpackProbeHeader(RWTileScreenProbeHeaderTexture[NeighborTileIndex]);
             if(!NeighborHeader.bValid) continue ;
             float2 NeighborProbeUV = (NeighborHeader.PixelCoords + 0.5f) * C.InvFilmDimensions;
-            float NeighborProbeLinearDepth = ReversedZDepthToLinearDepth(C, G_Depth.SampleLevel(PointEdgeSampler, NeighborProbeUV, 0).x);
-            float3 NeighborProbeWorldPos = RecoverWorldPositionNDC2(C, UVToNDC2(NeighborProbeUV), NeighborProbeLinearDepth);
+            float3 NeighborProbeWorldPos = G_WorldPosition.Load(uint3(NeighborHeader.PixelCoords, 0)).xyz;
             if(abs(dot(NeighborProbeWorldPos - WorldPosition, Normal)) > SearchSize) continue ;
             float3 NeightborProbeNormal = normalize(G_Normal.SampleLevel(PointEdgeSampler, NeighborProbeUV, 0).rgb * 2 - 1);
             float3 NeighborProbeTangent, NeighborProbeBitangent;
@@ -1022,6 +1021,9 @@ void ReconstructRadiance_SampleSpawnScreenProbeUpdateRays_LocateCacheEntries (ui
             RWScreenProbeUpdateRayDirectionBuffer[RayIndex] = RayWorldDirection;
             RWScreenProbeUpdateRayStateBuffer[RayIndex] = 0; // Initial state
             RWScreenProbeUpdateRayOriginScreenCoordsBuffer[RayIndex] = PackUint2x16(Header.PixelCoords);
+            float3 GeometryNormal = UnpackGeometryNormal(G_GeometryNormal.Load(uint3(Header.PixelCoords, 0)).x);
+            RWScreenProbeUpdateRayOriginBuffer[RayIndex] = OffsetWorldPositionFromScreenPixel(
+                C, Header.PixelCoords, LinearDepth, GeometryNormal, 0.45, WorldPosition);
 			RWScreenProbeUpdateRayResultBuffer[RayIndex] = 0;
 			// Keep extra data for later probe update
 			float RayInvPdf = 1.f / RayPdf;
@@ -1031,6 +1033,7 @@ void ReconstructRadiance_SampleSpawnScreenProbeUpdateRays_LocateCacheEntries (ui
             RWScreenProbeUpdateRayDirectionBuffer[RayIndex] = 0.f.xxx;
             RWScreenProbeUpdateRayStateBuffer[RayIndex] = 0; // Initial state
             RWScreenProbeUpdateRayOriginScreenCoordsBuffer[RayIndex] = 0;
+            RWScreenProbeUpdateRayOriginBuffer[RayIndex] = 0;
             RWScreenProbeUpdateRayResultBuffer[RayIndex] = 0;
             RWScreenProbeUpdateRayInvPdfBuffer[RayIndex] = 0.f;
         }
@@ -1046,13 +1049,7 @@ void ClipUpdateRayCount () {
 // HWRT trace visibility rays (without indirection ray index list)
 // This MUST be consistent wit SetUpRayDesc() provided ray origin!
 float3 GetScreenProbeUpdateRayOrigin (int RayIndex) {
-    CameraParameters C = GetActiveCamera();
-    uint2 PixelIndex = UnpackUint2x16(RWScreenProbeUpdateRayOriginScreenCoordsBuffer[RayIndex]);
-    float2 UV = (PixelIndex + 0.5f) * C.InvFilmDimensions;
-    float ReversedZDepth = G_Depth.SampleLevel(PointEdgeSampler, UV, 0);
-    float  LinearDepth = ReversedZDepthToLinearDepth(C, ReversedZDepth);
-    float3 GeometryNormal = UnpackGeometryNormal(G_GeometryNormal.Load(uint3(PixelIndex, 0)).x);
-    return RecoverOffsetedWorldPositionFromScreenPixel(C, PixelIndex, LinearDepth, GeometryNormal, 0.45);
+    return RWScreenProbeUpdateRayOriginBuffer[RayIndex];
 }
 
 uint2 PackUpdateRayRadianceFlag (float3 Radiance, bool bBypass) {
@@ -1404,7 +1401,7 @@ void UpdateScreenProbesAndCache (uint GroupID : SV_GroupID, uint LocalID : SV_Gr
     float2 ProbeUV = (ProbePixelCoords + 0.5f) * C.InvFilmDimensions;
     float  ProbeReversedZDepth = G_Depth.SampleLevel(PointEdgeSampler, ProbeUV, 0).x;
     float  ProbeLinearDepth = ReversedZDepthToLinearDepth(C, ProbeReversedZDepth);
-    float3 ProbeWorldPos = RecoverWorldPositionPixelCoords(C, ProbePixelCoords, ProbeLinearDepth);
+    float3 ProbeWorldPos = G_WorldPosition.Load(uint3(ProbePixelCoords, 0)).xyz;
     float3 ProbeNormal = normalize(G_Normal.SampleLevel(PointEdgeSampler, ProbeUV, 0).xyz * 2 - 1);
     float3 ProbeTangent, ProbeBitangent;
     GetOrthoVectors(ProbeNormal, ProbeTangent, ProbeBitangent);
@@ -1531,9 +1528,7 @@ void UpdateScreenProbesAndCache (uint GroupID : SV_GroupID, uint LocalID : SV_Gr
     uint ProbeToUpdateCacheEntryIndex = CacheMatches.y;
 
     if(bReprojectedProbeValid && IsInvalid(ProbeToEvictCacheEntryIndex)) {
-        float ReprojectedProbeReversedZDepth = G_Depth.SampleLevel(PointEdgeSampler, ReprojectedProbeUV, 0).x;
-        float ReprojectedProbeLinearDepth = ReversedZDepthToLinearDepth(C, ReprojectedProbeReversedZDepth);
-        float3 ReprojectedProbeWorldPos = RecoverWorldPositionPixelCoords(C, ReprojectedProbe.PixelCoords, ReprojectedProbeLinearDepth);
+        float3 ReprojectedProbeWorldPos = G_WorldPosition.Load(uint3(ReprojectedProbe.PixelCoords, 0)).xyz;
         float3 ReprojectedProbeNormal = normalize(G_Normal.SampleLevel(PointEdgeSampler, ReprojectedProbeUV, 0).rgb * 2 - 1);
 
         // The reprojected probe have to be allocated a new cache entry
@@ -1643,7 +1638,7 @@ void FilterScreenProbes(uint2 GroupID : SV_GroupID, uint2 LocalID : SV_GroupThre
     float  ProbeReversedZDepth = G_Depth.SampleLevel(PointEdgeSampler, ProbeUV, 0).x;
     float3 ProbeNormal = normalize(G_Normal.SampleLevel(PointEdgeSampler, ProbeUV, 0).xyz * 2 - 1);
     float  ProbeLinearDepth = ReversedZDepthToLinearDepth(C, ProbeReversedZDepth);
-    float3 ProbeWorldPos = RecoverWorldPositionPixelCoords(C, Header.PixelCoords, ProbeLinearDepth);
+    float3 ProbeWorldPos = G_WorldPosition.Load(uint3(Header.PixelCoords, 0)).xyz;
     
     float  SearchSize = ProbeLinearDepth * UB.ProbeReprojectionSearchSize * max(C.FilmPixelWorldSize.x, C.FilmPixelWorldSize.y);
     float3 ProbeTangent, ProbeBitangent;
@@ -1687,7 +1682,7 @@ void FilterScreenProbes(uint2 GroupID : SV_GroupID, uint2 LocalID : SV_GroupThre
         float2 DestProbeUV = (DestHeader.PixelCoords + 0.5f) * C.InvFilmDimensions;
         float  DestProbeReversedZDepth = G_Depth.SampleLevel(PointEdgeSampler, DestProbeUV, 0).x;
         float  DestProbeLinearDepth = ReversedZDepthToLinearDepth(C, DestProbeReversedZDepth);
-        float3 DestProbeWorldPos = RecoverWorldPositionPixelCoords(C, DestHeader.PixelCoords, DestProbeLinearDepth);
+        float3 DestProbeWorldPos = G_WorldPosition.Load(uint3(DestHeader.PixelCoords, 0)).xyz;
         float3 DestProbeNormal = normalize(G_Normal.SampleLevel(PointEdgeSampler, DestProbeUV, 0).xyz * 2 - 1);
 
         if (abs(dot(ProbeWorldPos - DestProbeWorldPos, ProbeNormal)) > SearchSize * RelaxFactor || dot(WorldTexelDirection, DestProbeNormal) < 0.0f)
@@ -1931,9 +1926,8 @@ void ComputeDiffuseIndirectLighting(uint2 GroupID : SV_GroupID, uint2 LocalID : 
         RWDiffuseIndirectLightingTexture[PixelCoords] = 0;
         return; 
     }
-    float2 UV = (PixelCoords + 0.5f) * C.InvFilmDimensions;
     float LinearDepth = ReversedZDepthToLinearDepth(C, ReversedZDepth);
-    float3 WorldPosition = RecoverWorldPositionNDC2(C, UVToNDC2(UV), LinearDepth);
+    float3 WorldPosition = G_WorldPosition.Load(uint3(PixelCoords, 0)).xyz;
     float  SearchSize = LinearDepth * UB.ProbeReprojectionSearchSize
             * max(C.FilmPixelWorldSize.x, C.FilmPixelWorldSize.y);
 
@@ -1969,7 +1963,7 @@ void ComputeDiffuseIndirectLighting(uint2 GroupID : SV_GroupID, uint2 LocalID : 
             float2 ProbeUV    = (Header.PixelCoords + 0.5f) * C.InvFilmDimensions;
             float  ProbeReversedZDepth = G_Depth.Load(int3(Header.PixelCoords, 0)).x;
             float  ProbeLinearDepth = ReversedZDepthToLinearDepth(C, ProbeReversedZDepth);
-            float3 ProbeWorldPosition  = RecoverWorldPositionNDC2(C, UVToNDC2(ProbeUV), ProbeLinearDepth);
+            float3 ProbeWorldPosition  = G_WorldPosition.Load(uint3(Header.PixelCoords, 0)).xyz;
             float3 ProbeNormal = normalize(G_Normal.Load(int3(Header.PixelCoords, 0)).xyz * 2 - 1);
 
             if (abs(dot(ProbeWorldPosition - WorldPosition, Normal)) > SearchSize)

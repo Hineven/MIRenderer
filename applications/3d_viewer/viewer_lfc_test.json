@@ -1,0 +1,27 @@
+{
+  "scenes": [
+    {
+      "name": "lfc_test",
+      "objects": [
+        {
+          "name": "lfc_hierarchy",
+          "loading_format": "gigavoxel_lfc_test"
+        }
+      ]
+    }
+  ],
+  "camera": {
+    "position": [64, 80, -120],
+    "direction": [0, -0.252, 0.968],
+    "up": [0, 1, 0],
+    "fov_y_deg": 60,
+    "near_plane": 0.1,
+    "far_plane": 2000
+  },
+  "directional_light": {
+    "enabled": true,
+    "direction": [-0.4, -1.0, 0.3],
+    "color": [1, 1, 1],
+    "intensity": 2
+  }
+}

@@ -5,8 +5,10 @@
  */
 
 #include <gtest/gtest.h>
+#include <cstring>
 #include "world/block_data.h"
 #include "world/chunk_data.h"
+#include "world/chunk_codec.h"
 #include "world/shell_data.h"
 #include "world/world_data.h"
 #include "world/sub_chunk.h"
@@ -258,6 +260,84 @@ TEST_F(WorldTest, SubChunkIndexConversion) {
     EXPECT_EQ(ChunkLocalToSubChunkIndex(0, 16, 0), 4);
     EXPECT_EQ(ChunkLocalToSubChunkIndex(31, 63, 31), 15);
     EXPECT_IVEC3_EQ(SubChunkIndexToChunkLocalOrigin(15), glm::ivec3(16, 48, 16));
+}
+
+// =============================================================================
+// ChunkCodec Tests
+// =============================================================================
+
+static void ExpectChunkContentEqual(const ChunkData & expected, const ChunkData & actual) {
+    EXPECT_CHUNKCOORD_EQ(expected.GetCoord(), actual.GetCoord());
+    for (uint32_t y = 0; y < kChunkSizeY; ++y) {
+        for (uint32_t z = 0; z < kChunkSizeZ; ++z) {
+            for (uint32_t x = 0; x < kChunkSizeX; ++x) {
+                ASSERT_EQ(expected.GetBlock(x, y, z), actual.GetBlock(x, y, z))
+                    << "block mismatch at " << x << ", " << y << ", " << z;
+            }
+        }
+    }
+}
+
+TEST_F(WorldTest, ChunkCodecEmptyRoundTripIsDeterministic) {
+    ChunkData source({-3, 7, 11});
+    const auto encoded = EncodeChunk(source);
+    ChunkData decoded({-3, 7, 11});
+    ASSERT_EQ(DecodeChunk(encoded, decoded), ChunkCodecStatus::kOk);
+    ExpectChunkContentEqual(source, decoded);
+    EXPECT_EQ(EncodeChunk(decoded), encoded);
+}
+
+TEST_F(WorldTest, ChunkCodecUniformAndMixedRoundTrip) {
+    ChunkData source({2, 3, 4});
+    source.Fill(BlockData{BuiltinBlocks::kDirtId, 0});
+    source.SetBlock(0, 0, 0, BlockData{BuiltinBlocks::kStoneId, 7});
+    source.SetBlock(15, 15, 15, BlockData{BuiltinBlocks::kGrassId, 2});
+    source.SetBlock(31, 63, 31, BlockData{BuiltinBlocks::kSnowId, 1});
+    source.SetBlock(16, 32, 16, BlockData{kAirBlockId, 0});
+
+    const auto encoded = EncodeChunk(source);
+    ChunkData decoded({2, 3, 4});
+    ASSERT_EQ(DecodeChunk(encoded, decoded), ChunkCodecStatus::kOk);
+    ExpectChunkContentEqual(source, decoded);
+    EXPECT_EQ(EncodeChunk(decoded), encoded);
+}
+
+TEST_F(WorldTest, ChunkCodecRejectsCorruptionAndVersionMismatch) {
+    ChunkData source({0, 0, 0});
+    source.SetBlock(1, 2, 3, BlockData{BuiltinBlocks::kStoneId, 0});
+    auto encoded = EncodeChunk(source);
+    ChunkData decoded({0, 0, 0});
+
+    auto wrong_version = encoded;
+    ++wrong_version[4];
+    EXPECT_EQ(DecodeChunk(wrong_version, decoded), ChunkCodecStatus::kVersionMismatch);
+
+    auto bad_hash = encoded;
+    bad_hash.back() ^= 0x80;
+    EXPECT_EQ(DecodeChunk(bad_hash, decoded), ChunkCodecStatus::kCorrupt);
+
+    // The first subchunk is mixed and its indices begin after the 48-byte
+    // header, two palette entries and the four-byte subchunk header.
+    auto bad_index = encoded;
+    ASSERT_GT(bad_index.size(), 60u);
+    bad_index[60] = 0xFF;
+    const uint64_t hash = ComputeChunkPayloadHash(bad_index);
+    for (uint32_t shift = 0; shift < 64; shift += 8) bad_index[32 + shift / 8] = uint8_t(hash >> shift);
+    EXPECT_EQ(DecodeChunk(bad_index, decoded), ChunkCodecStatus::kCorrupt);
+
+    auto trailing = encoded;
+    trailing.push_back(0);
+    EXPECT_EQ(DecodeChunk(trailing, decoded), ChunkCodecStatus::kCorrupt);
+}
+
+TEST_F(WorldTest, ChunkCodecFailureLeavesDestinationUnchanged) {
+    ChunkData source({1, 2, 3});
+    source.SetBlock(4, 5, 6, BlockData{BuiltinBlocks::kStoneId, 0});
+    const auto encoded = EncodeChunk(source);
+    ChunkData decoded({0, 0, 0});
+    decoded.Fill(BlockData{BuiltinBlocks::kDirtId, 0});
+    EXPECT_EQ(DecodeChunk(encoded, decoded), ChunkCodecStatus::kInvalidArgument);
+    EXPECT_EQ(decoded.GetBlock(4, 5, 6), BlockData(BuiltinBlocks::kDirtId));
 }
 
 // =============================================================================

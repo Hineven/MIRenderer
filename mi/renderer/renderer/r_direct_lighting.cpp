@@ -33,11 +33,18 @@ static CVar<float> CVar_SSRT_RelativeTexelThickness(
     0.0002f
 );
 
+static CVar<bool> CVar_UseVisibilityWorldPosition(
+    "r.direct_lighting.use_visibility_world_position",
+    "Use exact Visibility-decoded surface positions for direct-lighting ray origins.",
+    true
+);
+
 void FillUniformBufferForDirectLighting(RendererView * view, DirectLightingUB* DI_UB) {
     if (CVar_DebugFreezeFrameSeed.Get()) DI_UB->FrameIndex = 0;
     else DI_UB->FrameIndex = view->persistent_data_->frame_index_;
     DI_UB->ShadowRayTMax = view->camera_.far_plane;
     DI_UB->ShadowRayLengthMultiplier = CVar_ShadowRayLengthMultiplier.Get();
+    DI_UB->UseVisibilityWorldPosition = CVar_UseVisibilityWorldPosition.Get() ? 1u : 0u;
 }
 
 void FillUniformBufferForHybridTracing(RendererView *view, HybridTracingUB *UB) {

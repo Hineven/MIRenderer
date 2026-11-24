@@ -20,8 +20,9 @@
 MACROMC_NAMESPACE_BEGIN
 
 // =============================================================================
-// Bounded single-producer / single-consumer command queue. The producer pushes
-// a move-only callable; the consumer drains it on its own thread, FIFO.
+// Bounded multi-producer / single-consumer command queue. Producers push
+// move-only callables; the consumer drains them on its own thread, preserving
+// the acceptance order under the queue mutex.
 //
 // For discrete commands; per-frame state uses a latest-wins snapshot.
 // Captures must outlive Drain(): by value, TRef or shared_ptr.
@@ -36,14 +37,10 @@ public:
     ThreadCommandQueue(const ThreadCommandQueue&) = delete;
     ThreadCommandQueue& operator=(const ThreadCommandQueue&) = delete;
 
-    // Producer thread. Returns false if the queue is full.
+    // Producer threads. Returns false if the queue is full.
     bool Push(Command command) {
         if (!command) return false;
         std::lock_guard<std::mutex> lock(mutex_);
-        assert((producer_thread_ == std::thread::id{} ||
-                producer_thread_ == std::this_thread::get_id()) &&
-               "ThreadCommandQueue: Push must come from a single producer thread");
-        producer_thread_ = std::this_thread::get_id();
         if (pending_.size() >= max_pending_) return false;
         pending_.push_back(std::move(command));
         return true;
@@ -86,7 +83,6 @@ private:
     std::vector<Command> pending_;   // guarded by mutex_
     std::vector<Command> draining_;  // consumer thread only
     size_t max_pending_ = 4096;
-    std::thread::id producer_thread_ {};
     std::thread::id consumer_thread_ {};
 };
 

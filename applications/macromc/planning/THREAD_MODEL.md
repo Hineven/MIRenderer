@@ -1,6 +1,6 @@
 # MacroMC 线程模型：gameplay / render 分离
 
-> 状态：设计决策已定（2026-06-18 讨论），骨架待实现。
+> 状态：三线程与 bypass 通路已落地；本文记录稳定线程契约。
 > 关联：`TICK_PACING.md`（stage 契约）、`CHUNK_REGISTRY_DESIGN.md`（registry/streaming）、`PROFILER_DESIGN.md`。
 
 ## 0. 为什么要分离
@@ -16,7 +16,7 @@ S3 即将从 stub 变成真正的 GPU upload（GigaVoxel）。单线程下 S3 �
 ## 1. 三线程模型 + bypass 宏
 
 ```
-frame 线程 (main): glfw + 窗口 + 玩家输入控制器（每帧求值 action、驱动本地玩家/相机）
+frame 线程 (main): glfw + 窗口 + Debug UI + 玩家输入控制器（每帧求值 action、驱动本地玩家/相机）
               → 投递动作事件（PlayerActionEvents）给 gameplay（typed SPSC ring）+ 相机快照给 render
 gameplay 线程: 固定 60 Hz（统一速率；多速率以后再加）, S0→S1→S2→boundary→S4, 纯 host 计算
 render 线程:   自由 FPS, drain gameplay 命令 + GigaVoxel 自主 streaming/LOD + RenderFrame + AdvanceFrame
@@ -46,14 +46,14 @@ gameplay 的 chunk streaming 和 GigaVoxel 的 LOD streaming 是**两套独立�
 |---|---|---|
 | **数据** | ChunkData（精确 voxel，sim 用） | TFC + LFC（渲染专用 LOD：octree node、brick） |
 | **范围** | sim envelope（R=8 active） | render distance（远大于 sim） |
-| **驱动** | gameplay 线程 → TaskGraph worker worldgen | render 线程 → 同一 TaskGraph worker（低优先级）stream LOD |
+| **驱动** | gameplay 线程先查 Archive，miss 后交给 TaskGraph worker worldgen | render 线程选择 LOD 并发送请求，gameplay 的 `LFCGenerationService` 调度 Archive 和 worker |
 | **目的** | gameplay tick（物理/红石/事件） | 画面 |
 | **谁管** | gameplay | render |
 
 **关键推论**：
-- 远处一个 chunk 在 gameplay 层根本没加载（超出 sim envelope），但 render 的 GigaVoxel 会自己 stream 它的低 LOD 数据来画。
+- 远处一个 chunk 在 gameplay 层根本没加载（超出 sim envelope），render 仍可向 MacroMC 请求该区域的 LFC 节点。
 - gameplay chunk unload **不影响** render——render 的 GigaVoxel 数据是独立的，有自己的生命周期（render-distance、fade）。gameplay 只需告知 GigaVoxel"哪些 chunk 更新后渲染数据如何"。
-- **LOD stream worker 用同一个 TaskGraph 池子**（不是 render 独立池子），靠优先级区分：LOD stream 低优（远处不急），worldgen/mesh 正常/高优（近处 sim 数据要紧）。空闲核心被 LOD stream 吃掉，忙时让位。复用已有 TaskGraph 优先级机制。
+- **LOD stream worker 用同一个 TaskGraph 池子**（不是 render 独立池子），由 gameplay 的 `LFCGenerationService` 按 active 状态、请求优先级和 LOD 层级调度。Renderer 不直接提交生成任务。
 
 ## 3. GigaVoxel renderable：自给自足的渲染实体
 
@@ -62,12 +62,12 @@ gameplay 的 chunk streaming 和 GigaVoxel 的 LOD streaming 是**两套独立�
   - TFC/LFC cache、page table、brick allocator
   - LOD 选择（按相机距离）
   - visibility culling
-  - render-distance streaming（自己委托 worker stream 远处低 LOD）
-- gameplay 的 voxel 更新只是 renderable 的**一个数据源**（近处高精度数据来源）；远处低 LOD 由 renderable 自己 stream。
+  - render-distance streaming（向 gameplay 请求所需 LFC host 数据）
+- gameplay 的 voxel 更新只是 renderable 的**一个数据源**（近处高精度数据来源）；远处低 LOD 由 MacroMC 生成并持久化，renderable 负责选择、流送和驻留。
 
 ## 4. gameplay → render 通信：命令队列
 
-- **SPSC 命令队列**（gameplay 单生产者，render 单消费者）。
+- **MPSC 命令队列**（main/gameplay/ZMQ 等多生产者，每条队列只有一个消费者）。`ThreadCommandQueue` 用 mutex 保护投递和单消费者 drain。
 - payload 是 `std::variant`：`UploadChunkMesh`、`DestroyChunkMesh` 等。相机不走命令队列，
   改用 frame 线程发布的 latest-wins 快照（`RenderThreadContext::PublishView`），
   这样 gameplay tick 变慢时视角不会冻结。
@@ -76,17 +76,29 @@ gameplay 的 chunk streaming 和 GigaVoxel 的 LOD streaming 是**两套独立�
 - render 命令按序处理，保证最终一致。render 画"稍微旧一点"的状态完全可接受（最多差一帧）。
 - 渲染 bug 时开 bypass 宏回归单线程。
 
+### 4.1 Debug UI 与命令路由
+
+`MACROMC_ENABLE_DEBUG_UI` 默认开启。frame 线程执行完整 ImGui 生命周期，`EndFrame()` 把绘制数据复制为 latest-wins 的 `UiDrawSnapshot`；render 线程只消费快照并记录 RDG pass，不读取 ImGui context 或 IO。关闭编译选项时不编译 ImGui 后端，ZMQ 和远程日志保留。
+
+`--scale` 只放大窗口、backbuffer 和 UI，scene film 保持基础分辨率。ImGui 使用未缩放的逻辑坐标，快照携带 `FramebufferScale` 供 render 线程换算裁剪区域。frame 线程的 GLFW 回调在鼠标未捕获时把窗口坐标转换为逻辑坐标；gameplay 捕获鼠标后仍使用原始增量。
+
+反引号键由 app 统一处理。Console 打开时释放鼠标并禁止 gameplay 输入，关闭后按菜单状态恢复。UI 读取的 camera、gameplay 和 Renderer/LFC 统计都来自 POD 快照，避免访问其他线程拥有的容器。
+
+`MacroMCApp::ExecuteConsoleCommand` 是 UI 与 ZMQ 共用的入口：player/UI/camera 命令交给 frame 线程，profiler 命令交给 gameplay，cvar 和 renderer 命令交给 render；bypass 直接执行。跨线程命令的完成结果经日志返回。
+
 ## 5. gameplay → render 的数据形态（per subchunk，移交）
 
 - greedy mesher 产出：per-subchunk 的 mesh 数据（`VoxelMeshJobResult`，256 个 subchunk 槽）。
 - 命令 `UploadChunkMesh{shell, coord, VoxelMeshJobResult}` 带 shell category 路由到对应 GigaVoxel renderable。
 - 移交后 gameplay 侧 `pending_uploads_` 清掉该 entry。
 
-### ⚠️ TODO（LFC 旁路，现在不做，VC 阶段不用管，但注明免得日后忘）
+### LFC 与 Archive 通路
 
-除了 greedy meshing 的 mesh 数据外，**还要附带一个表面方块 + 颜色列表**给 LFC（Low-frequency cache）渲染用。这是 greedy mesher 的一个**旁路输出**——在 mesh 过程中同时收集每个可见面的 surface block id + 颜色，打包成 LFC 数据，和 mesh 数据一起移交。
+LFC 使用独立的 `RegisterLFCNodeCmd` 和 `UploadLFCHostCmd`，只负责注册或更新 Renderer 数据。MacroMC worker 负责体素简化，并复用 greedy mesher 生成节点网格；bridge 把 atlas tile 转换为 direct RGB8。Renderer 不读取 `ChunkData`，也不在 render 线程生成 LOD。`LFCGenerationService` 的缓存驱逐只清理服务自己的状态，节点注册、host/device 驻留和 LOD 选择由 Renderer 管理。
 
-当前只关注 VC（voxel color / 可见性缓存），不实现这个旁路。但 greedy mesher 的结构要为这个旁路留口子（产出结构里预留 LFC 字段，或 mesher 接口允许附加输出）。**日后做 LFC streaming 时，这是 greedy_mesher 必须扩展的点。**
+`RenderThreadContext` 另持有一条 render→gameplay 的 SPSC 请求队列。render 在场景更新后收集 Raster、RT 和 fallback 请求，gameplay 在下一轮 S0 消费。队列满时请求保留在 `deferred_lfc_requests_`，后续帧继续投递。
+
+`ChunkArchive` 使用专属 archive 线程，SQLite 连接只归该线程所有。`LFCGenerationService` 和 exact-chunk 请求都从 gameplay 线程提交，worker 不等待数据库。每次 exact 加载携带 `ChunkRegistry` entry 的 `load_generation`，卸载后重新加载的 entry 会拒绝旧 completion。关闭时先停止 gameplay/render 并等待 registry、meshing 和 LOD worker，再由服务通过 FIFO `Flush()` 排空保存及重试队列，最后释放 world data 和 Infra。
 
 ## 6. 与 TICK_PACING 的关系
 
@@ -127,4 +139,4 @@ TICK_PACING 的 stage 契约（S0→S1→S2→S3→boundary→S4）在分离后�
 2. **marshaling 骨架**：命令队列 + ExecuteOnRenderThread + bypass 宏 + 三线程启动。命令 payload 先放最小集（UploadChunkMesh 等），不依赖 GigaVoxel 具体结构；相机走独立的快照通道。
 3. **把 S3 从 gameplay 移到 render**：StageS3 的逻辑（drain pending）变成 render 线程 drain 命令队列。
 4. **GigaVoxel renderable**：实现 render 侧的 GigaVoxel renderable（shell = 1 个），接收 UploadChunkMesh 命令，建 GPU 资源。此时才确定 §7 的数据入口问题。
-5. **GigaVoxel 自主 LOD streaming**：render 委托 worker stream 远处 TFC/LFC。
+5. **GigaVoxel 自主 LOD streaming**：render 选择并请求远处 TFC/LFC，gameplay 服务生成和返回数据。

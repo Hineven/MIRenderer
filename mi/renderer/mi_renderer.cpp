@@ -475,24 +475,18 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
             }
 
             // Prepare WRITE_INSTANCE data for ALL instances.
-            //
-            // IMPORTANT: RHIPartitionedTLASWriteInstance is a POD struct with no
-            // default initializers. CreatePartitionedTLASWriteInstances memcpys
-            // EVERY field (including explicit_aabb) into the Vulkan struct
-            // unconditionally, even when kEnableExplicitAABB is not set in
-            // instance_flags. Uninitialized explicit_aabb bytes survive into the
-            // driver's vkCmdBuildPartitionedAccelerationStructuresNV input: in
-            // optimized builds these are real garbage (often NaN / denormalized
-            // floats) and corrupt the PTLAS internally, surfacing as a device
-            // lost inside a later RT shader. Debug builds dodge this because the
-            // CRT fills uninitialized heap with 0xCD (finite, if bogus, floats).
-            // -> Value-initialize the whole record so every byte is defined.
             std::vector<RHIPartitionedTLASWriteInstance> write_instances(instance_count, {});
             for (uint32_t i = 0; i < instance_count; i++) {
                 const auto & gi = gathered_instances[i];
                 auto renderable = gi.renderable;
                 auto & wi = write_instances[i];
                 wi.instance_index = i;
+                // TODO make RT culling mode a per-renderable property.
+                // GigaVoxel only emits exterior faces; retaining back-face culling
+                // prevents coarse LOD surfaces from shadowing finer surfaces from below.
+                const auto culling_flags = renderable->GetType() == RenderableType::kGigaVoxelInstance
+                    ? RHIPTLASInstanceFlagBits::kNone
+                    : RHIPTLASInstanceFlagBits::kDisableTriangleCulling;
 
                 if (gi.desc) {
                     // Multi-instance descriptor path (global or partitioned).
@@ -521,7 +515,7 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
 #ifdef MI_PTLAS_DISABLE_EXPLICIT_AABB
                     // explicit_aabb stays zero (value-init above); the driver
                     // ignores it because kEnableExplicitAABB is not set.
-                    wi.instance_flags = RHIPTLASInstanceFlagBits::kDisableTriangleCulling;
+                    wi.instance_flags = culling_flags;
 #else
                     if (d.partition_index != kPTLASPartitionIndexGlobal && d.explicit_aabb.IsValid()) {
                         wi.explicit_aabb[0] = d.explicit_aabb.min.x;
@@ -530,11 +524,10 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
                         wi.explicit_aabb[3] = d.explicit_aabb.max.x;
                         wi.explicit_aabb[4] = d.explicit_aabb.max.y;
                         wi.explicit_aabb[5] = d.explicit_aabb.max.z;
-                        wi.instance_flags = RHIPTLASInstanceFlagBits::kEnableExplicitAABB
-                                          | RHIPTLASInstanceFlagBits::kDisableTriangleCulling;
+                        wi.instance_flags = RHIPTLASInstanceFlagBits::kEnableExplicitAABB | culling_flags;
                     } else {
                         // explicit_aabb stays zero (value-init above).
-                        wi.instance_flags = RHIPTLASInstanceFlagBits::kDisableTriangleCulling;
+                        wi.instance_flags = culling_flags;
                     }
 #endif
                 } else {
@@ -550,7 +543,7 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
                     for (int x = 0; x < 4; x++)
                         for (int y = 0; y < 3; y++)
                             wi.transform[y * 4 + x] = to_world[x][y];
-                    wi.instance_flags = RHIPTLASInstanceFlagBits::kDisableTriangleCulling;
+                    wi.instance_flags = culling_flags;
                 }
             }
             // Upload write_instances to a device buffer.

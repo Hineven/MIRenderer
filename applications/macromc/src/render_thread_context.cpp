@@ -12,6 +12,7 @@
 
 #include "core/thr.h"
 #include "core/platform.h"
+#include "macromc/frame_pacer.h"
 #include "renderer/mi_renderer.h"
 #include "renderer/mi_scene.h"
 
@@ -23,10 +24,13 @@ RenderThreadContext::~RenderThreadContext() {
 
 void RenderThreadContext::Initialize(mi::RHI& rhi, mi::Scene * scene,
                                      std::function<void()> render_frame_fn,
-                                     bool bypass) {
+                                     std::function<bool()> render_suspended_fn,
+                                     double suspended_frame_rate_hz, bool bypass) {
     rhi_ = &rhi;
     scene_ = scene;
     render_frame_fn_ = std::move(render_frame_fn);
+    render_suspended_fn_ = std::move(render_suspended_fn);
+    suspended_frame_rate_hz_ = suspended_frame_rate_hz;
     bypass_ = bypass;
     if (rhi_) {
         previous_frame_sync_point_ = rhi_->CreateSyncPoint();
@@ -90,6 +94,41 @@ RenderCameraSnapshot RenderThreadContext::GetView() const {
     return view_;
 }
 
+bool RenderThreadContext::ExecuteOnRenderThread(ThreadCommandQueue::Command command) {
+    if (bypass_) {
+        if (command) command();
+        return true;
+    }
+    return function_queue_.Push(std::move(command));
+}
+
+RenderDebugSnapshot RenderThreadContext::GetDebugSnapshot() const {
+    std::lock_guard lock(debug_snapshot_mutex_);
+    return debug_snapshot_;
+}
+
+std::vector<GigaVoxelLFCRequestEnvelope> RenderThreadContext::ConsumeLFCRequests() {
+    std::vector<GigaVoxelLFCRequestEnvelope> result;
+    GigaVoxelLFCRequestEnvelope request;
+    while (lfc_request_queue_.Pop(request)) result.push_back(std::move(request));
+    return result;
+}
+
+void RenderThreadContext::PublishLFCRequests() {
+    while (!deferred_lfc_requests_.empty()) {
+        if (!lfc_request_queue_.Push(std::move(deferred_lfc_requests_.front()))) break;
+        deferred_lfc_requests_.pop_front();
+    }
+    if (!shell_registry_) return;
+    std::vector<GigaVoxelLFCRequestEnvelope> requests;
+    shell_registry_->ConsumeLFCRequests(requests);
+    for (auto & request : requests) {
+        if (!lfc_request_queue_.Push(std::move(request))) {
+            deferred_lfc_requests_.push_back(std::move(request));
+        }
+    }
+}
+
 void RenderThreadContext::CancelDeferredChunkUpload(ShellId shell, ChunkCoord coord) {
     std::erase_if(deferred_chunk_uploads_, [&](const UploadChunkMeshCmd& cmd) {
         return cmd.shell == shell && cmd.coord == coord;
@@ -121,6 +160,9 @@ void RenderThreadContext::ApplyCommand(RenderCommand& cmd) {
         } else if constexpr (std::is_same_v<T, DestroyChunkMeshCmd>) {
             CancelDeferredChunkUpload(c.shell, c.coord);
             if (shell_registry_) shell_registry_->HandleCommand(c);
+        } else if constexpr (std::is_same_v<T, RegisterLFCNodeCmd>
+            || std::is_same_v<T, UploadLFCHostCmd>) {
+            if (shell_registry_) shell_registry_->HandleCommand(c);
         }
     }, cmd);
 }
@@ -137,6 +179,7 @@ void RenderThreadContext::DumpDebugInfo() {
 }
 
 void RenderThreadContext::TickRender() {
+    function_queue_.Drain();
     mi::Renderer::Get().GetAsyncStreamer().Tick();
     // 1. Apply queued gameplay commands (chunk uploads, shell lifecycle).
     //    Bypass mode drains the same queue on the main thread.
@@ -147,6 +190,14 @@ void RenderThreadContext::TickRender() {
 
     // 2. Paint. The callback is bound by the app to its RendererView/Renderer.
     if (render_frame_fn_) render_frame_fn_();
+    {
+        RenderDebugSnapshot snapshot;
+        snapshot.deferred_chunk_uploads = static_cast<uint32_t>(deferred_chunk_uploads_.size());
+        if (shell_registry_) snapshot.shells = shell_registry_->GetDebugStats();
+        std::lock_guard lock(debug_snapshot_mutex_);
+        debug_snapshot_ = std::move(snapshot);
+    }
+    PublishLFCRequests();
 
     // 3. Frame-overlap sync + advance. Mirrors the ViewerApp pattern: wait for
     //    the frame-before-last to finish (host future + GPU fence), then submit
@@ -178,10 +229,19 @@ void RenderThreadContext::RenderThreadLoop() {
     mi::SetCurrentThreadType(mi::ThreadType::kRenderThread);
     InitializePlatformBackgroundThreadContext_Worker();
 
+    FramePacer pacer(0.0);
+    bool was_suspended = false;
     while (!stop_requested_.load(std::memory_order_relaxed)) {
+        const bool suspended = render_suspended_fn_ && render_suspended_fn_();
+        if (suspended != was_suspended) {
+            pacer.SetTargetHz(suspended ? suspended_frame_rate_hz_ : 0.0);
+            was_suspended = suspended;
+        }
+        pacer.BeginFrame();
         TickRender();
-        // Free-running: no vsync / FPS cap yet. AdvanceFrame blocks on the
-        // overlap sync, so this runs as fast as the GPU allows.
+        pacer.EndFrame();
+        // Suspended rendering is capped to the display rate; normal rendering
+        // remains free-running and is limited only by frame-overlap sync.
     }
 
     mi::SetCurrentThreadType(mi::ThreadType::kUnknown);

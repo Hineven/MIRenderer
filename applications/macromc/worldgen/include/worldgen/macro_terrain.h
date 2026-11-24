@@ -128,11 +128,15 @@ struct MacroTerrainConfig {
     // km-scale valleys of real range DEMs.
     float flow_routing_jitter_m = 2.0f;
     float flow_routing_jitter_wavelength_m = 400.0f;
-    // Experimental erosion routing: 0 = priority-flood single-receiver D8
-    // (default), 1 = Tarboton D-infinity split between two adjacent receivers,
-    // 2 = distance-normalized steepest-descent D8 on the filled surface.
+    // Experimental erosion routing: 0 = priority-flood single-receiver D8,
+    // 1 = Tarboton D-infinity split between two adjacent receivers,
+    // 2 = distance-normalized steepest-descent D8 on the filled surface,
+    // 3 = slope-weighted multiple-flow direction on the filled surface (default).
     // Final hydrology always uses exact keys. Full D-infinity ignores jitter.
-    int erosion_flow_mode = 0;
+    int erosion_flow_mode = 3;
+    // Holmgren-style slope exponent for MFD. Larger values concentrate more
+    // discharge into the steepest receivers; 1 is the broadest distribution.
+    float mfd_slope_exponent = 2.0f;
     // Initial continental surface and reduced tectonic kinematics. Mountains
     // emerge from uplift, horizontal advection and erosion on this low-relief
     // surface; no initial mountain or plateau height mask is applied.
@@ -151,6 +155,11 @@ struct MacroTerrainConfig {
     // Along-strike uplift modulation. This varies forcing rather than drawing
     // ridge geometry, so drainage remains free to reorganize across the belt.
     float orogen_uplift_variation = 1.2f;
+    // Secondary 2D forcing inside each wedge. Zero disables it and preserves
+    // the baseline exactly; positive values create belt-scale uplift corridors
+    // where trunk valleys and subsidiary divides can localize during erosion.
+    float orogen_uplift_detail_amplitude = 0.25f;
+    float orogen_uplift_detail_wavelength_m = 40000.0f;
     // Curved fault-bounded segments displace the initial stratigraphic column.
     // They do not insert height steps or independent uplift / shear bands.
     float fault_segment_length_m = 90000.0f;

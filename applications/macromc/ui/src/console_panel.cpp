@@ -63,6 +63,15 @@ std::string MakeDisplayText(const UiLogEntry& entry) {
 
 ConsolePanel::ConsolePanel() = default;
 
+void ConsolePanel::SetHistory(std::vector<std::string> history) {
+    if (history.size() > kMaxHistory) {
+        history.erase(history.begin(), history.end() - kMaxHistory);
+    }
+    history_ = std::move(history);
+    history_index_ = -1;
+    saved_input_.clear();
+}
+
 void ConsolePanel::ClearLogs() {
     display_.clear();
     visible_.clear();
@@ -205,7 +214,7 @@ void ConsolePanel::Build(UiBuilder& builder) {
     if (!host) return;
 
     UiWindowOptions window;
-    window.rect = UiRect{40.0f, 40.0f, 960.0f, 520.0f};
+    window.rect = UiRect{560.0f, 40.0f, 680.0f, 640.0f};
     window.show_title_bar = true;
     window.resizable = true;
     window.layout.gap = host->Theme().gap;

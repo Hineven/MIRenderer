@@ -165,13 +165,15 @@ void BlockRegistry::RegisterBuiltinBlocks() {
     RegisterBlock("snow", snow);
 
     // Sandstone: sedimentary strata from the terrain lithology map.
+    // Vanilla-style top/side/bottom split (smooth top, carved side, flat bottom).
     BlockDefinition sandstone;
     sandstone.id = BuiltinBlocks::kSandstoneId;
     sandstone.name = "sandstone";
     sandstone.solid = true;
     sandstone.transparent = false;
     sandstone.render = true;
-    sandstone.SetUniformTexture(AtlasTiles::kSandstone);
+    sandstone.SetTopSideBottom(AtlasTiles::kSandstoneTop, AtlasTiles::kSandstoneSide,
+                               AtlasTiles::kSandstoneBottom);
     sandstone.SetAllFacesSolid();
     RegisterBlock("sandstone", sandstone);
 }

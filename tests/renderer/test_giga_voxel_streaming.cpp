@@ -21,6 +21,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -93,6 +94,23 @@ TestChunkMesh MakeQuadChunk(float x_bias, uint32_t material_base) {
     mesh.triangle_materials = {
         material_base, material_base, material_base + 1u, material_base + 1u};
     return mesh;
+}
+
+GigaVoxelHostMesh MakeLFCHostMesh(const TestChunkMesh & source, uint32_t rgb) {
+    GigaVoxelHostMesh mesh;
+    mesh.subchunk_vertex_offsets = source.subchunk_vertex_offsets;
+    mesh.subchunk_index_offsets = source.subchunk_index_offsets;
+    mesh.subchunk_metadata = source.subchunk_metadata;
+    mesh.vertices = source.vertices;
+    mesh.indices = source.indices;
+    const uint32_t color = PackGigaVoxelLFCDirectColor(
+        (rgb >> 16) & 0xFFu, (rgb >> 8) & 0xFFu, rgb & 0xFFu);
+    mesh.triangle_materials.assign(source.triangle_materials.size(), color);
+    return mesh;
+}
+
+bool ContainsLFCKey(const std::vector<GigaVoxelLFCNodeKey> & keys, GigaVoxelLFCNodeKey key) {
+    return std::find(keys.begin(), keys.end(), key) != keys.end();
 }
 
 // Camera anchors relative to the chunk at coord {0,0,0} (center (16,32,16)),
@@ -223,11 +241,29 @@ public:
             gpu_vertices.data());
         EXPECT_EQ(0, std::memcmp(gpu_vertices.data(), mesh.vertices.data(),
                                  gpu_vertices.size() * sizeof(GigaVoxelVertex)));
+        if (!gpu_vertices.empty() && !mesh.vertices.empty()) {
+            EXPECT_EQ(gpu_vertices[0].position.x, mesh.vertices[0].position.x);
+            EXPECT_EQ(gpu_vertices[0].position.y, mesh.vertices[0].position.y);
+            EXPECT_EQ(gpu_vertices[0].position.z, mesh.vertices[0].position.z);
+        }
+    }
+
+    void ExpectChunkMaterialMode(GigaVoxelChunkId id, uint32_t expected_mode) {
+        const auto handle_it = asset_->GetChunkHandles().find(id);
+        ASSERT_NE(asset_->GetChunkHandles().end(), handle_it);
+        GigaVoxelChunkHeader header {};
+        auto * heap = GigaVoxel::GetGlobalGeometryHeap();
+        Helpers::Readback(RHI::Get().GetGraphicsCommandQueue(),
+            RHIBufferSpan{heap->GetGPUChunkHeaderBuffer(),
+                          size_t(handle_it->second.chunk_header_index) * sizeof(GigaVoxelChunkHeader),
+                          sizeof(GigaVoxelChunkHeader)}, &header);
+        EXPECT_EQ(expected_mode, header.MaterialMode);
     }
 
     GigaVoxel & asset() { return *asset_; }
     GigaVoxelInstance & instance() { return *instance_; }
     RendererView & view() { return *view_; }
+    DeviceBindlessResourceAllocator & allocator() { return *allocator_; }
 
 private:
     bool valid_ {true};
@@ -448,6 +484,262 @@ void RunStreamingScenario(bool force_transfer_queue_fallback) {
     EXPECT_TRUE(harness.instance().GetPartitionedBLASInstances().empty());
 }
 
+void RunLFCScenario(bool force_transfer_queue_fallback) {
+    GigaVoxelStreamingHarness harness(force_transfer_queue_fallback);
+    ASSERT_TRUE(harness.IsValid()) << "harness initialization failed";
+    auto & asset = harness.asset();
+    GigaVoxelLFCStreamingConfig config;
+    config.raster_split_distances.fill(1000.0f);
+    config.raster_split_distances[0] = 0.0f;
+    config.rt_split_distances.fill(0.0f);
+    config.raster_node_screen_size = config.rt_node_screen_size = 0.0f;
+    config.raster_hysteresis = config.rt_hysteresis = 0.0f;
+    config.residency_margin = 0.0f;
+    config.host_budget_bytes = 4u << 20;
+    config.device_budget_bytes = 4u << 20;
+    config.max_uploads_per_frame = 8;
+    config.max_blas_builds_per_frame = 8;
+    asset.SetLFCStreamingConfig(config);
+    harness.view().camera_.position = {16.0f, 16.0f, 16.0f};
+    harness.view().camera_.direction = {1.0f, 0.0f, 0.0f};
+    harness.view().camera_.far_plane = 10000.0f;
+    harness.view().film_width_ = 1920;
+    harness.view().film_height_ = 1080;
+
+    const GigaVoxelLFCNodeKey root {{0, 0, 0}, 1};
+    const std::array<GigaVoxelLFCNodeKey, 4> children {
+        GetGigaVoxelLFCChildKey(root, 0), GetGigaVoxelLFCChildKey(root, 1),
+        GetGigaVoxelLFCChildKey(root, 2), GetGigaVoxelLFCChildKey(root, 3)
+    };
+    const GigaVoxelLFCNodeKey positive {{8, 0, 0}, 0};
+    const GigaVoxelLFCNodeKey negative {{-8, 0, 0}, 0};
+    GigaVoxelLFCNodeDesc root_desc;
+    root_desc.child_mask = 0x0F;
+    root_desc.source_revision = 1;
+    GigaVoxelLFCNodeDesc leaf_desc;
+    leaf_desc.source_revision = 1;
+    ASSERT_TRUE(asset.RegisterLFCNode(root, root_desc));
+    for (const auto & child : children) ASSERT_TRUE(asset.RegisterLFCNode(child, leaf_desc));
+    ASSERT_TRUE(asset.RegisterLFCNode(positive, leaf_desc));
+    ASSERT_TRUE(asset.RegisterLFCNode(negative, leaf_desc));
+
+    harness.StepFrame();
+    const auto initial_requests = asset.ConsumeLFCRequests();
+    EXPECT_EQ(initial_requests.size(), 5u);
+    const auto find_request = [](const std::vector<GigaVoxelLFCRequest> & requests,
+                                 GigaVoxelLFCNodeKey key) -> const GigaVoxelLFCRequest * {
+        const auto it = std::find_if(requests.begin(), requests.end(),
+            [&](const auto & request) { return request.key == key; });
+        return it != requests.end() ? &*it : nullptr;
+    };
+    const auto * root_request = find_request(initial_requests, root);
+    ASSERT_NE(root_request, nullptr);
+    EXPECT_NE(root_request->reason_mask.flags & static_cast<uint32_t>(GigaVoxelLFCRequestReasonFlagBits::kRaster), 0u);
+    EXPECT_NE(root_request->reason_mask.flags & static_cast<uint32_t>(GigaVoxelLFCRequestReasonFlagBits::kRT), 0u);
+    const auto * child_request = find_request(initial_requests, children[0]);
+    ASSERT_NE(child_request, nullptr);
+    EXPECT_NE(child_request->reason_mask.flags & static_cast<uint32_t>(GigaVoxelLFCRequestReasonFlagBits::kRaster), 0u);
+    EXPECT_EQ(child_request->reason_mask.flags & static_cast<uint32_t>(GigaVoxelLFCRequestReasonFlagBits::kRT), 0u);
+
+    const auto root_quad = MakeQuadChunk(0.0f, 0);
+    const auto side_quad = MakeQuadChunk(2.0f, 0);
+    const auto root_mesh = MakeLFCHostMesh(root_quad, 0x804020);
+    const auto side_mesh = MakeLFCHostMesh(side_quad, 0x2080C0);
+    ASSERT_EQ(asset.UploadLFC_Async(root, root_mesh), GigaVoxelUpdateResult::kSuccess);
+    ASSERT_EQ(asset.UploadLFC_Async(positive, side_mesh), GigaVoxelUpdateResult::kSuccess);
+    ASSERT_EQ(asset.UploadLFC_Async(negative, side_mesh), GigaVoxelUpdateResult::kSuccess);
+    ASSERT_TRUE(harness.PumpUntil(kMaxWaitFrames, [&] {
+        return asset.GetLFCStreamingStats().resident_nodes == 3
+            && harness.instance().GetPartitionedBLASInstances().size() == 3;
+    })) << "LFC parent and off-axis nodes never became RT-ready";
+    EXPECT_TRUE(ContainsLFCKey(asset.GetLFCRasterSelection(), root));
+    EXPECT_TRUE(ContainsLFCKey(asset.GetLFCRTSelection(), negative));
+    EXPECT_EQ(asset.GetLFCStreamingStats().raster_fallback_nodes, 1u);
+    const auto root_id = asset.GetLFCChunkId(root);
+    ASSERT_NE(root_id, kInvalidGigaVoxelChunkId);
+    harness.ExpectChunkMaterialMode(root_id, GIGA_VOXEL_MATERIAL_MODE_DIRECT_RGB8);
+
+    // A ready sibling withheld by parent fallback must not be evicted before
+    // the remaining siblings arrive, even when its own keep distance is zero.
+    ASSERT_EQ(asset.UploadLFC_Async(children[0], side_mesh), GigaVoxelUpdateResult::kSuccess);
+    ASSERT_TRUE(harness.PumpUntil(kMaxWaitFrames, [&] {
+        return asset.GetLFCStreamingStats().resident_nodes == 4;
+    }));
+    harness.StepFrame();
+    harness.StepFrame();
+    EXPECT_TRUE(asset.GetChunkDebugInfo(asset.GetLFCChunkId(children[0])).device_valid);
+    EXPECT_TRUE(ContainsLFCKey(asset.GetLFCRasterSelection(), root));
+
+    harness.StepFrame();
+    const auto rt_before = asset.GetLFCRTSelection();
+    const auto rt_revision_before = asset.GetLFCStreamingStats().rt_instances_revision;
+    const auto regular_revision_before = asset.GetInstancesRevision();
+    std::vector<uint32_t> instance_ids_before;
+    for (const auto & instance : harness.instance().GetPartitionedBLASInstances())
+        instance_ids_before.push_back(instance.instance_custom_index);
+
+    harness.view().camera_.direction = {-1.0f, 0.0f, 0.0f};
+    harness.StepFrame();
+    EXPECT_TRUE(ContainsLFCKey(asset.GetLFCRasterSelection(), negative));
+    EXPECT_FALSE(ContainsLFCKey(asset.GetLFCRasterSelection(), positive));
+    EXPECT_EQ(asset.GetLFCRTSelection(), rt_before);
+    EXPECT_EQ(asset.GetLFCStreamingStats().rt_instances_revision, rt_revision_before);
+    EXPECT_EQ(asset.GetInstancesRevision(), regular_revision_before);
+    std::vector<uint32_t> instance_ids_after;
+    for (const auto & instance : harness.instance().GetPartitionedBLASInstances())
+        instance_ids_after.push_back(instance.instance_custom_index);
+    EXPECT_EQ(instance_ids_after, instance_ids_before);
+
+    harness.view().camera_.position = {16.0f, 64.0f, -200.0f};
+    harness.view().camera_.direction = {0.0f, 0.0f, 1.0f};
+    for (size_t i = 0; i < children.size(); ++i) {
+        const auto mesh = MakeLFCHostMesh(MakeQuadChunk(float(i + 1), 0), 0x40C040 + uint32_t(i));
+        ASSERT_EQ(asset.UploadLFC_Async(children[i], mesh), GigaVoxelUpdateResult::kSuccess);
+    }
+    ASSERT_TRUE(harness.PumpUntil(kMaxWaitFrames, [&] {
+        return !ContainsLFCKey(asset.GetLFCRasterSelection(), root)
+            && std::ranges::all_of(children, [&](const auto & key) {
+                return ContainsLFCKey(asset.GetLFCRasterSelection(), key);
+            });
+    })) << "raster never refined the ready sibling group";
+    EXPECT_TRUE(ContainsLFCKey(asset.GetLFCRTSelection(), root));
+    EXPECT_EQ(harness.instance().GetPartitionedBLASInstances().size(), 3u);
+    EXPECT_EQ(asset.GetLFCStreamingStats().pending_requests, 0u);
+    // Ready nodes keep their activity reasons so the producer does not evict
+    // them after its inactivity grace period. No new work is emitted meanwhile.
+    asset.ConsumeLFCRequests();
+    harness.StepFrame();
+    EXPECT_TRUE(asset.ConsumeLFCRequests().empty());
+    harness.ExpectChunkMaterialMode(asset.GetLFCChunkId(children[0]),
+        GIGA_VOXEL_MATERIAL_MODE_DIRECT_RGB8);
+
+    const GigaVoxelLFCNodeKey far_parent {{128, 0, 0}, 1};
+    auto far_parent_desc = root_desc;
+    far_parent_desc.child_mask = 1;
+    ASSERT_TRUE(asset.RegisterLFCNode(far_parent, far_parent_desc));
+    const GigaVoxelLFCNodeKey far {{128, 0, 0}, 0};
+    ASSERT_TRUE(asset.RegisterLFCNode(far, leaf_desc));
+    ASSERT_EQ(asset.UploadLFC_Async(far, side_mesh), GigaVoxelUpdateResult::kSuccess);
+    EXPECT_TRUE(asset.HasPendingStreaming());
+    asset.UpdateOnDevice(&harness.allocator());
+    EXPECT_FALSE(asset.HasPendingStreaming());
+    EXPECT_EQ(asset.GetLFCStreamingStats().resident_nodes, 8u);
+    const auto far_info = asset.GetChunkDebugInfo(asset.GetLFCChunkId(far));
+    EXPECT_EQ(far_info.device_revision, far_info.host_revision);
+
+    auto pressured_config = asset.GetLFCStreamingConfig();
+    pressured_config.device_budget_bytes = 0;
+    asset.SetLFCStreamingConfig(pressured_config);
+    harness.StepFrame();
+    harness.StepFrame();
+    // Budget pressure retains the current coverage set; dropping these nodes
+    // would create holes in both raster and RT instead of enforcing a cap.
+    EXPECT_EQ(asset.GetLFCStreamingStats().resident_nodes, 7u);
+    EXPECT_EQ(harness.instance().GetPartitionedBLASInstances().size(), 3u);
+    asset.SetLFCStreamingConfig(config);
+    ASSERT_TRUE(harness.PumpUntil(kMaxWaitFrames * 2, [&] {
+        return asset.GetLFCStreamingStats().resident_nodes == 7
+            && harness.instance().GetPartitionedBLASInstances().size() == 3;
+    })) << "LFC device payloads never recovered from the host meshes";
+
+    asset.ConsumeLFCRequests();
+    asset.EvictLFCHost(root);
+    harness.StepFrame();
+    const auto host_requests = asset.ConsumeLFCRequests();
+    root_request = find_request(host_requests, root);
+    ASSERT_NE(root_request, nullptr);
+    EXPECT_NE(root_request->reason_mask.flags & static_cast<uint32_t>(GigaVoxelLFCRequestReasonFlagBits::kRT), 0u);
+    ASSERT_EQ(asset.UploadLFC_Async(root, root_mesh), GigaVoxelUpdateResult::kSuccess);
+    ASSERT_TRUE(harness.PumpUntil(kMaxWaitFrames, [&] {
+        return harness.instance().GetPartitionedBLASInstances().size() == 3;
+    }));
+
+    const auto stale_quad = MakeQuadChunk(10.0f, 0);
+    const auto replacement_quad = MakeQuadChunk(20.0f, 0);
+    ASSERT_EQ(asset.UploadLFC_Async(root, MakeLFCHostMesh(stale_quad, 0xFFFFFF)),
+        GigaVoxelUpdateResult::kSuccess);
+    harness.StepFrame();
+    ASSERT_EQ(asset.UploadLFC_Async(root, MakeLFCHostMesh(replacement_quad, 0xC0C0C0)),
+        GigaVoxelUpdateResult::kSuccess);
+    ASSERT_TRUE(harness.PumpUntil(kMaxWaitFrames * 2, [&] {
+        return !asset.HasPendingLFCStreaming();
+    })) << "stale LFC upload never settled";
+    const auto replacement_info = asset.GetChunkDebugInfo(root_id);
+    EXPECT_EQ(replacement_info.device_revision, replacement_info.host_revision);
+    EXPECT_EQ(replacement_info.host_revision, 4u);
+    harness.ExpectChunkVerticesMatch(root_id, replacement_quad);
+
+    asset.ConsumeLFCRequests();
+    root_desc.source_revision = 2;
+    ASSERT_TRUE(asset.RegisterLFCNode(root, root_desc));
+    harness.StepFrame();
+    const auto revision_requests = asset.ConsumeLFCRequests();
+    root_request = find_request(revision_requests, root);
+    ASSERT_NE(root_request, nullptr);
+    EXPECT_EQ(root_request->minimum_revision, 2u);
+    ASSERT_EQ(asset.UploadLFC_Async(root, MakeLFCHostMesh(replacement_quad, 0xC0C0C0)),
+        GigaVoxelUpdateResult::kSuccess);
+    ASSERT_TRUE(harness.PumpUntil(kMaxWaitFrames, [&] { return !asset.HasPendingLFCStreaming(); }));
+
+    const auto negative_id = asset.GetLFCChunkId(negative);
+    asset.RemoveLFCNode(negative);
+    harness.StepFrame();
+    const auto removal_requests = asset.ConsumeLFCRequests();
+    const auto * removal = find_request(removal_requests, negative);
+    ASSERT_NE(removal, nullptr);
+    EXPECT_EQ(removal->reason_mask.flags, 0u);
+    ASSERT_TRUE(asset.RegisterLFCNode(negative, leaf_desc));
+    EXPECT_EQ(asset.GetLFCChunkId(negative), negative_id);
+    ASSERT_EQ(asset.UploadLFC_Async(negative, side_mesh), GigaVoxelUpdateResult::kSuccess);
+    ASSERT_TRUE(harness.PumpUntil(kMaxWaitFrames, [&] {
+        return harness.instance().GetPartitionedBLASInstances().size() == 3;
+    }));
+}
+
+void RunLFCExactCoverageWithoutLeafScenario(bool force_transfer_queue_fallback) {
+    GigaVoxelStreamingHarness harness(force_transfer_queue_fallback);
+    ASSERT_TRUE(harness.IsValid()) << "harness initialization failed";
+    auto & asset = harness.asset();
+    GigaVoxelLFCStreamingConfig config;
+    config.raster_split_distances.fill(0.0f);
+    config.rt_split_distances.fill(0.0f);
+    config.raster_node_screen_size = config.rt_node_screen_size = 0.0f;
+    config.raster_hysteresis = config.rt_hysteresis = 0.0f;
+    config.residency_margin = 0.0f;
+    asset.SetLFCStreamingConfig(config);
+    harness.view().camera_.position = {140.0f, 32.0f, 16.0f};
+    harness.view().camera_.direction = {-1.0f, 0.0f, 0.0f};
+    harness.view().camera_.far_plane = 10000.0f;
+    harness.view().film_width_ = 1280;
+    harness.view().film_height_ = 720;
+
+    const GigaVoxelLFCNodeKey root {{0, 0, 0}, 1};
+    GigaVoxelLFCNodeDesc root_desc;
+    root_desc.child_mask = 1;
+    root_desc.source_revision = 1;
+    ASSERT_TRUE(asset.RegisterLFCNode(root, root_desc));
+    const auto root_mesh = MakeLFCHostMesh(MakeQuadChunk(0.0f, 0), 0x804020);
+    ASSERT_EQ(asset.UploadLFC_Async(root, root_mesh), GigaVoxelUpdateResult::kSuccess);
+
+    constexpr GigaVoxelChunkId exact_id = 900;
+    const auto exact_mesh = MakeQuadChunk(0.0f, 0x11u);
+    ASSERT_EQ(asset.UploadChunk_Async(exact_id, {0, 0, 0},
+        exact_mesh.subchunk_vertex_offsets, exact_mesh.subchunk_index_offsets,
+        exact_mesh.subchunk_metadata, exact_mesh.vertices,
+        exact_mesh.indices, exact_mesh.triangle_materials), GigaVoxelUpdateResult::kSuccess);
+
+    // No L0 LFC node is registered. The exact TFC leaf must still suppress the
+    // parent in both coverage sets instead of requiring an LFC registration.
+    EXPECT_TRUE(harness.PumpUntil(kMaxWaitFrames, [&] {
+        const auto exact_info = asset.GetChunkDebugInfo(exact_id);
+        const auto root_info = asset.GetChunkDebugInfo(asset.GetLFCChunkId(root));
+        return exact_info.device_valid && root_info.device_valid
+            && exact_info.representation == GigaVoxelChunkRepresentation::kTFC
+            && !ContainsLFCKey(asset.GetLFCRasterSelection(), root)
+            && !ContainsLFCKey(asset.GetLFCRTSelection(), root);
+    })) << "exact TFC without an LFC leaf did not suppress its LFC parent";
+}
+
 } // namespace
 
 TEST(RendererGigaVoxelStreamingTest, StreamingLifecycleDedicatedTransferQueue) {
@@ -456,6 +748,22 @@ TEST(RendererGigaVoxelStreamingTest, StreamingLifecycleDedicatedTransferQueue) {
 
 TEST(RendererGigaVoxelStreamingTest, StreamingLifecycleForcedTransferFallback) {
     RunStreamingScenario(true);
+}
+
+TEST(RendererGigaVoxelStreamingTest, LFCLifecycleDedicatedTransferQueue) {
+    RunLFCScenario(false);
+}
+
+TEST(RendererGigaVoxelStreamingTest, LFCLifecycleForcedTransferFallback) {
+    RunLFCScenario(true);
+}
+
+TEST(RendererGigaVoxelStreamingTest, LFCExactCoverageWithoutLeafDedicatedTransferQueue) {
+    RunLFCExactCoverageWithoutLeafScenario(false);
+}
+
+TEST(RendererGigaVoxelStreamingTest, LFCExactCoverageWithoutLeafForcedTransferFallback) {
+    RunLFCExactCoverageWithoutLeafScenario(true);
 }
 
 int main(int argc, char ** argv) {

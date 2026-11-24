@@ -57,6 +57,7 @@ struct GigaVoxelChunkCoord {
     int32_t x {};
     int32_t y {};
     int32_t z {};
+    bool operator == (const GigaVoxelChunkCoord &) const = default;
 };
 
 // World-space origin (minimum corner) of a chunk. Vertices are chunk-local.
@@ -155,6 +156,7 @@ struct GigaVoxelChunkHandle {
     uint32_t index_count   {};
     uint32_t chunk_header_index {0xFFFFFFFFu};  // index into GigaVoxelChunkHeaderBuffer
     GigaVoxelChunkCoord coord {};               // 3D grid coord -> world origin
+    uint32_t material_mode {GIGA_VOXEL_MATERIAL_MODE_ATLAS};
     GigaVoxelChunkResidency residency {GigaVoxelChunkResidency::kCold};
     bool     valid         {false};
     // Keep the header slot / geometry ranges alive until the GPU has finished

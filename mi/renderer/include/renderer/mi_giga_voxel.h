@@ -17,6 +17,7 @@
 #include <renderer/mi_aabb.h>
 #include <renderer/mi_dirty_tracker.h>
 #include <renderer/mi_giga_voxel_heap.h>
+#include <renderer/mi_giga_voxel_lod.h>
 #include <renderer/mi_partition_allocator.h>
 #include <renderer/mi_renderable.h>
 #include <renderer/mi_renderer_fwd.h>
@@ -166,6 +167,7 @@ static constexpr GigaVoxelChunkId kInvalidGigaVoxelChunkId = UINT64_MAX;
 enum class GigaVoxelChunkRepresentation : uint8_t {
     kVC,
     kTFC,
+    kLFC,
 };
 
 // TFC partitions cover a 4x4x4 chunk cell (128x256x128 meters). Grouping all
@@ -205,9 +207,15 @@ struct GigaVoxelChunkDebugInfo {
     GigaVoxelDeviceStreamState stream_state {GigaVoxelDeviceStreamState::kHostOnly};
     uint64_t generation {};
     uint64_t host_revision {};
+    uint64_t device_revision {};
+    AABB local_aabb = AABB::Empty();
+    float distance_to_camera {};
     uint32_t partition_id {};
+    uint32_t chunk_header_index = UINT32_MAX;
     bool valid {};
     bool device_valid {};
+    bool host_valid {};
+    bool residency_required {};
 };
 
 // Result of a whole-chunk or subchunk upload.
@@ -291,6 +299,31 @@ public:
     bool HasPendingStreaming() const;
     GigaVoxelChunkDebugInfo GetChunkDebugInfo(GigaVoxelChunkId id) const;
 
+    // LFC nodes use their own topology and payload records. MacroMC supplies
+    // already-simplified meshes; the renderer never reads voxel ChunkData.
+    bool RegisterLFCNode(GigaVoxelLFCNodeKey key, const GigaVoxelLFCNodeDesc & desc);
+    GigaVoxelUpdateResult UploadLFC_Async(GigaVoxelLFCNodeKey key, const GigaVoxelHostMesh & mesh);
+    void RemoveLFCNode(GigaVoxelLFCNodeKey key);
+    void ClearLFCNodes();
+    void EvictLFCHost(GigaVoxelLFCNodeKey key);
+    GigaVoxelChunkId GetLFCChunkId(GigaVoxelLFCNodeKey key) const;
+    void SetLFCStreamingConfig(const GigaVoxelLFCStreamingConfig & config) { lfc_config_ = config; }
+    const GigaVoxelLFCStreamingConfig & GetLFCStreamingConfig() const { return lfc_config_; }
+    const GigaVoxelLFCStreamingStats & GetLFCStreamingStats() const { return lfc_stats_; }
+    const std::vector<GigaVoxelLFCNodeKey> & GetLFCRasterSelection() const { return lfc_raster_selection_; }
+    const std::vector<GigaVoxelLFCNodeKey> & GetLFCRTSelection() const { return lfc_rt_selection_; }
+    const std::vector<GigaVoxelLFCNodeKey> & GetLFCRasterUnresolved() const { return lfc_raster_unresolved_; }
+    const std::vector<GigaVoxelLFCNodeKey> & GetLFCRTUnresolved() const { return lfc_rt_unresolved_; }
+    // Coalesced updates include zero-reason cancellations for previously requested
+    // nodes. Consuming the snapshot acknowledges all updates returned so far.
+    std::vector<GigaVoxelLFCRequest> ConsumeLFCRequests();
+    bool HasPendingLFCStreaming() const;
+
+    // Chunk handles contain the union of resident VC/TFC/LFC payloads. These
+    // selectors keep LFC fallback ancestors out of the wrong coverage set.
+    bool IsChunkRasterVisible(GigaVoxelChunkId id) const;
+    bool IsChunkRTVisible(GigaVoxelChunkId id) const;
+
     // ---- Chunk geometry (heap-backed; O(1) alloc/free + incremental upload) ----
     // Add or replace a chunk; failure semantics on GigaVoxelUpdateResult
     // (nothing is destroyed on failure). On success the old version is retired
@@ -349,7 +382,7 @@ public:
     // waiting for upload.
 
     FORCEINLINE DeviceGigaVoxel * GetDeviceGigaVoxel() const { return device_giga_voxel_.Raw(); }
-    FORCEINLINE bool IsEmpty() const { return chunk_records_.empty(); }
+    FORCEINLINE bool IsEmpty() const { return chunk_records_.empty() && lfc_nodes_.empty(); }
     FORCEINLINE AABB GetAABB() const { return aabb_; }
 
     // Read-only access to the chunk id->handle map. Used by the renderer to
@@ -488,6 +521,25 @@ protected:
         float distance_to_camera {};
     };
 
+    struct LFCNodeRecord {
+        GigaVoxelLFCNodeDesc desc {};
+        GigaVoxelChunkId id = kInvalidGigaVoxelChunkId;
+        ChunkRecord stream;
+        uint64_t host_source_revision = 0;
+        uint64_t pending_source_revision = 0;
+        uint64_t current_source_revision = 0;
+    };
+
+    ChunkRecord * FindChunkRecord(GigaVoxelChunkId id);
+    const ChunkRecord * FindChunkRecord(GigaVoxelChunkId id) const;
+    LFCNodeRecord * FindLFCNode(GigaVoxelChunkId id);
+    const LFCNodeRecord * FindLFCNode(GigaVoxelChunkId id) const;
+    void TickLFCStreaming(RendererView * view, const Transform & instance_transform);
+    void UpdateLFCStats();
+    void RetireLFCHost(LFCNodeRecord & node);
+    GigaVoxelChunkId AllocateLFCChunkId();
+    void FreeLFCChunkId(GigaVoxelChunkId id);
+
     GigaVoxelUpdateResult StartChunkUpload(GigaVoxelChunkId id, ChunkRecord & record);
     void PublishDevicePayload(GigaVoxelChunkId id, ChunkRecord & record, TRef<DevicePayload> payload);
     void RetireDevicePayload(GigaVoxelChunkId id, ChunkRecord & record);
@@ -522,6 +574,25 @@ protected:
     };
     std::unordered_map<GigaVoxelTFCPartitionGroupCoord, TFCPartitionGroup,
                        GigaVoxelTFCPartitionGroupCoordHash> tfc_partition_groups_;
+
+    std::unordered_map<GigaVoxelLFCNodeKey, LFCNodeRecord, GigaVoxelLFCNodeKeyHash> lfc_nodes_;
+    std::unordered_map<GigaVoxelChunkId, GigaVoxelLFCNodeKey> lfc_id_to_key_;
+    GigaVoxelLFCStreamingConfig lfc_config_ {};
+    GigaVoxelLFCStreamingStats lfc_stats_ {};
+    std::vector<GigaVoxelLFCNodeKey> lfc_raster_selection_;
+    std::vector<GigaVoxelLFCNodeKey> lfc_rt_selection_;
+    std::vector<GigaVoxelLFCNodeKey> lfc_raster_unresolved_;
+    std::vector<GigaVoxelLFCNodeKey> lfc_rt_unresolved_;
+    std::unordered_map<GigaVoxelLFCNodeKey, GigaVoxelLFCRequest, GigaVoxelLFCNodeKeyHash> lfc_requests_;
+    std::unordered_set<GigaVoxelLFCNodeKey, GigaVoxelLFCNodeKeyHash> lfc_payload_pending_;
+    std::unordered_map<GigaVoxelLFCNodeKey, GigaVoxelLFCRequest, GigaVoxelLFCNodeKeyHash> lfc_request_outbox_;
+    uint64_t lfc_rt_instances_revision_ = 0;
+    uint64_t lfc_last_streaming_tick_frame_ = static_cast<uint64_t>(-1);
+    bool force_lfc_residency_ = false;
+    // The high-bit tag keeps internal ids separate from ordinary caller ids.
+    // Live slots are recycled after their node and id mapping are removed.
+    ExtendableSlotAllocator lfc_chunk_id_slots_;
+
     // Monotonic revision. Bumped whenever the cached per-chunk BLAS instance
     // list would change. Attached GigaVoxelInstances compare against their last
     // seen revision and lazily rebuild.
@@ -611,6 +682,7 @@ protected:
     // is a pure accessor over this vector.
     std::vector<RenderableBLASInstance> cached_instances_;
     uint64_t instances_revision_seen_ {static_cast<uint64_t>(-1)};
+    uint64_t lfc_rt_instances_revision_seen_ {static_cast<uint64_t>(-1)};
 };
 
 MI_NAMESPACE_END

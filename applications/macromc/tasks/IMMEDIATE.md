@@ -3,6 +3,7 @@
 ### 地形生成管线（独立于渲染器，qoduck-develop 分支）
 设计文档：[TERRAIN_PIPELINE_DESIGN.md](../planning/TERRAIN_PIPELINE_DESIGN.md)。
 三层确定性管线：宏观 500×500km@100m（构造抬升 + stream power 侵蚀 + 水文/地貌/气候派生图）→ 中观 512m 瓦片 → 32×32×64 区块体素。
+* 当前侵蚀路由默认为 MFD（`erosion_flow_mode=3`）。下方 2026-11-17 至 2026-11-22 的 D8 记录用于保留实验历史。
 * 代码在 `worldgen/`（macro_terrain*、meso_tile、macro_terrain_worldgen），离线工具 `macromc_terrain_tool` 负责生成/导出 PNG/冒烟检查/基准。
 * app 已接入：启动异步生成或读缓存，S0 门控流送并在就绪后解析出生点；新增 snow / sandstone 方块。
 * 验证（500km 全域）：确定性/缓存往返/失效/瓦片缝/区块一致性全 PASS；区块吞吐 ~2.6 万/s；六类地貌均有覆盖，河网连通呈树枝状。
@@ -42,12 +43,57 @@
 * 距离归一化最陡下降 D8 对照（`--flow-mode sd8`）把方向分布调至接近均衡，东北湖泊 1.67%→1.61%、核心 p50 3.7°→3.7°，但图像把斜向细沟换成更强的水平／垂直直沟，未改善宽核，不设为默认。该分支说明单接收路由的网格各向异性不能靠一次邻居选择修正解决，方向均衡也不等于形态自然。
 * 有界 Catmull-Rom 平流已设为默认（`--advection-bilinear` 可对照旧插值）：16 点三次采样后钳制在原双线性四点最小／最大高度内，地层和物质剥蚀量共用同一有界回迹，不产生新极值。局部主山带核心 p50／p90 7.4°／15.1°→8.0°／17.6°，height `4ed86ac21b67fca3`、全平面 `d366adae0856675f`；东北 3.7°／12.3°→4.2°／14.1°，height `ad599c3f3a4fec1b`、全平面 `4a83ddc89a7e41c1`。两区湖泊 0.00%／1.66%，五项检查 PASS，区块 1024／1003 列均 0 失败；宽核和平行沟未被宣称解决。
 * 三次平流部署版（500km／100m／stride 2）最高 4057.0m、湖泊 1.23%、highland／核心 p50 5.7°／5.8°（上一版 5.2°／5.1°），height `210a0d2c2c3386fe`、全平面 `5e9bee53127ed671`，峰值 3113.5MiB，五项检查 PASS，`macromc_app` 构建通过，全域图已目检。平流 2.064s→6.241s，是 16 点采样的额外成本；本次总生成 119.3s 与旧单次 178.9s 不构成受控加速对照。未重写部署缓存，缓存体积优化仍未开始。
-* 当前交接基线：默认构造／地层管线和 D8 不变，平流已改为有界 Catmull-Rom；`MacroTerrainTrace` 与 `--diagnose` 可直接使用，`--advection-bilinear` 回到旧插值，`--flow-mode sd8` 仅为已否决默认化的诊断分支。当前代码、双区域检查、500km 部署网格检查及 `macromc_app` 构建均通过；未重写部署缓存，缓存体积优化未开始。
+* 上述实验的交接基线：构造／地层管线和 D8 保持不变，平流已改为有界 Catmull-Rom；`MacroTerrainTrace` 与 `--diagnose` 可直接使用，`--advection-bilinear` 回到旧插值，`--flow-mode sd8` 仅为已否决默认化的诊断分支。当前代码、双区域检查、500km 部署网格检查及 `macromc_app` 构建均通过；未重写部署缓存，缓存体积优化未开始。
 * 接续时的首要问题仍是东北 `(150000,-70000)` 宽高核和两区侧翼平行细沟，不是性能或缓存。先读 `macro_terrain_synthesis.cpp` 的 `EvaluateOrogen` 与 `tool/experiments/trace_northeast/integrated_uplift.png`：东北 3200m 以上累计抬升／剥蚀均值 3191.9m／46.8m，需设计山带尺度的次级构造抬升结构，让主谷在长期演化中定位。平行细沟不能只靠路由邻居选择修复。
 * 暂时不要重复单调 K、扩散、routing jitter、平流 stride、平流速度或 sd8；这些对照已完成且未解决目标形态。断层剪切、整段速率差和低收敛带也因规则高脊／封闭湖被否决，不能原样恢复。低地湖泊全部位于 500–1200m，作为独立出口形成问题处理。
 * 每个结构候选先跑主山带 `(-200000,150000)` 与东北两个 100km／100m／stride 2 域并目检晕渲图；只有两区形态都改善且水文不回归才改默认。采纳后再跑两区 `--checks`、500km／100m 全域 `--checks` 和 `macromc_app` 构建。局部域不能替代部署版水文边界验证，单次耗时不能当成加速比。
 * 实验目录为 `tool/experiments/diagnose_*`、`diag_*`、`trace_*`、`cubic_*`，运行目录为 `cmake-build-relwithdebinfo/applications/macromc/worldgen/tool`。构建命令 `cmd.exe //c "reports\terrain_research\build_terrain_tool.bat"` 和 `cmd.exe //c "reports\terrain_research\build_macromc_app.bat"` 从仓库根目录执行。典型复现：`./macromc_terrain_tool.exe --preset local --center-x 150000 --center-z -70000 --stride 2 --no-cache --diagnose --export experiments/handoff_ne`。
 * 后续：山带尺度运动学／侵蚀平衡、域外板块级外推、曲流河道、洞穴/植被/矿脉、气象模块消费气候代理图。Priority-Flood 仍单线程，靠 routing stride 摊薄，是剩余离线瓶颈。
+
+### GigaVoxel LFC 与 SQLite Archive
+正式 contract：[LFC_RENDERER_CONTRACT.md](../planning/gigavoxel/LFC_RENDERER_CONTRACT.md)，Archive 设计：[CHUNK_ARCHIVE_DESIGN.md](../planning/gigavoxel/CHUNK_ARCHIVE_DESIGN.md)。
+* 阶段 A 已接入 SQLite WAL、`ChunkData` v0 codec、exact／LOD／metadata 异步读写、revision 守卫、内容校验、批事务、FIFO Flush 和 draining Close。schema v2 保存 `child_mask`，v1 数据打开时迁移。
+* 阶段 B 已完成：Renderer 独立管理 LFC host/device 生命周期和请求反馈；Raster 与 RT 分别解析覆盖集，RT 只按相机位置选 LOD。3d_viewer 已验证近／中／远层级、fallback、换出恢复和独立 RT 集合。
+* 阶段 C 已接入 `macromc_lod`、direct RGB8 bridge、render→gameplay SPSC 请求队列、`LFCGenerationService` 和 exact Archive 加载。LOD 简化复用 greedy mesher；原始 chunk 在 Archive miss 后才走 worldgen。精确 VC/TFC payload 形成 external coverage，阻止 LFC 父节点与近处几何重复绘制。
+* 持久化与流送修正：默认 MFD 的洪泛顺序和 slope weight 共用精确高度；Archive 拒绝同 revision 的冲突 payload，`Flush()` 返回前发布 completion。服务关闭通过 FIFO Flush 排空保存，不再按固定轮数放弃。exact 加载绑定 registry entry 代际，generator identity 使用真实地形配置 hash。
+* LFC 调度按 active、请求优先级和较粗层级选择；同 revision 的重复发布在 gameplay 侧去重。`HasPendingStreaming()` 和 `UpdateOnDevice()` 已覆盖 LFC。设备预算为待建 BLAS 预留空间，预算压力只回收当前覆盖集以外的节点。
+* 当前验证：LOD 16/16、Archive 7/7、world 29/29、streaming 18/18、renderer GPU streaming 4/4、partition 16/16，相关 CTest 12/12；streaming 额外重复 3/3。`git diff --check` 无错误。测试 drain 已改用真实 `TaskGroup` 完成等待，修复了 CTest 下偶发的 worker 析构竞争。
+* 真实 `macromc_app` 已完成两次 orderly shutdown。首轮生成 57,733 条 exact 和 62,010 条 L0–L3 LOD 记录；第二轮 macro cache 秒载，诊断采样为 exact 7,449 hits／0 misses、LOD 812 hits。抬高相机后光栅和 RT 都选择了真实 LFC 节点，导出确认了屏幕覆盖。
+* 绑定真实配置 hash 后又完成两轮 orderly shutdown：首轮按新 identity 重建并在 2 个 LOD job、67 个上传仍活动时正常排空退出；第二轮 macro cache 秒载，诊断采样为 exact 9,357 hits／186 misses、LOD 577 hits。少量 miss 来自首轮关闭前尚未重建的旧记录。
+* 2026-11-23 生命周期与地下 meshing 修正：生成服务只注册或更新 Renderer 数据，本地缓存驱逐不再删除 Renderer 节点；覆盖 reason 与 payload pending 分离，Renderer 驱逐 host 后可以重新请求；可读但过期的 Archive 记录按普通 miss 重建，不再输出 `status 0` warning。meshing 会先准备同层六邻居，邻居数据仅保留在生成服务内。
+* 地下固定机位 `[-783,505,6000]`、方向 `[0,0,-1]` 实测：600／1200／1800 帧均为 `pending_requests=0`、`uploading_nodes=0`、`resident_nodes=556`，Raster／RT fallback 均为 0；原先 L1 `(-30,2,176)` 的内部竖面不再产生 visibility 像素，剩余可见 LFC 位于地表层。地表机位 600 帧同样收敛，应用完成 orderly shutdown。定向 renderer GPU streaming 6/6 通过；本轮未跑完整 CTest。
+* 当前限制：app 的首版生成根层级限定为 L3；方块编辑的逐级失效、L4+ 后台生成、透明合并和 heightfield provisional 仍待后续实现。
+
+### Debug UI 与调试 artifact
+* `MACROMC_ENABLE_DEBUG_UI` 默认开启。正常三线程和 bypass 共用 frame 线程 UI 生命周期；render 线程消费跨线程 `UiDrawSnapshot`。关闭选项时不编译 ImGui 后端。
+* Debug 面板提供 camera state、机位 Save/Apply/Update/Delete、Suspend/Step/Reload/Diagnostics，以及 Streaming、Gameplay、Renderer/LFC 计数。Console 支持日志过滤、历史、Tab completion；配置和最近 128 条历史写入运行目录 `macromc_config.json`。
+* 反引号键开关 Console。统一命令路由按 main/gameplay/render 归属执行，UI 与 ZMQ 不再直接写其他线程的数据。新增 `backbuffer` 导出包含最终 UI；suspend 保留最后一帧场景，并叠加与 3d_viewer 一致的红色取景框、圆点和 SYS 标识。
+* `--scale 1` 保持原始输出；`--scale 2` 创建 2560×1440 窗口和 backbuffer，scene film 与 `color` 导出保持 1280×720。ImGui 保留逻辑坐标并提高字体 atlas 分辨率，未捕获鼠标在 GLFW 回调边界换算坐标，保证按钮命中和 gameplay 原始增量互不干扰。
+* 正常三线程构建通过；实测 UI 显示、两个机位的保存与重启恢复、suspend 画面保留、普通及 suspend 状态的 `backbuffer` 导出、跨线程 player/profiler/cvar 命令、shader reload，以及反引号双向开关。scale=2 下已实际点击 Suspend、Step 1 和 Resume，窗口截图确认 suspended idle 状态的红色标识及 Resume 后的正常场景。Console 实际文本输入和其余按钮逐项点击未检查。
+* bypass 与独立 `MACROMC_ENABLE_DEBUG_UI=OFF` 构建均在既有 renderer 编译阶段失败：`mi_renderable.h` / `mi_material.h` 找不到相对 include 的 `SharedRenderable.hlsl` / `SharedMaterial.hlsl`，尚未进入 MacroMC UI 编译或链接，不能记为两种配置已验证。本轮未跑完整 CTest。
+
+### `bug_1` 远处块状直接阴影调查（2026-11-23）
+* 通过 `VisualizeRayTracingScene`、per-ray state 和命中三角形解码检查了两个正向 `NdotL` 的暗像素。`(759,395)` 的光栅面与遮挡面同属 atlas chunk 229 / subchunk 1，命中距离 0.0996m；`(530,413)` 同属 chunk 438 / subchunk 2，命中距离 1.0157m。两处都是相邻体素台阶的竖面遮挡水平面或另一面，未涉及 LFC 节点、跨 LOD 混合或不同的设备几何。
+* 对 `(530,413)` 用同一帧 visibility barycentric 计算了精确光栅位置 `[-575.627455,519,6200.489258]`，depth 恢复位置为 `[-575.623291,519.001648,6200.481934]`，误差 8.6mm。遮挡竖面位于 `x=-575`，距精确起点约 0.627m。观测到的 reversed-Z 起点误差可能影响极近边缘的自交，但不能解释这两个样本中 0.1m／1.0m 外的遮挡。
+* 法线 bias 扩大 10 倍未改变画面。临时把 transmittance ray 的 `TMin` 提为 0.25m 后，首个样本改为命中 0.2781m 处的另一面；提为 2m 可跳过这两处遮挡，但整图出现其他漏光，因此未保留。现有证据支持这两个暗块是低角度太阳下的体素台阶接触阴影，不支持继续用 bias 或统一 LOD 消除它们；该结论不外推到所有暗像素。
+* 后续对 672530 个同帧 GigaVoxel 像素做了 visibility barycentric／depth 对照：depth 反投影误差中位数 8.1mm，最大约 7.7cm，没有超过 0.1m 的样本。米级差异出现在 primary RT 与 raster 的首命中选择中，不是 shadow ray origin 的整体偏移。异常相位导出实际 `WorldToNDC_ReversedZ` 后，`(261,482)` 的竖面在 raster 矩阵下最小 barycentric 为 -0.00213，而 RT 直接 ray 构造命中该面；`(820,716)` 的光栅顶面只以 3.8e-5 的最小 barycentric 落在内，RT 路径漏过后命中更远表面。亚像素差异在三角形边缘会选择不同表面，从而把交点距离放大到米级。
+* GigaVoxel raster 临时关闭 back-face culling 后，全屏超过 1m 的 primary RT/depth 差异从约 9887 像素降至 194，但两个近处样本和 `bug_1` 暗块未消失。该实验改变了双面遮挡语义，已恢复 `kBack`。
+* 曾加入逐 instance PTLAS partition layout 比较并强制 fresh build。复核当前实现后已撤回：renderer 每次 update 都覆盖全部 instance 并写入新的 `partition_index`，原有 instance／partition 数量变化检查已覆盖未重写尾项和分区缩空；同数量迁移不需要常态化完整重建。该实验也未改变 `bug_1` 画面。
+* 临时 shader instrumentation、LOD 配置和 Camera bias 均已恢复。调查 artifact 位于 `applications/3d_viewer/temp/lfc_debug/bug1_*`；不同进程的 chunk slot 和不同 Halton 相位的 artifact 不能直接混用。本轮未跑完整 CTest。
+
+* 直接光照原先的 shadow origin 来自 Depth + Camera，并非 Visibility + barycentrics。现在 `DecodeVisibility` 额外写出 RGBA32F `GBuffer WorldPosition`，direct lighting 默认通过 `r.direct_lighting.use_visibility_world_position=true` 使用该精确表面位置；SSRT、HWRT 和 RIS 共用同一位置及原有自适应法线偏移，cvar 可切回 depth 路径做对照。
+* 同相位、冻结采样种子的 A/B 中，256–512m 范围的暗像素由 3238 降至 1944，1296 个像素由黑变亮；128–256m 仅有 19 个改善。两个原始近处样本仍被相邻面遮挡，origin 差异约 1cm。结果支持精确 position 修复一部分远处 depth 精度造成的错误自遮挡，但不能作为近处暗块的完整修复。
+* raw 8 相位检查未发现 GBuffer normal 与 visibility 三角形 winding 的翻转。对 `(1110,197)` 解码实际 shadow hit 后，光栅面属于 64m LFC chunk 1407，位于 `y=526`；blocker 属于覆盖同一区域的 128m RT chunk 1313，位于 `y=528`，命中距离 5.406m。`HitKind()` 为 `HIT_KIND_TRIANGLE_BACK_FACE`，但 PTLAS 对所有 instance 设置了 `kDisableTriangleCulling`，使 ray 的 `RAY_FLAG_CULL_BACK_FACING_TRIANGLES` 无法剔除该命中。这个样本同时包含独立 RT LOD 的表示差异和 instance culling 配置错误。
+* `mi_renderer.cpp` 现在只对 GigaVoxel 保留 PTLAS 背面剔除，StaticMesh 和 Volume 的既有行为不变。`bug_1`、raw lighting、精确 direct origin 的 8 相位 A/B 中，LFC 全暗像素由每相位约 9000 个降至约 1350 个；最终精确 probe 版本复测为 1235–1310 个。`(1110,197)` 从只有一个相位亮起变为 8 个相位全部亮起。画面中的远距成片黑斑已基本消失，剩余暗线主要沿体素台阶分布。
+* 间接光的当前帧 probe position 与 update-ray origin 已接入 `GBuffer WorldPosition`。probe spawn 将带法线偏移的精确 origin 写入 `ScreenProbeUpdateRayOriginBuffer`，HWRT 和命中点重建读取同一 buffer，不再分别由 Depth 反投影。切换该通路后需要执行 `r.diffuse_indirect_lighting.reset` 清空旧缓存；未清缓存时观测到 tile 亮块，重置并运行 64 帧后消失。恢复常规 TAA 和 denoising 后再运行 32 帧，未再出现该亮块。
+* 当前修复覆盖了已确认的背面跨 LOD 伪遮挡。粗 LOD 竖面或其他正面命中仍可能与细 LOD 表面不一致，后续如需消除这部分差异，应由 LOD 生成器提供保守几何误差界，只在同一逻辑区域的误差范围内拒绝候选命中；不使用固定大 `TMin`，也不让 RT 消费 Raster visible snapshot。本轮未跑完整 CTest，验证结束后已关闭 MacroMC。
+
+### `bug_2`、ViewDirection 与 suspended 渲染循环（2026-11-24）
+* `DecodeVisibility` 的 motion vector 继续使用已去 jitter 的 `CurrNDC`；法线翻转所需 `ViewDirection` 改为从 `PixelCoords` 重新生成 NDC，只在 `NDC2ToCameraDirection()` 内去一次 jitter。此前 `bug_1` 和多个低角度机位没有复现法线符号翻转，因此这里记录的是代码路径修正，不写成这些机位上的视觉复现结论。
+* render 线程复用 `FramePacer`：suspended 按显示器刷新率限速，正常模式保持 free-running。实测 suspended idle 从约 3894 frame/s 降至 59.92 frame/s，Resume 后约 126 frame/s。
+* SSRT 代表像素 `(640,460)` 的 `HitUVZ.z=-9.52e-13`，越出 reversed-Z 有效范围后形成了约 984m 的虚假命中。最终 hit test 现在同时检查 ray depth 和 surface depth 的合法范围；SSRT 使用 Depth 与 Visibility 两种 origin 中更靠近相机的一点，HWRT 继续使用精确 Visibility origin。raw 8 相位中，条纹带暗像素由每相位约 17642–22837 降至 810–832，跨相位闪烁像素由 63814 降至 615，接近 SSRT 全关时的对照。
+* 跨 LOD meshing 同时处理两个方向：邻居区域由 exact chunk、Raster 后代或 Raster 祖先覆盖时，不再使用同级 mip 剔除边界面，而是按空气生成保守侧面。只读取 `kRaster` reason，RT-only 请求不影响光栅 mesh；邻居有效性进入 remesh fingerprint。仅处理 finer 后代的版本仍留下右上角 536 个地表天空空洞像素，加入 coarse 祖先判断后，`bug_2` 地表 `y>=330` 区域的 depth 空洞为 0；原始导出同区域为 180 个。最终 530 个 Raster 节点收敛，Raster／RT unresolved 均为 0，常规 TAA／denoising 下未再出现中段条纹和灰色块。最终图为 `applications/3d_viewer/temp/lfc_debug/bug2_final_normal_rgba.png`。
+* `macromc_lod_test` 17/17 通过，`macromc_app` RelWithDebInfo 构建通过。本轮未跑与目标无关的完整 CTest，验证结束后已关闭 MacroMC。
 
 ### 动态天空盒渲染
 ### 验证GigaVoxel TFC逻辑

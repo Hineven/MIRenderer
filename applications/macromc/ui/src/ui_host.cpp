@@ -41,7 +41,11 @@ UiHost::~UiHost() {
 }
 
 bool UiHost::Initialize(GLFWwindow* window, const UiConfig& config) {
+#if MACROMC_ENABLE_DEBUG_UI
     return Initialize(window, CreateImGuiBackend(), config);
+#else
+    return false;
+#endif
 }
 
 bool UiHost::Initialize(GLFWwindow* window, std::unique_ptr<IUiBackend> backend,
@@ -58,7 +62,9 @@ bool UiHost::Initialize(GLFWwindow* window, std::unique_ptr<IUiBackend> backend,
     theme_.padding = 6.0f;
 
     backend_ = std::move(backend);
-    if (!backend_->Initialize(window, theme_, UiBackendConfig{})) {
+    UiBackendConfig backend_config;
+    backend_config.display_scale = config.display_scale;
+    if (!backend_->Initialize(window, theme_, backend_config)) {
         backend_.reset();
         return false;
     }
@@ -119,23 +125,8 @@ void UiHost::BeginFrame(float delta_seconds) {
     }
 }
 
-void UiHost::CheckGlobalHotkeys() {
-    if (!backend_) return;
-    if (backend_->IsKeyPressed(UiKey::kToggleConsole) && !backend_->WantTextInput()) {
-        if (ConsolePanel* console = Console()) {
-            console->SetVisible(!console->IsVisible());
-        }
-    }
-    if (backend_->IsKeyPressed(UiKey::kEscape)) {
-        if (ConsolePanel* console = Console()) {
-            console->SetVisible(false);
-        }
-    }
-}
-
 void UiHost::TickPanels() {
     if (!initialized_) return;
-    CheckGlobalHotkeys();
     for (auto& panel : panels_) {
         panel->Tick();
         if (panel->IsVisible() && panel->IsDirty()) {

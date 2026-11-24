@@ -179,4 +179,73 @@ mi::TRef<GigaVoxelInstance> CreateGigaVoxelBringUp(
     return inst;
 }
 
+mi::TRef<GigaVoxelInstance> CreateGigaVoxelLFCTest(
+    Scene * scene, DeviceBindlessResourceAllocator * allocator) {
+    if (!scene || !allocator) return {};
+
+    const auto make_cube = [](const glm::vec3 & extent, uint32_t rgb) {
+        GigaVoxelHostMesh mesh;
+        mesh.subchunk_vertex_offsets = {0};
+        mesh.subchunk_index_offsets = {0};
+        mesh.subchunk_metadata = {{0u, 1u}};
+        const float x = extent.x, y = extent.y, z = extent.z;
+        mesh.vertices = {
+            {glm::vec3(0, 0, 0)}, {glm::vec3(x, 0, 0)}, {glm::vec3(x, y, 0)}, {glm::vec3(0, y, 0)},
+            {glm::vec3(0, 0, z)}, {glm::vec3(x, 0, z)}, {glm::vec3(x, y, z)}, {glm::vec3(0, y, z)}
+        };
+        mesh.indices = {
+            0, 5, 4, 0, 1, 5, // -Y
+            2, 7, 6, 2, 3, 7, // +Y
+            0, 2, 1, 0, 3, 2, // -Z
+            4, 5, 6, 4, 6, 7, // +Z
+            0, 4, 7, 0, 7, 3, // -X
+            1, 2, 6, 1, 6, 5  // +X
+        };
+        mesh.triangle_materials.assign(12, PackGigaVoxelLFCDirectColor(
+            (rgb >> 16) & 0xFFu, (rgb >> 8) & 0xFFu, rgb & 0xFFu));
+        return mesh;
+    };
+
+    auto gv = GigaVoxel::Create();
+    GigaVoxelLFCStreamingConfig config;
+    config.raster_split_distances.fill(0.0f);
+    config.rt_split_distances.fill(0.0f);
+    config.raster_node_screen_size = config.rt_node_screen_size = 0.0f;
+    config.raster_split_distances[2] = 180.0f;
+    config.raster_split_distances[1] = 90.0f;
+    config.rt_split_distances[2] = 100.0f;
+    config.rt_split_distances[1] = 50.0f;
+    config.raster_hysteresis = config.rt_hysteresis = 12.0f;
+    config.residency_margin = 64.0f;
+    gv->SetLFCStreamingConfig(config);
+
+    const auto add_node = [&](GigaVoxelLFCNodeKey key, uint32_t child_mask,
+                              const glm::vec3 & extent, uint32_t color) {
+        GigaVoxelLFCNodeDesc desc;
+        desc.child_mask = child_mask;
+        desc.source_revision = 1;
+        if (!gv->RegisterLFCNode(key, desc)) return false;
+        return gv->UploadLFC_Async(key, make_cube(extent, color)) == GigaVoxelUpdateResult::kSuccess;
+    };
+
+    for (int z = 0; z < 4; ++z) {
+        for (int x = 0; x < 4; ++x) {
+            if (!add_node({{x, 0, z}, 0}, 0, {32, 64, 32}, 0x50B060)) return {};
+        }
+    }
+    for (int z = 0; z < 2; ++z) {
+        for (int x = 0; x < 2; ++x) {
+            if (!add_node({{x * 2, 0, z * 2}, 1}, 0x33, {64, 64, 64}, 0xD09040)) return {};
+        }
+    }
+    if (!add_node({{0, 0, 0}, 2}, 0x33, {128, 64, 128}, 0x8060C0)) return {};
+    // This node sits behind the initial camera. It must remain in the RT set.
+    if (!add_node({{0, 0, -8}, 0}, 0, {32, 64, 32}, 0xC05050)) return {};
+
+    auto instance = GigaVoxelInstance::Create(scene, gv, Transform{});
+    if (!instance) return {};
+    MI_INFO("GigaVoxel LFC test: 16 leaves, 4 parents, 1 root and 1 off-axis RT node created.");
+    return instance;
+}
+
 MI_NAMESPACE_END

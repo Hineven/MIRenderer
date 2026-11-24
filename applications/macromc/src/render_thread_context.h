@@ -19,6 +19,7 @@
 
 #include "core/thr.h"
 #include "core/refcounted.h"
+#include "macromc/thread_command_queue.h"
 #include "rhi/rhi.h"
 #include "render_command.h"
 #include "gigavoxel_shell_registry.h"
@@ -55,6 +56,13 @@ struct RenderCameraSnapshot {
     glm::vec3 forward  {0, 0, -1};
     glm::vec3 up       {0, 1, 0};
     float fov_y_rad = glm::radians(kDefaultViewFovYDegrees);
+    float near_plane = 0.1f;
+    float far_plane = 1000.0f;
+};
+
+struct RenderDebugSnapshot {
+    uint32_t deferred_chunk_uploads = 0;
+    GigaVoxelShellDebugStats shells {};
 };
 
 class RenderThreadContext {
@@ -71,7 +79,9 @@ public:
     // to the given scene. `bypass` controls whether a real render thread is
     // spawned (false) or commands run inline (true).
     void Initialize(mi::RHI& rhi, mi::Scene * scene,
-                    std::function<void()> render_frame_fn, bool bypass);
+                    std::function<void()> render_frame_fn,
+                    std::function<bool()> render_suspended_fn,
+                    double suspended_frame_rate_hz, bool bypass);
 
     // Access the shell registry for render-thread diagnostics and upload dispatch.
     GigaVoxelShellRegistry& ShellRegistry() { return *shell_registry_; }
@@ -106,7 +116,11 @@ public:
     void PublishView(const RenderCameraSnapshot& view);
     RenderCameraSnapshot GetView() const;
 
+    bool ExecuteOnRenderThread(ThreadCommandQueue::Command command);
+    RenderDebugSnapshot GetDebugSnapshot() const;
+
     RenderCommandQueue& Queue() { return command_queue_; }
+    std::vector<GigaVoxelLFCRequestEnvelope> ConsumeLFCRequests();
     size_t GetDeferredChunkUploadCount() const { return deferred_chunk_uploads_.size(); }
     void RequestDebugDump() { debug_dump_requested_.store(true, std::memory_order_release); }
 
@@ -114,19 +128,30 @@ private:
     void RenderThreadLoop();
     void DumpDebugInfo();
     void ApplyCommand(RenderCommand& cmd);
+    void PublishLFCRequests();
     void CancelDeferredChunkUpload(ShellId shell, ChunkCoord coord);
     void CancelDeferredShellUploads(ShellId shell);
 
     mi::RHI* rhi_ = nullptr;
     mi::Scene* scene_ = nullptr;
     std::function<void()> render_frame_fn_;
+    std::function<bool()> render_suspended_fn_;
+    double suspended_frame_rate_hz_ = 60.0;
     bool bypass_ = true;
 
     RenderCommandQueue command_queue_;
+    using LFCRequestQueue = mi::TLockFreeQueue<
+        GigaVoxelLFCRequestEnvelope, mi::LockFreeQueueUserType::kOne,
+        mi::LockFreeQueueUserType::kOne, 4096>;
+    LFCRequestQueue lfc_request_queue_;
+    std::deque<GigaVoxelLFCRequestEnvelope> deferred_lfc_requests_;
     // Latest view pose published by the frame thread. The tiny critical
     // section is a struct copy; this is not a per-command queue.
     mutable std::mutex view_mutex_;
     RenderCameraSnapshot view_;
+    ThreadCommandQueue function_queue_;
+    mutable std::mutex debug_snapshot_mutex_;
+    RenderDebugSnapshot debug_snapshot_ {};
     // Render-thread-side GigaVoxel asset owner. Driven by RenderCommand dispatch
     // (ApplyCommand routes shell-level commands here; camera is handled inline).
     std::unique_ptr<GigaVoxelShellRegistry> shell_registry_;

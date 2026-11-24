@@ -177,4 +177,4 @@ class ChunkStreamer : public mi::RefCounted<> {
 4. `NewlyReadyMarksNeighboursDirty` — chunk ready 后,已 resident 邻居进 dirty 集。
 5. `ConsumeDirtySetDrainsUntilNextHarvest` — 消费后 dirty 集空,直到下次 Advance。
 
-测试用 `WaitForPendingTasks()`(轮询 `GetPendingTaskCount` 到 0)drain worldgen worker——`TaskGraph` 无 `WaitAll`(那是 `TaskGroup` 的方法),`GetPendingTaskCount` 在 cancel task 被 worker pop 后也会递减(task.cpp:345-356),所以轮询安全。
+测试用 `WaitForPendingTasks()` 调用 `ChunkRegistry::WaitForAll()` 和 `ChunkMeshingContext::WaitForAll()`，等待当前 `TaskGroup` 真正完成。`GetPendingTaskCount` 只表示队列中尚未被 worker 取走的任务数，不能用于判断 worker 是否已停止访问 registry、meshing 和 profiler。

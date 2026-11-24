@@ -34,6 +34,13 @@ mi::TRef<class GigaVoxelInstance> CreateGigaVoxelBringUp(
     bool use_tfc = false
 );
 
+// Synthetic direct-color hierarchy for renderer-only LFC validation. It does
+// not initialize MacroMC worldgen, meshing, archive or the block atlas.
+mi::TRef<class GigaVoxelInstance> CreateGigaVoxelLFCTest(
+    class Scene * scene,
+    class DeviceBindlessResourceAllocator * allocator
+);
+
 MI_NAMESPACE_END
 
 #endif // VIEWER_GIGA_VOXEL_H

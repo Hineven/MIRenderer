@@ -47,6 +47,7 @@ struct UiStatus {
 struct UiConfig {
     bool show_console = true;
     size_t log_capacity = 4096;
+    float display_scale = 1.0f;
 };
 
 class UiHost {
@@ -103,7 +104,6 @@ public:
 
 private:
     void RebuildPanel(UiPanel& panel);
-    void CheckGlobalHotkeys();
 
     std::unique_ptr<IUiBackend> backend_;
     std::vector<std::unique_ptr<UiPanel>> panels_;

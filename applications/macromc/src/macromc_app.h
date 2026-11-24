@@ -35,6 +35,7 @@
 #include "render_thread_context.h"
 #include "macromc_zmq.h"
 #include "gigavoxel_shell_handle.h"
+#include "lfc_generation_service.h"
 #include "input/input_adapter.h"
 #include "input/gameplay_action.h"
 #include "gameplay/player_entity.h"
@@ -42,6 +43,8 @@
 #include "macromc/fixed_step_accumulator.h"
 #include "macromc/thread_command_queue.h"
 #include "ui/ui_host.h"
+#include "ui/debug_panel.h"
+#include "macromc_config.h"
 
 struct GLFWwindow;
 
@@ -52,6 +55,7 @@ struct MacroMCStartConfig {
     std::string window_name = "MacroMC";
     uint32_t window_width = 1280;
     uint32_t window_height = 720;
+    float window_scale = 1.0f;
     // Executed once after startup; set from MACROMC_STARTUP_COMMAND.
     std::string startup_command;
     // Local pymi-compatible endpoint. Set MACROMC_ZMQ_ENDPOINT to override.
@@ -90,6 +94,17 @@ public:
     bool HasUi() const { return ui_ != nullptr; }
     bool IsConsoleVisible() const;
     void SetConsoleVisible(bool visible);
+    bool IsDebugVisible() const;
+    void SetDebugVisible(bool visible);
+
+    bool SaveCameraBookmark(std::string name);
+    bool ApplyCameraBookmark(size_t index);
+    bool ApplyCameraBookmark(const std::string& name);
+    bool UpdateCameraBookmark(size_t index);
+    bool UpdateCameraBookmark(const std::string& name);
+    bool DeleteCameraBookmark(size_t index);
+    bool DeleteCameraBookmark(const std::string& name);
+    std::vector<std::string> GetCameraBookmarkNames() const;
 
     // --- Fly-camera player (see gameplay/player_entity.h) ---
     gameplay::PlayerEntity* GetPlayer() const { return player_.get(); }
@@ -99,6 +114,11 @@ public:
     // Schedule diagnostics on the threads that own the streamed and render data.
     // A positive delay counts down on gameplay ticks before scheduling both dumps.
     void RequestDebugDump(uint32_t delay_ticks = 0);
+    void RequestStop() { stop_requested_.store(true, std::memory_order_release); }
+    void SetRenderSuspended(bool value) { render_suspended_.store(value, std::memory_order_release); }
+    bool IsRenderSuspended() const { return render_suspended_.load(std::memory_order_acquire); }
+    void RequestDebugFrames(uint32_t count) { debug_step_frames_remaining_.fetch_add(count); }
+    void RequestShaderReload() { debug_shader_reload_requested_.store(true, std::memory_order_release); }
 
     // --- Menu placeholder (Esc toggles) ---
     bool IsMenuOpen() const { return menu_open_; }
@@ -112,6 +132,7 @@ public:
     // Returns false when the target queue is full.
     bool PostToGameplayThread(ThreadCommandQueue::Command command);
     bool PostToMainThread(ThreadCommandQueue::Command command);
+    mi::CommandExecuteResult ExecuteConsoleCommand(const mi::CommandMatchResult& match);
 
 private:
     // --- Window / RHI setup helpers (extracted from ViewerApp) ---
@@ -170,8 +191,13 @@ private:
     void RunMultiThreaded();    // main only does glfw+input; gameplay+render are separate threads
     void GameplayThreadLoop();  // the gameplay thread body
 
-    // --- UI (bypass mode only) ---
+    // --- UI ---
     ui::UiStatus MakeUiStatus() const;
+    ui::DebugPanelSnapshot MakeDebugPanelSnapshot();
+    MacroMCCameraBookmark CaptureCameraBookmark(std::string name) const;
+    void PersistConfig();
+    void TickUi(float frame_dt);
+    void ToggleConsole();
 
     // --- Members: window / RHI / renderer (mirrors ViewerApp) ---
     GLFWwindow* window_ = nullptr;
@@ -186,6 +212,7 @@ private:
     std::unique_ptr<RenderThreadContext> render_ctx_;
     // The gameplay thread (non-bypass). Runs the fixed-TPS simulation loop.
     std::thread gameplay_thread_;
+    std::thread::id main_thread_id_ {};
     // Stop flag shared by main/gameplay/render for orderly shutdown.
     std::atomic<bool> stop_requested_{false};
     std::atomic<bool> debug_dump_requested_{false};
@@ -194,11 +221,34 @@ private:
     // false = real three-thread split. Set once at Initialize.
     bool bypass_render_thread_ = true;
 
-    // Declarative UI host (bypass mode only).
+    // Declarative UI host. All panel logic runs on the main/frame thread.
     std::unique_ptr<ui::UiHost> ui_;
+    ui::DebugPanel* debug_panel_ = nullptr;
+    MacroMCConfig config_ {};
+    std::filesystem::path config_path_ {};
     float ui_fps_ = 0.0f;
     float ui_frame_ms_ = 0.0f;
     uint64_t tick_index_ = 0;
+    struct GameplayDebugSnapshot {
+        uint64_t tick_index = 0;
+        uint64_t registry_entries = 0;
+        uint64_t envelope = 0;
+        uint64_t pending_unloads = 0;
+        uint64_t dirty = 0;
+        uint64_t mesh_requests = 0;
+        uint64_t meshes_in_flight = 0;
+        uint64_t pending_uploads = 0;
+        uint64_t pending_removals = 0;
+        uint64_t lfc_cached = 0;
+        uint64_t lfc_jobs = 0;
+        uint64_t lfc_pending_commands = 0;
+        uint64_t lfc_exact_hits = 0;
+        uint64_t lfc_exact_misses = 0;
+        uint64_t lfc_lod_hits = 0;
+        uint64_t lfc_generated_nodes = 0;
+    };
+    mutable std::mutex gameplay_debug_mutex_;
+    GameplayDebugSnapshot gameplay_debug_snapshot_ {};
 
     // Unified input adapter. The frame thread consumes view deltas and player
     // input; gameplay receives PlayerIntent.
@@ -236,6 +286,8 @@ private:
     // integrated here; gameplay and render threads only read published snapshots.
     std::unique_ptr<gameplay::PlayerEntity> player_;
     float view_fov_y_rad_ = glm::radians(kDefaultViewFovYDegrees);
+    float view_near_plane_ = 0.1f;
+    float view_far_plane_ = 1000.0f;
     mutable std::mutex stream_position_mutex_;
     glm::dvec3 stream_position_ {};
 
@@ -260,6 +312,7 @@ private:
     // harvest, dirty-set production. Extracted out so it can be driven headless
     // (tests) or from a console command without depending on the renderer.
     mi::TRef<ChunkStreamer> streamer_;
+    std::unique_ptr<LFCGenerationService> lfc_service_;
     // CPU profiler (timers + counters + gauges). Installed as the global
     // profiler at init so worker threads (worldgen/mesh) can reach it via
     // Profiler::GetGlobal() / MI_PROF_* macros without holding a ref.
@@ -317,13 +370,15 @@ private:
     // against wall-clock deadlines).
     FixedStepAccumulator world_tick_accumulator_ {kFixedTickDt};
 
-    uint64_t render_frame_count_ = 0;
+    std::atomic<uint64_t> render_frame_count_{0};
 
     // Render-thread remote debugging. Suspension skips scene rendering while
     // command polling and RHI frame advancement continue.
     std::unique_ptr<MacroMCZmqServer> zmq_server_;
     std::atomic<bool> render_suspended_{false};
     std::atomic<bool> one_frame_rendering_requested_{false};
+    std::atomic<bool> debug_shader_reload_requested_{false};
+    std::atomic<uint32_t> debug_step_frames_remaining_{0};
     ui::LogBuffer remote_logs_;
     std::vector<mi::AppZmqRDGNamedResourceMeta> rdg_named_resource_cache_;
     std::vector<mi::AppZmqExportedRenderResult> exported_render_results_;
@@ -334,6 +389,7 @@ private:
     };
     std::vector<PendingRDGExportKeeper> pending_rdg_export_keepers_;
     mi::TRef<mi::RDGTexture> tonemapped_color_export_;
+    mi::TRef<mi::RDGTexture> suspended_scene_color_;
 };
 
 // Register MacroMC console commands into the global mi::CommandRegistry.

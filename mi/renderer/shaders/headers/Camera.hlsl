@@ -146,16 +146,16 @@ float2 GetPixelWorldSize(CameraParameters C, float LinearDepth)
     return C.FilmPixelWorldSize * LinearDepth;
 }
 
-// Recover a world position from a screen pixel and offset it along the geometry normal
-// while limiting the offset to a fraction of the pixel footprint in world space.
-float3 RecoverOffsetedWorldPositionFromScreenPixel(
+// Offset a world position along the geometry normal while limiting the offset
+// to a fraction of the pixel footprint in world space.
+float3 OffsetWorldPositionFromScreenPixel(
     CameraParameters C,
     uint2 PixelCoords,
     float LinearDepth,
     float3 GeometryNormal,
-    float MaxPixelOffsetFraction)
+    float MaxPixelOffsetFraction,
+    float3 WorldPosition)
 {
-    float3 WorldPosition = RecoverWorldPositionPixelCoords(C, PixelCoords, LinearDepth);
     float MaxOffsetLength = LinearDepth * 2e-4f;
     float2 PixelSize = GetPixelWorldSize(C, LinearDepth);
     float ProjectionX = abs(dot(C.NormalizedRight, GeometryNormal));
@@ -164,6 +164,19 @@ float3 RecoverOffsetedWorldPositionFromScreenPixel(
     float MaxY = MaxPixelOffsetFraction * PixelSize.y / max(ProjectionY, 1e-4f);
     float OffsetLength = min(MaxOffsetLength, min(MaxX, MaxY));
     return WorldPosition + OffsetLength * GeometryNormal;
+}
+
+// Recover a world position from a screen pixel and apply the same adaptive offset.
+float3 RecoverOffsetedWorldPositionFromScreenPixel(
+    CameraParameters C,
+    uint2 PixelCoords,
+    float LinearDepth,
+    float3 GeometryNormal,
+    float MaxPixelOffsetFraction)
+{
+    float3 WorldPosition = RecoverWorldPositionPixelCoords(C, PixelCoords, LinearDepth);
+    return OffsetWorldPositionFromScreenPixel(
+        C, PixelCoords, LinearDepth, GeometryNormal, MaxPixelOffsetFraction, WorldPosition);
 }
 
 float3 ReprojectToPreviousUVZFromUVZ(CameraParameters C, float3 UVZ) {

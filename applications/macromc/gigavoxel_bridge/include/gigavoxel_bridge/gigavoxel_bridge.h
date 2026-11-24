@@ -49,10 +49,34 @@ FORCEINLINE mi::GigaVoxelChunkId EncodeGigaVoxelChunkId(
 FlattenedChunkMesh FlattenChunkMesh(
     const std::shared_ptr<MACROMC_MESHING_NAMESPACE::VoxelMeshJobResult> & result);
 
+// Representative color of one atlas tile as a packed GigaVoxel LFC direct
+// color (mi::PackGigaVoxelLFCDirectColor). Building the real atlas updates the
+// builtin tiles to their average baked RGB; missing and non-builtin tiles use
+// the placeholder gray. The input is the raw meshing triangle_material value:
+// its low 16 bits are the tile index and reserved high flag bits are ignored.
+uint32_t GetTileRepresentativeDirectColor(uint32_t tile_material);
+
+// LFC flavor of FlattenChunkMesh: same flattened layout, but each triangle
+// material is replaced with its tile's representative direct RGB8 color for
+// UploadLFC_Async (atlas-free LFC shading). FlattenChunkMesh and the VC/TFC
+// paths keep emitting atlas tile indices.
+FlattenedChunkMesh FlattenLFCMesh(
+    const std::shared_ptr<MACROMC_MESHING_NAMESPACE::VoxelMeshJobResult> & result);
+
 // Placeholder block atlas: solid colors per builtin atlas tile, with the tile
 // ids taken from the block registry's named slots. Real atlas baking replaces
 // this; dimensions come from the meshing atlas layout constants.
 mi::TRef<mi::Texture> BuildPlaceholderAtlas();
+
+// Bake the real block atlas from the vanilla textures extracted under
+// applications/macromc/assets/textures/blocks (resource-relative path; see
+// TextureLoader / Infra resource lookup). Same 4096x4096 RGBA8 single-mip
+// layout as the placeholder. Grass top and the grass side overlay are tinted
+// with the vanilla plains green; the grass side composes the untinted base
+// with the tinted overlay; water_still bakes its first animation frame with
+// the PNG alpha preserved. Tiles whose assets are missing or invalid keep the
+// placeholder colors, with a warning.
+mi::TRef<mi::Texture> BuildBlockAtlas();
 
 MACROMC_NAMESPACE_END
 

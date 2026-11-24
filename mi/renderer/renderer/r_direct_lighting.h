@@ -13,7 +13,7 @@ struct DirectLightingUB {
     uint32_t FrameIndex;
     float ShadowRayTMax;
     float ShadowRayLengthMultiplier;
-    uint32_t Unused;
+    uint32_t UseVisibilityWorldPosition;
 };
 
 struct HybridTracingUB {

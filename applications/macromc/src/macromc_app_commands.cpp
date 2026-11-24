@@ -81,7 +81,7 @@ void RegisterMacroMCCommands(MacroMCApp& app) {
          mi::CommandTokenSpec::Free("toggle", "visible")},
         [&app](const mi::CommandMatchResult& match) -> mi::CommandExecuteResult {
             if (!app.HasUi()) {
-                return {false, "UI is not enabled (bypass mode only)", {}};
+                return {false, "MacroMC debug UI is disabled", {}};
             }
             const std::string arg =
                 match.args.size() >= 4 ? match.args[3] : std::string("toggle");
@@ -184,6 +184,44 @@ void RegisterMacroMCCommands(MacroMCApp& app) {
         },
         "Set the player view angles in degrees (pitch clamped): mc.player.face <yaw_deg> <pitch_deg>.");
 
+    for (const std::string action : {std::string("save"), std::string("load"),
+            std::string("update"), std::string("delete")}) {
+        mi::CommandRegistry::Get().MakeAndRegisterWithResult(
+            "mc.camera." + action,
+            {mi::CommandTokenSpec::KeywordSet({"mc"}),
+             mi::CommandTokenSpec::KeywordSet({"camera"}),
+             mi::CommandTokenSpec::KeywordSet({action}),
+             mi::CommandTokenSpec::Free("", "name")},
+            [&app, action](const mi::CommandMatchResult& match) -> mi::CommandExecuteResult {
+                const std::string name = match.args.size() > 3 ? match.args[3] : std::string{};
+                if (name.empty() && action != "save") {
+                    return {false, "usage: mc.camera." + action + " <name>", {}};
+                }
+                bool ok = false;
+                if (action == "save") ok = app.SaveCameraBookmark(name);
+                else if (action == "load") ok = app.ApplyCameraBookmark(name);
+                else if (action == "update") ok = app.UpdateCameraBookmark(name);
+                else ok = app.DeleteCameraBookmark(name);
+                return {ok, ok ? "camera " + action + " succeeded"
+                               : "camera " + action + " failed: bookmark not found or duplicate name",
+                        {}};
+            },
+            "Manage a saved camera bookmark.");
+    }
+
+    mi::CommandRegistry::Get().MakeAndRegisterWithResult(
+        "mc.camera.list",
+        {mi::CommandTokenSpec::KeywordSet({"mc"}),
+         mi::CommandTokenSpec::KeywordSet({"camera"}),
+         mi::CommandTokenSpec::KeywordSet({"list"})},
+        [&app](const mi::CommandMatchResult&) -> mi::CommandExecuteResult {
+            const auto names = app.GetCameraBookmarkNames();
+            std::string message = names.empty() ? "no camera bookmarks" : "camera bookmarks:";
+            for (const auto& name : names) message += "\n  " + name;
+            return {true, message, {}};
+        },
+        "List saved camera bookmarks.");
+
     mi::CommandRegistry::Get().MakeAndRegisterWithResult(
         "mc.debug.dump",
         {mi::CommandTokenSpec::KeywordSet({"mc"}),
@@ -205,6 +243,16 @@ void RegisterMacroMCCommands(MacroMCApp& app) {
                     {}};
         },
         "Print camera, streaming, shell transform, AABB, and upload diagnostics after an optional gameplay-tick delay.");
+
+    mi::CommandRegistry::Get().MakeAndRegisterWithResult(
+        "mc.quit",
+        {mi::CommandTokenSpec::KeywordSet({"mc"}),
+         mi::CommandTokenSpec::KeywordSet({"quit"})},
+        [&app](const mi::CommandMatchResult&) -> mi::CommandExecuteResult {
+            app.RequestStop();
+            return {true, "shutdown requested", {}};
+        },
+        "Request orderly MacroMC shutdown.");
 
     mi::CommandRegistry::Get().MakeAndRegisterWithResult(
         "mc.menu",

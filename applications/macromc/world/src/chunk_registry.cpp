@@ -39,13 +39,46 @@ void ChunkRegistry::SetChunkRemoveSink(ChunkRemoveSink sink) {
     remove_sink_ = std::move(sink);
 }
 
+void ChunkRegistry::SetChunkExternalLoadSink(ChunkExternalLoadSink sink) {
+    external_load_sink_ = std::move(sink);
+}
+
+bool ChunkRegistry::CompleteExternalLoad(const ChunkCoord& coord, uint64_t load_generation,
+                                         mi::TRef<ChunkData> chunk) {
+    auto it = chunks_.find(coord);
+    if (it == chunks_.end() || it->second.presence != ChunkPresence::kLoading
+        || it->second.load_generation != load_generation
+        || it->second.gen_task_group || !chunk || !install_sink_) return false;
+    auto & entry = it->second;
+    entry.chunk = install_sink_(coord, entry.pending_category, std::move(chunk));
+    if (!entry.chunk) {
+        entry.presence = ChunkPresence::kAbsent;
+        return false;
+    }
+    entry.presence = ChunkPresence::kReady;
+    entry.sim = entry.pending_sim;
+    externally_ready_.push_back(coord);
+    return true;
+}
+
+void ChunkRegistry::ResumeGeneration(const ChunkCoord& coord, uint64_t load_generation,
+                                     mi::TaskPriority priority) {
+    auto it = chunks_.find(coord);
+    if (it == chunks_.end() || it->second.presence != ChunkPresence::kLoading
+        || it->second.load_generation != load_generation || it->second.gen_task_group) return;
+    LaunchGeneration(it->second, coord, priority);
+}
+
 void ChunkRegistry::LaunchGeneration(Entry& entry, const ChunkCoord& coord,
                                      mi::TaskPriority priority) {
     ChunkGeneratorFn* gen = generators_[static_cast<size_t>(entry.pending_category)];
     // No generator registered for this category: leave presence at kAbsent.
     // The chunk will simply never become ready. (Upper layer should ensure a
     // generator exists before requesting load for a category.)
-    if (!gen || !*gen) return;
+    if (!gen || !*gen) {
+        entry.presence = ChunkPresence::kAbsent;
+        return;
+    }
 
     entry.gen_task_group = mi::Create<mi::TaskGroup>();
     entry.gen_handle.result_ptr = std::make_shared<mi::TRef<ChunkData>>(mi::TRef<ChunkData>{});
@@ -100,13 +133,19 @@ void ChunkRegistry::RequestLoad(const ChunkCoord& coord, ShellCategory category,
     entry.pending_category = category;
     entry.sim = initial_sim;
     entry.pending_sim = initial_sim;
+    entry.load_generation = next_load_generation_++;
+    if (next_load_generation_ == 0) next_load_generation_ = 1;
     auto [inserted_it, _] = chunks_.emplace(coord, std::move(entry));
+    inserted_it->second.presence = ChunkPresence::kLoading;
+    if (external_load_sink_ && external_load_sink_(
+        coord, category, priority, inserted_it->second.load_generation)) return;
     LaunchGeneration(inserted_it->second, coord, priority);
 }
 
 void ChunkRegistry::RequestUnload(const ChunkCoord& coord) {
     auto it = chunks_.find(coord);
     if (it == chunks_.end()) return;
+    std::erase(externally_ready_, coord);
 
     // Cancel any in-flight generation first (cooperative: running workers exit).
     if (it->second.gen_task_group) {
@@ -136,7 +175,8 @@ void ChunkRegistry::SetSimState(const ChunkCoord& coord, ChunkSim sim) {
 }
 
 std::vector<ChunkCoord> ChunkRegistry::Advance() {
-    std::vector<ChunkCoord> newly_ready;
+    std::vector<ChunkCoord> newly_ready = std::move(externally_ready_);
+    externally_ready_.clear();
     for (auto& [coord, entry] : chunks_) {
         if (entry.presence != ChunkPresence::kLoading) continue;
         if (!entry.gen_handle.done_flag) continue;
@@ -184,6 +224,12 @@ std::vector<ChunkCoord> ChunkRegistry::Advance() {
         MI_PROF_INCREMENT(worldgen_chunks_ready, newly_ready.size());
     }
     return newly_ready;
+}
+
+void ChunkRegistry::WaitForAll() {
+    for (auto& [coord, entry] : chunks_) {
+        if (entry.gen_task_group) entry.gen_task_group->WaitAll();
+    }
 }
 
 void ChunkRegistry::CancelAndWaitAll() {

@@ -84,7 +84,7 @@ void Renderer::Render_PrepareGigaVoxel(RendererView * view, [[maybe_unused]] Ren
             if (!gv) continue;
             uint32_t renderable_index = e->GetIndex();
             for (const auto & [id, h] : gv->GetChunkHandles()) {
-                if (!h.valid || h.IsEmpty()) continue;
+                if (!h.valid || h.IsEmpty() || !gv->IsChunkRasterVisible(id)) continue;
                 const auto * subchunks = gv->GetChunkSubchunkDrawRanges(id);
                 if (!subchunks) continue;
                 for (const auto & subchunk : *subchunks) {

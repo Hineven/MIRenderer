@@ -102,6 +102,8 @@ public:
     // remains available through the entry until the next re-mesh.
     std::shared_ptr<VoxelMeshJobResult> GetResult(MACROMC_WORLD_NAMESPACE::ChunkCoord coord);
 
+    // Wait for all current mesh tasks without cancelling them.
+    void WaitForAll();
     // Stop all mesh work and wait for workers before destroying the mesher.
     void CancelAndWaitAll();
 

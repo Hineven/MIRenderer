@@ -62,7 +62,17 @@ struct GigaVoxelChunkHeader {
     // the raster path uses MaterialTableOffset + PrimitiveIndex and the RT path
     // uses MaterialTableOffset + SubchunkIndexOffset/3 + PrimitiveIndex.
     uint MaterialTableOffset;
+    // 0: atlas tile entries. 1: direct RGB8 + opaque flag (LFC).
+    uint MaterialMode;
 };
+
+#define GIGA_VOXEL_MATERIAL_MODE_ATLAS 0u
+#define GIGA_VOXEL_MATERIAL_MODE_DIRECT_RGB8 1u
+#define GIGA_VOXEL_DIRECT_COLOR_OPAQUE_MASK 0x80000000u
+
+#ifdef __cplusplus
+static_assert(sizeof(GigaVoxelChunkHeader) == 40);
+#endif
 
 // A 32x32x64 chunk has 16 subchunks. The packed count field remains 9 bits so
 // the GPU layout is unchanged by the chunk-size migration.

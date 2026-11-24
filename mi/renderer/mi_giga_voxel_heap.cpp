@@ -439,6 +439,7 @@ void GigaVoxelGeometryHeap::UpdateChunkHeader(
     // chunks; the row then points at element 0, which is never read.
     row.MaterialTableOffset = material_table_allocation
         ? material_table_allocation->GetElementOffset() : 0;
+    row.MaterialMode = handle.material_mode;
     if (ctx) {
         ctx->AddWithBarrier(
             RHIBufferSpan{gpu_chunk_header_buffer_.Raw(),

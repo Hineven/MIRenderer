@@ -166,6 +166,7 @@ BEGIN_SHADER_PARAMETERS(DiffuseIndirectLightingParams)
     SHADER_RESOURCE_PARAMETER(RWStructuredBuffer, RWScreenProbeUpdateRayDirectionBuffer)
     SHADER_RESOURCE_PARAMETER(RWStructuredBuffer, RWScreenProbeUpdateRayStateBuffer)
     SHADER_RESOURCE_PARAMETER(RWStructuredBuffer, RWScreenProbeUpdateRayOriginScreenCoordsBuffer)
+    SHADER_RESOURCE_PARAMETER(RWStructuredBuffer, RWScreenProbeUpdateRayOriginBuffer)
     SHADER_RESOURCE_PARAMETER(RWStructuredBuffer, RWScreenProbeUpdateRayAllocator)
 
     SHADER_RESOURCE_PARAMETER(RWStructuredBuffer, RWScreenProbeUpdateRayResultBuffer)
@@ -191,6 +192,7 @@ BEGIN_SHADER_PARAMETERS(DiffuseIndirectLightingParams)
     SHADER_RESOURCE_PARAMETER(Texture2D, G_Depth)
     SHADER_RESOURCE_PARAMETER(Texture2D, G_Normal)
     SHADER_RESOURCE_PARAMETER(Texture2D, G_GeometryNormal)
+    SHADER_RESOURCE_PARAMETER(Texture2D, G_WorldPosition)
     SHADER_RESOURCE_PARAMETER(TextureCube, EnvironmentMap)
     SHADER_RESOURCE_PARAMETER(Texture2D, PreviousDepthTexture)
     SHADER_RESOURCE_PARAMETER(Texture2D, PreviousNormalTexture)
@@ -697,6 +699,7 @@ void Renderer::Render_UpdateDiffuseIndirectLighting(RendererView * view, RenderG
     auto screen_probe_update_ray_direction_buffer = builder.CreateBuffer<glm::vec3>(max_num_update_rays);
     auto screen_probe_update_ray_state_buffer = builder.CreateBuffer<uint32_t>(max_num_update_rays);
     auto screen_probe_update_ray_origin_screen_coords_buffer = builder.CreateBuffer<uint32_t>(max_num_update_rays);
+    auto screen_probe_update_ray_origin_buffer = builder.CreateBuffer<float>(max_num_update_rays * 3);
     auto screen_probe_update_ray_allocator = builder.CreateBuffer<uint32_t>();
 
     auto screen_probe_update_ray_result_buffer = builder.CreateBuffer<glm::uvec2>(max_num_update_rays);
@@ -804,6 +807,8 @@ void Renderer::Render_UpdateDiffuseIndirectLighting(RendererView * view, RenderG
             screen_probe_update_ray_state_buffer.Raw();
         params->RWScreenProbeUpdateRayOriginScreenCoordsBuffer =
             screen_probe_update_ray_origin_screen_coords_buffer.Raw();
+        params->RWScreenProbeUpdateRayOriginBuffer =
+            screen_probe_update_ray_origin_buffer.Raw();
         params->RWScreenProbeUpdateRayAllocator =
             screen_probe_update_ray_allocator.Raw();
 
@@ -845,6 +850,7 @@ void Renderer::Render_UpdateDiffuseIndirectLighting(RendererView * view, RenderG
         params->G_Depth = view->g_buffer_->G_depth_.Raw();
         params->G_Normal = view->g_buffer_->G_normal_.Raw();
         params->G_GeometryNormal = view->g_buffer_->G_geometry_normal_.Raw();
+        params->G_WorldPosition = view->g_buffer_->G_world_position_.Raw();
         params->EnvironmentMap = GetSceneEnvironmentMap(view->scene_, view, builder);
         params->PreviousDepthTexture =
             view->persistent_data_->g_buffer_data_->prev_G_depth_.Raw();
@@ -1037,8 +1043,8 @@ void Renderer::Render_UpdateDiffuseIndirectLighting(RendererView * view, RenderG
         nullptr,
         screen_probe_update_ray_direction_buffer.Raw(),
         screen_probe_update_ray_state_buffer.Raw(),
-        screen_probe_update_ray_origin_screen_coords_buffer.Raw(),
         nullptr,
+        screen_probe_update_ray_origin_buffer.Raw(),
         nullptr,
         screen_probe_update_ray_result_buffer.Raw(),
         view->persistent_data_->frame_index_ * 718 + 21,

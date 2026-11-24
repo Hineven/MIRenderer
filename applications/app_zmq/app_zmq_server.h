@@ -17,6 +17,7 @@
 #include <nlohmann/json.hpp>
 
 #include "core/pixel_format.h"
+#include "core/util/command_line.h"
 
 namespace zmq {
 class context_t;
@@ -145,6 +146,7 @@ protected:
     virtual void SetSuspended(bool value) = 0;
     virtual void RequestOneFrameRendering() = 0;
     virtual void AppendApplicationRpcHandlers(std::vector<RpcHandler>& table);
+    virtual CommandExecuteResult ExecuteConsoleCommand(const CommandMatchResult& match);
 
     bool StartReloadShaders();
     const AppZmqExportBinding* FindExportBinding(std::string_view name) const;

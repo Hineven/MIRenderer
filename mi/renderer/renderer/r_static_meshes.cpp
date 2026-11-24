@@ -197,6 +197,7 @@ public:
         SHADER_RESOURCE_PARAMETER(RWTexture2D, RWEmission)
         SHADER_RESOURCE_PARAMETER(RWTexture2D, RWMetallicRoughness)
         SHADER_RESOURCE_PARAMETER(RWTexture2D, RWMotionVector)
+        SHADER_RESOURCE_PARAMETER(RWTexture2D, RWWorldPosition)
         SHADER_RESOURCE_PARAMETER(Texture2D, DepthTexture)
     END_SHADER_PARAMETERS()
     RDG_SHADER_USE_PARAMETERS(Params)
@@ -362,6 +363,7 @@ void Renderer::Render_DecodeVisibility(RendererView * view, RenderGraphBuilder &
         params->RWEmission = view->g_buffer_->G_emission_.Raw();
         params->RWMetallicRoughness = view->g_buffer_->G_metallic_roughness_.Raw();
         params->RWMotionVector = view->g_buffer_->G_motion_vector_.Raw();
+        params->RWWorldPosition = view->g_buffer_->G_world_position_.Raw();
         params->VisibilityTexture = view->g_buffer_->G_visibility_.Raw();
         params->DepthTexture = view->g_buffer_->G_depth_.Raw();
     }

@@ -67,6 +67,7 @@ void TerrainRouteFlow(MacroTerrainData& data, TerrainScratch& scratch,
     const float sea = cfg.sea_level_m;
     const std::vector<float>& height = data.Height();
     const bool use_dinf = jitter_priority && cfg.erosion_flow_mode == 1 && !force_d8;
+    const bool use_mfd = jitter_priority && cfg.erosion_flow_mode == 3 && !force_d8;
 
     // With jitter_priority, key = true height + smooth micro-noise. On gentle
     // planar slopes the exact-height flood tie-break locks into fixed grid
@@ -75,7 +76,9 @@ void TerrainRouteFlow(MacroTerrainData& data, TerrainScratch& scratch,
     // itself is untouched, so diffusion cannot smooth the jitter away. The
     // final hydrology pass uses the exact key for true spill levels. Full
     // D-infinity resolves its own continuous aspect and uses exact flood keys.
-    if (!use_dinf && !scratch.routing_jitter_ready) {
+    // MFD also needs exact keys so every downhill edge precedes its donor in
+    // the reverse accumulation order.
+    if (!use_dinf && !use_mfd && !scratch.routing_jitter_ready) {
         TerrainNoise jitter_noise(cfg.seed, 11);
         const float half = cfg.domain_extent_m * 0.5f;
         TerrainParallelRows(h, [&](int jb, int je) {
@@ -94,7 +97,7 @@ void TerrainRouteFlow(MacroTerrainData& data, TerrainScratch& scratch,
     }
     const std::vector<float>& jitter = scratch.routing_jitter;
     auto key = [&](size_t idx) {
-        return height[idx] + (jitter_priority && !use_dinf ? jitter[idx] : 0.0f);
+        return height[idx] + (jitter_priority && !use_dinf && !use_mfd ? jitter[idx] : 0.0f);
     };
 
     std::vector<float>& filled = scratch.filled;
@@ -275,6 +278,52 @@ void TerrainRouteFlow(MacroTerrainData& data, TerrainScratch& scratch,
         });
     }
 
+    if (use_mfd) {
+        // Multiple-flow direction spreads discharge over every downhill neighbor
+        // in proportion to slope. Depression cells retain the priority-flood
+        // outlet, so flow still crosses filled flats and spills deterministically.
+        scratch.flow_weights.assign(cells * 8, 0.0f);
+        const float diagonal = cell * 1.4142135623730951f;
+        TerrainParallelRows(h, [&](int jb, int je) {
+            for (int j = jb; j < je; ++j) {
+                for (int i = 0; i < w; ++i) {
+                    const size_t idx = static_cast<size_t>(j) * w + i;
+                    if (i == 0 || i == w - 1 || j == 0 || j == h - 1) continue;
+                    float total = 0.0f;
+                    for (int d = 0; d < 8; ++d) {
+                        const int ni = i + kD8OffsetI[d];
+                        const int nj = j + kD8OffsetJ[d];
+                        const size_t nidx = static_cast<size_t>(nj) * w + ni;
+                        const float distance = (d & 1) ? diagonal : cell;
+                        const float slope = (filled[idx] - filled[nidx]) / distance;
+                        if (slope <= 0.0f) continue;
+                        float weight = slope;
+                        if (cfg.mfd_slope_exponent == 2.0f) weight = slope * slope;
+                        else if (cfg.mfd_slope_exponent != 1.0f) {
+                            weight = std::pow(slope, cfg.mfd_slope_exponent);
+                        }
+                        scratch.flow_weights[idx * 8 + d] = weight;
+                        total += weight;
+                    }
+                    if (total > 0.0f) {
+                        for (int d = 0; d < 8; ++d) {
+                            scratch.flow_weights[idx * 8 + d] /= total;
+                        }
+                    } else if (receiver[idx] >= 0) {
+                        for (int d = 0; d < 8; ++d) {
+                            const int ni = i + kD8OffsetI[d];
+                            const int nj = j + kD8OffsetJ[d];
+                            if (static_cast<int32_t>(nj * w + ni) == receiver[idx]) {
+                                scratch.flow_weights[idx * 8 + d] = 1.0f;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     // Accumulation in reverse pop order (upstream first). Ocean cells do not
     // forward drainage: the land water network terminates at the coast.
     std::vector<float>& acc = data.FlowAccumulation();
@@ -289,6 +338,16 @@ void TerrainRouteFlow(MacroTerrainData& data, TerrainScratch& scratch,
             float w2 = scratch.secondary_weight[idx];
             acc[r] += acc[idx] * (1.0f - w2);
             if (r2 >= 0 && w2 > 0.0f) acc[r2] += acc[idx] * w2;
+        } else if (use_mfd) {
+            const int i = idx % w;
+            const int j = idx / w;
+            for (int d = 0; d < 8; ++d) {
+                const float weight = scratch.flow_weights[static_cast<size_t>(idx) * 8 + d];
+                if (weight <= 0.0f) continue;
+                const int ni = i + kD8OffsetI[d];
+                const int nj = j + kD8OffsetJ[d];
+                acc[static_cast<size_t>(nj) * w + ni] += acc[idx] * weight;
+            }
         } else {
             acc[r] += acc[idx];
         }
@@ -444,6 +503,20 @@ void TerrainEvolveErosion(MacroTerrainData& data, TerrainScratch& scratch,
                             float w2 = scratch.secondary_weight[idx];
                             receiver_h += w2 * (snapshot[r2] - receiver_h);
                         }
+                    } else if (cfg.erosion_flow_mode == 3) {
+                        const int i = k % w;
+                        const int j = k / w;
+                        float weighted_h = 0.0f;
+                        float total_weight = 0.0f;
+                        for (int d = 0; d < 8; ++d) {
+                            const float weight = scratch.flow_weights[idx * 8 + d];
+                            if (weight <= 0.0f) continue;
+                            const int ni = i + kD8OffsetI[d];
+                            const int nj = j + kD8OffsetJ[d];
+                            weighted_h += weight * snapshot[static_cast<size_t>(nj) * w + ni];
+                            total_weight += weight;
+                        }
+                        if (total_weight > 0.0f) receiver_h = weighted_h / total_weight;
                     }
                     if (height[idx] <= receiver_h) continue; // lake / pit floor
                     // m = 0.5 is the common case; sqrt avoids the general pow cost.

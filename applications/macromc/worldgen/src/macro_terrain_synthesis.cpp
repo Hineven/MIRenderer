@@ -220,6 +220,15 @@ void EvaluateOrogen(const OrogenSpec& spec, int orogen_index,
     float along = std::clamp(
         1.0f + cfg.orogen_uplift_variation * modulation, 0.05f, 1.35f);
     float activity = spec.kinematic_scale * envelope * along;
+    if (cfg.orogen_uplift_detail_amplitude != 0.0f
+        && cfg.orogen_uplift_detail_wavelength_m > 0.0f) {
+        const float wavelength = cfg.orogen_uplift_detail_wavelength_m;
+        float detail = noise.uplift_broad.Fbm(
+            s / wavelength + 0.37f * spec.phase,
+            d / (0.45f * wavelength) - 0.61f * spec.phase, 3);
+        activity *= std::clamp(
+            1.0f + cfg.orogen_uplift_detail_amplitude * detail, 0.10f, 2.0f);
+    }
     float uplift = cfg.tectonic_uplift_max * activity;
     if (uplift <= sample.uplift) return;
 

@@ -11,6 +11,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -85,42 +87,44 @@ IMPLEMENT_RDG_GRAPHICS_SHADER(MacroMCImGuiRenderShader,
 
 namespace {
 
-void RenderImGuiOverlay(RenderGraphBuilder& builder, RDGTexture* backbuffer) {
-    ImDrawData* draw_data = ImGui::GetDrawData();
-    if (!draw_data || draw_data->TotalVtxCount == 0 || draw_data->TotalIdxCount == 0) {
-        return;
+struct UiDrawSnapshot {
+    std::vector<ImDrawVert> vertices;
+    std::vector<ImDrawIdx> indices;
+    std::vector<ImDrawCmd> commands;
+    ImVec2 display_size {};
+    ImVec2 framebuffer_scale {1.0f, 1.0f};
+};
+
+float g_imgui_display_scale = 1.0f;
+
+// UI uses logical coordinates; captured gameplay keeps raw mouse deltas.
+void ScaleAwareCursorPosCallback(GLFWwindow* window, double x, double y) {
+    if (glfwGetInputMode(window, GLFW_CURSOR) != GLFW_CURSOR_DISABLED) {
+        x /= g_imgui_display_scale;
+        y /= g_imgui_display_scale;
     }
+    ImGui_ImplGlfw_CursorPosCallback(window, x, y);
+}
+
+void RenderImGuiOverlay(RenderGraphBuilder& builder, RDGTexture* backbuffer,
+                        std::shared_ptr<const UiDrawSnapshot> snapshot) {
+    if (!snapshot || snapshot->vertices.empty() || snapshot->indices.empty()) return;
+    const auto& draw_data = *snapshot;
 
     auto vertex_buffer = RDGBuffer::Create(
         RHIBufferUsageFlagBits::kVertex,
-        static_cast<size_t>(draw_data->TotalVtxCount) * sizeof(ImDrawVert));
+        draw_data.vertices.size() * sizeof(ImDrawVert));
     auto index_buffer = RDGBuffer::Create(
         RHIBufferUsageFlagBits::kIndex,
-        static_cast<size_t>(draw_data->TotalIdxCount) * sizeof(ImDrawIdx));
+        draw_data.indices.size() * sizeof(ImDrawIdx));
 
     auto& rhi = RHI::Get();
-    auto vertex_staging = rhi.CreateBuffer(
-        static_cast<size_t>(draw_data->TotalVtxCount) * sizeof(ImDrawVert),
-        RHIBufferUsageFlagBits::kStaging);
-    auto index_staging = rhi.CreateBuffer(
-        static_cast<size_t>(draw_data->TotalIdxCount) * sizeof(ImDrawIdx),
-        RHIBufferUsageFlagBits::kStaging);
-
-    size_t vertex_byte_offset = 0;
-    size_t index_byte_offset = 0;
-    for (int i = 0; i < draw_data->CmdListsCount; ++i) {
-        const ImDrawList* cmd_list = draw_data->CmdLists[i];
-        const size_t vertex_size =
-            static_cast<size_t>(cmd_list->VtxBuffer.Size) * sizeof(ImDrawVert);
-        const size_t index_size =
-            static_cast<size_t>(cmd_list->IdxBuffer.Size) * sizeof(ImDrawIdx);
-        std::memcpy(static_cast<std::byte*>(vertex_staging->Map()) + vertex_byte_offset,
-                    cmd_list->VtxBuffer.Data, vertex_size);
-        std::memcpy(static_cast<std::byte*>(index_staging->Map()) + index_byte_offset,
-                    cmd_list->IdxBuffer.Data, index_size);
-        vertex_byte_offset += vertex_size;
-        index_byte_offset += index_size;
-    }
+    const size_t vertex_bytes = draw_data.vertices.size() * sizeof(ImDrawVert);
+    const size_t index_bytes = draw_data.indices.size() * sizeof(ImDrawIdx);
+    auto vertex_staging = rhi.CreateBuffer(vertex_bytes, RHIBufferUsageFlagBits::kStaging);
+    auto index_staging = rhi.CreateBuffer(index_bytes, RHIBufferUsageFlagBits::kStaging);
+    std::memcpy(vertex_staging->Map(), draw_data.vertices.data(), vertex_bytes);
+    std::memcpy(index_staging->Map(), draw_data.indices.data(), index_bytes);
 
     auto params = builder.Allocate<MacroMCImGuiRenderShader::ShaderParameters>();
     params->OutColor = backbuffer;
@@ -128,10 +132,9 @@ void RenderImGuiOverlay(RenderGraphBuilder& builder, RDGTexture* backbuffer) {
     params->OutColor.store_op = RHIStoreOpType::kStore;
     params->vertex_buffer = vertex_buffer.Raw();
 
-    const ImVec2 window_size = ImGui::GetIO().DisplaySize;
     params->UB = builder.Allocate<MacroMCImGuiRenderShader::ImGuiRenderUB>();
-    params->UB->Scale = {1.0f / std::max(1.0f, window_size.x),
-                         1.0f / std::max(1.0f, window_size.y)};
+    params->UB->Scale = {1.0f / std::max(1.0f, draw_data.display_size.x),
+                         1.0f / std::max(1.0f, draw_data.display_size.y)};
     params->ImGuiTexture = nullptr;
     params->ImGuiSampler = rhi.GetGlobalSamplers().linear_wrap;
 
@@ -146,24 +149,10 @@ void RenderImGuiOverlay(RenderGraphBuilder& builder, RDGTexture* backbuffer) {
         ->AddBufferH(vertex_buffer.Raw(), RHIGPUAccessFlagBits::kWrite)
         ->AddBufferH(index_buffer.Raw(), RHIGPUAccessFlagBits::kWrite);
 
-    std::vector<ImDrawCmd> draw_cmds;
-    draw_cmds.reserve(draw_data->TotalIdxCount / 3);
-    for (int i = 0; i < draw_data->CmdListsCount; ++i) {
-        const ImDrawList* cmd_list = draw_data->CmdLists[i];
-        for (int j = 0; j < cmd_list->CmdBuffer.Size; ++j) {
-            const ImDrawCmd* pcmd = &cmd_list->CmdBuffer[j];
-            draw_cmds.push_back(*pcmd);
-            draw_cmds.back().UserCallbackDataOffset = 0;
-        }
-        if (!draw_cmds.empty()) {
-            draw_cmds.back().UserCallbackDataOffset = cmd_list->VtxBuffer.Size;
-        }
-    }
-
     auto shader = RDGShaderLibrary::Get().GetShader<MacroMCImGuiRenderShader>();
     builder.AddPass<MacroMCImGuiRenderShader>(
         {}, shader, params,
-        [index_raw = index_buffer.Raw(), draw_cmds, params, shader]
+        [index_raw = index_buffer.Raw(), snapshot, params, shader]
         (RDGPass* pass, RHICommandQueueGraphics& cmd) {
             const auto* render_pass_info =
                 &MacroMCImGuiRenderShader::GetShaderParamStructInfo()->render_pass_info_;
@@ -179,7 +168,7 @@ void RenderImGuiOverlay(RenderGraphBuilder& builder, RDGTexture* backbuffer) {
             int vertex_offset = 0;
             int index_offset = 0;
 
-            for (const auto& draw_cmd : draw_cmds) {
+            for (const auto& draw_cmd : snapshot->commands) {
                 auto* texture = (RHITexture*)draw_cmd.GetTexID();
                 if (!rendering) {
                     params->ImGuiTexture = nullptr;
@@ -219,11 +208,15 @@ void RenderImGuiOverlay(RenderGraphBuilder& builder, RDGTexture* backbuffer) {
                     cmd.BindSignatureParameterTable(tid, RHIBindPointType::kGraphics);
                     last_texture = texture;
                 }
+                const float clip_min_x = draw_cmd.ClipRect.x * snapshot->framebuffer_scale.x;
+                const float clip_min_y = draw_cmd.ClipRect.y * snapshot->framebuffer_scale.y;
+                const float clip_max_x = draw_cmd.ClipRect.z * snapshot->framebuffer_scale.x;
+                const float clip_max_y = draw_cmd.ClipRect.w * snapshot->framebuffer_scale.y;
                 cmd.SetScissor(
-                    static_cast<int>(draw_cmd.ClipRect.x),
-                    static_cast<int>(draw_cmd.ClipRect.y),
-                    static_cast<uint32_t>(draw_cmd.ClipRect.z - draw_cmd.ClipRect.x),
-                    static_cast<uint32_t>(draw_cmd.ClipRect.w - draw_cmd.ClipRect.y));
+                    static_cast<int>(clip_min_x),
+                    static_cast<int>(clip_min_y),
+                    static_cast<uint32_t>(std::max(0.0f, clip_max_x - clip_min_x)),
+                    static_cast<uint32_t>(std::max(0.0f, clip_max_y - clip_min_y)));
                 cmd.DrawIndexed(index_raw->GetRHI(), draw_cmd.ElemCount, 1,
                                 index_offset, vertex_offset, 0, RHIIndexType::kUint16);
                 index_offset += static_cast<int>(draw_cmd.ElemCount);
@@ -318,22 +311,30 @@ private:
 
     bool initialized_ = false;
     bool logged_first_draw_ = false;
+    float display_scale_ = 1.0f;
     GLFWwindow* window_ = nullptr;
     TRef<RHITexture> font_texture_;
     UiBackendMetrics metrics_ {};
     std::unordered_map<UiId, InputState> inputs_;
+    std::mutex draw_snapshot_mutex_;
+    std::shared_ptr<const UiDrawSnapshot> draw_snapshot_;
 };
 
 bool ImGuiBackend::Initialize(GLFWwindow* window, const UiTheme& theme,
-                              const UiBackendConfig& /*config*/) {
+                              const UiBackendConfig& config) {
     if (initialized_) return true;
     window_ = window;
+    display_scale_ = std::max(0.01f, config.display_scale);
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr;
     io.LogFilename = nullptr;
+    ImFontConfig font_config;
+    font_config.SizePixels = 13.0f * display_scale_;
+    io.Fonts->AddFontDefault(&font_config);
+    io.FontGlobalScale = 1.0f / display_scale_;
 
     ImGui::StyleColorsDark();
     ApplyTheme(theme);
@@ -341,6 +342,10 @@ bool ImGuiBackend::Initialize(GLFWwindow* window, const UiTheme& theme,
     if (!ImGui_ImplGlfw_InitForVulkan(window, true)) {
         ImGui::DestroyContext();
         return false;
+    }
+    g_imgui_display_scale = display_scale_;
+    if (display_scale_ != 1.0f) {
+        glfwSetCursorPosCallback(window, ScaleAwareCursorPosCallback);
     }
 
     UploadFontAtlas();
@@ -426,6 +431,7 @@ void ImGuiBackend::Shutdown() {
     ImGui::DestroyContext();
     font_texture_.SafeRelease();
     inputs_.clear();
+    draw_snapshot_.reset();
     initialized_ = false;
 }
 
@@ -448,6 +454,11 @@ void ImGuiBackend::GetDisplaySize(float& width, float& height) const {
 
 void ImGuiBackend::BeginFrame(const UiFrameInfo& /*info*/) {
     ImGui_ImplGlfw_NewFrame();
+    ImGuiIO& io = ImGui::GetIO();
+    io.DisplaySize.x /= display_scale_;
+    io.DisplaySize.y /= display_scale_;
+    io.DisplayFramebufferScale.x *= display_scale_;
+    io.DisplayFramebufferScale.y *= display_scale_;
     ImGui::NewFrame();
     // The font metrics are only valid once a frame is active.
     metrics_.line_height = ImGui::GetTextLineHeight();
@@ -758,19 +769,46 @@ void ImGuiBackend::DrawNode(const UiNode& node, const UiTheme& theme,
 
 void ImGuiBackend::EndFrame() {
     ImGui::Render();
-    if (!logged_first_draw_) {
-        if (const ImDrawData* data = ImGui::GetDrawData();
-            data && data->TotalVtxCount > 0) {
+    auto snapshot = std::make_shared<UiDrawSnapshot>();
+    if (const ImDrawData* data = ImGui::GetDrawData()) {
+        snapshot->display_size = data->DisplaySize;
+        snapshot->framebuffer_scale = data->FramebufferScale;
+        snapshot->vertices.reserve(data->TotalVtxCount);
+        snapshot->indices.reserve(data->TotalIdxCount);
+        snapshot->commands.reserve(data->TotalIdxCount / 3);
+        for (int i = 0; i < data->CmdListsCount; ++i) {
+            const ImDrawList* list = data->CmdLists[i];
+            snapshot->vertices.insert(snapshot->vertices.end(),
+                list->VtxBuffer.Data, list->VtxBuffer.Data + list->VtxBuffer.Size);
+            snapshot->indices.insert(snapshot->indices.end(),
+                list->IdxBuffer.Data, list->IdxBuffer.Data + list->IdxBuffer.Size);
+            const size_t first_command = snapshot->commands.size();
+            for (int j = 0; j < list->CmdBuffer.Size; ++j) {
+                snapshot->commands.push_back(list->CmdBuffer[j]);
+                snapshot->commands.back().UserCallbackDataOffset = 0;
+            }
+            if (snapshot->commands.size() > first_command) {
+                snapshot->commands.back().UserCallbackDataOffset = list->VtxBuffer.Size;
+            }
+        }
+        if (!logged_first_draw_ && data->TotalVtxCount > 0) {
             MI_INFO("UI draw: {} vertices, {} indices, {} draw lists",
                     data->TotalVtxCount, data->TotalIdxCount, data->CmdListsCount);
             logged_first_draw_ = true;
         }
     }
+    std::lock_guard lock(draw_snapshot_mutex_);
+    draw_snapshot_ = std::move(snapshot);
 }
 
 void ImGuiBackend::RenderTo(mi::RenderGraphBuilder& builder,
                             mi::RDGTexture* backbuffer) {
-    RenderImGuiOverlay(builder, backbuffer);
+    std::shared_ptr<const UiDrawSnapshot> snapshot;
+    {
+        std::lock_guard lock(draw_snapshot_mutex_);
+        snapshot = draw_snapshot_;
+    }
+    RenderImGuiOverlay(builder, backbuffer, std::move(snapshot));
 }
 
 bool ImGuiBackend::IsKeyPressed(UiKey key) const {
