@@ -235,6 +235,7 @@ void Renderer::Render_PrepareHashGridCache(RendererView *view, RenderGraphBuilde
     // Make sure to reset the cache when persistent data is created.
     auto persistent = view->persistent_data_->hash_grid_persistent_data_;
     need_reset |= persistent->need_reset_;
+    need_reset |= IsDiffuseIndirectLightingResetRequested();
     persistent->need_reset_ = false;
     {
         FillParametersForHashGridCache(view, params);
@@ -300,7 +301,7 @@ void Renderer::Render_UpdateHashGridCache(RendererView *view, RenderGraphBuilder
     auto w = view->world_cache_;
     {
         auto shader = lib.GetShader<FilterHashGridsShader>();
-        auto cmd = Helpers::SpawnDispatchIndirectCommand1D(builder, w->active_tile_count.Raw());
+        auto cmd = Helpers::SpawnDispatchIndirectCommand1D(builder, w->update_tile_count_buffer.Raw());
         Helpers::AddComputeIndirectPass(builder, shader, params, cmd.Raw());
     }
 }

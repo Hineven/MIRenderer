@@ -11,6 +11,8 @@ MI_NAMESPACE_BEGIN
 
 class DiffuseIndirectLightingParams;
 
+bool IsDiffuseIndirectLightingResetRequested();
+
 struct DiffuseIndirectLightingData : public RefCounted<> {
     TRef<RDGTexture> screen_probe_radiance_depth;
     // Exposed for updating persistent data

@@ -49,6 +49,10 @@ static CVar<bool> CVar_ResetDiffuseIndirectLighting(
     false
 );
 
+bool IsDiffuseIndirectLightingResetRequested() {
+    return CVar_ResetDiffuseIndirectLighting.Get();
+}
+
 // TODO this can introduce large artifacts when overflowing the total ray budget per frame
 // It can cause ray over-allocation on certain probes, overflowing the ray budget, making some newly spawned probes
 // to not being updated at all, ultimately leading to black spots in the lighting.

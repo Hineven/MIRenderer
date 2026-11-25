@@ -193,7 +193,7 @@ void Renderer::Render_DenoiseLighting(RendererView *view, RenderGraphBuilder &bu
     auto & lib = RDGShaderLibrary::Get();
     auto UB = builder.Allocate<DenoiseDiffuseLightingUB>();
     {
-        UB->Reset = need_reset;
+        UB->Reset = need_reset || IsDiffuseIndirectLightingResetRequested();
         UB->FrameIndex = view->persistent_data_->frame_index_;
         UB->MaxHistoryLength = 32;
         UB->MaxFastHistoryLength = 8;

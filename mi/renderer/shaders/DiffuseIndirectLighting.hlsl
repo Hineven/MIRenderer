@@ -471,7 +471,7 @@ void ReprojectScreenProbes (uint2 GroupID : SV_GroupID, uint LocalID : SV_GroupT
         float4 Radiance = float4(RecoverRadiance(uint3(SharedReprojectedRadiance[(TexelIndex * 4) + 0],
                                               SharedReprojectedRadiance[(TexelIndex * 4) + 1],
                                               SharedReprojectedRadiance[(TexelIndex * 4) + 2])),
-                                              SharedReprojectedSampleCounts[TexelIndex] > 0 ? 1 : 0);
+                                              SharedReprojectedSampleCounts[TexelIndex]);
         SumBackupRadiance += Radiance;
     }
     SumBackupRadiance = WaveActiveSum(SumBackupRadiance);
@@ -1107,7 +1107,7 @@ void ResolveHitLightingFromScreenHistoryAndSpecialEmitter (uint DispatchID : SV_
                     bool   bDepthVisible  =
                                 abs(HistoryDepth - PreviousDepth)
                                 / max(PreviousDepth, HistoryDepth) < 5e-2f;
-                    if(bNormalVisible && bDepthVisible) {
+                    if(bNormalVisible && bDepthVisible && UB.ResetCache == 0) {
                         // The irradiance is directly attained from reprojected history radiance
                         // The radiance has been multiplied by BRDF. So no need to do shading again.
                         float3 HistoryRadiance = PreviousShadedDiffuseRadianceWithoutEmission.Load(int3(HistoryScreenCoords, 0)).xyz;
