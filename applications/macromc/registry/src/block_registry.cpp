@@ -176,6 +176,35 @@ void BlockRegistry::RegisterBuiltinBlocks() {
                                AtlasTiles::kSandstoneBottom);
     sandstone.SetAllFacesSolid();
     RegisterBlock("sandstone", sandstone);
+
+    // Oak log: bark on the four faces along its axis, rings on the two ends.
+    BlockDefinition oak_log;
+    oak_log.id = BuiltinBlocks::kOakLogId;
+    oak_log.name = "oak_log";
+    oak_log.solid = true;
+    oak_log.transparent = false;
+    oak_log.render = true;
+    oak_log.SetAxisTextures(AtlasTiles::kOakLogTop, AtlasTiles::kOakLog);
+    oak_log.SetAllFacesSolid();
+    RegisterBlock("oak_log", oak_log);
+
+    // Oak leaves: a cutout texture. What is in front of a face shows through
+    // the holes, so no face of the block hides the face of its neighbour.
+    // Leaves against leaves merge.
+    BlockDefinition oak_leaves;
+    oak_leaves.id = BuiltinBlocks::kOakLeavesId;
+    oak_leaves.name = "oak_leaves";
+    oak_leaves.solid = false;
+    oak_leaves.transparent = true;
+    oak_leaves.render = true;
+    oak_leaves.alpha_mask = true;
+    oak_leaves.mergeable = true;
+    oak_leaves.SetUniformTexture(AtlasTiles::kOakLeaves);
+    for (int i = 0; i < static_cast<int>(BlockFace::kCount); ++i) {
+        oak_leaves.face_solid[i] = false;
+        oak_leaves.face_render[i] = true;
+    }
+    RegisterBlock("oak_leaves", oak_leaves);
 }
 
 // Global registry singleton

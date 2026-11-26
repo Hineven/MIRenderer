@@ -25,15 +25,39 @@ struct BlockDefinition {
     // A block can have up to 6 different textures (one per face); most blocks
     // reuse the same tile on all faces (use SetUniformTexture) or use a
     // top/side/bottom split (use SetTopSideBottom).
+    // Not read for an axis-oriented block; see GetFaceTexture.
     uint16_t face_textures[static_cast<int>(BlockFace::kCount)] = {0, 0, 0, 0, 0, 0};
+
+    // The textures carry an alpha mask. Rendered with alpha testing, the
+    // texels below the cutoff are cut out and what is behind them shows.
+    // Rendered opaque, the block is a solid cube.
+    bool alpha_mask = false;
+
+    // Faces between two blocks of this kind are culled, as between two solid
+    // blocks, so a mesh merges them. It matters for a block whose faces hide
+    // no face: a mergeable one shows its faces towards other kinds only
+    // (leaves), one that is not shows a face on both sides of the boundary
+    // between two of its own kind (water).
+    bool mergeable = false;
+
+    // An axis-oriented block, such as a log. The state holds a BlockAxis: the
+    // two faces along that axis show axis_end_texture, the other four
+    // axis_side_texture.
+    bool axis_oriented = false;
+    uint16_t axis_end_texture = 0;
+    uint16_t axis_side_texture = 0;
 
     // Per-face properties (for greedy meshing and face culling)
     // Default: all faces match the block-level solid/render properties
     bool face_solid[static_cast<int>(BlockFace::kCount)] = {true, true, true, true, true, true};
     bool face_render[static_cast<int>(BlockFace::kCount)] = {true, true, true, true, true, true};
 
-    // Convenience: texture index for a specific face.
-    uint16_t GetFaceTexture(BlockFace face) const {
+    // Texture index of a face of the block in `state`.
+    uint16_t GetFaceTexture(BlockFace face, uint16_t state = 0) const {
+        if (axis_oriented) {
+            return GetBlockFaceAxis(face) == static_cast<BlockAxis>(state & 0x3u)
+                ? axis_end_texture : axis_side_texture;
+        }
         return face_textures[static_cast<int>(face)];
     }
 
@@ -72,6 +96,13 @@ struct BlockDefinition {
         face_textures[static_cast<int>(BlockFace::kPosZ)] = side;
         face_textures[static_cast<int>(BlockFace::kNegZ)] = side;
     }
+    // Bark and end grain: the faces along the axis of the block state show
+    // `end`, the other four `side`.
+    void SetAxisTextures(uint16_t end, uint16_t side) {
+        axis_oriented = true;
+        axis_end_texture = end;
+        axis_side_texture = side;
+    }
 
     // Future extensions:
     // - Model definition (AABB elements) for non-cube blocks
@@ -90,6 +121,8 @@ namespace BuiltinBlocks {
     static constexpr BlockId kWaterId = 6;
     static constexpr BlockId kSnowId = 7;
     static constexpr BlockId kSandstoneId = 8;
+    static constexpr BlockId kOakLogId = 9;
+    static constexpr BlockId kOakLeavesId = 10;
 }
 
 MACROMC_REGISTRY_NAMESPACE_END

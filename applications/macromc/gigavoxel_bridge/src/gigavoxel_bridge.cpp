@@ -6,6 +6,7 @@
 
 #include "gigavoxel_bridge/gigavoxel_bridge.h"
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cstddef>
@@ -63,6 +64,9 @@ constexpr std::array<NamedTileColor, MACROMC_REGISTRY_NAMESPACE::AtlasTiles::kBu
         {MACROMC_REGISTRY_NAMESPACE::AtlasTiles::kSandstoneTop, {216, 203, 155, 255}},
         {MACROMC_REGISTRY_NAMESPACE::AtlasTiles::kSandstoneSide, {213, 200, 152, 255}},
         {MACROMC_REGISTRY_NAMESPACE::AtlasTiles::kSandstoneBottom, {223, 211, 164, 255}},
+        {MACROMC_REGISTRY_NAMESPACE::AtlasTiles::kOakLog, {109, 85, 50, 255}},
+        {MACROMC_REGISTRY_NAMESPACE::AtlasTiles::kOakLogTop, {151, 121, 73, 255}},
+        {MACROMC_REGISTRY_NAMESPACE::AtlasTiles::kOakLeaves, {67, 95, 26, 255}},
     }};
 
 constexpr Color kDefaultTileColor {128, 128, 128, 255};
@@ -184,6 +188,11 @@ namespace {
 // grass_block_top is grayscale and grass_block_side_overlay is a grayscale
 // overlay; both get multiplied by this color at bake time.
 constexpr uint32_t kGrassTint = 0x91BD59u;
+
+// Vanilla plains biome foliage tint (foliage colormap lookup, sRGB 0x77AB2F).
+// oak_leaves is grayscale with an alpha mask and gets multiplied by this color
+// at bake time.
+constexpr uint32_t kFoliageTint = 0x77AB2Fu;
 
 // Resource-relative directory of the extracted vanilla block PNGs. Resolved
 // against Infra's resource directory: the source tree via MI_PROJECT_ROOT in
@@ -340,6 +349,7 @@ mi::TRef<mi::Texture> BuildBlockAtlas() {
         const uint32_t tile_x = tile % kAtlasTilesPerRow;
         const uint32_t tile_y = tile / kAtlasTilesPerRow;
         uint64_t color_sum[3] {};
+        uint32_t color_count = 0;
         for (uint32_t dy = 0; dy < kAtlasTileTexelSize; ++dy) {
             const uint32_t src_row = kAtlasTileTexelSize - 1 - dy;  // vertical flip
             for (uint32_t dx = 0; dx < kAtlasTileTexelSize; ++dx) {
@@ -348,17 +358,23 @@ mi::TRef<mi::Texture> BuildBlockAtlas() {
                                         * atlas_width + tile_x * kAtlasTileTexelSize + dx) * 4;
                 for (uint32_t channel = 0; channel < 3; ++channel) {
                     data[dst + channel] = image.rgba[src + channel];
-                    color_sum[channel] += image.rgba[src + channel];
                 }
                 data[dst + 3] = image.rgba[src + 3];
+                // The representative color is that of the texels a cutout keeps.
+                if (image.rgba[src + 3] >= 128) {
+                    for (uint32_t channel = 0; channel < 3; ++channel) {
+                        color_sum[channel] += image.rgba[src + channel];
+                    }
+                    ++color_count;
+                }
             }
         }
         if (tile < g_direct_tile_colors.size()) {
-            constexpr uint32_t kTexelCount = kAtlasTileTexelSize * kAtlasTileTexelSize;
+            const uint32_t divisor = std::max(color_count, 1u);
             g_direct_tile_colors[tile] = {
-                static_cast<uint8_t>((color_sum[0] + kTexelCount / 2) / kTexelCount),
-                static_cast<uint8_t>((color_sum[1] + kTexelCount / 2) / kTexelCount),
-                static_cast<uint8_t>((color_sum[2] + kTexelCount / 2) / kTexelCount), 255
+                static_cast<uint8_t>((color_sum[0] + divisor / 2) / divisor),
+                static_cast<uint8_t>((color_sum[1] + divisor / 2) / divisor),
+                static_cast<uint8_t>((color_sum[2] + divisor / 2) / divisor), 255
             };
         }
     };
@@ -409,6 +425,25 @@ mi::TRef<mi::Texture> BuildBlockAtlas() {
     bake_direct(reg::AtlasTiles::kSandstoneTop, "sandstone_top.png");
     bake_direct(reg::AtlasTiles::kSandstoneSide, "sandstone.png");
     bake_direct(reg::AtlasTiles::kSandstoneBottom, "sandstone_bottom.png");
+    bake_direct(reg::AtlasTiles::kOakLog, "oak_log.png");
+    bake_direct(reg::AtlasTiles::kOakLogTop, "oak_log_top.png");
+
+    // Oak leaves: grayscale cutout texture with the plains foliage tint. The
+    // per-texel alpha is kept; the VC raster pass and the RT any-hit shaders
+    // cut the texels below the alpha threshold.
+    if (auto oak_leaves = LoadBlockPNG("oak_leaves.png");
+        oak_leaves && oak_leaves->width == kAtlasTileTexelSize
+        && oak_leaves->height == kAtlasTileTexelSize) {
+        TintImage(*oak_leaves, kFoliageTint);
+        blit_tile(reg::AtlasTiles::kOakLeaves, *oak_leaves);
+    } else {
+        if (oak_leaves) {
+            MI_WARN("MacroMC atlas: oak_leaves.png is {}x{}, expected {}x{}.",
+                    oak_leaves->width, oak_leaves->height, kAtlasTileTexelSize,
+                    kAtlasTileTexelSize);
+        }
+        fallback(reg::AtlasTiles::kOakLeaves, "oak_leaves.png");
+    }
 
     // Grass top: grayscale texture multiplied by the plains grass tint.
     if (auto grass_top = LoadBlockPNG("grass_block_top.png");

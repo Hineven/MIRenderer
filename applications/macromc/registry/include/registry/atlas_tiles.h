@@ -33,7 +33,10 @@ namespace AtlasTiles {
     inline constexpr uint16_t kSandstoneTop = 10;
     inline constexpr uint16_t kSandstoneSide = 11;
     inline constexpr uint16_t kSandstoneBottom = 12;
-    inline constexpr uint16_t kBuiltinTileCount = 13;
+    inline constexpr uint16_t kOakLog = 13;
+    inline constexpr uint16_t kOakLogTop = 14;
+    inline constexpr uint16_t kOakLeaves = 15;
+    inline constexpr uint16_t kBuiltinTileCount = 16;
 } // namespace AtlasTiles
 
 MACROMC_REGISTRY_NAMESPACE_END

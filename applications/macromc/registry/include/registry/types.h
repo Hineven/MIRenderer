@@ -35,6 +35,27 @@ enum class BlockFace : uint8_t {
     kCount = 6
 };
 
+// The axis a block is turned along. The state of an axis-oriented block (see
+// BlockDefinition::axis_oriented) holds one of these values. Y comes first, so
+// the default state 0 is an upright block.
+enum class BlockAxis : uint16_t {
+    kY = 0,
+    kX = 1,
+    kZ = 2,
+};
+
+// The axis a face looks along.
+constexpr BlockAxis GetBlockFaceAxis(BlockFace face) {
+    if (face == BlockFace::kPosX || face == BlockFace::kNegX) return BlockAxis::kX;
+    if (face == BlockFace::kPosY || face == BlockFace::kNegY) return BlockAxis::kY;
+    return BlockAxis::kZ;
+}
+
+// The state of an axis-oriented block turned along `axis`.
+constexpr uint16_t MakeBlockAxisState(BlockAxis axis) {
+    return static_cast<uint16_t>(axis);
+}
+
 MACROMC_REGISTRY_NAMESPACE_END
 
 #endif // MACROMC_REGISTRY_TYPES_H
