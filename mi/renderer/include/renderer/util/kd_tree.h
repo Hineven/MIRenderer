@@ -18,6 +18,7 @@
 #include <functional>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 #include <core/common.h>
 
@@ -95,11 +96,21 @@ public:
     KDTree3D() = default;
     ~KDTree3D() = default;
 
-    // Non-copyable, movable
+    // Non-copyable, movable. Reset the source root so its empty vectors remain
+    // safe to query after the move.
     KDTree3D(const KDTree3D&) = delete;
     KDTree3D& operator=(const KDTree3D&) = delete;
-    KDTree3D(KDTree3D&&) = default;
-    KDTree3D& operator=(KDTree3D&&) = default;
+    KDTree3D(KDTree3D&& other) noexcept
+        : points_(std::move(other.points_)), nodes_(std::move(other.nodes_)),
+          free_list_(std::move(other.free_list_)), root_index_(std::exchange(other.root_index_, -1)) {}
+    KDTree3D& operator=(KDTree3D&& other) noexcept {
+        if (this == &other) return *this;
+        points_ = std::move(other.points_);
+        nodes_ = std::move(other.nodes_);
+        free_list_ = std::move(other.free_list_);
+        root_index_ = std::exchange(other.root_index_, -1);
+        return *this;
+    }
 
     // Build tree from points. Points are copied internally.
     void Build(const std::vector<Point>& points) {

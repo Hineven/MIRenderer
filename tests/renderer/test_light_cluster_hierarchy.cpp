@@ -77,10 +77,10 @@ TRef<Material> CreateEmissiveMaterial() {
 }
 
 bool IsValidClusterChild(const MeshLightClusterHierarchy & hierarchy, const MeshLightClusterChild & child) {
-    if (child.bIsLeaf) {
-        return child.Index < hierarchy.triangles.size();
+    if (child.bIsLeaf()) {
+        return child.Index() < hierarchy.triangles.size();
     }
-    return child.Index < hierarchy.nodes.size();
+    return child.Index() < hierarchy.nodes.size();
 }
 
 uint32_t SelectLevelIndexByBudget(const MeshLightClusterHierarchy & hierarchy, uint32_t budget) {
@@ -119,9 +119,9 @@ TEST(RendererLightClusterHierarchyTest, BuildHierarchyBasicStructure) {
     EXPECT_TRUE(IsValidClusterChild(hierarchy, hierarchy.root_node));
 
     if (hierarchy.IsSingleTriangle()) {
-        EXPECT_TRUE(hierarchy.root_node.bIsLeaf);
+        EXPECT_TRUE(hierarchy.root_node.bIsLeaf());
     } else {
-        EXPECT_FALSE(hierarchy.root_node.bIsLeaf);
+        EXPECT_FALSE(hierarchy.root_node.bIsLeaf());
     }
 
     size_t prev_level_size = hierarchy.levels.front().level_node_indices.size();
@@ -135,7 +135,7 @@ TEST(RendererLightClusterHierarchyTest, BuildHierarchyBasicStructure) {
 
         for (const auto & child : level.level_node_indices) {
             EXPECT_TRUE(IsValidClusterChild(hierarchy, child));
-            uint64_t key = (uint64_t(child.bIsLeaf) << 32u) | uint64_t(child.Index);
+            uint64_t key = (uint64_t(child.bIsLeaf()) << 32u) | uint64_t(child.Index());
             unique_nodes.insert(key);
         }
         EXPECT_EQ(unique_nodes.size(), level.level_node_indices.size());
@@ -168,7 +168,7 @@ TEST(RendererLightClusterHierarchyTest, SnapshotLevelsSupportBudgetDrivenSelecti
         unique_nodes.reserve(selected_nodes.size());
         for (const auto & child : selected_nodes) {
             EXPECT_TRUE(IsValidClusterChild(hierarchy, child));
-            uint64_t key = (uint64_t(child.bIsLeaf) << 32u) | uint64_t(child.Index);
+            uint64_t key = (uint64_t(child.bIsLeaf()) << 32u) | uint64_t(child.Index());
             unique_nodes.insert(key);
         }
         EXPECT_EQ(unique_nodes.size(), selected_nodes.size());

@@ -152,7 +152,7 @@ TEST(RendererLightClusterHierarchyGltfTemplateTest, BuildFromGltfAssetTemplate) 
         std::unordered_set<uint64_t> unique_nodes;
         unique_nodes.reserve(selected_nodes.size());
         for (const auto & child : selected_nodes) {
-            uint64_t key = (uint64_t(child.bIsLeaf) << 32u) | uint64_t(child.Index);
+            uint64_t key = (uint64_t(child.bIsLeaf()) << 32u) | uint64_t(child.Index());
             unique_nodes.insert(key);
         }
         EXPECT_EQ(unique_nodes.size(), selected_nodes.size());

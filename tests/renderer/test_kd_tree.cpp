@@ -102,6 +102,16 @@ TEST_F(KDTreeTest, MoveConstruction) {
     EXPECT_TRUE(tree1.Empty());  // NOLINT(bugprone-use-after-move) - testing moved-from state
 }
 
+TEST_F(KDTreeTest, MoveAssignment) {
+    mi::KDTree3D<mi::TestPoint> tree1;
+    tree1.Build(test_points_);
+    const auto size = tree1.Size();
+    mi::KDTree3D<mi::TestPoint> tree2;
+    tree2 = std::move(tree1);
+    EXPECT_EQ(tree2.Size(), size);
+    EXPECT_TRUE(tree1.Empty());  // NOLINT(bugprone-use-after-move) - testing moved-from state
+}
+
 // Test clearing the tree
 TEST_F(KDTreeTest, Clear) {
     mi::KDTree3D<mi::TestPoint> tree;
