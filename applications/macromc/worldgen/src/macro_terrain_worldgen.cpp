@@ -28,11 +28,21 @@
 
 MACROMC_WORLDGEN_NAMESPACE_BEGIN
 
+using MACROMC_REGISTRY_NAMESPACE::BlockData;
 using MACROMC_REGISTRY_NAMESPACE::BlockId;
 
 namespace {
 
 constexpr float kSteepSlopeTan = 0.78f;  // ~38 degrees: bedrock exposure
+
+// Shape and place of the placeholder tree: a trunk of kOriginTreeTrunk logs
+// on the ground of the column (kOriginTreeX, kOriginTreeZ), a canopy two
+// blocks wider than the trunk on the two layers around the trunk top, and
+// two smaller layers above it.
+constexpr int32_t kOriginTreeX = 0;
+constexpr int32_t kOriginTreeZ = 0;
+constexpr int32_t kOriginTreeTrunk = 5;
+constexpr int32_t kOriginTreeRadius = 2;
 
 // Vertical LOD cells stop doubling once one node spans the full world height.
 // Derived from world constants so this module stays independent of the lod
@@ -196,6 +206,8 @@ void MacroTerrainWorldgen::EnsureBlockIds() {
     water_id_ = reg.GetBlockId("water");
     bedrock_id_ = reg.GetBlockId("bedrock");
     snow_id_ = reg.GetBlockId("snow");
+    oak_log_id_ = reg.GetBlockId("oak_log");
+    oak_leaves_id_ = reg.GetBlockId("oak_leaves");
     block_ids_ready_ = true;
 }
 
@@ -349,6 +361,78 @@ void MacroTerrainWorldgen::GenerateChunk(MACROMC_WORLD_NAMESPACE::WorldShellData
             }
         }
     }
+
+    GenerateOriginTree(coord, out_data);
+}
+
+void MacroTerrainWorldgen::GenerateOriginTree(const ChunkCoord& coord, ChunkData* out_data) {
+    using namespace MACROMC_WORLD_NAMESPACE;
+    const int32_t base_x = coord.x * static_cast<int32_t>(kChunkSizeX);
+    const int32_t base_y = coord.y * static_cast<int32_t>(kChunkSizeY);
+    const int32_t base_z = coord.z * static_cast<int32_t>(kChunkSizeZ);
+    if (base_x > kOriginTreeX + kOriginTreeRadius
+        || base_x + static_cast<int32_t>(kChunkSizeX) - 1 < kOriginTreeX - kOriginTreeRadius
+        || base_z > kOriginTreeZ + kOriginTreeRadius
+        || base_z + static_cast<int32_t>(kChunkSizeZ) - 1 < kOriginTreeZ - kOriginTreeRadius) {
+        return;
+    }
+
+    // The trunk stands on the ground block of the tree's column.
+    const MesoSample ground = tile_cache_->GetHeightField().Evaluate(
+        static_cast<float>(kOriginTreeX) + 0.5f, static_cast<float>(kOriginTreeZ) + 0.5f);
+    const int32_t ground_y = std::clamp(static_cast<int32_t>(std::lround(ground.height)),
+                                        0, static_cast<int32_t>(kWorldHeightY) - 1);
+    const int32_t trunk_bottom = ground_y + 1;
+    const int32_t trunk_top = trunk_bottom + kOriginTreeTrunk - 1;
+    const int32_t canopy_top = trunk_top + 2;
+    if (canopy_top >= static_cast<int32_t>(kWorldHeightY)) return;
+    if (base_y > canopy_top || base_y + static_cast<int32_t>(kChunkSizeY) <= ground_y) return;
+
+    // Writes the block of this chunk only, at an offset from the tree's
+    // column; the tree spans up to four chunks.
+    const auto place = [&](int32_t dx, int32_t y, int32_t dz, BlockData block) {
+        const int32_t lx = kOriginTreeX + dx - base_x;
+        const int32_t ly = y - base_y;
+        const int32_t lz = kOriginTreeZ + dz - base_z;
+        if (lx < 0 || lx >= static_cast<int32_t>(kChunkSizeX)
+            || ly < 0 || ly >= static_cast<int32_t>(kChunkSizeY)
+            || lz < 0 || lz >= static_cast<int32_t>(kChunkSizeZ)) {
+            return;
+        }
+        out_data->SetBlock(static_cast<uint32_t>(lx), static_cast<uint32_t>(ly),
+                           static_cast<uint32_t>(lz), block);
+    };
+    const BlockData log {oak_log_id_, MACROMC_REGISTRY_NAMESPACE::MakeBlockAxisState(
+                                           MACROMC_REGISTRY_NAMESPACE::BlockAxis::kY)};
+    const BlockData leaves {oak_leaves_id_, 0};
+    const auto at = [](int32_t value, int32_t magnitude) {
+        return value == magnitude || value == -magnitude;
+    };
+
+    // Vanilla replaces the ground block under a trunk with dirt.
+    place(0, ground_y, 0, BlockData {dirt_id_, 0});
+    for (int32_t y = trunk_bottom; y <= trunk_top; ++y) place(0, y, 0, log);
+
+    for (int32_t dz = -kOriginTreeRadius; dz <= kOriginTreeRadius; ++dz) {
+        for (int32_t dx = -kOriginTreeRadius; dx <= kOriginTreeRadius; ++dx) {
+            // The trunk holds the middle of the two lower layers; the corners
+            // stay out for a round crown.
+            const bool corner = at(dx, kOriginTreeRadius) && at(dz, kOriginTreeRadius);
+            if ((dx == 0 && dz == 0) || corner) continue;
+            for (int32_t y = trunk_top - 1; y <= trunk_top; ++y) place(dx, y, dz, leaves);
+        }
+    }
+    for (int32_t dz = -1; dz <= 1; ++dz) {
+        for (int32_t dx = -1; dx <= 1; ++dx) {
+            if (at(dx, 1) && at(dz, 1)) continue;
+            place(dx, trunk_top + 1, dz, leaves);
+        }
+    }
+    place(0, canopy_top, 0, leaves);
+    place(1, canopy_top, 0, leaves);
+    place(-1, canopy_top, 0, leaves);
+    place(0, canopy_top, 1, leaves);
+    place(0, canopy_top, -1, leaves);
 }
 
 void MacroTerrainWorldgen::GenerateProvisionalChunk(

@@ -15,6 +15,7 @@
 #include "core/task.h"
 #include "infra_impl/infra.h"
 #include "registry/block_registry.h"
+#include "world/chunk_codec.h"
 #include "world/chunk_coord.h"
 #include "world/chunk_data.h"
 #include "worldgen/macro_terrain_worldgen.h"
@@ -134,6 +135,76 @@ TEST(MacroTerrainWorldgen, ProvisionalNodeSamplesItsOwnRegion) {
             }
         }
     }
+
+    mi::TaskGraph::DestroySingleton();
+    mi::GetInfra().Shutdown();
+    mi::DestroyInfra();
+}
+
+// The placeholder tree: an upright trunk on the ground block of the column at
+// the origin with leaves around its top, nothing of it farther away, and the
+// same blocks from every chunk that holds a part of it.
+TEST(MacroTerrainWorldgen, OriginTreeStandsOnTheGroundAtTheOrigin) {
+    GetGlobalBlockRegistry().RegisterBuiltinBlocks();
+    mi::TransferInfra(std::make_unique<mi::MyInfra>(true));
+    mi::GetInfra().Init();
+    mi::TaskGraph::InitializeSingleton(0, 4);
+
+    MacroTerrainConfig config {};
+    config.domain_extent_m = 6400.0f;
+    std::shared_ptr<const MacroTerrainData> macro = MacroTerrainGenerator::Generate(config);
+    ASSERT_NE(macro, nullptr);
+    MacroTerrainWorldgen worldgen(std::move(macro));
+    ASSERT_TRUE(worldgen.WaitReady());
+    const int32_t ground = static_cast<int32_t>(std::lround(
+        worldgen.GetTileCache().GetHeightField().Evaluate(0.5f, 0.5f).height));
+
+    // The block at a world position, read from a chunk generated on its own.
+    const auto generate = [&](ChunkCoord coord) {
+        auto chunk = mi::Create<ChunkData>(coord);
+        worldgen.GenerateChunk(nullptr, coord, chunk.Raw());
+        return chunk;
+    };
+    const auto at = [&](int32_t x, int32_t y, int32_t z) {
+        const ChunkCoord coord {FloorDiv(x, static_cast<int32_t>(kChunkSizeX)),
+                                FloorDiv(y, static_cast<int32_t>(kChunkSizeY)),
+                                FloorDiv(z, static_cast<int32_t>(kChunkSizeZ))};
+        const auto chunk = generate(coord);
+        return chunk->GetBlock(static_cast<uint32_t>(x - coord.x * static_cast<int32_t>(kChunkSizeX)),
+                               static_cast<uint32_t>(y - coord.y * static_cast<int32_t>(kChunkSizeY)),
+                               static_cast<uint32_t>(z - coord.z * static_cast<int32_t>(kChunkSizeZ)));
+    };
+    const BlockData log {BuiltinBlocks::kOakLogId, MakeBlockAxisState(BlockAxis::kY)};
+    const BlockData leaves {BuiltinBlocks::kOakLeavesId, 0};
+
+    // The column at the origin lies under water in this configuration: the
+    // tree stands in a lake, and water fills what the crown leaves out.
+    EXPECT_EQ(at(0, ground, 0).id, BuiltinBlocks::kDirtId);
+    for (int32_t y = ground + 1; y <= ground + 5; ++y) EXPECT_EQ(at(0, y, 0), log);
+    // The wide layers around the trunk top, without their corners.
+    EXPECT_EQ(at(-2, ground + 4, 0), leaves);
+    EXPECT_EQ(at(0, ground + 5, 2), leaves);
+    EXPECT_EQ(at(-1, ground + 5, -1), leaves);
+    EXPECT_EQ(at(2, ground + 5, 2).id, BuiltinBlocks::kWaterId);
+    // The two layers above the trunk: a 3x3 without corners, then a cross.
+    EXPECT_EQ(at(1, ground + 6, 0), leaves);
+    EXPECT_NE(at(1, ground + 6, 1).id, BuiltinBlocks::kOakLeavesId);
+    EXPECT_EQ(at(0, ground + 7, 0), leaves);
+    EXPECT_EQ(at(1, ground + 7, 0), leaves);
+    EXPECT_NE(at(1, ground + 7, 1).id, BuiltinBlocks::kOakLeavesId);
+    EXPECT_NE(at(0, ground + 8, 0).id, BuiltinBlocks::kOakLeavesId);
+
+    // Nothing of the tree outside its chunks.
+    const ChunkCoord far {1, FloorDiv(ground, static_cast<int32_t>(kChunkSizeY)), 1};
+    const auto far_chunk = generate(far);
+    for (uint16_t i = 0; i < far_chunk->GetPalette().GetSize(); ++i) {
+        EXPECT_NE(far_chunk->GetPalette().GetEntries()[i].id, BuiltinBlocks::kOakLogId);
+        EXPECT_NE(far_chunk->GetPalette().GetEntries()[i].id, BuiltinBlocks::kOakLeavesId);
+    }
+
+    // Deterministic for a chunk.
+    const ChunkCoord origin {0, FloorDiv(ground, static_cast<int32_t>(kChunkSizeY)), 0};
+    EXPECT_EQ(EncodeChunk(*generate(origin)), EncodeChunk(*generate(origin)));
 
     mi::TaskGraph::DestroySingleton();
     mi::GetInfra().Shutdown();

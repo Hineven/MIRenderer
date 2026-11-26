@@ -61,6 +61,13 @@ public:
                        const MACROMC_WORLD_NAMESPACE::ChunkCoord& coord,
                        MACROMC_WORLD_NAMESPACE::ChunkData* out_data) override;
 
+    // Placeholder structure: one oak tree with its trunk on the ground at the
+    // world origin, written into every chunk that intersects it. The ground
+    // height comes from the height field, so each chunk derives the same tree
+    // on its own.
+    void GenerateOriginTree(const MACROMC_WORLD_NAMESPACE::ChunkCoord& coord,
+                            MACROMC_WORLD_NAMESPACE::ChunkData* out_data);
+
     // Provisional coarse geometry for LFCGenerationService's far-field LOD
     // nodes. Fills out_data's standard 32x64x32 lattice as one level-
     // `lod_level` node anchored at `base_leaf_coord`, the minimum-corner leaf
@@ -156,6 +163,8 @@ private:
     MACROMC_REGISTRY_NAMESPACE::BlockId water_id_ = 0;
     MACROMC_REGISTRY_NAMESPACE::BlockId bedrock_id_ = 0;
     MACROMC_REGISTRY_NAMESPACE::BlockId snow_id_ = 0;
+    MACROMC_REGISTRY_NAMESPACE::BlockId oak_log_id_ = 0;
+    MACROMC_REGISTRY_NAMESPACE::BlockId oak_leaves_id_ = 0;
 };
 
 MACROMC_WORLDGEN_NAMESPACE_END
