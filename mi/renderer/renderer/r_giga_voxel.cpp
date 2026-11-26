@@ -8,6 +8,7 @@
 #include <algorithm>
 
 #include <renderer/mi_renderer.h>
+#include <renderer/mi_buffer_heap.h>
 #include <renderer/mi_giga_voxel.h>
 #include <rhi/rhi_buffer.h>
 #include <rdg/rdg_cmd.h>
@@ -66,6 +67,53 @@ IMPLEMENT_RDG_GRAPHICS_SHADER(DrawGigaVoxelVCShader,
     "mi/renderer/shaders/DrawGigaVoxel.hlsl", "DrawGigaVoxelVCVS", "DrawGigaVoxelVCPS");
 
 // =============================================================================
+// DrawGigaVoxelMaskedShader — HW raster pass for the VC subchunks that hold a
+// non-opaque triangle.
+//
+// Same targets and visibility payload as DrawGigaVoxelVCShader. The PS reads
+// the atlas texel of the pixel and discards the pixels the mask cuts out, so
+// neither the payload nor the depth is written there and what is behind the
+// hole shows. The opaque subchunks keep the lighter pass above. The pass is
+// recorded without back-face culling (see Render_DrawGigaVoxelVC).
+// =============================================================================
+class DrawGigaVoxelMaskedShader : public RDGShader {
+public:
+    BEGIN_SHADER_PARAMETERS(Params)
+        SHADER_UNIFORM_BUFFER(ViewCommonShaderParameters, View)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, RenderableIndexAndChunkIndexBuffer)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, GigaVoxelChunkHeaderBuffer)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, RenderableTransformBuffer)
+        // Read by the PS only: the renderable's asset leads to the atlas, the
+        // subchunk metadata and the material table to the triangle and its tile.
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, RenderableHeaderBuffer)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, GigaVoxelHeaderBuffer)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, GigaVoxelVertexBuffer)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, GigaVoxelIndexBuffer)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, GigaVoxelChunkNonEmptySubchunkMetadataBuffer)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, GigaVoxelMaterialBuffer)
+        SHADER_RESOURCE_PARAMETER(SamplerState, PointWrapSampler)
+
+        SHADER_VERTEX_BUFFER(sizeof(GigaVoxelVertex), VertexBuffer)
+        SHADER_VERTEX_ATTRIBUTE(0, offsetof(GigaVoxelVertex, position),
+                                RHIVertexAttributeFormatType::k3xFp32, position)
+
+        SHADER_RENDER_TARGET(PixelFormatType::kR32G32B32A32_UINT, Visibility, {})
+        SHADER_RENDER_TARGET(PixelFormatType::kD32_FLOAT, Depth, {})
+    END_SHADER_PARAMETERS()
+    RDG_SHADER_USE_PARAMETERS(Params)
+    DECLARE_SHADER()
+
+    static RDGShaderPipelineConfig GetShaderPipelineConfig() {
+        RDGShaderPipelineConfig config {};
+        config.depth_compare_op = RHIDepthCompareOpType::kGreater;
+        return config;
+    }
+};
+
+IMPLEMENT_RDG_GRAPHICS_SHADER(DrawGigaVoxelMaskedShader,
+    "mi/renderer/shaders/DrawGigaVoxel.hlsl", "DrawGigaVoxelVCVS", "DrawGigaVoxelMaskedPS");
+
+// =============================================================================
 // Render_PrepareGigaVoxel — build per-subchunk indirect draw commands.
 //
 // One draw per non-empty subchunk across all visible GigaVoxelInstance
@@ -80,6 +128,9 @@ void Renderer::Render_PrepareGigaVoxel(RendererView * view, [[maybe_unused]] Ren
     data.d_lod_debug_rows = nullptr;
     const bool collect_lod_debug = IsGigaVoxelLODDebugViewEnabled();
     // TODO per-subchunk culling for VC.
+    // The subchunks that hold a non-opaque triangle are appended after the
+    // opaque ones: the raster pass draws the two ranges with its two pipelines.
+    std::vector<GigaVoxelDrawHeader> masked_headers;
     auto SpawnDraws = [&] {
         for (auto & e : ctx.visible_renderables) {
             auto gv_inst = e->As<GigaVoxelInstance>();
@@ -88,7 +139,8 @@ void Renderer::Render_PrepareGigaVoxel(RendererView * view, [[maybe_unused]] Ren
             if (!gv) continue;
             uint32_t renderable_index = e->GetIndex();
             gv->ForEachRasterChunk([&](GigaVoxelChunkId id, const GigaVoxelChunkHandle & h,
-                                       const std::vector<GigaVoxelSubchunkDrawRange> & ranges) {
+                                       const std::vector<GigaVoxelSubchunkDrawRange> & ranges,
+                                       const auto & subchunks) {
                 if (!h.valid || h.IsEmpty()) return;
                 if (collect_lod_debug) {
                     const int32_t level = gv->GetLFCLevel(id);
@@ -111,12 +163,19 @@ void Renderer::Render_PrepareGigaVoxel(RendererView * view, [[maybe_unused]] Ren
                     hdr.global_chunk_index = h.chunk_header_index;
                     hdr.subchunk_index = subchunk.subchunk_index;
                     hdr.indirect_command = cmd;
-                    data.draw_invocation_sorting_headers.push_back(hdr);
+                    if (subchunks[subchunk.subchunk_index].opaque) {
+                        data.draw_invocation_sorting_headers.push_back(hdr);
+                    } else {
+                        masked_headers.push_back(hdr);
+                    }
                 }
             });
         }
     };
     SpawnDraws();
+    data.opaque_command_count = static_cast<uint32_t>(data.draw_invocation_sorting_headers.size());
+    data.draw_invocation_sorting_headers.insert(data.draw_invocation_sorting_headers.end(),
+                                                 masked_headers.begin(), masked_headers.end());
 
     // No visible GigaVoxel geometry: skip the per-frame indirect buffers
     // entirely. Creating zero-sized RDG buffers still enrolls them in the
@@ -177,7 +236,9 @@ void Renderer::Render_PrepareGigaVoxel(RendererView * view, [[maybe_unused]] Ren
 // Runs AFTER Render_DrawDeferredStaticMeshes (which clears visibility+depth).
 // Both targets are kLoad here; HW depth test (reversed-z) resolves occlusion
 // against static meshes. A single global vertex/index uber buffer is bound, and
-// one DrawIndexedIndirect covers all chunk draws (offsets per-command).
+// each pipeline takes its range of the command buffer with one
+// DrawIndexedIndirect (offsets per-command): the opaque subchunks first, then
+// the subchunks that hold a non-opaque triangle, two-sided.
 // =============================================================================
 void Renderer::Render_DrawGigaVoxelVC(RendererView * view, RenderGraphBuilder & builder) {
     auto & data = ctx.giga_voxel_vc;
@@ -187,43 +248,99 @@ void Renderer::Render_DrawGigaVoxelVC(RendererView * view, RenderGraphBuilder & 
     auto * heap = GigaVoxel::GetGlobalGeometryHeap();
     auto * gpu_vbuf = heap->GetGPUVertexBuffer();
     auto * gpu_ibuf = heap->GetGPUIndexBuffer();
-    auto params = builder.Allocate<DrawGigaVoxelVCShader::Params>();
-    params->View = view->view_common_params_;
-    params->RenderableIndexAndChunkIndexBuffer = data.d_renderable_chunk_indices.Raw();
-    // Per-chunk header + per-GigaVoxelInstance transform: bound here, contract
-    // documented on the DrawGigaVoxelVC parameter struct above.
-    params->GigaVoxelChunkHeaderBuffer = builder.Import(heap->GetGPUChunkHeaderBuffer());
-    params->RenderableTransformBuffer = builder.Import(
+
+    // The opaque subchunks: the first range of the command buffer.
+    if (data.opaque_command_count > 0) {
+        auto params = builder.Allocate<DrawGigaVoxelVCShader::Params>();
+        params->View = view->view_common_params_;
+        params->RenderableIndexAndChunkIndexBuffer = data.d_renderable_chunk_indices.Raw();
+        // Per-chunk header + per-GigaVoxelInstance transform: bound here, contract
+        // documented on the DrawGigaVoxelVC parameter struct above.
+        params->GigaVoxelChunkHeaderBuffer = builder.Import(heap->GetGPUChunkHeaderBuffer());
+        params->RenderableTransformBuffer = builder.Import(
+            view->scene_->GetDeviceScene()->d_renderable_transforms_.Raw());
+
+        // Shared visibility + depth targets (kLoad, layered on the static-mesh pass).
+        params->Visibility = view->g_buffer_->G_visibility_.Raw();
+        params->Visibility.load_op = RHILoadOpType::kLoad;
+        params->Depth = view->g_buffer_->G_depth_.Raw();
+        params->Depth.load_op = RHILoadOpType::kLoad;
+
+        auto shader = RDGShaderLibrary::Get().GetShader<DrawGigaVoxelVCShader>();
+
+        auto raster_pass = builder.AddPass<DrawGigaVoxelVCShader>({}, shader, params,
+            [params, shader, count = data.opaque_command_count, gpu_vbuf, gpu_ibuf,
+             rdg_draw_cmd = data.d_draw_commands.Raw()]
+            ([[maybe_unused]] RDGPass * pass, RHICommandQueueGraphics & queue) {
+                auto tid = pass->GetParameterTableId();
+                RDGCommandHelper::BeginGraphicsRender(queue, shader, tid,
+                    &DrawGigaVoxelVCShader::GetShaderParamStructInfo()->render_pass_info_, params);
+                // Single global vertex/index uber buffer; per-chunk spans are in the
+                // indirect commands (first_index / vertex_offset).
+                queue.SetCullMode(RHICullModeType::kBack);
+                queue.BindVertexBuffer(0, gpu_vbuf->GetSpan());
+                RHIBufferSpan cmd_span = rdg_draw_cmd->GetRHI();
+                cmd_span.size = count * sizeof(RHIDrawIndexedIndirectCommand);
+                queue.DrawIndexedIndirect(RHIBufferSpan{gpu_ibuf, 0, 0}, cmd_span, count);
+                RDGCommandHelper::EndGraphicsRender(queue);
+            }
+        );
+
+        // Indirect command buffer read.
+        raster_pass->AddBufferH(data.d_draw_commands.Raw(), RHIGPUAccessFlagBits::kIndirectCommandRead);
+    }
+
+    // The subchunks that hold a non-opaque triangle: the rest of the command
+    // buffer, drawn two-sided by the pass that tests the atlas texel.
+    const uint32_t masked_count =
+        static_cast<uint32_t>(data.draw_indirect_commands.size()) - data.opaque_command_count;
+    if (masked_count == 0) return;
+
+    auto masked_params = builder.Allocate<DrawGigaVoxelMaskedShader::Params>();
+    masked_params->View = view->view_common_params_;
+    masked_params->RenderableIndexAndChunkIndexBuffer = data.d_renderable_chunk_indices.Raw();
+    masked_params->GigaVoxelChunkHeaderBuffer = builder.Import(heap->GetGPUChunkHeaderBuffer());
+    masked_params->RenderableTransformBuffer = builder.Import(
         view->scene_->GetDeviceScene()->d_renderable_transforms_.Raw());
+    masked_params->RenderableHeaderBuffer = builder.Import(
+        view->scene_->GetDeviceScene()->d_renderable_headers_.Raw());
+    masked_params->GigaVoxelHeaderBuffer = builder.Import(device_allocator_->GetGigaVoxelHeaderBuffer());
+    masked_params->GigaVoxelVertexBuffer = builder.Import(gpu_vbuf);
+    masked_params->GigaVoxelIndexBuffer = builder.Import(gpu_ibuf);
+    masked_params->GigaVoxelChunkNonEmptySubchunkMetadataBuffer = builder.Import(
+        device_allocator_->GetGigaVoxelChunkNonEmptySubchunkMetadataBuffer()->GetRHI(0));
+    masked_params->GigaVoxelMaterialBuffer = builder.Import(
+        device_allocator_->GetGigaVoxelChunkMaterialBuffer()->GetRHI(0));
+    masked_params->PointWrapSampler = RHI::Get().GetGlobalSamplers().point_wrap;
+    masked_params->Visibility = view->g_buffer_->G_visibility_.Raw();
+    masked_params->Visibility.load_op = RHILoadOpType::kLoad;
+    masked_params->Depth = view->g_buffer_->G_depth_.Raw();
+    masked_params->Depth.load_op = RHILoadOpType::kLoad;
 
-    // Shared visibility + depth targets (kLoad, layered on the static-mesh pass).
-    params->Visibility = view->g_buffer_->G_visibility_.Raw();
-    params->Visibility.load_op = RHILoadOpType::kLoad;
-    params->Depth = view->g_buffer_->G_depth_.Raw();
-    params->Depth.load_op = RHILoadOpType::kLoad;
-
-    auto shader = RDGShaderLibrary::Get().GetShader<DrawGigaVoxelVCShader>();
-
-    auto raster_pass = builder.AddPass<DrawGigaVoxelVCShader>({}, shader, params,
-        [params, shader, data, gpu_vbuf, gpu_ibuf, rdg_draw_cmd = data.d_draw_commands.Raw()]
+    auto masked_shader = RDGShaderLibrary::Get().GetShader<DrawGigaVoxelMaskedShader>();
+    auto masked_pass = builder.AddPass<DrawGigaVoxelMaskedShader>({}, masked_shader, masked_params,
+        [masked_params, masked_shader, first = data.opaque_command_count, count = masked_count,
+         gpu_vbuf, gpu_ibuf, rdg_draw_cmd = data.d_draw_commands.Raw()]
         ([[maybe_unused]] RDGPass * pass, RHICommandQueueGraphics & queue) {
             auto tid = pass->GetParameterTableId();
-            RDGCommandHelper::BeginGraphicsRender(queue, shader, tid,
-                &DrawGigaVoxelVCShader::GetShaderParamStructInfo()->render_pass_info_, params);
-            // Single global vertex/index uber buffer; per-chunk spans are in the
-            // indirect commands (first_index / vertex_offset).
-            queue.SetCullMode(RHICullModeType::kBack);
+            RDGCommandHelper::BeginGraphicsRender(queue, masked_shader, tid,
+                &DrawGigaVoxelMaskedShader::GetShaderParamStructInfo()->render_pass_info_, masked_params);
+            // Two-sided. The faces between two mergeable blocks of one kind
+            // (leaves against leaves) are culled at meshing, so a hole in a
+            // canopy shows the far leaves from their back. The split is per
+            // subchunk, the granularity of the BLAS geometry flags, so the
+            // opaque triangles of a mixed subchunk are drawn two-sided as well.
+            // DecodeVisibility turns the normal of a back face to the viewer.
+            queue.SetCullMode(RHICullModeType::kNone);
             queue.BindVertexBuffer(0, gpu_vbuf->GetSpan());
             RHIBufferSpan cmd_span = rdg_draw_cmd->GetRHI();
-            queue.DrawIndexedIndirect(
-                RHIBufferSpan{gpu_ibuf, 0, 0},
-                cmd_span, (uint32_t)data.draw_indirect_commands.size());
+            cmd_span.offset += first * sizeof(RHIDrawIndexedIndirectCommand);
+            cmd_span.size = count * sizeof(RHIDrawIndexedIndirectCommand);
+            queue.DrawIndexedIndirect(RHIBufferSpan{gpu_ibuf, 0, 0}, cmd_span, count);
             RDGCommandHelper::EndGraphicsRender(queue);
         }
     );
-
-    // Indirect command buffer read.
-    raster_pass->AddBufferH(data.d_draw_commands.Raw(), RHIGPUAccessFlagBits::kIndirectCommandRead);
+    masked_pass->AddBufferH(data.d_draw_commands.Raw(), RHIGPUAccessFlagBits::kIndirectCommandRead);
 }
 
 MI_NAMESPACE_END

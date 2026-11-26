@@ -161,12 +161,71 @@ struct GigaVoxelChunkNonEmptySubchunkMetadata {
 };
 
 #ifndef __cplusplus
-// Decode a GigaVoxel RT InstanceCustomIndex into (header_idx, chunk_header_idx).
+// Decode a GigaVoxel RT InstanceCustomIndex into (header_idx, chunk_idx).
 // Shader-only: HLSL `out` parameters have no C++ equivalent.
 void DecodeGigaVoxelRTInstanceCustomIndex(uint IC, out uint HeaderIdx, out uint ChunkIdx) {
     HeaderIdx = (IC >> GIGA_VOXEL_RT_HEADER_INDEX_SHIFT) & 0xFFu;
     ChunkIdx  = IC & GIGA_VOXEL_RT_CHUNK_INDEX_MASK;
 }
+
+// =============================================================================
+// Atlas UV derivation for GigaVoxel block faces.
+//
+// Vertices carry no per-vertex UV. Blocks are unit cubes and the chunk origin
+// is block-aligned, so the tile-local coordinate is a pure function of the
+// CHUNK-LOCAL position and the face normal: one atlas tile per block face, with
+// the phase independent of how the greedy mesher merged quads.
+//
+// The per-face (U,V) basis is chosen so that
+//   - cross(U, V) == face normal (consistent, non-mirrored orientation),
+//   - vertical faces have V = +Y (textures stand upright),
+//   - horizontal faces have U = +X.
+//
+//   face   U    V
+//   +X    -Z   +Y
+//   -X    +Z   +Y
+//   +Y    +X   -Z
+//   -Y    +X   +Z
+//   +Z    +X   +Y
+//   -Z    -X   +Y
+//
+// The raster pass of the alpha-masked subchunks (DrawGigaVoxel.hlsl) and the
+// material evaluation (GigaVoxelResources.hlsl) both read a texel through
+// these, so a pixel is tested on the texel that is shaded later.
+// =============================================================================
+float2 GigaVoxelFaceTileUV(float3 ChunkLocalPosition, float3 FaceNormal) {
+    // Normals are exactly axis-aligned; pick the dominant axis defensively.
+    float3 N = FaceNormal;
+    float ax = abs(N.x), ay = abs(N.y), az = abs(N.z);
+    if (ax >= ay && ax >= az) {
+        return (N.x > 0.0) ? float2(-ChunkLocalPosition.z, ChunkLocalPosition.y)
+                           : float2( ChunkLocalPosition.z, ChunkLocalPosition.y);
+    }
+    if (ay >= az) {
+        return (N.y > 0.0) ? float2(ChunkLocalPosition.x, -ChunkLocalPosition.z)
+                           : float2(ChunkLocalPosition.x,  ChunkLocalPosition.z);
+    }
+    return (N.z > 0.0) ? float2( ChunkLocalPosition.x, ChunkLocalPosition.y)
+                       : float2(-ChunkLocalPosition.x, ChunkLocalPosition.y);
+}
+
+// Map a tile index to the atlas-space origin (bottom-left) of the tile.
+float2 GigaVoxelAtlasTileOriginUV(uint TileIndex) {
+    uint2 TileXY = uint2(TileIndex % GIGA_VOXEL_ATLAS_TILES_PER_ROW,
+                         TileIndex / GIGA_VOXEL_ATLAS_TILES_PER_ROW);
+    return float2(TileXY) * GIGA_VOXEL_ATLAS_TILE_UV_EXTENT;
+}
+
+// Map a tile-local coordinate (block units, one tile per unit) into the atlas
+// tile whose origin is UvBase. frac() keeps the sample inside the tile.
+float2 GigaVoxelAtlasUV(float2 TileUV, float2 UvBase) {
+    return UvBase + frac(TileUV) * GIGA_VOXEL_ATLAS_TILE_UV_EXTENT;
+}
+
+// A pixel of a block with an alpha mask is drawn when the opacity of its atlas
+// texel is at least this. A mask of full and empty texels gives the same result
+// in the RT any-hit shaders, which treat the opacity as the probability of a hit.
+#define GIGA_VOXEL_ALPHA_MASK_CUTOFF 0.5f
 #endif // __cplusplus
 
 MI_SHARED_HLSL_END

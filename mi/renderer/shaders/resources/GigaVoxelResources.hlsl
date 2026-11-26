@@ -52,54 +52,11 @@ void DecodeGigaVoxelInstanceCustomIndex(uint InstanceCustomIndex,
 }
 
 // =============================================================================
-// Atlas UV derivation for GigaVoxel block faces.
-//
-// Vertices carry no per-vertex UV. Blocks are unit cubes and the chunk origin
-// is block-aligned, so the tile-local coordinate is a pure function of the
-// CHUNK-LOCAL position and the face normal: one atlas tile per block face, with
-// the phase independent of how the greedy mesher merged quads.
-//
-// The per-face (U,V) basis is chosen so that
-//   - cross(U, V) == face normal (consistent, non-mirrored orientation),
-//   - vertical faces have V = +Y (textures stand upright),
-//   - horizontal faces have U = +X.
-//
-//   face   U    V
-//   +X    -Z   +Y
-//   -X    +Z   +Y
-//   +Y    +X   -Z
-//   -Y    +X   +Z
-//   +Z    +X   +Y
-//   -Z    -X   +Y
+// The atlas UV derivation of a block face (GigaVoxelFaceTileUV,
+// GigaVoxelAtlasTileOriginUV, GigaVoxelAtlasUV) lives in SharedGigaVoxel.hlsl:
+// the raster pass of the alpha-masked subchunks needs it without the resources
+// of this header.
 // =============================================================================
-float2 GigaVoxelFaceTileUV(float3 ChunkLocalPosition, float3 FaceNormal) {
-    // Normals are exactly axis-aligned; pick the dominant axis defensively.
-    float3 N = FaceNormal;
-    float ax = abs(N.x), ay = abs(N.y), az = abs(N.z);
-    if (ax >= ay && ax >= az) {
-        return (N.x > 0.0) ? float2(-ChunkLocalPosition.z, ChunkLocalPosition.y)
-                           : float2( ChunkLocalPosition.z, ChunkLocalPosition.y);
-    }
-    if (ay >= az) {
-        return (N.y > 0.0) ? float2(ChunkLocalPosition.x, -ChunkLocalPosition.z)
-                           : float2(ChunkLocalPosition.x,  ChunkLocalPosition.z);
-    }
-    return (N.z > 0.0) ? float2( ChunkLocalPosition.x, ChunkLocalPosition.y)
-                       : float2(-ChunkLocalPosition.x, ChunkLocalPosition.y);
-}
-
-// Map a tile index to the atlas-space origin (bottom-left) of the tile.
-float2 GigaVoxelAtlasTileOriginUV(uint TileIndex) {
-    uint2 TileXY = uint2(TileIndex % GIGA_VOXEL_ATLAS_TILES_PER_ROW,
-                         TileIndex / GIGA_VOXEL_ATLAS_TILES_PER_ROW);
-    return float2(TileXY) * GIGA_VOXEL_ATLAS_TILE_UV_EXTENT;
-}
-
-// Map a tile-local coordinate (block units, one tile per unit) into the atlas
-// tile whose origin is UvBase. frac() keeps the sample inside the tile.
-float2 GigaVoxelAtlasUV(float2 TileUV, float2 UvBase) {
-    return UvBase + frac(TileUV) * GIGA_VOXEL_ATLAS_TILE_UV_EXTENT;
-}
 
 // Sample the global block atlas for one block face. Returns (albedo.rgb,
 // opacity); a missing atlas yields opaque white.

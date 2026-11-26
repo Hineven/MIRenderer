@@ -258,6 +258,8 @@ void RenderThreadContext::TickRender() {
         RenderDebugSnapshot snapshot;
         snapshot.deferred_chunk_uploads = static_cast<uint32_t>(deferred_chunk_uploads_.size());
         if (shell_registry_) snapshot.shells = shell_registry_->GetDebugStats();
+        mi::Renderer::Get().GetGigaVoxelVCDrawCounts(snapshot.giga_voxel_opaque_draws,
+                                                     snapshot.giga_voxel_masked_draws);
         std::lock_guard lock(debug_snapshot_mutex_);
         debug_snapshot_ = std::move(snapshot);
     }

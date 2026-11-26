@@ -94,6 +94,13 @@ public:
     // Default shadow map resolution
     constexpr static uint32_t kDefaultShadowMapResolution = 1024;
 
+    // Subchunk draws of the GigaVoxel raster pass of this frame: the opaque
+    // ones, and the ones that test an alpha mask. Render thread only.
+    FORCEINLINE void GetGigaVoxelVCDrawCounts (uint32_t & opaque, uint32_t & masked) const {
+        opaque = ctx.giga_voxel_vc.opaque_command_count;
+        masked = static_cast<uint32_t>(ctx.giga_voxel_vc.draw_indirect_commands.size()) - opaque;
+    }
+
 protected:
 
     Renderer();
@@ -364,6 +371,11 @@ protected:
         struct GigaVoxelVC {
             std::vector<GigaVoxelDrawHeader> draw_invocation_sorting_headers;
             std::vector<RHIDrawIndexedIndirectCommand> draw_indirect_commands;
+            // The opaque subchunks come first in both lists. The entries from
+            // this index on hold a non-opaque triangle and are drawn, without
+            // back-face culling, by the pass that tests the atlas texel of
+            // each pixel.
+            uint32_t opaque_command_count = 0;
             // Indirect draw commands (device side), bound to a single global index uber buffer.
             TRef<RDGBuffer> d_draw_commands;
             // (RenderableIndex, GlobalChunkIndex) per draw, for the VS.

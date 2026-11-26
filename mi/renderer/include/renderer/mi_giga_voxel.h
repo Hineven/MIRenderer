@@ -425,19 +425,23 @@ public:
     const std::vector<GigaVoxelSubchunkDrawRange> * GetChunkSubchunkDrawRanges(
         GigaVoxelChunkId id) const;
 
-    // Calls `fn(id, handle, draw_ranges)` for every chunk that the raster pass
-    // draws: the exact chunks that no LFC ancestor covers and the LFC nodes of
-    // the published raster coverage. The records are read in place; looking
-    // each chunk up by its id costs more than building the draw list.
+    // Calls `fn(id, handle, draw_ranges, subchunks)` for every chunk that the
+    // raster pass draws: the exact chunks that no LFC ancestor covers and the
+    // LFC nodes of the published raster coverage. `subchunks` is in GPU
+    // metadata order like `draw_ranges`, so entry i of the ranges describes
+    // subchunks[i], with its opaque flag. The records are read in place;
+    // looking each chunk up by its id costs more than building the draw list.
     template<typename Fn>
     void ForEachRasterChunk(Fn && fn) const {
         for (const auto & [id, record] : chunk_records_) {
             if (!record.current || lfc_raster_suppressed_exact_.contains({record.coord, 0})) continue;
-            fn(id, record.current->handle, record.current->subchunks.draw_ranges);
+            fn(id, record.current->handle, record.current->subchunks.draw_ranges,
+               record.current->subchunks.subchunks);
         }
         for (const auto & [key, node] : lfc_nodes_) {
             if (!node.raster_visible || !node.stream.current) continue;
-            fn(node.id, node.stream.current->handle, node.stream.current->subchunks.draw_ranges);
+            fn(node.id, node.stream.current->handle, node.stream.current->subchunks.draw_ranges,
+               node.stream.current->subchunks.subchunks);
         }
     }
 

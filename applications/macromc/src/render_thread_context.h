@@ -70,6 +70,10 @@ struct RenderCameraSnapshot {
 struct RenderDebugSnapshot {
     uint32_t deferred_chunk_uploads = 0;
     GigaVoxelShellDebugStats shells {};
+    // Subchunk draws of the GigaVoxel raster pass: the opaque ones, and the
+    // ones that test an alpha mask.
+    uint32_t giga_voxel_opaque_draws = 0;
+    uint32_t giga_voxel_masked_draws = 0;
 };
 
 // Frame timing of the render loop, in seconds. Each value is an exponential

@@ -318,6 +318,8 @@ void MacroMCZmqServer::AppendApplicationRpcHandlers(std::vector<RpcHandler>& tab
                 const auto & l = snapshot.shells.lfc;
                 render = {
                     {"deferred_uploads", snapshot.deferred_chunk_uploads},
+                    {"vc_opaque_draws", snapshot.giga_voxel_opaque_draws},
+                    {"vc_masked_draws", snapshot.giga_voxel_masked_draws},
                     {"host_only_chunks", s.host_only_chunks}, {"uploading_chunks", s.uploading_chunks},
                     {"resident_chunks", s.resident_chunks}, {"evicting_chunks", s.evicting_chunks},
                     {"resident_vc_chunks", s.resident_vc_chunks}, {"resident_tfc_chunks", s.resident_tfc_chunks},
