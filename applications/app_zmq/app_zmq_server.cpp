@@ -7,6 +7,7 @@
 #include "app_zmq_server.h"
 
 #include <cctype>
+#include <chrono>
 
 #include <glm/glm.hpp>
 #include <zmq.hpp>

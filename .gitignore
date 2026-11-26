@@ -45,6 +45,7 @@ local_scripts/
 exp/
 applications/raster_display/
 move_solutions.sh
+applications/3d_viewer/temp/*
 
 # Local reference material and third-party sample dumps (not part of the build)
 ref/
