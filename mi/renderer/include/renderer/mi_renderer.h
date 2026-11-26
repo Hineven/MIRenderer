@@ -201,6 +201,31 @@ protected:
         RendererView * view, RenderGraphBuilder & builder
     ) ;
 
+    // Shade the hits of a ray batch with direct lighting at the hit, accumulating the samples into
+    // the world cache. Shares the kernels of the screen probe update ray resolve. The batch must
+    // have gone through its first resolve layer.
+    void Render_ShadeSecondaryHitsWithDirectLighting (
+        RendererView * view, RenderGraphBuilder & builder, const SecondaryHitRayBatch & batch
+    );
+    // Read the filtered world cache radiance for the hits of a ray batch that do not bypass the
+    // cache. Must be called after Render_UpdateHashGridCache of the same frame.
+    void Render_ResolveSecondaryHitsFromWorldCache (
+        RendererView * view, RenderGraphBuilder & builder, const SecondaryHitRayBatch & batch
+    );
+
+    // Specular indirect lighting (reflections). Split around the world cache update like the
+    // diffuse indirect lighting: the traced reflection hits are shaded before it and read back after.
+    void Render_UpdateSpecularIndirectLighting (
+        RendererView * view, RenderGraphBuilder & builder
+    ) ;
+    void Render_FinishSpecularIndirectLighting (
+        RendererView * view, RenderGraphBuilder & builder
+    ) ;
+    // Temporal accumulation and spatial filtering of the specular reflection
+    void Render_DenoiseSpecularIndirectLighting (
+        RendererView * view, RenderGraphBuilder & builder
+    ) ;
+
     void Render_DenoiseLighting (
         RendererView * view, RenderGraphBuilder & builder
     ) ;

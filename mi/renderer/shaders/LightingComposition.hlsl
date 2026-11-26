@@ -17,7 +17,8 @@ struct LightingCompositionUB {
     float EnvironmentMapLOD;
     uint EnableCloud;
     float3 EnvironmentMapMultiplier;
-    float Padding2;
+    // Also switches the diffuse / specular energy split of the metallic-roughness model
+    uint EnableSpecularIndirect;
     uint EnableAerialPerspective;
     float3 Padding3; // keep 16-byte alignment (cbuffer size rounds to 64)
 };
@@ -26,6 +27,8 @@ ConstantBuffer<LightingCompositionUB> UB;
 
 Texture2D<float4> DiffuseDirectLightingTexture;
 Texture2D<float4> DiffuseIndirectLightingTexture;
+// Outgoing radiance of the specular indirect lighting (reflections), BRDF premultiplied
+Texture2D<float4> SpecularIndirectLightingTexture;
 Texture2D<float4> VolumeDirectLightingTexture;
 Texture2D<float4> VolumeIndirectLightingTexture;
 Texture2D<float4> VolumeGridDirectLightingTexture;
@@ -39,6 +42,8 @@ Texture2D<float4> CloudRadiance;
 Texture2D<float2> CloudDepthFull;
 
 Texture2D<float4> G_Albedo;
+// X = metallic, Y = roughness
+Texture2D<float2> G_MetallicRoughness;
 Texture2D<float4> G_Emission;
 Texture2D<float>  G_Transmittance;
 Texture2D<float>  G_Depth; // reversed-Z depth
@@ -53,8 +58,13 @@ Texture3D<float4> AerialPerspectiveTransmittanceLUT;
 Texture2D<float4> HistoryRadiance;
 [[vk::image_format("rgba16f")]]
 RWTexture2D<float4> RWRadiance;
+// Diffuse outgoing radiance, reused by the diffuse lighting as the radiance of its ray hits
 [[vk::image_format("rgba16f")]]
 RWTexture2D<float4> RWShadedRadianceWithoutEmission;
+// Diffuse and specular outgoing radiance, reused by the specular lighting (reflections) as the
+// radiance of its ray hits
+[[vk::image_format("rgba16f")]]
+RWTexture2D<float4> RWShadedSurfaceRadiance;
 [[vk::image_format("rgba16f")]]
 RWTexture2D<float4> RWShadedVolumeRadiance;
 
@@ -88,10 +98,21 @@ void LightingComposition(uint2 DispatchID : SV_DispatchThreadID)
     float3 VisualizeDiffuseIndirectLighting = UB.EnableDiffuseIndirect != 0 ? DiffuseIndirectLightingTexture.SampleLevel(PointEdgeSampler, UV, 0).rgb : 0;
     float3 DiffuseIndirectLighting = DiffuseIndirectLightingTexture.SampleLevel(PointEdgeSampler, UV, 0).rgb;
 
-    float3 VisualizeSurfaceRadiance = (VisualizeDiffuseDirectLighting + VisualizeDiffuseIndirectLighting) * EvaluateLambert(AlbedoAlpha.rgb);
+    // Metallic-roughness energy split: with specular reflections, the diffuse term only carries
+    // the response of dielectrics (metals have no diffuse response).
+    float2 MetallicRoughness = G_MetallicRoughness.SampleLevel(PointEdgeSampler, UV, 0).xy;
+    float3 DiffuseAlbedo = AlbedoAlpha.rgb * (UB.EnableSpecularIndirect != 0 ? (1.0f - MetallicRoughness.x) : 1.0f);
+    float3 DiffuseBRDF = EvaluateLambert(DiffuseAlbedo);
+    // Specular indirect lighting (reflections): outgoing radiance, the BRDF is already applied
+    float3 SpecularIndirectLighting = UB.EnableSpecularIndirect != 0 ? SpecularIndirectLightingTexture.SampleLevel(PointEdgeSampler, UV, 0).rgb : 0;
 
-    SurfaceRadiance += DiffuseDirectLighting * EvaluateLambert(AlbedoAlpha.rgb);
-    SurfaceRadiance += DiffuseIndirectLighting * EvaluateLambert(AlbedoAlpha.rgb);
+    // The output is composed from the visualized terms, so the specular has to be part of them
+    float3 VisualizeSurfaceRadiance = (VisualizeDiffuseDirectLighting + VisualizeDiffuseIndirectLighting) * DiffuseBRDF
+        + SpecularIndirectLighting;
+
+    float3 DiffuseSurfaceRadiance = (DiffuseDirectLighting + DiffuseIndirectLighting) * DiffuseBRDF;
+    SurfaceRadiance += DiffuseSurfaceRadiance;
+    SurfaceRadiance += SpecularIndirectLighting;
 
     // Volume direct
     float3 VisualizeVolumeDirectLighting = UB.EnableVolumeDirect != 0 ? VolumeDirectLightingTexture.SampleLevel(PointEdgeSampler, UV, 0).rgb : 0;
@@ -179,6 +200,7 @@ void LightingComposition(uint2 DispatchID : SV_DispatchThreadID)
     RWRadiance[PixelIndex] = float4(lerp(OldVisualizeRadiance, VisualizeRadiance, LerpFactor), bIsSky ? 0.f : 1.f);
 
     // Specially for screen space radiance reuse
-    RWShadedRadianceWithoutEmission[PixelIndex] = float4(SurfaceRadiance, 1);
+    RWShadedRadianceWithoutEmission[PixelIndex] = float4(DiffuseSurfaceRadiance, 1);
+    RWShadedSurfaceRadiance[PixelIndex] = float4(SurfaceRadiance, 1);
     RWShadedVolumeRadiance[PixelIndex] = float4(VolumeRadiance, 1);
 }

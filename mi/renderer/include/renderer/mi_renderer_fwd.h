@@ -42,6 +42,11 @@ struct LightStructurePersistentData;
 struct HashGridPersistentData;
 struct DebugPersistentData;
 
+struct SecondaryHitRayBatch;
+struct SpecularIndirectLightingData;
+struct SpecularDenoiserData;
+struct SpecularDenoiserPersistentData;
+
 struct RendererViewPersistentData;
 struct RendererView;
 

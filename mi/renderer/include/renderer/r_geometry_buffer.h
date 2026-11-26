@@ -59,6 +59,7 @@ struct GeometryBufferPersistentData : public RefCounted<> {
     TRef<RDGTexture> prev_G_depth_;
     TRef<RDGTexture> prev_G_normal_;
     TRef<RDGTexture> prev_G_geometry_normal_;
+    TRef<RDGTexture> prev_G_metallic_roughness_;
     TRef<RDGTexture> prev_G_transmittance_;
     TRef<RDGTexture> prev_G_motion_vector_;
 

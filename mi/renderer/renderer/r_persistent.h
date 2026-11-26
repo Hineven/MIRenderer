@@ -43,8 +43,10 @@ struct RendererViewPersistentData {
 
     // Denoised results from last frame
     TRef<RDGTexture> prev_radiance_;
-    // Denoised results from last frame (shaded radiance without emission)
+    // Denoised results from last frame (shaded diffuse radiance without emission)
     TRef<RDGTexture> prev_shaded_radiance_no_emission_;
+    // Shaded surface radiance of the last frame (diffuse and specular, without emission)
+    TRef<RDGTexture> prev_shaded_surface_radiance_;
     // Denoised volume radiance from last frame
     TRef<RDGTexture> prev_shaded_volume_radiance_;
     // TAA-resolved radiance from last frame
@@ -161,6 +163,7 @@ struct RendererViewPersistentData {
     TRef<GeometryBufferPersistentData> g_buffer_data_;
     TRef<DenoiserPersistentData> denoiser_persistent_data_;
     TRef<DiffuseIndirectLightingPersistentData> diffuse_indirect_lighting_persistent_data_;
+    TRef<SpecularDenoiserPersistentData> specular_denoiser_persistent_data_;
     TRef<LightStructurePersistentData> light_structure_persistent_data_;
     TRef<HashGridPersistentData> hash_grid_persistent_data_;
 

@@ -4,6 +4,8 @@
  * See LICENSE for licensing.
  */
 
+#include <cstring>
+
 #include <rdg/rdg.h>
 #include <rdg/rdg_shader.h>
 #include <rdg/rdg_helper.h>
@@ -1204,6 +1206,207 @@ void Renderer::Render_FinishDiffuseIndirectLighting(RendererView * view, RenderG
             DivideAndRoundUp(view->film_height_, DiffuseIndirectLightingShader::kTileSize)
         );
     }
+}
+
+ScreenProbeAtlasView GetScreenProbeAtlas (RendererView * view) {
+    auto data = view->diffuse_indirect_lighting_.Raw();
+    auto params = data ? data->shader_params : nullptr;
+    if (!params) return {};
+    return {
+        params->RWScreenProbeFilteredRadianceDepthTexture.texture,
+        params->TileScreenProbeHeaderTexture.texture,
+        GetTileDimensions(view),
+        params->UB->HeaderTileDimension,
+        params->UB->ProbeHeaderIndexMipLevelCount,
+        params->UB->ProbeReprojectionSearchSize
+    };
+}
+
+void SecondaryHitResolveScratch::Allocate(RenderGraphBuilder &builder, uint32_t max_num_rays) {
+    hit_shading_point_allocator = builder.CreateBuffer<uint32_t>();
+    hit_shading_point_allocator->SetName("SecondaryHitShadingPointAllocator");
+    hit_shading_point_list = builder.CreateBuffer<uint32_t>(max_num_rays);
+    hit_shading_point_list->SetName("SecondaryHitShadingPointList");
+    hit_resolve_bucket_and_cell_offset = builder.CreateBuffer<uint32_t>(max_num_rays);
+    hit_resolve_bucket_and_cell_offset->SetName("SecondaryHitResolveBucketAndCellOffset");
+
+    light_ray_allocator = builder.CreateBuffer<uint32_t>();
+    light_ray_allocator->SetName("SecondaryHitLightRayAllocator");
+    light_ray_direction = builder.CreateBuffer<glm::vec3>(max_num_rays);
+    light_ray_direction->SetName("SecondaryHitLightRayDirection");
+    light_ray_origin = builder.CreateBuffer<glm::vec3>(max_num_rays);
+    light_ray_origin->SetName("SecondaryHitLightRayOrigin");
+    light_ray_state = builder.CreateBuffer<uint32_t>(max_num_rays);
+    light_ray_state->SetName("SecondaryHitLightRayState");
+    light_ray_tmax = builder.CreateBuffer<float>(max_num_rays);
+    light_ray_tmax->SetName("SecondaryHitLightRayTMax");
+    light_ray_transmittance = builder.CreateBuffer<float>(max_num_rays);
+    light_ray_transmittance->SetName("SecondaryHitLightRayTransmittance");
+    light_ray_sampled_light_index = builder.CreateBuffer<uint32_t>(max_num_rays);
+    light_ray_sampled_light_index->SetName("SecondaryHitLightRaySampledLightIndex");
+    light_ray_contribution = builder.CreateBuffer<glm::uvec2>(max_num_rays);
+    light_ray_contribution->SetName("SecondaryHitLightRayContribution");
+    shading_point_to_light_ray_index = builder.CreateBuffer<uint32_t>(max_num_rays);
+    shading_point_to_light_ray_index->SetName("SecondaryHitToLightRayIndex");
+}
+
+// Bind the inputs of the secondary hit shading kernels: the ray batch, the scene (for light
+// sampling) and the world cache. All shared with the screen probe update ray resolve, so the
+// batch buffers are exposed to the kernels under the update ray names.
+static void FillSecondaryHitResolveParameters (
+    RendererView * view, RenderGraphBuilder & builder,
+    DiffuseIndirectLightingParams * params, const SecondaryHitRayBatch & batch,
+    RDGBuffer * renderable_header_buffer, RDGBuffer * renderable_transform_buffer,
+    DeviceBindlessResourceAllocator * device_allocator
+) {
+    params->View = view->view_common_params_;
+    // The secondary hit kernels use a part of the shared parameter struct only. Every declared
+    // resource must still be bound or explicitly null, so the resource fields are cleared first.
+    // (RDG keeps a reference to each declared resource that the shader does not use, and does not
+    // tolerate the "unset" default there.)
+    {
+        auto param_struct_info = DiffuseIndirectLightingParams::GetParamStructInfo();
+        for (auto & member : param_struct_info->cpp_members) {
+            if (member.type == RHIParamType::kUniformBuffer) continue;
+            // Resource members are pointers (buffers, samplers) or start with the resource pointer (textures)
+            memset(reinterpret_cast<uint8_t*>(params) + member.cpp_offset, 0, sizeof(void*));
+        }
+    }
+    {
+        auto UB = builder.Allocate<DiffuseIndirectLightingUB>();
+        UB->ProbeUpdateRaySampleSeed = view->persistent_data_->frame_index_ + 7198272u;
+        params->UB = UB;
+        // Every uniform buffer of the shared struct belongs to the root signature and must be bound
+        params->Debug = view->debug_common_params_;
+    }
+    // Hash grid
+    {
+        FillParametersForHashGridCache(view, params);
+        auto HashGrid_UB = builder.Allocate<HashGridWorldCacheUB>();
+        FillUniformBufferForHashGridCache(view, HashGrid_UB);
+        params->HashGrids_UB = HashGrid_UB;
+    }
+    // Light grid
+    {
+        FillParametersForLightStructure(view, params);
+        auto LightStructure_UB = builder.Allocate<LightStructureUB>();
+        FillUniformBufferForLightStructure(view, LightStructure_UB);
+        params->LightStructure_UB = LightStructure_UB;
+
+        auto directional_light_ub = builder.Allocate<DirectionalLightUniform>();
+        FillUniformBufferForDirectionalLight(view, directional_light_ub);
+        params->DirectionalLight_UB = directional_light_ub;
+    }
+    // Geometry & Material & Lighting
+    {
+        params->RenderableHeaderBuffer = renderable_header_buffer;
+        params->RenderableTransformBuffer = renderable_transform_buffer;
+        params->MaterialHeaderBuffer = builder.Import(device_allocator->GetMaterialHeaderBuffer());
+        params->StaticMeshHeaderBuffer = builder.Import(device_allocator->GetStaticMeshHeaderBuffer());
+        params->GeometryHeaderBuffer = builder.Import(device_allocator->GetGeometryHeaderBuffer());
+        params->StaticMeshDescriptionBuffer = builder.Import(device_allocator->GetStaticMeshDescriptionUberBuffer()->GetRHI());
+        params->VertexBuffer = builder.Import(device_allocator->GetVertexUberBuffer()->GetRHI());
+        params->IndexBuffer = builder.Import(device_allocator->GetIndexUberBuffer()->GetRHI());
+        params->LCH_MeshLightTriangleBuffer = builder.Import(device_allocator->GetMeshLightTriangleUberBufferArray()->GetRHI(0));
+        params->LCH_MeshLightClusterNodeBuffer = builder.Import(device_allocator->GetMeshLightClusterUberBufferArray()->GetRHI(1));
+        params->LCH_MeshLightBuffer = builder.Import(device_allocator->GetMeshLightUberBuffer()->GetRHI());
+        params->LCH_MeshLightInstanceBuffer = builder.Import(device_allocator->GetMeshLightInstanceUberBuffer()->GetRHI());
+        params->LCH_MeshLightInstanceClusterHeaderBuffer = builder.Import(device_allocator->GetMeshLightInstanceClusterUberBufferArray()->GetRHI(0));
+        params->LCH_MeshLightInstanceClusterNodeBuffer = builder.Import(device_allocator->GetMeshLightInstanceClusterUberBufferArray()->GetRHI(1));
+        params->LCH_MeshLightInstanceTriangleBuffer = builder.Import(device_allocator->GetMeshLightInstanceTriangleUberBuffer()->GetRHI());
+    }
+    // The ray batch
+    auto scratch = batch.scratch.Raw();
+    params->RWScreenProbeUpdateRayOriginScreenCoordsBuffer = batch.origin_screen_coords.Raw();
+    params->RWScreenProbeUpdateRayOriginBuffer = batch.origin.Raw();
+    params->RWScreenProbeUpdateRayDirectionBuffer = batch.direction.Raw();
+    params->RWScreenProbeUpdateRayStateBuffer = batch.state.Raw();
+    params->RWScreenProbeUpdateRayResultBuffer = batch.result.Raw();
+    params->RWScreenProbeUpdateRayRadianceBuffer = batch.radiance.Raw();
+    params->RWScreenProbeUpdateRayHitShadingPointAllocator = scratch->hit_shading_point_allocator.Raw();
+    params->RWScreenProbeUpdateRayHitShadingPointListBuffer = scratch->hit_shading_point_list.Raw();
+    params->RWScreenProbeUpdateRayHitResolveBucketAndCellOffsetBuffer = scratch->hit_resolve_bucket_and_cell_offset.Raw();
+    params->RWShadePointTransmittanceRayAllocator = scratch->light_ray_allocator.Raw();
+    params->RWShadePointTransmittanceRayDirectionBuffer = scratch->light_ray_direction.Raw();
+    params->RWShadePointTransmittanceRayOriginBuffer = scratch->light_ray_origin.Raw();
+    params->RWShadePointTransmittanceRayStateBuffer = scratch->light_ray_state.Raw();
+    params->RWShadePointTransmittanceRayTMaxBuffer = scratch->light_ray_tmax.Raw();
+    params->ShadePointTransmittanceRayTransmittanceBuffer = scratch->light_ray_transmittance.Raw();
+    params->RWShadePointTransmittanceRaySampledLightIndexBuffer = scratch->light_ray_sampled_light_index.Raw();
+    params->RWShadePointTransmittanceRayContributionBuffer = scratch->light_ray_contribution.Raw();
+    params->RWShadePointToTransmittanceRayIndexBuffer = scratch->shading_point_to_light_ray_index.Raw();
+    // Samplers
+    params->PointEdgeSampler = RHI::Get().GetGlobalSamplers().point_edge;
+    params->LinearWrapSampler = RHI::Get().GetGlobalSamplers().linear_wrap;
+}
+
+void Renderer::Render_ShadeSecondaryHitsWithDirectLighting (
+    RendererView * view, RenderGraphBuilder & builder, const SecondaryHitRayBatch & batch
+) {
+    RDGSectionGuard section(builder, "Render_ShadeSecondaryHitsWithDirectLighting");
+    auto & lib = RDGShaderLibrary::Get();
+    auto ini = GetDiffuseIndirectLightingShaderInitializationInfo();
+    auto params = builder.Allocate<DiffuseIndirectLightingParams>();
+    auto scene_ds = view->scene_->GetDeviceScene();
+    FillSecondaryHitResolveParameters(view, builder, params, batch,
+        builder.Import(scene_ds->d_renderable_headers_.Raw()),
+        builder.Import(scene_ds->d_renderable_transforms_.Raw()),
+        device_allocator_.Raw());
+    uint32_t wave_size = RHI::Get().GetDeviceProperties().wave_size;
+    auto scratch = batch.scratch.Raw();
+    Helpers::Clear(builder, scratch->hit_shading_point_allocator.Raw());
+    Helpers::Clear(builder, scratch->light_ray_allocator.Raw());
+    {
+        auto cmd = Helpers::SpawnDispatchIndirectCommand1D(builder, batch.count.Raw(), wave_size);
+        auto shader = lib.GetShader<SampleLightRaysForUpdateRayHitsShader>(ini);
+        Helpers::AddComputeIndirectPass<SampleLightRaysForUpdateRayHitsShader>(
+            builder, shader, params, cmd.Raw()
+        );
+    }
+    // Trace light rays ...
+    Render_HardwareTransmittanceRayTracing(
+        view, builder,
+        scratch->light_ray_allocator.Raw(),
+        nullptr,
+        scratch->light_ray_direction.Raw(),
+        scratch->light_ray_state.Raw(),
+        nullptr,
+        scratch->light_ray_origin.Raw(),
+        scratch->light_ray_tmax.Raw(),
+        scratch->light_ray_transmittance.Raw()
+    );
+    {
+        auto cmd = Helpers::SpawnDispatchIndirectCommand1D(
+            builder, scratch->hit_shading_point_allocator.Raw(), wave_size
+        );
+        auto shader = lib.GetShader<ResolveUpdateRayHitsDirectLightingFromTraceResultShader>(ini);
+        Helpers::AddComputeIndirectPass<ResolveUpdateRayHitsDirectLightingFromTraceResultShader>(
+            builder, shader, params, cmd.Raw()
+        );
+    }
+}
+
+void Renderer::Render_ResolveSecondaryHitsFromWorldCache (
+    RendererView * view, RenderGraphBuilder & builder, const SecondaryHitRayBatch & batch
+) {
+    RDGSectionGuard section(builder, "Render_ResolveSecondaryHitsFromWorldCache");
+    auto & lib = RDGShaderLibrary::Get();
+    auto ini = GetDiffuseIndirectLightingShaderInitializationInfo();
+    auto params = builder.Allocate<DiffuseIndirectLightingParams>();
+    auto scene_ds = view->scene_->GetDeviceScene();
+    FillSecondaryHitResolveParameters(view, builder, params, batch,
+        builder.Import(scene_ds->d_renderable_headers_.Raw()),
+        builder.Import(scene_ds->d_renderable_transforms_.Raw()),
+        device_allocator_.Raw());
+    uint32_t wave_size = RHI::Get().GetDeviceProperties().wave_size;
+    auto scratch = batch.scratch.Raw();
+    auto cmd = Helpers::SpawnDispatchIndirectCommand1D(
+        builder, scratch->hit_shading_point_allocator.Raw(), wave_size
+    );
+    auto shader = lib.GetShader<ResolveProbeUpdateRayRadianceFromCellsShader>(ini);
+    Helpers::AddComputeIndirectPass<ResolveProbeUpdateRayRadianceFromCellsShader>(
+        builder, shader, params, cmd.Raw()
+    );
 }
 
 MI_NAMESPACE_END

@@ -38,6 +38,8 @@ set(SOURCES
         renderer/r_diffuse_direct_lighting.cpp
         renderer/r_volume_grid_direct_lighting.cpp
         renderer/r_diffuse_indirect_lighting.cpp
+        renderer/r_specular_indirect_lighting.cpp
+        renderer/r_specular_denoiser.cpp
         renderer/r_path_tracing.cpp
         renderer/r_debug_views.cpp
         renderer/r_denoiser.cpp

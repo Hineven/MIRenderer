@@ -28,6 +28,8 @@
 #include "renderer/r_cloud.h"
 #include "renderer/r_diffuse_direct_lighting.h"
 #include "renderer/r_diffuse_indirect_lighting.h"
+#include "renderer/r_specular_indirect_lighting.h"
+#include "renderer/r_specular_denoiser.h"
 #include "renderer/r_volume_grid_direct_lighting.h"
 #include "renderer/mi_noise.h"
 
@@ -422,10 +424,12 @@ void RendererViewPersistentData::FinalUpdate(RendererView *view) {
     prev_radiance_ = view->radiance_;
     prev_taa_radiance_ = view->taa_radiance_;
     prev_shaded_radiance_no_emission_ = view->shaded_radiance_no_emission_;
+    prev_shaded_surface_radiance_ = view->shaded_surface_radiance_;
     prev_shaded_volume_radiance_ = view->shaded_volume_radiance_;
     if (prev_radiance_) prev_radiance_->SetExport();
     if (prev_taa_radiance_) prev_taa_radiance_->SetExport();
     if (prev_shaded_radiance_no_emission_) prev_shaded_radiance_no_emission_->SetExport();
+    if (prev_shaded_surface_radiance_) prev_shaded_surface_radiance_->SetExport();
     if (prev_shaded_volume_radiance_) prev_shaded_volume_radiance_->SetExport();
 
     prev_scene_ = view->scene_;
@@ -434,6 +438,8 @@ void RendererViewPersistentData::FinalUpdate(RendererView *view) {
         g_buffer_data_->FinalUpdate(view);
     if (denoiser_persistent_data_)
         denoiser_persistent_data_->FinalUpdate(view);
+    if (specular_denoiser_persistent_data_)
+        specular_denoiser_persistent_data_->FinalUpdate(view);
     if (diffuse_indirect_lighting_persistent_data_)
         diffuse_indirect_lighting_persistent_data_->FinalUpdate(view);
     if (light_structure_persistent_data_)
@@ -560,6 +566,11 @@ void RendererView::InitFrame () {
         film_width_, film_height_, PixelFormatType::kR16G16B16A16_FLOAT
     );
     shaded_radiance_no_emission_->SetName("Shaded Radiance No Emission");
+
+    shaded_surface_radiance_ = RDGTexture::Create2D(
+        film_width_, film_height_, PixelFormatType::kR16G16B16A16_FLOAT
+    );
+    shaded_surface_radiance_->SetName("Shaded Surface Radiance");
 
     shaded_volume_radiance_ = RDGTexture::Create2D(
         film_width_, film_height_, PixelFormatType::kR16G16B16A16_FLOAT

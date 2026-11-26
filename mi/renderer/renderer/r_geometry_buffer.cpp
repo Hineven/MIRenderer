@@ -116,6 +116,10 @@ void GeometryBufferPersistentData::FinalUpdate(RendererView *view) {
     prev_G_geometry_normal_->SetName("PrevGGeometryNormal");
     prev_G_geometry_normal_->SetExport();
 
+    prev_G_metallic_roughness_ = view->g_buffer_->G_metallic_roughness_;
+    prev_G_metallic_roughness_->SetName("PrevGMetallicRoughness");
+    prev_G_metallic_roughness_->SetExport();
+
     prev_G_transmittance_ = view->g_buffer_->G_transmittance_;
     prev_G_transmittance_->SetName("PrevGTransmittance");
     prev_G_transmittance_->SetExport();

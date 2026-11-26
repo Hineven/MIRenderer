@@ -15,6 +15,8 @@
 #include "r_denoiser.h"
 #include "r_diffuse_direct_lighting.h"
 #include "r_diffuse_indirect_lighting.h"
+#include "r_specular_indirect_lighting.h"
+#include "r_specular_denoiser.h"
 #include "../include/renderer/r_geometry_buffer.h"
 #include "r_light_structure.h"
 #include "r_persistent.h"
@@ -102,6 +104,8 @@ void RendererView::CreateSharedResources(RenderGraphBuilder & builder, bool shou
     light_structure_.Recreate()->Allocate(builder);
     diffuse_direct_lighting_.Recreate()->Allocate(builder, this);
     diffuse_indirect_lighting_.Recreate()->Allocate(builder, this);
+    specular_indirect_lighting_.Recreate()->Allocate(builder, this);
+    specular_denoiser_.Recreate()->Allocate(builder, this);
     // volume_gird_indirect_lighting_.Recreate()->Allocate(builder, this);
     denoiser_.Recreate()->Allocate(builder, this);
 }
@@ -109,6 +113,7 @@ void RendererView::CreateSharedResources(RenderGraphBuilder & builder, bool shou
 void RendererView::MakeSurePersistentDataExists(RenderGraphBuilder &builder) {
     persistent_data_->g_buffer_data_.CreateIfNull()->MakeSureExists(this, builder);
     persistent_data_->denoiser_persistent_data_.CreateIfNull()->MakeSureExists(this, builder);
+    persistent_data_->specular_denoiser_persistent_data_.CreateIfNull()->MakeSureExists(this, builder);
     persistent_data_->light_structure_persistent_data_.CreateIfNull()->MakeSureExists(this, builder);
     persistent_data_->hash_grid_persistent_data_.CreateIfNull()->MakeSureExists(this, builder);
     persistent_data_->debug_persistent_data_.CreateIfNull()->MakeSureExists(this, builder);

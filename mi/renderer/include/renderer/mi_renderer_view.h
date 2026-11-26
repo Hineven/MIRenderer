@@ -141,6 +141,10 @@ struct RendererView {
     TRef<CloudLightingData> cloud_lighting_;
     // Shared data from diffuse indirect lighting (mesh)
     TRef<DiffuseIndirectLightingData> diffuse_indirect_lighting_;
+    // Shared data from specular indirect lighting (reflections)
+    TRef<SpecularIndirectLightingData> specular_indirect_lighting_;
+    // Shared data from the specular denoiser
+    TRef<SpecularDenoiserData> specular_denoiser_;
     // Shared data from denoiser
     TRef<DenoiserViewData> denoiser_;
 
@@ -150,8 +154,12 @@ struct RendererView {
     TRef<RDGTexture> taa_radiance_;
     // Linear color overlay for gaussian RDF / forward passes (kR8G8B8A8_UNORM)
     TRef<RDGTexture> overlay_;
-    // Shaded radiance without emission, created & written by final composition, used for lighting reuse
+    // Shaded diffuse radiance without emission, created & written by final composition, used for
+    // lighting reuse (diffuse indirect lighting)
     TRef<RDGTexture> shaded_radiance_no_emission_;
+    // Shaded surface radiance (diffuse and specular) without emission, created & written by final
+    // composition, used for lighting reuse (specular indirect lighting)
+    TRef<RDGTexture> shaded_surface_radiance_;
     // Shaded volume radiance, created & written by final composition, used for lighting reuse
     TRef<RDGTexture> shaded_volume_radiance_;
 

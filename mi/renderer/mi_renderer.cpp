@@ -31,6 +31,8 @@
 #include "renderer/r_denoiser.h"
 #include "renderer/r_diffuse_direct_lighting.h"
 #include "renderer/r_diffuse_indirect_lighting.h"
+#include "renderer/r_specular_indirect_lighting.h"
+#include "renderer/r_specular_denoiser.h"
 #include "include/renderer/r_geometry_buffer.h"
 #include "renderer/r_internal_common.h"
 #include "renderer/r_light_structure.h"
@@ -744,10 +746,16 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
 
         // Indirect lighting
         Render_UpdateDiffuseIndirectLighting(view, builder);
+        // Reflections share the world cache with the diffuse indirect lighting: their hits are
+        // shaded before the cache update and read back from the cache after it.
+        Render_UpdateSpecularIndirectLighting(view, builder);
 
         Render_UpdateHashGridCache(view, builder);
 
         Render_FinishDiffuseIndirectLighting(view, builder);
+        Render_FinishSpecularIndirectLighting(view, builder);
+        // Denoising of the reflections (the composition reads the denoised result)
+        Render_DenoiseSpecularIndirectLighting(view, builder);
     }
 
     // Stage light structure history
@@ -764,6 +772,12 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
     if (view->denoiser_) {
         exports->RegisterResource("denoised_diffuse_direct", view->denoiser_->denoised_diffuse_direct_lighting.Raw());
         exports->RegisterResource("denoised_diffuse_indirect", view->denoiser_->denoised_diffuse_indirect_lighting.Raw());
+    }
+    if (view->specular_indirect_lighting_) {
+        exports->RegisterResource("specular_indirect_raw", view->specular_indirect_lighting_->radiance.Raw());
+    }
+    if (view->specular_denoiser_) {
+        exports->RegisterResource("specular_indirect", view->specular_denoiser_->denoised_radiance.Raw());
     }
 
     // Procedural clouds: re-bake the density field when its generation cvars changed
@@ -811,6 +825,14 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
     } else if (type == 9) {
         Render_DrawToOutput(view, builder,
             view->diffuse_indirect_lighting_->screen_probe_radiance_depth.Raw(), {}, flags);
+    } else if (type == 10) {
+        // Denoised specular reflection of the frame, tone mapped like the composed output
+        Render_DrawToOutput(view, builder,
+            view->specular_denoiser_->denoised_radiance.Raw(), DrawToOutputMappingType::eRadianceToSRGB, flags);
+    } else if (type == 11) {
+        // Noisy specular reflection of the frame (one sample per pixel), tone mapped like the composed output
+        Render_DrawToOutput(view, builder,
+            view->specular_indirect_lighting_->radiance.Raw(), DrawToOutputMappingType::eRadianceToSRGB, flags);
     } else Render_DrawToOutput(view, builder, view->debug_output_.Raw(), {}, flags);
 
     // Clear overlay

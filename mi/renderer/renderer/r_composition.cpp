@@ -11,6 +11,8 @@
 #include "../include/renderer/r_geometry_buffer.h"
 #include "r_volume_grid_direct_lighting.h"
 #include "r_cloud.h"
+#include "r_specular_indirect_lighting.h"
+#include "r_specular_denoiser.h"
 #include "rdg/rdg_shader.h"
 #include "rdg/rdg_builder.h"
 #include "rdg/rdg_cmd.h"
@@ -78,6 +80,17 @@ static CVar<bool> CVar_EnableVolumeGridDirect(
     "Enable volume grid direct contribution in composition",
     true
 );
+static CVar<bool> CVar_EnableSpecularIndirect(
+    "r.composition.enable_specular_indirect",
+    "Enable the specular indirect contribution (reflections) in composition. Also enables the "
+    "diffuse / specular energy split of the metallic-roughness model.",
+    true
+);
+static CVar<bool> CVar_UseDenoisedSpecularIndirect(
+    "r.composition.use_denoised_specular_indirect",
+    "Use the denoised specular reflection in the final composition",
+    true
+);
 
 // TAA debug visualization. 0=off, 1=jitter magnitude (verifies jitter reaches shader),
 // 2=current sample raw, 3=history sample raw, 4=NaN/Inf/negative heatmap (finds bad pixels).
@@ -95,7 +108,7 @@ public:
         float  EnvironmentMapLOD;
         uint   EnableCloud;
         float3 EnvironmentMapMultiplier;
-        float  Padding2;
+        uint   EnableSpecularIndirect;
         uint   EnableAerialPerspective;
         float3 Padding3; // keep 16-byte alignment (cbuffer size rounds to 64)
     };
@@ -104,6 +117,7 @@ public:
         SHADER_UNIFORM_BUFFER(LightingCompositionUB, UB)
         SHADER_RESOURCE_PARAMETER(Texture2D, DiffuseDirectLightingTexture)
         SHADER_RESOURCE_PARAMETER(Texture2D, DiffuseIndirectLightingTexture)
+        SHADER_RESOURCE_PARAMETER(Texture2D, SpecularIndirectLightingTexture)
         SHADER_RESOURCE_PARAMETER(Texture2D, VolumeDirectLightingTexture)
         SHADER_RESOURCE_PARAMETER(Texture2D, VolumeIndirectLightingTexture)
         SHADER_RESOURCE_PARAMETER(Texture2D, VolumeGridDirectLightingTexture)
@@ -111,6 +125,7 @@ public:
         SHADER_RESOURCE_PARAMETER(Texture2D, CloudDepthFull)
         SHADER_RESOURCE_PARAMETER(TextureCube, EnvironmentMap)
         SHADER_RESOURCE_PARAMETER(Texture2D, G_Albedo)
+        SHADER_RESOURCE_PARAMETER(Texture2D, G_MetallicRoughness)
         SHADER_RESOURCE_PARAMETER(Texture2D, G_Emission)
         SHADER_RESOURCE_PARAMETER(Texture2D, G_Transmittance)
         SHADER_RESOURCE_PARAMETER(Texture2D, G_Depth)
@@ -119,6 +134,7 @@ public:
         SHADER_RESOURCE_PARAMETER(Texture2D, HistoryRadiance)
         SHADER_RESOURCE_PARAMETER(RWTexture2D, RWRadiance)
         SHADER_RESOURCE_PARAMETER(RWTexture2D, RWShadedRadianceWithoutEmission)
+        SHADER_RESOURCE_PARAMETER(RWTexture2D, RWShadedSurfaceRadiance)
         SHADER_RESOURCE_PARAMETER(RWTexture2D, RWShadedVolumeRadiance)
         SHADER_RESOURCE_PARAMETER(SamplerState, PointEdgeSampler)
         SHADER_RESOURCE_PARAMETER(SamplerState, LinearWrapSampler)
@@ -154,6 +170,7 @@ void Renderer::Render_LightingComposition(RendererView *view, RenderGraphBuilder
         UB->EnvironmentMapLOD = CVar_EnvironmentLightEvaluateLOD.Get();
         UB->EnvironmentMapMultiplier = CVar_EnvironmentLightMultiplier.Get();
         UB->EnableAerialPerspective = (CVar_EnableDynamicSky.Get() && CVar_EnableAerialPerspective.Get()) ? 1 : 0;
+        UB->EnableSpecularIndirect = (CVar_EnableSpecularIndirect.Get() && IsSpecularIndirectLightingEnabled()) ? 1 : 0;
     }
     params->UB = UB;
     if (!CVar_UseDenoisedDirectLighting.Get()) {
@@ -172,10 +189,14 @@ void Renderer::Render_LightingComposition(RendererView *view, RenderGraphBuilder
         params->DiffuseIndirectLightingTexture = view->diffuse_indirect_lighting_->radiance.Raw();
         params->VolumeIndirectLightingTexture = nullptr;
     }
+    params->SpecularIndirectLightingTexture = CVar_UseDenoisedSpecularIndirect.Get()
+        ? view->specular_denoiser_->denoised_radiance.Raw()
+        : view->specular_indirect_lighting_->radiance.Raw();
     params->EnvironmentMap = GetSceneEnvironmentMap(view->scene_, view, builder);
     params->CloudRadiance = view->cloud_lighting_ ? view->cloud_lighting_->radiance_full.Raw() : nullptr;
     params->CloudDepthFull = view->cloud_lighting_ ? view->cloud_lighting_->depth_full.Raw() : nullptr;
     params->G_Albedo = view->g_buffer_->G_albedo_.Raw();
+    params->G_MetallicRoughness = view->g_buffer_->G_metallic_roughness_.Raw();
     params->G_Emission = view->g_buffer_->G_emission_.Raw();
     params->G_Transmittance = view->g_buffer_->G_transmittance_.Raw();
     params->G_Depth = view->g_buffer_->G_depth_.Raw();
@@ -184,6 +205,7 @@ void Renderer::Render_LightingComposition(RendererView *view, RenderGraphBuilder
     params->HistoryRadiance = view->persistent_data_->prev_radiance_.Raw();
     params->RWRadiance = view->radiance_.Raw();
     params->RWShadedRadianceWithoutEmission = view->shaded_radiance_no_emission_.Raw();
+    params->RWShadedSurfaceRadiance = view->shaded_surface_radiance_.Raw();
     params->RWShadedVolumeRadiance = view->shaded_volume_radiance_.Raw();
     params->PointEdgeSampler = RHI::Get().GetGlobalSamplers().point_edge;
     params->LinearWrapSampler = RHI::Get().GetGlobalSamplers().linear_wrap;
