@@ -191,3 +191,51 @@ Phase 4 (Resolve + Composite)
 - **第一级**：per-subchunk 排序（subchunk center 到相机距离，back-to-front）
 - **第二级**：subchunk 内部按面朝向分组（背向相机的先渲染）
 - **不做 per-pixel 排序**：初期不用 depth peeling，多层重叠的 artifact 可以接受
+
+---
+
+## 10. 当前实现：alpha mask 方块与有朝向方块（2026-11-27）
+
+本节记录已经落地的部分，以及它和前文计划的差异。当前状态和未解决的问题记在 `applications/macromc/tasks/IMMEDIATE.md`。
+
+### 10.1 方块类属性
+
+`BlockDefinition`（`registry/block_def.h`）加了三个属性，决定一种方块在网格化和光栅里怎么处理：
+
+| 属性 | 含义 | 橡木原木 | 橡树树叶 | 水 |
+|------|------|---------|---------|-----|
+| `alpha_mask` | 贴图带 alpha mask，alpha 低于 0.5 的像素被丢弃 | 否 | 是 | 否 |
+| `mergeable` | 两个同类方块之间的面在网格化时剔除 | 否 | 是 | 否 |
+| `axis_oriented` | 贴图由方块的朝向决定。朝向存在 state 的低两位（`BlockAxis`），端面用 `axis_end_texture`，侧面用 `axis_side_texture` | 是 | 否 | 否 |
+
+`solid`、`transparent`、`face_solid[6]` 和 `face_render[6]` 的含义不变。
+
+### 10.2 网格化
+
+`GreedyMesher`（`meshing/greedy_mesher.h`）的构造参数 `GreedyMaskedBlockMode` 决定带 alpha mask 的方块怎么对待：
+
+- `kCutout`（VC 和 TFC）：这类方块不遮挡相邻方块的面，含非 opaque 三角形的子块标为非 opaque。
+- `kOpaque`（LFC，`LodMesher`）：这类方块按不透明方块处理，网格全是 opaque。
+
+一个面是否被遮挡由 `HidesFace` 判断，条件有两条：前方的方块在这个面方向上是 `face_solid`；方块类 `mergeable` 且前方是同一种方块。两片相邻树叶之间的面因此被剔除，树冠的网格是一层带孔的壳。水不是 `mergeable`，两个水方块之间的面保留，这是加这些属性之前就有的行为。
+
+TFC 保留非 opaque 渲染是 2026-11-26 定的，和第 4 节「TFC 的 semi-transparent blocks 在光栅中作为简化材质处理」不同。
+
+### 10.3 光栅
+
+`Renderer::Render_PrepareGigaVoxel` 把每帧的 draw 指令按子块的 `opaque` 标志排成两组，`Render_DrawGigaVoxelVC`（`mi/renderer/renderer/r_giga_voxel.cpp`）用两个管线各发一次 `DrawIndexedIndirect`：
+
+| 组 | 管线 | 像素着色器 | 背面剔除 |
+|----|------|-----------|---------|
+| opaque 子块 | `DrawGigaVoxelVCShader` | 写 visibility payload | 开 |
+| 含非 opaque 三角形的子块 | `DrawGigaVoxelMaskedShader` | 按 f16 量化的重心坐标取图集纹素，alpha 低于 0.5 的像素丢弃，其余写 payload | 关 |
+
+两组都写 `G_visibility_` 和 `G_depth_`，visibility payload 的布局没有变。第二组关闭背面剔除的原因在 10.2 的合并规则：树冠的孔洞里看到的是远处树叶的背面，剔除背面后那里露出天空。`DecodeVisibility` 写 G-buffer 时把背向视线的法线翻过来，背面的着色不需要另外处理。
+
+### 10.4 和计划的差异
+
+- **Mesh 没有分离。** 一个 chunk 只有一份网格，opaque 与否是子块级的标志（`GigaVoxelSubchunkMetadata::opaque`）。BLAS 沿用同一个标志，按子块给 geometry 设 `kOpaque`，没有第二个 BLAS。
+- **子块粒度有代价。** 混合子块（既有 opaque 又有非 opaque 三角形）里的 opaque 三角形也不剔除背面，并且走带图集采样的像素着色器。
+- **三角形粒度的拆分是候选方案，没有实施。** 做法是把子块的索引段排成前 opaque、后非 opaque，混合子块出两条 draw 指令。约束是 `SV_PrimitiveID` 从本次 draw 的起点计数，而 payload 和解码把它当作子块内的序号，现在成立是因为每条 draw 恰好画满一个子块；只画一段时每条 draw 要带一个起始三角形的偏移，每条 draw 的头部是 uint4，第 4 个分量空着。
+- **半透明混合没有做。** 第 5.1 节的排序和 forward pass 都还没有，水走第二组管线，按不透明写入。关闭背面剔除后，水面从下面也能看到。
+- **占位内容。** `MacroTerrainWorldgen::GenerateOriginTree` 在世界原点的地面上生成一棵橡树。

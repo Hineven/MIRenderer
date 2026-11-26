@@ -16,7 +16,11 @@
 * 2026-11-26 帧率显示：状态栏原来显示的是主线程循环的间隔，主线程按显示器刷新率限速，所以恒为 60。现在状态栏和调试面板显示渲染线程的帧率，调试面板另有渲染线程自身耗时、等 RHI 线程、等 GPU 和 GPU 时间四项；`get_status` 返回 `frame_ms`、`render_thread_ms`、`rhi_wait_ms`、`gpu_wait_ms`、`gpu_ms`；`mc debug dump` 打印上一帧 GPU 时间最长的 24 个图段。
 * 2026-11-26 渲染线程每帧遍历全部节点的问题：出生点机位下基线是渲染线程每帧 55 到 60 ms、16 到 19 fps，GPU 0.94 ms。改动后四次是 142 到 182 fps，渲染线程每帧 5.0 到 5.9 ms（LOD 生成占约 14 个核时）；一次运行里把工作线程限到 2 个，稳定后是 224 到 248 fps。改动：可见性判断不再线性查找；LFC resolve 和流送 tick 按下标工作，节点存连续数组；已知为空的登记单独存表，resolve 不访问它们，隔 64 帧扫一遍；相机、节点、精确区块都没变且没有传输完成时跳过 LFC tick；精确区块的 tick 合并成一遍。过程和测量陷阱见 HISTORICAL_LESSONS.md，测量脚本 `temp/pq/perf_probe.py`。
 * 2026-11-26 存档 payload 编码：混合子块按层光栅顺序做游程（索引位加 4 位的段长减一，codec 版本 1），schema 不变，接触掩码照旧存库。全量测量见 CHUNK_ARCHIVE_DESIGN.md 第 3 节。同一个改动里修了两处存档写入：`format_ver` 原来是 SQL 里写死的 0，现在写 `kChunkCodecVersion`；另一格式的记录在保存时无条件覆盖，旧存档打开后旧记录会随重新生成被替换。
+* 2026-11-27 alpha mask 方块和有朝向方块（未提交）：`BlockDefinition` 加了 `alpha_mask`、`mergeable`、`axis_oriented`，新增橡木原木和橡树树叶，贴图取自 Minecraft 1.20.4。VC 和 TFC 里含非 opaque 三角形的子块走带图集 alpha 测试的管线，不剔除背面；LFC 全 opaque。世界生成器在原点地面生成一棵占位橡树。实现说明见 gigavoxel_transparent_materials.md 第 10 节。
 * 未解决：
+  * 原点的占位橡树在真实世界里看不到：原点地面在 y=464，水面到 y=500，树在水下约 36 m。真实存档在原点周围已经有 250 个精确区块，是加树之前生成的，生成器身份没有变，这些区块不会重新生成。要在原点看到树，得重新生成这些区块或者重置存档。
+  * 非 opaque 子块整个不剔除背面（子块粒度，和 RT 的 BLAS 分组一致）。2026-11-27 一次 12 秒的出生点运行结束时，光栅 draw 有 5689 条 opaque、1261 条 masked，当时流送还在进行，masked 子块里是什么方块没有查。混合子块的 opaque 部分单独一条 draw 的拆分没有做，做法见 gigavoxel_transparent_materials.md 第 10.4 节。
+  * 引入 masked 管线之后的帧时间没有归因：上一版构建在出生点流送稳定后的一次探测是 120 到 140 fps、渲染线程 6.3 到 7 ms，上文的基线是 142 到 182 fps、5.0 到 5.9 ms。关闭背面剔除这一版只在流送进行中跑过 12 秒，没有稳定状态的读数。
   * final mesh 等邻居的真值，邻居闭包大时等得久（30 s 内 L5 只建了 76 个）。
   * final LOD 对整格脚印取最大值，provisional 只采格心。平原两者一致，山地 final 更高（东北一次测量：L5 平均高 31 m，L6 高 52 m），同一节点换数据时有台阶。
   * 方块更新只接了一半：读节点会重新比较接触掩码，包含被编辑区块的 LOD 节点没有重新归并（`lfc_generation_service.cpp` 的 `TODO(block update)`）。
