@@ -62,15 +62,29 @@ private:
     glm::ivec3 origin_;   // world-space block origin of the chunk
 };
 
+// How the mesher treats a block whose texture has an alpha mask.
+enum class GreedyMaskedBlockMode : uint8_t {
+    // Cutout: the block hides no face of the blocks in front of it, and a
+    // mesh that holds one is flagged as not opaque, for alpha testing.
+    kCutout,
+    // Opaque: the block hides faces like a solid one and the mesh is opaque.
+    kOpaque,
+};
+
 // GreedyMesher: stateless greedy meshing over a 16x16x16 subchunk or a whole
 // chunk.
 //
 // Algorithm (per the design in gigavoxel_lod_definition.md §3.1 / §7.3):
 //   - Iterate the 6 face directions independently.
-//   - For each direction, build a mask of "visible face" flags: a face on block
-//     B is visible iff B is renderable AND the neighbor across that face is not
-//     face-solid (air, water, glass, ...).
-//   - Greedily merge contiguous same-block-type visible faces into quads.
+//   - For each direction, build a mask of "visible face" flags: a face of
+//     block B is visible iff B renders that face AND the block across does
+//     not hide it. A face-solid block hides it (stone); so does a block of
+//     B's own kind when B is mergeable (leaves against leaves merge). Air,
+//     water and leaves hide no face of another kind: the face behind shows
+//     through their holes.
+//   - Greedily merge contiguous visible faces of one block type that show the
+//     same atlas tile on that face. An axis-oriented block picks its tile by
+//     its state, so two logs along different axes stay apart.
 //   - Vertices are position-only and welded by chunk-local position within the
 //     mesh unit; each triangle records its atlas tile in
 //     VoxelMesh::triangle_materials. The shader derives the face normal and
@@ -78,10 +92,13 @@ private:
 //     independent of how quads were merged.
 //
 // The mesher is constructed with the BlockRegistry (to resolve per-face
-// solid/render flags + texture indices) and reused across many subchunks.
+// solid/render flags and texture indices, also by block state) and reused
+// across many subchunks. The masked block mode is that of the representation
+// the mesh is for: cutout for the exact chunks (VC and TFC), opaque for LFC.
 class GreedyMesher : public mi::RefCounted<> {
 public:
-    explicit GreedyMesher(const MACROMC_REGISTRY_NAMESPACE::BlockRegistry& registry);
+    explicit GreedyMesher(const MACROMC_REGISTRY_NAMESPACE::BlockRegistry& registry,
+                          GreedyMaskedBlockMode masked_blocks = GreedyMaskedBlockMode::kCutout);
 
     // Mesh one subchunk of `chunk` into `out_mesh`.
     //   chunk_coord : (shell) world-space chunk coordinate of `chunk` (for neighbor lookup).
@@ -103,13 +120,33 @@ public:
 
 private:
     const MACROMC_REGISTRY_NAMESPACE::BlockRegistry& registry_;
+    GreedyMaskedBlockMode masked_blocks_;
 
-    // Resolve the atlas tile index for a block id's `face`. Air returns 0.
+    // Resolve the atlas tile index for a face of a block in `state`. Air returns 0.
     uint32_t GetTextureIndex(MACROMC_REGISTRY_NAMESPACE::BlockId block_id,
+                             uint16_t state,
                              MACROMC_WORLD_NAMESPACE::BlockFace face) const;
 
-    // Is `block_id`'s `face` solid (culls the neighbor's opposing face)?
-    bool IsFaceSolid(MACROMC_REGISTRY_NAMESPACE::BlockId block_id, MACROMC_WORLD_NAMESPACE::BlockFace face) const;
+    // Is `block_id`'s `face` solid (culls the neighbor's opposing face)? A
+    // block with an alpha mask is solid while `masked_opaque` holds.
+    bool IsFaceSolid(MACROMC_REGISTRY_NAMESPACE::BlockId block_id,
+                     MACROMC_WORLD_NAMESPACE::BlockFace face,
+                     bool masked_opaque) const;
+
+    // Does the block `front` hide the face of `owner` that looks at it
+    // through `front_face`, the face of `front` that looks back? A solid
+    // front does, and so does the owner's own kind when the owner merges
+    // with it.
+    bool HidesFace(MACROMC_REGISTRY_NAMESPACE::BlockId owner,
+                   MACROMC_REGISTRY_NAMESPACE::BlockId front,
+                   MACROMC_WORLD_NAMESPACE::BlockFace front_face,
+                   bool masked_opaque) const;
+
+    // Is a face of `block_id` drawn fully opaque? A mesh with a face that is
+    // not is flagged for alpha testing.
+    bool IsDrawnOpaque(MACROMC_REGISTRY_NAMESPACE::BlockId block_id,
+                       MACROMC_WORLD_NAMESPACE::BlockFace face,
+                       bool masked_opaque) const;
 
     // Should this block be rendered at all?
     bool IsRenderable(MACROMC_REGISTRY_NAMESPACE::BlockId block_id) const;
@@ -119,7 +156,8 @@ private:
     // face-solid. Mirrors the per-cell rule of MeshFaceDirection exactly.
     bool IsUniformSubchunkHidden(const MACROMC_WORLD_NAMESPACE::ChunkData& chunk,
                                  uint8_t subchunk_index,
-                                 const VoxelSource& source) const;
+                                 const VoxelSource& source,
+                                 bool masked_opaque) const;
 
     // Meshing primitive for one axis direction.
     // d            : axis index 0=X, 1=Y, 2=Z (sweep along this axis).
@@ -136,6 +174,7 @@ private:
                            int v_base, int v_count,
                            int sweep_base, int sweep_count,
                            int8_t normal_sign,
+                           bool masked_opaque,
                            std::unordered_map<uint32_t, uint32_t>& weld_map,
                            VoxelMesh& out_mesh) const;
 };

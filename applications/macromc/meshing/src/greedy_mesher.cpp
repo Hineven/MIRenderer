@@ -37,18 +37,33 @@ BlockId SingleChunkVoxelSource::GetBlockIdAtWorld(int32_t bx, int32_t by, int32_
 // GreedyMesher
 // ============================================================================
 
-GreedyMesher::GreedyMesher(const BlockRegistry& registry) : registry_(registry) {}
+GreedyMesher::GreedyMesher(const BlockRegistry& registry, GreedyMaskedBlockMode masked_blocks)
+    : registry_(registry), masked_blocks_(masked_blocks) {}
 
-uint32_t GreedyMesher::GetTextureIndex(BlockId block_id, BlockFace face) const {
+uint32_t GreedyMesher::GetTextureIndex(BlockId block_id, uint16_t state, BlockFace face) const {
     const BlockDefinition* def = registry_.GetDefinition(block_id);
     if (!def) return 0;
-    return def->GetFaceTexture(face);
+    return def->GetFaceTexture(face, state);
 }
 
-bool GreedyMesher::IsFaceSolid(BlockId block_id, BlockFace face) const {
+bool GreedyMesher::IsFaceSolid(BlockId block_id, BlockFace face, bool masked_opaque) const {
     const BlockDefinition* def = registry_.GetDefinition(block_id);
     if (!def) return false; // unknown => not solid => keep neighbor's face (conservative)
+    if (masked_opaque && def->alpha_mask) return def->IsFaceRendered(face);
     return def->IsFaceSolid(face);
+}
+
+bool GreedyMesher::HidesFace(BlockId owner, BlockId front, BlockFace front_face,
+                             bool masked_opaque) const {
+    if (IsFaceSolid(front, front_face, masked_opaque)) return true;
+    const BlockDefinition* def = registry_.GetDefinition(owner);
+    return def && def->mergeable && front == owner;
+}
+
+bool GreedyMesher::IsDrawnOpaque(BlockId block_id, BlockFace face, bool masked_opaque) const {
+    const BlockDefinition* def = registry_.GetDefinition(block_id);
+    if (masked_opaque && def && def->alpha_mask) return true;
+    return registry_.IsBlockOpaque(block_id, face);
 }
 
 bool GreedyMesher::IsRenderable(BlockId block_id) const {
@@ -59,10 +74,14 @@ bool GreedyMesher::IsRenderable(BlockId block_id) const {
 }
 
 namespace {
-// Per-direction mask values: which block type owns a visible face (or 0 = none).
-// We reuse BlockId directly; kAirBlockId (0) sentinel = no face.
+// Which block owns a visible face of the mask, and the atlas tile the face
+// shows. Cells merge into one quad only when both agree. kAirBlockId (0) as
+// the owner means no face.
 struct MaskEntry {
     BlockId owner = kAirBlockId;
+    uint32_t texture = 0;
+
+    bool operator==(const MaskEntry&) const = default;
 };
 
 // Pack a chunk-local block corner into a weld key. x/z lie in [0,32] and y in
@@ -75,7 +94,7 @@ FORCEINLINE uint32_t PackWeldKey(const glm::ivec3 & p) {
 } // namespace
 
 bool GreedyMesher::IsUniformSubchunkHidden(const ChunkData& chunk, uint8_t subchunk_index,
-                                           const VoxelSource& source) const {
+                                           const VoxelSource& source, bool masked_opaque) const {
     const SubChunk& sub = chunk.GetSubChunk(subchunk_index);
     if (!sub.IsUniform()) return false;
     const BlockId block = chunk.GetPalette().GetBlockData(sub.GetUniformIndex()).id;
@@ -99,7 +118,7 @@ bool GreedyMesher::IsUniformSubchunkHidden(const ChunkData& chunk, uint8_t subch
             if (!def->IsFaceRendered(owner_face)) continue;
             const BlockFace front_face = OppositeFace(owner_face);
             // Interior cells face the block the subchunk itself is made of.
-            if (!IsFaceSolid(block, front_face)) return false;
+            if (!HidesFace(block, block, front_face, masked_opaque)) return false;
 
             // The boundary layer. Inside the chunk it is the outermost layer of
             // the adjacent subchunk, which is usually empty or uniform itself.
@@ -118,7 +137,7 @@ bool GreedyMesher::IsUniformSubchunkHidden(const ChunkData& chunk, uint8_t subch
                 if (neighbour.IsUniform()) {
                     const BlockId front = chunk.GetPalette().GetBlockData(
                         neighbour.GetUniformIndex()).id;
-                    if (!IsFaceSolid(front, front_face)) return false;
+                    if (!HidesFace(block, front, front_face, masked_opaque)) return false;
                     continue;
                 }
             }
@@ -137,7 +156,7 @@ bool GreedyMesher::IsUniformSubchunkHidden(const ChunkData& chunk, uint8_t subch
                         const glm::ivec3 world = world_origin + local;
                         front = source.GetBlockIdAtWorld(world.x, world.y, world.z);
                     }
-                    if (!IsFaceSolid(front, front_face)) return false;
+                    if (!HidesFace(block, front, front_face, masked_opaque)) return false;
                 }
             }
         }
@@ -153,10 +172,11 @@ void GreedyMesher::MeshSubChunk(const ChunkData& chunk,
     (void) chunk_coord; // Neighbor lookup uses chunk.GetCoord(); kept for API symmetry.
     out_mesh.Clear();
     out_mesh.opaque = true;
+    const bool masked_opaque = masked_blocks_ == GreedyMaskedBlockMode::kOpaque;
     // Below the surface a terrain node is uniform stone subchunks that show
     // nothing. The full sweep probes all 4096 cells of each six times to find
     // that out; this test reads six neighbour layers.
-    if (IsUniformSubchunkHidden(chunk, subchunk_index, source)) return;
+    if (IsUniformSubchunkHidden(chunk, subchunk_index, source, masked_opaque)) return;
 
     constexpr int kUnit = static_cast<int>(kSubChunkSize);
     const glm::ivec3 subchunk_origin = SubChunkIndexToChunkLocalOrigin(subchunk_index);
@@ -175,12 +195,12 @@ void GreedyMesher::MeshSubChunk(const ChunkData& chunk,
                           subchunk_origin[ax.u], kUnit,
                           subchunk_origin[ax.v], kUnit,
                           subchunk_origin[ax.d], kUnit,
-                          +1, weld_map, out_mesh);
+                          +1, masked_opaque, weld_map, out_mesh);
         MeshFaceDirection(chunk, source, ax.d, ax.u, ax.v,
                           subchunk_origin[ax.u], kUnit,
                           subchunk_origin[ax.v], kUnit,
                           subchunk_origin[ax.d], kUnit,
-                          -1, weld_map, out_mesh);
+                          -1, masked_opaque, weld_map, out_mesh);
     }
 
     assert(out_mesh.triangle_materials.size() == out_mesh.indices.size() / 3
@@ -194,6 +214,7 @@ void GreedyMesher::MeshChunk(const ChunkData& chunk,
     (void) chunk_coord;
     out_mesh.Clear();
     out_mesh.opaque = true;
+    const bool masked_opaque = masked_blocks_ == GreedyMaskedBlockMode::kOpaque;
 
     struct Axis { int d, u, v; };
     constexpr std::array<Axis, 3> kAxes = {{
@@ -211,10 +232,10 @@ void GreedyMesher::MeshChunk(const ChunkData& chunk,
     for (const auto& ax : kAxes) {
         MeshFaceDirection(chunk, source, ax.d, ax.u, ax.v,
                           0, axis_count(ax.u), 0, axis_count(ax.v), 0, axis_count(ax.d),
-                          +1, weld_map, out_mesh);
+                          +1, masked_opaque, weld_map, out_mesh);
         MeshFaceDirection(chunk, source, ax.d, ax.u, ax.v,
                           0, axis_count(ax.u), 0, axis_count(ax.v), 0, axis_count(ax.d),
-                          -1, weld_map, out_mesh);
+                          -1, masked_opaque, weld_map, out_mesh);
     }
 
     assert(out_mesh.triangle_materials.size() == out_mesh.indices.size() / 3
@@ -228,6 +249,7 @@ void GreedyMesher::MeshFaceDirection(const ChunkData& chunk,
                                      int v_base, int v_count,
                                      int sweep_base, int sweep_count,
                                      int8_t normal_sign,
+                                     bool masked_opaque,
                                      std::unordered_map<uint32_t, uint32_t>& weld_map,
                                      VoxelMesh& out_mesh) const {
     // One sweep layer at a time over the (u,v) transverse plane; visibility
@@ -262,16 +284,16 @@ void GreedyMesher::MeshFaceDirection(const ChunkData& chunk,
                 local[u] = u_base + iu;
                 local[v] = v_base + iv;
 
-                const BlockId owner = chunk.GetBlockId(
+                const BlockData owner = chunk.GetBlock(
                     static_cast<uint32_t>(local.x),
                     static_cast<uint32_t>(local.y),
                     static_cast<uint32_t>(local.z));
 
                 MaskEntry& me = mask[static_cast<size_t>(iu) * n_v + iv];
-                me.owner = kAirBlockId;
+                me = MaskEntry {};
 
-                if (!IsRenderable(owner)) continue;
-                const BlockDefinition* odef = registry_.GetDefinition(owner);
+                if (!IsRenderable(owner.id)) continue;
+                const BlockDefinition* odef = registry_.GetDefinition(owner.id);
                 if (!odef || !odef->IsFaceRendered(owner_face)) continue;
 
                 glm::ivec3 nlp = local;
@@ -290,27 +312,29 @@ void GreedyMesher::MeshFaceDirection(const ChunkData& chunk,
                     front_id = source.GetBlockIdAtWorld(world.x, world.y, world.z);
                 }
 
-                if (IsFaceSolid(front_id, neighbor_face)) continue;
-                me.owner = owner;
+                if (HidesFace(owner.id, front_id, neighbor_face, masked_opaque)) continue;
+                me.owner = owner.id;
+                me.texture = GetTextureIndex(owner.id, owner.state, owner_face);
             }
         }
 
-        // Greedy merge of the mask: merge contiguous same-owner cells into quads.
+        // Greedy merge of the mask: merge contiguous cells of one owner that
+        // show the same tile into quads.
         std::fill(merged.begin(), merged.end(), 0);
         for (int iu = 0; iu < n_u; ++iu) {
             for (int iv = 0; iv < n_v; ++iv) {
                 const size_t cell = static_cast<size_t>(iu) * n_v + iv;
                 if (merged[cell]) continue;
-                const BlockId owner = mask[cell].owner;
-                if (owner == kAirBlockId) continue;
-                if (!registry_.IsBlockOpaque(owner, owner_face)) {
+                const MaskEntry entry = mask[cell];
+                if (entry.owner == kAirBlockId) continue;
+                if (!IsDrawnOpaque(entry.owner, owner_face, masked_opaque)) {
                     out_mesh.opaque = false;
                 }
 
                 int w = 1;
                 while (iv + w < n_v) {
                     const size_t c2 = static_cast<size_t>(iu) * n_v + iv + w;
-                    if (merged[c2] || mask[c2].owner != owner) break;
+                    if (merged[c2] || mask[c2] != entry) break;
                     ++w;
                 }
                 int h = 1;
@@ -319,7 +343,7 @@ void GreedyMesher::MeshFaceDirection(const ChunkData& chunk,
                     if (iu + h >= n_u) break;
                     for (int k = 0; k < w; ++k) {
                         const size_t c2 = static_cast<size_t>(iu + h) * n_v + iv + k;
-                        if (merged[c2] || mask[c2].owner != owner) {
+                        if (merged[c2] || mask[c2] != entry) {
                             done = true;
                             break;
                         }
@@ -339,7 +363,7 @@ void GreedyMesher::MeshFaceDirection(const ChunkData& chunk,
                 p11[u] = u_base + iu + h;   p11[v] = v_base + iv + w;
                 p01[u] = u_base + iu;       p01[v] = v_base + iv + w;
 
-                const uint32_t tex = GetTextureIndex(owner, owner_face);
+                const uint32_t tex = entry.texture;
 
                 auto weld = [&](const glm::ivec3& p) -> uint32_t {
                     const uint32_t key = PackWeldKey(p);

@@ -134,7 +134,8 @@ public:
     // missing data and invalid masks conservatively keep the face. Overlapping
     // exact-region and LFC coverage is merged so air in one representation does
     // not hide solid contact in another. Neighbor chunks are optional when their
-    // boundary masks carry the required occupancy.
+    // boundary masks carry the required occupancy. Blocks with an alpha mask
+    // are drawn as solid cubes.
     VoxelMeshJobResult Mesh(const LodNodeData & node,
                             std::span<const LodNodeData> neighbors) const;
 

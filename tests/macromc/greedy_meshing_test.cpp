@@ -5,6 +5,8 @@
  */
 
 #include <gtest/gtest.h>
+#include <algorithm>
+#include <vector>
 #include <glm/glm.hpp>
 #include <glm/geometric.hpp>
 
@@ -15,6 +17,7 @@
 #include "world/chunk_data.h"
 #include "world/chunk_coord.h"
 #include "world/world_data.h"
+#include "registry/atlas_tiles.h"
 #include "registry/block_registry.h"
 #include "core/infra.h"
 #include "core/thr.h"
@@ -474,6 +477,122 @@ TEST_F(GreedyMeshingTest, UniformSubchunkEarlyOutMatchesTheFullSweep) {
             ASSERT_EQ(fast.vertices[i].position, reference.vertices[i].position) << "subchunk " << subchunk;
         }
     }
+}
+
+// ============================================================================
+// Blocks with a state, and blocks with an alpha mask
+// ============================================================================
+
+// Tiles of the upward faces of the blocks at `height` - 1, sorted.
+static std::vector<uint32_t> TopFaceMaterials(const VoxelMesh& m, float height) {
+    std::vector<uint32_t> result;
+    for (size_t i = 0; i + 2 < m.indices.size(); i += 3) {
+        const glm::vec3& a = m.vertices[m.indices[i + 0]].position;
+        const glm::vec3& b = m.vertices[m.indices[i + 1]].position;
+        const glm::vec3& c = m.vertices[m.indices[i + 2]].position;
+        const glm::vec3 tri_n = glm::cross(b - a, c - a);
+        const float len = glm::length(tri_n);
+        if (len > 1e-6f && tri_n.y > 0.5f * len && a.y == height && b.y == height
+            && c.y == height) {
+            result.push_back(m.triangle_materials[i / 3]);
+        }
+    }
+    std::sort(result.begin(), result.end());
+    return result;
+}
+
+// A log shows its end grain on the faces along the axis of its state and bark
+// on the others. Cells merge only while their tiles agree.
+TEST_F(GreedyMeshingTest, LogTilesFollowTheAxisOfTheBlockState) {
+    const ChunkCoord coord{0, 0, 0};
+    auto chunk = mi::Create<ChunkData>(coord);
+    chunk->SetBlock(0, 0, 0, BlockData{BuiltinBlocks::kOakLogId, MakeBlockAxisState(BlockAxis::kY)});
+    chunk->SetBlock(1, 0, 0, BlockData{BuiltinBlocks::kOakLogId, MakeBlockAxisState(BlockAxis::kX)});
+    SingleChunkVoxelSource source(*chunk, coord);
+
+    // Rings on the top of the upright log, bark on the top of the one along X:
+    // two quads.
+    VoxelMesh mesh;
+    mesher_->MeshSubChunk(*chunk, coord, 0, source, mesh);
+    ValidateMesh(mesh);
+    EXPECT_EQ(TopFaceMaterials(mesh, 1.0f), std::vector<uint32_t>({
+        AtlasTiles::kOakLog, AtlasTiles::kOakLog, AtlasTiles::kOakLogTop, AtlasTiles::kOakLogTop}));
+
+    // Two upright logs: one quad.
+    chunk->SetBlock(1, 0, 0, BlockData{BuiltinBlocks::kOakLogId, MakeBlockAxisState(BlockAxis::kY)});
+    VoxelMesh merged;
+    mesher_->MeshSubChunk(*chunk, coord, 0, source, merged);
+    EXPECT_EQ(TopFaceMaterials(merged, 1.0f),
+              std::vector<uint32_t>({AtlasTiles::kOakLogTop, AtlasTiles::kOakLogTop}));
+}
+
+// Stone, then two leaf blocks along X. Leaves hide no face of another block,
+// so the stone keeps its face against them; leaves merge with leaves, so the
+// face between the two leaf blocks is gone; the mesh is not opaque, for alpha
+// testing. The whole-chunk path gives the same. Opaque, the leaves hide faces
+// like stone. The two leaf blocks merge on the four faces that are not along
+// X: top, bottom and the two towards Z.
+TEST_F(GreedyMeshingTest, LeavesMergeWithLeavesAndAreOpaqueOnlyInLFC) {
+    const ChunkCoord coord{0, 0, 0};
+    auto chunk = mi::Create<ChunkData>(coord);
+    chunk->SetBlock(0, 0, 0, BuiltinBlocks::kStoneId);
+    chunk->SetBlock(1, 0, 0, BuiltinBlocks::kOakLeavesId);
+    chunk->SetBlock(2, 0, 0, BuiltinBlocks::kOakLeavesId);
+    SingleChunkVoxelSource source(*chunk, coord);
+
+    VoxelMesh cutout, whole, opaque, opaque_whole;
+    mesher_->MeshSubChunk(*chunk, coord, 0, source, cutout);
+    mesher_->MeshChunk(*chunk, coord, source, whole);
+    GreedyMesher opaque_mesher(GetGlobalBlockRegistry(), GreedyMaskedBlockMode::kOpaque);
+    opaque_mesher.MeshSubChunk(*chunk, coord, 0, source, opaque);
+    opaque_mesher.MeshChunk(*chunk, coord, source, opaque_whole);
+    for (const VoxelMesh* mesh : {&cutout, &whole}) {
+        ValidateMesh(*mesh);
+        EXPECT_EQ(TriCount(*mesh), 22u);
+        EXPECT_EQ(CountTrianglesWithNormal(*mesh, glm::vec3(1, 0, 0)), 4u);
+        EXPECT_EQ(CountTrianglesWithNormal(*mesh, glm::vec3(-1, 0, 0)), 2u);
+        EXPECT_FALSE(mesh->opaque);
+    }
+    for (const VoxelMesh* mesh : {&opaque, &opaque_whole}) {
+        ValidateMesh(*mesh);
+        EXPECT_EQ(TriCount(*mesh), 20u);
+        EXPECT_EQ(CountTrianglesWithNormal(*mesh, glm::vec3(1, 0, 0)), 2u);
+        EXPECT_EQ(CountTrianglesWithNormal(*mesh, glm::vec3(-1, 0, 0)), 2u);
+        EXPECT_TRUE(mesh->opaque);
+    }
+}
+
+// A subchunk full of leaves shows its six sides only, like one of stone: the
+// early-out for uniform subchunks applies the same rule as the full sweep.
+TEST_F(GreedyMeshingTest, UniformLeavesShowTheirOutsideOnly) {
+    const ChunkCoord coord{0, 0, 0};
+    auto chunk = mi::Create<ChunkData>(coord);
+    for (int y = 0; y < 16; ++y)
+        for (int z = 0; z < 16; ++z)
+            for (int x = 0; x < 16; ++x) chunk->SetBlock(x, y, z, BuiltinBlocks::kOakLeavesId);
+    SingleChunkVoxelSource source(*chunk, coord);
+    VoxelMesh mesh;
+    mesher_->MeshSubChunk(*chunk, coord, 0, source, mesh);
+    ValidateMesh(mesh);
+    EXPECT_EQ(TriCount(mesh), 12u);
+    EXPECT_FALSE(mesh.opaque);
+}
+
+// Water is not mergeable: both water blocks show their side of the face
+// between them.
+TEST_F(GreedyMeshingTest, WaterKeepsTheFacesBetweenTwoWaterBlocks) {
+    const ChunkCoord coord{0, 0, 0};
+    auto chunk = mi::Create<ChunkData>(coord);
+    chunk->SetBlock(0, 0, 0, BuiltinBlocks::kWaterId);
+    chunk->SetBlock(1, 0, 0, BuiltinBlocks::kWaterId);
+    SingleChunkVoxelSource source(*chunk, coord);
+    VoxelMesh mesh;
+    mesher_->MeshSubChunk(*chunk, coord, 0, source, mesh);
+    ValidateMesh(mesh);
+    EXPECT_EQ(TriCount(mesh), 16u);
+    EXPECT_EQ(CountTrianglesWithNormal(mesh, glm::vec3(1, 0, 0)), 4u);
+    EXPECT_EQ(CountTrianglesWithNormal(mesh, glm::vec3(-1, 0, 0)), 4u);
+    EXPECT_FALSE(mesh.opaque);
 }
 
 int main(int argc, char** argv) {

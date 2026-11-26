@@ -560,8 +560,9 @@ LodBoundaryAirMask LodSimplifier::FoldFace(
 
 // GreedyMesher stores a registry reference, so it is constructed from a raw
 // pointer (mi::Create would copy the non-copyable registry into its arg pack).
+// An LFC node draws every block opaque, blocks with an alpha mask included.
 LodMesher::LodMesher(const BlockRegistry & registry)
-    : mesher_(new GreedyMesher(registry)) {}
+    : mesher_(new GreedyMesher(registry, GreedyMaskedBlockMode::kOpaque)) {}
 
 VoxelMeshJobResult LodMesher::Mesh(
     const LodNodeData & node, std::span<const LodNodeData> neighbors) const {
