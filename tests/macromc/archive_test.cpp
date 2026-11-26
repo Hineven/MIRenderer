@@ -102,10 +102,15 @@ TEST_F(ArchiveTest, LodAndMetadataRoundTrip) {
     metadata.simplifier_version = 3;
     metadata.child_mask = 0x35;
     metadata.dirty = 1;
+    metadata.boundary_air_valid_faces = 0x3F;
+    metadata.boundary_air[0] = 0x0123456789ABCDEFull;
+    metadata.boundary_air[79] = 0xFEDCBA9876543210ull;
     metadata.source_kind = 2;
     ASSERT_NE(archive_.RequestLodSave(key, metadata, MakeChunk({key.x, key.y, key.z})), 0);
     ASSERT_NE(archive_.RequestMetadataSave("seed", "12345"), 0);
     Collect();
+    archive_.Close();
+    ASSERT_EQ(archive_.Open(database_), ArchiveStatus::kOk) << archive_.GetLastError();
 
     ASSERT_NE(archive_.RequestLodLoad(key, metadata.identity), 0);
     const auto lod = CollectOne(ArchiveArtifactKind::kLod);
@@ -117,7 +122,17 @@ TEST_F(ArchiveTest, LodAndMetadataRoundTrip) {
     EXPECT_EQ(lod.lod_metadata.simplifier_version, 3u);
     EXPECT_EQ(lod.lod_metadata.child_mask, 0x35u);
     EXPECT_EQ(lod.lod_metadata.dirty, 1u);
+    EXPECT_EQ(lod.lod_metadata.boundary_air_valid_faces, 0x3Fu);
+    EXPECT_EQ(lod.lod_metadata.boundary_air, metadata.boundary_air);
     EXPECT_EQ(lod.lod_metadata.source_kind, 2u);
+
+    const ArchiveLodKey invalid_key {40, 50, 60, 3};
+    ASSERT_NE(archive_.RequestLodSave(invalid_key, {}, MakeChunk({40, 50, 60})), 0);
+    const uint64_t invalid_load_id = archive_.RequestLodLoad(invalid_key);
+    ASSERT_NE(invalid_load_id, 0);
+    const auto invalid = CollectOne(ArchiveArtifactKind::kLod, invalid_load_id);
+    ASSERT_EQ(invalid.status, ArchiveStatus::kOk);
+    EXPECT_EQ(invalid.lod_metadata.boundary_air_valid_faces, 0u);
 
     ASSERT_NE(archive_.RequestMetadataLoad("seed"), 0);
     const auto meta = CollectOne(ArchiveArtifactKind::kMetadata);
@@ -223,19 +238,21 @@ TEST_F(ArchiveTest, ModifiedDatabasePayloadFailsChecksum) {
     EXPECT_EQ(CollectOne(ArchiveArtifactKind::kExact, load_id).status, ArchiveStatus::kCorrupt);
 }
 
-TEST_F(ArchiveTest, VersionOneLodRecordsGainFullChildMaskOnMigration) {
-    const ArchiveLodKey key {0, 0, 0, 2};
+TEST_F(ArchiveTest, ModifiedBoundaryAirFailsChecksum) {
+    const ArchiveLodKey key {9, 0, 0, 2};
     ArchiveLodMetadata metadata;
     metadata.source_revision = 1;
-    metadata.simplifier_version = 1;
-    ASSERT_NE(archive_.RequestLodSave(key, metadata, MakeChunk({0, 0, 0})), 0);
+    metadata.simplifier_version = 3;
+    metadata.boundary_air_valid_faces = 0x3F;
+    metadata.boundary_air[12] = 0x1234;
+    ASSERT_NE(archive_.RequestLodSave(key, metadata, MakeChunk({9, 0, 0})), 0);
     archive_.Close();
 
     sqlite3 * db = nullptr;
     ASSERT_EQ(sqlite3_open(database_.string().c_str(), &db), SQLITE_OK);
     char * error = nullptr;
     const int result = sqlite3_exec(db,
-        "ALTER TABLE lod_node DROP COLUMN child_mask; PRAGMA user_version=1;", nullptr, nullptr, &error);
+        "UPDATE lod_node SET boundary_air=zeroblob(1280);", nullptr, nullptr, &error);
     if (error) sqlite3_free(error);
     ASSERT_EQ(result, SQLITE_OK);
     sqlite3_close(db);
@@ -243,9 +260,7 @@ TEST_F(ArchiveTest, VersionOneLodRecordsGainFullChildMaskOnMigration) {
     ASSERT_EQ(archive_.Open(database_), ArchiveStatus::kOk) << archive_.GetLastError();
     const uint64_t load_id = archive_.RequestLodLoad(key);
     ASSERT_NE(load_id, 0);
-    const auto completion = CollectOne(ArchiveArtifactKind::kLod, load_id);
-    ASSERT_EQ(completion.status, ArchiveStatus::kOk) << archive_.GetLastError();
-    EXPECT_EQ(completion.lod_metadata.child_mask, 0xFFu);
+    EXPECT_EQ(CollectOne(ArchiveArtifactKind::kLod, load_id).status, ArchiveStatus::kCorrupt);
 }
 
 } // namespace

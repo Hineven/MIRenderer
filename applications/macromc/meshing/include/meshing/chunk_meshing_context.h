@@ -22,6 +22,7 @@
 #include "world/shell_data.h"
 #include "world/types.h"
 #include "world/world_data.h"
+#include "macromc/stream_work_queue.h"
 
 #include <glm/glm.hpp>
 
@@ -47,8 +48,9 @@ struct ChunkMeshState {
 //      already passed, so the voxel set is stable) and meshes against the
 //      snapshot lock-free. This realises TICK_PACING §3.3(II) — zero fine-grained
 //      locks on the hot path.
-//   2. Distance-based priority: RequestMesh() computes priority from the camera
-//      chunk; nearer chunks get higher priority so the world loads near->far.
+//   2. Distance-based priority: RequestMesh() derives the mesh task priority
+//      from the shared streaming key (macromc/stream_work_queue.h), so meshes
+//      interleave with chunk generation and LOD work by distance to the camera.
 //   3. Per-chunk TaskGroup: each chunk's current mesh job lives in a TaskGroup,
 //      so its pending work can be cancelled (chunk unloaded) or re-prioritized
 //      (camera moved) atomically. Completed groups are released with the result.
@@ -84,17 +86,22 @@ public:
     // snapshots of the center + 6 face neighbors so it can read boundary voxels
     // lock-free on the worker. Every in-world face neighbor must be registered;
     // vertical neighbors outside the world height are treated as air.
-    //   camera_chunk : the chunk the camera is in, for distance-based priority.
-    //   max_priority_distance : chunks farther than this get priority 0.
+    // camera_position keys the mesh task's priority (MeshTaskPriority). The
+    // ChunkCoord overload places the camera at that chunk's centre.
     // Returns the task (so the caller can wait/cancel). Nullptr if the chunk or
     // any required face neighbor isn't registered, or a mesh is already running.
     mi::TaskRef RequestMesh(MACROMC_WORLD_NAMESPACE::ChunkCoord coord,
-                            MACROMC_WORLD_NAMESPACE::ChunkCoord camera_chunk,
-                            uint32_t max_priority_distance = 128);
+                            const glm::vec3& camera_position);
+    mi::TaskRef RequestMesh(MACROMC_WORLD_NAMESPACE::ChunkCoord coord,
+                            MACROMC_WORLD_NAMESPACE::ChunkCoord camera_chunk);
 
-    // Re-prioritize all pending chunk meshes against a new camera position.
-    void UpdatePriorities(MACROMC_WORLD_NAMESPACE::ChunkCoord camera_chunk,
-                          uint32_t max_priority_distance = 128);
+    // Re-prioritize every pending chunk mesh against a new camera position.
+    // Call once the camera moved by about kStreamRefreshDistance.
+    void UpdatePriorities(const glm::vec3& camera_position);
+
+    // The shared streaming key of a chunk, as a TaskGraph priority.
+    static mi::TaskPriority MeshTaskPriority(MACROMC_WORLD_NAMESPACE::ChunkCoord coord,
+                                              const glm::vec3& camera_position);
 
     // Take a mesh result if the chunk has finished meshing. Returns nullptr otherwise.
     // The returned shared_ptr keeps the result alive independent of later re-mesh.
@@ -114,11 +121,6 @@ public:
 private:
     explicit ChunkMeshingContext(const MACROMC_REGISTRY_NAMESPACE::BlockRegistry& registry);
 
-    // Distance-based priority: nearer => higher priority. Clamped to [0, max].
-    static uint32_t ComputePriority(MACROMC_WORLD_NAMESPACE::ChunkCoord a,
-                                    MACROMC_WORLD_NAMESPACE::ChunkCoord b,
-                                    uint32_t max_distance);
-
     const MACROMC_REGISTRY_NAMESPACE::BlockRegistry& registry_;
     mi::TRef<GreedyMesher> mesher_;
 
@@ -133,6 +135,9 @@ public:
         std::shared_ptr<std::atomic<bool>> done;               // set by worker; read by GetResult
         mi::TaskRef pending_task;                              // last scheduled mesh task
         mi::TaskGroupRef task_group;
+        // Priority last applied to pending_task; UpdatePriorities skips the
+        // TaskGraph while the streaming key still maps to the same value.
+        mi::TaskPriority task_priority = mi::TaskPriorities::kNormal;
         Entry() : done(std::make_shared<std::atomic<bool>>(false)) {}
         Entry(Entry&& other) noexcept = default;
         Entry& operator=(Entry&& other) noexcept = default;

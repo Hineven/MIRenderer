@@ -10,10 +10,14 @@
 #include "macromc/macromc.h"
 #include "world/chunk_data.h"
 
+#include <array>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
+#include <vector>
 
 MACROMC_NAMESPACE_BEGIN
 
@@ -32,7 +36,22 @@ enum class ArchiveArtifactKind : uint8_t {
     kExact,
     kLod,
     kMetadata,
+    kMacroTerrain,
     kFlush,
+};
+
+// World-wide macro terrain persisted as compressed per-plane blobs. The archive
+// stores these bytes opaquely; the worldgen layer owns (de)serialization and the
+// zstd codec. config_hash identifies the generating config so a different world
+// config regenerates rather than loading mismatched terrain.
+struct ArchiveMacroTerrain {
+    uint64_t seed = 0;
+    uint64_t config_hash = 0;
+    int32_t width = 0;
+    int32_t height = 0;
+    uint32_t plane_format_version = 0;
+    uint32_t codec = 0;
+    std::vector<std::vector<uint8_t>> planes;
 };
 
 struct ArchiveIdentity {
@@ -57,8 +76,13 @@ struct ArchiveLodMetadata {
     uint64_t source_fingerprint = 0;
     ArchiveIdentity identity {};
     uint32_t simplifier_version = 0;
+    // Persisted copy of LodNodeData::child_mask: bit i = geometric child i
+    // non-empty (X/Y/Z bit layout). The renderer skips mask-0 children without
+    // requesting them. Valid bits: LodHierarchy::GetFullChildMask(level).
     uint32_t child_mask = 0;
     uint32_t dirty = 0;
+    uint32_t boundary_air_valid_faces = 0;
+    std::array<uint64_t, kLodBoundaryAirMaskWords> boundary_air {};
     uint8_t source_kind = 0;
 };
 
@@ -78,6 +102,8 @@ struct ArchiveCompletion {
 // One writer thread owns the SQLite connection. Producers submit immutable
 // requests without waiting; the controlling thread harvests completions through
 // Advance(). A zero request id means the bounded queue was full or closing.
+// Reads (exact, LOD and metadata loads) are served before writes, so a burst of
+// saves cannot hold a requested chunk or node behind it.
 class ChunkArchive : public NonCopyable, public NonMovable {
 public:
     ChunkArchive();
@@ -98,6 +124,16 @@ public:
 
     uint64_t RequestMetadataSave(std::string key, std::string value);
     uint64_t RequestMetadataLoad(std::string key);
+
+    // Synchronous world-save operations for the one-time startup macro terrain
+    // load/save. They block on the archive writer thread (like Flush) and are
+    // meant for the control thread during init/close, not the per-frame path.
+    // Load returns kOk and fills `record`, or kNotFound / kVersionMismatch when
+    // the world holds no macro terrain for this config (regenerate it).
+    // GetLastError() describes every other status.
+    ArchiveStatus SaveMacroTerrain(const ArchiveMacroTerrain & record);
+    ArchiveStatus LoadMacroTerrain(uint64_t expected_config_hash,
+                                   std::optional<ArchiveMacroTerrain> & record);
 
     size_t Advance(const std::function<void(ArchiveCompletion)> & consumer);
     ArchiveStatus Flush();

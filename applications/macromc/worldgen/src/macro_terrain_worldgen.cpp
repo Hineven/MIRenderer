@@ -12,13 +12,18 @@
 // static water level. Vertical chunk sections that fall entirely inside one
 // material take the ChunkData::Fill fast path; only sections crossing the
 // surface or water line do per-block writes.
+//
+// GenerateProvisionalChunk reuses the same column model at LOD scale for the
+// far-field impostor nodes of LFCGenerationService (see the header contract).
 // =============================================================================
 
 #include "worldgen/macro_terrain_worldgen.h"
+#include "archive/archive.h"
 #include "world/chunk_coord.h"
 #include "core/task.h"
 #include "core/infra.h"
 #include <algorithm>
+#include <bit>
 #include <cmath>
 
 MACROMC_WORLDGEN_NAMESPACE_BEGIN
@@ -27,18 +32,21 @@ using MACROMC_REGISTRY_NAMESPACE::BlockId;
 
 namespace {
 
-// One vertical column's strata, resolved once per horizontal chunk and reused
-// by all 64 vertical chunks sharing the column.
-struct ColumnStrata {
-    int height = 0;        // top solid block y (clamped to world bounds)
-    int water_level = 0;   // top water block y, 0 = dry
-    int soil_line = 0;     // first soil block y (height - soil_depth)
-    BlockId stone = 0;
-    BlockId soil = 0;
-    BlockId surface = 0;
-};
-
 constexpr float kSteepSlopeTan = 0.78f;  // ~38 degrees: bedrock exposure
+
+// Vertical LOD cells stop doubling once one node spans the full world height.
+// Derived from world constants so this module stays independent of the lod
+// module (which depends on worldgen; a reverse include would be a cycle).
+// With kWorldHeightY = 4096 and kChunkSizeY = 64 this is level 6.
+constexpr uint32_t kProvisionalFullHeightChunks =
+    static_cast<uint32_t>(kWorldHeightY / kChunkSizeY);
+static_assert((kProvisionalFullHeightChunks &
+               (kProvisionalFullHeightChunks - 1)) == 0,
+               "World chunk span must be a power of two for LOD level math");
+constexpr uint8_t kProvisionalFullHeightLevel =
+    static_cast<uint8_t>(std::countr_zero(kProvisionalFullHeightChunks));
+// Shift-safety bound only; the LOD service's level range is far below this.
+constexpr uint8_t kProvisionalMaxLodLevel = 30;
 
 } // namespace
 
@@ -62,10 +70,10 @@ MacroTerrainWorldgen::MacroTerrainWorldgen(
 }
 
 void MacroTerrainWorldgen::Initialize(const MacroTerrainConfig& config,
-                                      std::string cache_path,
+                                      ChunkArchive* archive,
                                       size_t tile_cache_capacity) {
     tile_cache_capacity_ = tile_cache_capacity;
-    StartAsync(config, std::move(cache_path));
+    StartAsync(config, archive);
 }
 
 MacroTerrainWorldgen::~MacroTerrainWorldgen() {
@@ -74,7 +82,7 @@ MacroTerrainWorldgen::~MacroTerrainWorldgen() {
 }
 
 void MacroTerrainWorldgen::StartAsync(const MacroTerrainConfig& config,
-                                      std::string cache_path) {
+                                      ChunkArchive* archive) {
     auto promise = std::make_shared<
         std::promise<std::shared_ptr<const MacroTerrainData>>>();
     pending_ = promise->get_future().share();
@@ -82,13 +90,38 @@ void MacroTerrainWorldgen::StartAsync(const MacroTerrainConfig& config,
     // The promise is settled on every path, including exceptions: waiters must
     // never hang on a broken generation.
     mi::TaskGraph::Get().CreateTask(
-        [this, config, cache_path = std::move(cache_path), promise]() {
+        [this, config, archive, promise]() {
             std::shared_ptr<const MacroTerrainData> data;
+            const bool persist = archive && archive->IsOpen();
             try {
-                if (!cache_path.empty()) {
-                    data = MacroTerrainGenerator::Load(cache_path, config);
-                    if (data) {
-                        MI_INFO("MacroTerrain: loaded cache '{}'", cache_path);
+                if (persist) {
+                    std::optional<ArchiveMacroTerrain> record;
+                    // kNotFound and kVersionMismatch mean this world holds no
+                    // macro terrain for the current config; generation is then
+                    // the intended path. Any other status costs a full
+                    // regeneration without a known cause, so it is reported.
+                    const uint64_t config_hash = MacroTerrainGenerator::ConfigHash(config);
+                    const auto status = archive->LoadMacroTerrain(config_hash, record);
+                    if (status != ArchiveStatus::kOk
+                        && status != ArchiveStatus::kNotFound
+                        && status != ArchiveStatus::kVersionMismatch) {
+                        MI_WARN("MacroTerrain: archive load failed ({}): {}",
+                            static_cast<int>(status), archive->GetLastError());
+                    } else if (status != ArchiveStatus::kOk) {
+                        MI_INFO("MacroTerrain: no macro terrain for config {} in the world archive ({}), generating",
+                            config_hash, static_cast<int>(status));
+                    }
+                    if (status == ArchiveStatus::kOk && record) {
+                        SerializedMacroTerrain serialized;
+                        serialized.seed = record->seed;
+                        serialized.config_hash = record->config_hash;
+                        serialized.width = record->width;
+                        serialized.height = record->height;
+                        serialized.plane_format_version = record->plane_format_version;
+                        serialized.codec = record->codec;
+                        serialized.planes = std::move(record->planes);
+                        data = MacroTerrainGenerator::Deserialize(serialized, config);
+                        if (data) MI_INFO("MacroTerrain: loaded from world archive");
                     }
                 }
                 if (!data) {
@@ -96,8 +129,21 @@ void MacroTerrainWorldgen::StartAsync(const MacroTerrainConfig& config,
                         config, [](float fraction, const char* stage) {
                             MI_INFO("MacroTerrain: {} {:.0f}%", stage, fraction * 100.0f);
                         });
-                    if (data && !cache_path.empty()) {
-                        MacroTerrainGenerator::Save(*data, cache_path);
+                    if (data && persist) {
+                        auto serialized = MacroTerrainGenerator::Serialize(*data);
+                        ArchiveMacroTerrain record;
+                        record.seed = serialized.seed;
+                        record.config_hash = serialized.config_hash;
+                        record.width = serialized.width;
+                        record.height = serialized.height;
+                        record.plane_format_version = serialized.plane_format_version;
+                        record.codec = serialized.codec;
+                        record.planes = std::move(serialized.planes);
+                        const auto status = archive->SaveMacroTerrain(record);
+                        if (status != ArchiveStatus::kOk) {
+                            MI_WARN("MacroTerrain: archive save failed ({})",
+                                static_cast<int>(status));
+                        }
                     }
                 }
             } catch (const std::exception& e) {
@@ -153,6 +199,58 @@ void MacroTerrainWorldgen::EnsureBlockIds() {
     block_ids_ready_ = true;
 }
 
+void MacroTerrainWorldgen::ResolveColumnStrata(const MesoSample& s, float slope,
+                                               float wx, float wz,
+                                               ColumnStrata& out) {
+    const auto& cfg = macro_->GetConfig();
+    out.height = std::clamp(static_cast<int>(std::lround(s.height)),
+                            0, static_cast<int>(kWorldHeightY) - 1);
+    out.water_level = s.water_level > 0.0f
+        ? std::clamp(static_cast<int>(std::lround(s.water_level)),
+                     0, static_cast<int>(kWorldHeightY) - 1)
+        : 0;
+
+    Landform lf = macro_->SampleLandform(wx, wz);
+    float temperature = macro_->SampleTemperature(wx, wz);
+    float precip = macro_->SamplePrecipitation(wx, wz);
+    SurfaceMaterial mat = ChooseSurfaceMaterial(
+        slope, temperature, precip, lf, s.height, cfg.sea_level_m);
+    switch (mat) {
+        case SurfaceMaterial::kGrass: out.surface = grass_id_; break;
+        case SurfaceMaterial::kSand: out.surface = sand_id_; break;
+        case SurfaceMaterial::kStone: out.surface = stone_id_; break;
+        case SurfaceMaterial::kSnow: out.surface = snow_id_; break;
+        default: out.surface = dirt_id_; break;
+    }
+
+    Lithology rock = macro_->SampleLithology(wx, wz);
+    out.stone = rock == Lithology::kSandstone ? sandstone_id_ : stone_id_;
+    bool arid = precip < 250.0f || lf == Landform::kBeach;
+    out.soil = arid ? sand_id_ : dirt_id_;
+
+    float soil_depth = macro_->SampleSoilDepth(wx, wz);
+    out.soil_line = out.height -
+        std::max(1, static_cast<int>(std::lround(soil_depth)));
+}
+
+BlockId MacroTerrainWorldgen::StrataBlockAt(const ColumnStrata& col,
+                                            int64_t y0, int64_t y1,
+                                            float y_mid) const {
+    // Precedence mirrors the exact per-block rule (y0 == y1 there):
+    // air/water above the surface, then bedrock floor, surface cover, soil,
+    // stone. Coarse cells additionally give the surface material to the one
+    // cell containing the column's top solid block (the LOD mip rule keeps
+    // upper surface blocks too) and test water / soil at the cell midpoint.
+    if (y0 > col.height) {
+        return y_mid <= static_cast<float>(col.water_level) ? water_id_
+                                                            : air_id_;
+    }
+    if (y0 <= 0) return bedrock_id_;
+    if (static_cast<int64_t>(col.height) <= y1) return col.surface;
+    if (y_mid >= static_cast<float>(col.soil_line)) return col.soil;
+    return col.stone;
+}
+
 void MacroTerrainWorldgen::GenerateChunk(MACROMC_WORLD_NAMESPACE::WorldShellData* /*shell*/,
                                          const MACROMC_WORLD_NAMESPACE::ChunkCoord& coord,
                                          MACROMC_WORLD_NAMESPACE::ChunkData* out_data) {
@@ -161,7 +259,6 @@ void MacroTerrainWorldgen::GenerateChunk(MACROMC_WORLD_NAMESPACE::WorldShellData
     if (!WaitReady()) return;
     EnsureBlockIds();
 
-    const auto& cfg = macro_->GetConfig();
     MesoTileRef tile = tile_cache_->AcquireForChunk(coord.x, coord.z);
 
     // Chunk-local column offset inside the tile (FloorDiv keeps negatives right).
@@ -180,16 +277,9 @@ void MacroTerrainWorldgen::GenerateChunk(MACROMC_WORLD_NAMESPACE::WorldShellData
             int u = u0 + static_cast<int>(lx);
             int v = v0 + static_cast<int>(lz);
             const MesoSample& s = tile->Sample(u, v);
-            ColumnStrata& col = columns[lz * kChunkSizeX + lx];
 
             float wx = static_cast<float>(base_x) + lx + 0.5f;
             float wz = static_cast<float>(base_z) + lz + 0.5f;
-            col.height = std::clamp(static_cast<int>(std::lround(s.height)),
-                                    0, static_cast<int>(kWorldHeightY) - 1);
-            col.water_level = s.water_level > 0.0f
-                ? std::clamp(static_cast<int>(std::lround(s.water_level)),
-                             0, static_cast<int>(kWorldHeightY) - 1)
-                : 0;
 
             // Slope from the tile's neighboring samples (1m spacing).
             float hl = tile->Sample(std::max(u - 1, 0), v).height;
@@ -202,27 +292,7 @@ void MacroTerrainWorldgen::GenerateChunk(MACROMC_WORLD_NAMESPACE::WorldShellData
             float sz = (hd - hu) / dz;
             float slope = std::sqrt(sx * sx + sz * sz);
 
-            Landform lf = macro_->SampleLandform(wx, wz);
-            float temperature = macro_->SampleTemperature(wx, wz);
-            float precip = macro_->SamplePrecipitation(wx, wz);
-            SurfaceMaterial mat = ChooseSurfaceMaterial(
-                slope, temperature, precip, lf, s.height, cfg.sea_level_m);
-            switch (mat) {
-                case SurfaceMaterial::kGrass: col.surface = grass_id_; break;
-                case SurfaceMaterial::kSand: col.surface = sand_id_; break;
-                case SurfaceMaterial::kStone: col.surface = stone_id_; break;
-                case SurfaceMaterial::kSnow: col.surface = snow_id_; break;
-                default: col.surface = dirt_id_; break;
-            }
-
-            Lithology rock = macro_->SampleLithology(wx, wz);
-            col.stone = rock == Lithology::kSandstone ? sandstone_id_ : stone_id_;
-            bool arid = precip < 250.0f || lf == Landform::kBeach;
-            col.soil = arid ? sand_id_ : dirt_id_;
-
-            float soil_depth = macro_->SampleSoilDepth(wx, wz);
-            col.soil_line = col.height -
-                std::max(1, static_cast<int>(std::lround(soil_depth)));
+            ResolveColumnStrata(s, slope, wx, wz, columns[lz * kChunkSizeX + lx]);
         }
     }
 
@@ -272,20 +342,115 @@ void MacroTerrainWorldgen::GenerateChunk(MACROMC_WORLD_NAMESPACE::WorldShellData
                 const ColumnStrata& col = columns[lz * kChunkSizeX + lx];
                 for (uint32_t ly = 0; ly < kSubChunkSize; ++ly) {
                     int y = sec_y0 + static_cast<int>(ly);
-                    BlockId id;
-                    if (y > col.height) {
-                        id = (y <= col.water_level) ? water_id_ : air_id_;
-                    } else if (y == 0) {
-                        id = bedrock_id_;
-                    } else if (y == col.height) {
-                        id = col.surface;
-                    } else if (y >= col.soil_line) {
-                        id = col.soil;
-                    } else {
-                        id = col.stone;
-                    }
+                    BlockId id = StrataBlockAt(col, y, y, static_cast<float>(y));
                     if (id == air_id_) continue;
                     out_data->SetBlock(lx, static_cast<uint32_t>(y - base_y), lz, id);
+                }
+            }
+        }
+    }
+}
+
+void MacroTerrainWorldgen::GenerateProvisionalChunk(
+    const MACROMC_WORLD_NAMESPACE::ChunkCoord& base_leaf_coord, uint8_t lod_level,
+    MACROMC_WORLD_NAMESPACE::ChunkData* out_data) {
+    using namespace MACROMC_WORLD_NAMESPACE;
+    if (out_data == nullptr || lod_level > kProvisionalMaxLodLevel) return;
+    if (!WaitReady()) return;
+    EnsureBlockIds();
+
+    // Node cell geometry: 2^level meters per horizontal cell, vertical cells
+    // double only up to the full-height level, from which one node covers the
+    // whole world column (base_leaf_coord.y == 0 there by construction).
+    // base_leaf_coord is the minimum-corner leaf chunk, so its block origin
+    // already carries the level scale.
+    const int64_t cell_h = static_cast<int64_t>(1) << lod_level;
+    const int64_t cell_v = static_cast<int64_t>(1) <<
+        std::min<uint32_t>(lod_level, kProvisionalFullHeightLevel);
+    const int64_t base_x = static_cast<int64_t>(base_leaf_coord.x) *
+        static_cast<int64_t>(kChunkSizeX);
+    const int64_t base_z = static_cast<int64_t>(base_leaf_coord.z) *
+        static_cast<int64_t>(kChunkSizeZ);
+    const int64_t base_y = static_cast<int64_t>(base_leaf_coord.y) *
+        static_cast<int64_t>(kChunkSizeY);
+    if (base_y >= static_cast<int64_t>(kWorldHeightY) ||
+        base_y + static_cast<int64_t>(kChunkSizeY) * cell_v <= 0) {
+        return;  // node entirely outside the world column: leave it empty
+    }
+
+    // World y span of each of the 64 vertical cells.
+    int64_t cell_y0[kChunkSizeY], cell_y1[kChunkSizeY];
+    float cell_ym[kChunkSizeY];
+    for (uint32_t ly = 0; ly < kChunkSizeY; ++ly) {
+        cell_y0[ly] = base_y + static_cast<int64_t>(ly) * cell_v;
+        cell_y1[ly] = cell_y0[ly] + cell_v - 1;
+        cell_ym[ly] = static_cast<float>(cell_y0[ly] + cell_y1[ly]) * 0.5f;
+    }
+
+    // One strata column per horizontal cell, evaluated at the cell center via
+    // the shared meso height field (tiles are a cache of the same pure
+    // function; a node may span many tiles). Slope uses central differences
+    // at the cell scale: the 1m tile gradient would read as uniformly steep
+    // walls at LOD resolutions.
+    const MesoHeightField& field = tile_cache_->GetHeightField();
+    const float fh = static_cast<float>(cell_h);
+    ColumnStrata columns[kChunkSizeX * kChunkSizeZ];
+    for (uint32_t lz = 0; lz < kChunkSizeZ; ++lz) {
+        for (uint32_t lx = 0; lx < kChunkSizeX; ++lx) {
+            float wx = static_cast<float>(base_x) + (static_cast<float>(lx) + 0.5f) * fh;
+            float wz = static_cast<float>(base_z) + (static_cast<float>(lz) + 0.5f) * fh;
+            MesoSample sample = field.Evaluate(wx, wz);
+            float sx = (field.Evaluate(wx + fh, wz).height -
+                        field.Evaluate(wx - fh, wz).height) / (2.0f * fh);
+            float sz = (field.Evaluate(wx, wz + fh).height -
+                        field.Evaluate(wx, wz - fh).height) / (2.0f * fh);
+            float slope = std::sqrt(sx * sx + sz * sz);
+            ResolveColumnStrata(sample, slope, wx, wz, columns[lz * kChunkSizeX + lx]);
+        }
+    }
+
+    // Fill one 16-cell vertical section at a time; uniform sections take the
+    // SubChunk::Fill fast path, only surface-crossing sections pay per-cell
+    // writes (air cells stay unwritten to keep sections allocation-free).
+    for (uint32_t sy = 0; sy < kSubChunksPerChunkY; ++sy) {
+        const uint32_t ly0 = sy * kSubChunkSize;
+        const uint32_t ly1 = ly0 + kSubChunkSize;
+
+        BlockId first = StrataBlockAt(columns[0], cell_y0[ly0], cell_y1[ly0],
+                                      cell_ym[ly0]);
+        bool uniform = true;
+        for (uint32_t lz = 0; lz < kChunkSizeZ && uniform; ++lz) {
+            for (uint32_t lx = 0; lx < kChunkSizeX && uniform; ++lx) {
+                const ColumnStrata& col = columns[lz * kChunkSizeX + lx];
+                for (uint32_t ly = ly0; ly < ly1; ++ly) {
+                    if (StrataBlockAt(col, cell_y0[ly], cell_y1[ly],
+                                      cell_ym[ly]) != first) {
+                        uniform = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if (uniform && first == air_id_) continue;
+        if (uniform) {
+            uint8_t idx = out_data->GetPalette().FindOrAdd(first);
+            uint8_t section_base = static_cast<uint8_t>(
+                sy * kSubChunksPerChunkX * kSubChunksPerChunkZ);
+            for (uint8_t sxz = 0;
+                 sxz < kSubChunksPerChunkX * kSubChunksPerChunkZ; ++sxz) {
+                out_data->GetSubChunk(static_cast<uint8_t>(section_base + sxz)).Fill(idx);
+            }
+            continue;
+        }
+
+        for (uint32_t lz = 0; lz < kChunkSizeZ; ++lz) {
+            for (uint32_t lx = 0; lx < kChunkSizeX; ++lx) {
+                const ColumnStrata& col = columns[lz * kChunkSizeX + lx];
+                for (uint32_t ly = ly0; ly < ly1; ++ly) {
+                    BlockId id = StrataBlockAt(col, cell_y0[ly], cell_y1[ly],
+                                               cell_ym[ly]);
+                    if (id == air_id_) continue;
+                    out_data->SetBlock(lx, ly, lz, id);
                 }
             }
         }

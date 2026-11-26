@@ -8,8 +8,8 @@
 
 一个数据库文件对应一个世界。Archive 负责：
 
-- 世界元数据、原始 chunk、LOD 体素和持久化 dirty work。
-- 异步读写、批事务、版本迁移、校验和与错误报告。
+- 世界元数据、宏观地形、原始 chunk、LOD 体素和持久化 dirty work。
+- 异步读写、批事务、校验和与错误报告。
 - 保存期间 payload 的所有权或引用生命周期。
 - 有界队列、背压、Flush 和关闭。
 
@@ -51,6 +51,11 @@ Archive 不负责 LOD 简化、mesh 生成、显存流送或 Renderer 请求选�
 - format version、codec、payload length 和内容 hash。
 - LOD 体素 payload。
 - dirty／propagation 状态。
+- `boundary_air_valid`：六个边界面各自的有效位。
+- `boundary_air_hash`：有效位与位图内容的独立校验。
+- `boundary_air`：六面接触层的空气位图 BLOB，共 10240 bit、1280 字节。
+
+接触面的每个 bit 对应一个最细后代单元。bit 为 1 表示该单元包含空气或数据未知，meshing 必须保留对应表面；完全没有空气时才允许剔除。父级只归并同方向边界面，因此同级、跨级和沿 LOD 链的查询使用同一规则。exact envelope 附近可能同时存在 exact-region 与 LFC 覆盖，接触查询会合并这些重叠来源：空气继续向细层查询，任一层明确为实体就按实体处理。位图校验与体素 payload 校验分别执行，损坏或长度不符按 LOD 缓存失效处理。
 
 LOD miss、损坏或版本不匹配可以删除并重建。旧 LOD 不得覆盖来源更新的记录。
 
@@ -73,14 +78,16 @@ BlockId 由注册顺序分配，因此数据库必须同时记录 registry ident
 1. `sqlite3_open_v2`。
 2. 设置 WAL、`synchronous=NORMAL` 和 busy timeout。
 3. 校验 `application_id`。
-4. 按 schema version 逐个事务执行迁移。
-5. 数据库版本高于当前构建时拒绝打开。
+4. 空库（`user_version=0`）新建当前 schema。
+5. schema version 与当前构建不一致时拒绝打开。不做前向兼容：旧库直接判非法，由调用方重建。
 
 批写使用 `BEGIN IMMEDIATE`，同一批中的 upsert 和 dirty work 更新属于同一事务。任何失败都回滚并向该批所有请求返回错误。Flush 是 FIFO 栅栏，保证之前接受的写入已经提交，并保证对应 completion 在返回前可被 `Advance()` 收割。
 
 首版不实现压缩和 shard。记录保留 codec 字段，后续可以逐条升级压缩格式。
 
-当前 schema version 为 2。v1 数据库在单个迁移事务中补充 `child_mask`，已有节点按层级恢复为完整子节点掩码，之后由实际生成结果更新。
+当前 schema version 为 3，建表即包含 `child_mask` 与 `boundary_air_valid`／`boundary_air_hash`／`boundary_air`。不做 schema 迁移：非当前版本的数据库一律判非法，由调用方删除重建。记录层面同样只接受现况格式——`format_ver`／`codec` 不等于 `kChunkCodecVersion`、或 `simplifier_ver` 不等于当前 `kLodSimplifierVersion`（现为 4）的 LOD 记录按版本不匹配处理并重新生成。
+
+宏观地形（`MacroTerrainData`）作为世界生成的依赖数据随 archive 持久化：`macro_terrain_header` 单行存 config hash／seed／尺寸／格式版本／codec／平面数，`macro_terrain_plane` 按 `VisitPlanes` 顺序每平面一行 BLOB。原始约 1.3GB 超过 SQLite 单 BLOB 上限，故 worldgen 侧用 zstd 逐平面压缩后交给 archive 存 opaque 字节（archive 不依赖 worldgen 类型，也不碰压缩）。`SaveMacroTerrain`／`LoadMacroTerrain` 是同步接口（仿 `Flush` 用 promise 阻塞 writer 线程），供控制线程在 init/close 一次性调用；加载按 config hash 校验，不匹配返回空，调用方重新生成。离线 terrain_tool 仍用独立的 raw `.bin` 缓存（`MacroTerrainGenerator::Save`/`Load`），格式不变。
 
 ## 5. 线程与队列
 
@@ -131,6 +138,7 @@ Advance / Flush / Close
 - `ChunkRegistry::RequestLoad` 先通过 external-load sink 请求 Archive，miss 后在 gameplay 线程恢复原 worldgen task。completion 必须匹配 entry 的 `load_generation`，避免卸载并重新加载后安装旧数据。
 - 生成结果安装和卸载时通过 owning `TRef` 保存 exact chunk。
 - LOD worker 在有限的在途 job 中生成目标子树，同时完成简化和父级合并；结果由 gameplay 收割后写入 Archive。
+- active 节点的首版 provisional 不等待 Archive 保存队列排空，final 记录仍在后续读取和重建流程中生效。读取到 final voxel 后先完成对应 mesh，gameplay 再原子替换 data＋mesh；当前版本在 final meshing 期间保持可发布。
 - 原始 chunk 与 LOD 体素接受入队后才离开 worker 的在途集合；Archive 队列满时保存项继续留在 gameplay 重试队列。
 
 ## 8. 首阶段验证

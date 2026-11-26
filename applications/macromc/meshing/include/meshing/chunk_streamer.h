@@ -85,9 +85,10 @@ public:
         int horizontal_visual_distance = 512;
 
         // Maximum worldgen tasks allowed in flight together. Remaining envelope
-        // entries stay queued and are dispatched by later Tick calls, even when
-        // the camera does not move. The app caps mesh dispatch separately so
-        // both producers retain headroom in the shared fixed TaskGraph pool.
+        // entries stay queued and are dispatched nearest-first by later Tick
+        // calls, even when the camera does not move. The app caps mesh dispatch
+        // separately so both producers retain headroom in the shared fixed
+        // TaskGraph pool.
         size_t max_inflight_generations = 4096;
 
         // Grace period before a chunk that left the envelope is actually
@@ -109,16 +110,22 @@ public:
     void SetRegistry(ChunkRegistry* registry);
     void SetMeshingContext(ChunkMeshingContext* meshing);
 
-    // One streaming tick. cam_chunk is the player/camera's 3D chunk,
-    // computed by the caller. Internally:
+    // One streaming tick. cam_chunk is the player/camera's 3D chunk and
+    // camera_position the matching world-space position, both computed by the
+    // caller. Internally:
     //   1. UpdateEnvelope(cam_chunk) — only if cam_chunk changed since last tick.
-    //      Issues RequestLoad / SetSimState for new entries, queues exits into
+    //      Issues leases / SetSimState for new entries, queues exits into
     //      pending_unloads_ (grace).
     //   2. FlushGraceQueue() — unloads chunks whose grace expired; their coords
     //      are recorded for ConsumeUnloadedChunks.
-    //   3. registry_->Advance() — harvests finished worldgen; newly-ready chunks
+    //   3. DispatchLoads(camera_position) — starts budgeted loads nearest to the
+    //      camera first, within max_inflight_generations, and re-keys the loads
+    //      still queued once the camera moved by a chunk.
+    //   4. registry_->Advance() — harvests finished worldgen; newly-ready chunks
     //      + their resident face neighbors are added to the dirty set.
+    // The position-less overload places the camera at the chunk's centre.
     void Tick(ChunkCoord cam_chunk);
+    void Tick(ChunkCoord cam_chunk, const glm::vec3& camera_position);
 
     // Drain and return the dirty set. Called by the app's S2 stage to decide
     // which chunks to RegisterChunk + RequestMesh. The set is cleared on read.
@@ -147,8 +154,8 @@ private:
 
     // Reconcile the envelope against cam_chunk (no-op if cam_chunk unchanged).
     void UpdateEnvelope(ChunkCoord cam_chunk);
-    // Dispatch queued loads up to the configured TaskGraph budget.
-    void DispatchLoads();
+    // Start queued loads up to the configured in-flight budget, nearest first.
+    void DispatchLoads(const glm::vec3& camera_position);
     // Unload grace-expired chunks (cancels their meshing + drops the entry).
     void FlushGraceQueue();
 
@@ -164,12 +171,9 @@ private:
     std::unordered_set<ChunkCoord, ChunkCoordHash> visual_envelope_;
     // Last cam_chunk the envelope was built around. nullopt = not built yet.
     std::optional<ChunkCoord> envelope_cam_chunk_;
-    struct LoadRequest {
-        ChunkSim sim {};
-        mi::TaskPriority priority {};
-    };
-    // Desired state and near-first priority for every current envelope entry.
-    std::unordered_map<ChunkCoord, LoadRequest, ChunkCoordHash> load_requests_;
+    // Camera residency lease per envelope coord, acquired on entry and released
+    // on exit.
+    std::unordered_map<ChunkCoord, ChunkLease, ChunkCoordHash> camera_leases_;
     // Chunks that left the envelope, awaiting grace-expired unload.
     std::unordered_map<ChunkCoord, std::chrono::steady_clock::time_point,
                        ChunkCoordHash> pending_unloads_;

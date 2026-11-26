@@ -4,6 +4,8 @@
  * See LICENSE for licensing.
  */
 #include <ranges>
+#include <cstring>
+
 #include "renderer/mi_renderer_view.h"
 
 #include "rdg/rdg_builder.h"
@@ -443,6 +445,72 @@ void RendererViewPersistentData::FinalUpdate(RendererView *view) {
 }
 
 
+void RendererView::ResolveRasterDepthBoundsReadback(uint64_t frame_index) {
+    raster_depth_bounds_snapshot_.valid = false;
+    if (frame_index < 2) return;
+    const uint64_t source_frame = frame_index - 2;
+    auto & slot = raster_depth_bounds_readback_slots_[source_frame % 3];
+    if (slot.frame_index != source_frame || !slot.buffer) return;
+    const size_t texel_count = static_cast<size_t>(slot.dimensions.x) * slot.dimensions.y;
+    const size_t byte_size = texel_count * sizeof(glm::vec2);
+    if (byte_size == 0 || slot.buffer->GetBufferSize() < byte_size) return;
+    const auto * mapped = static_cast<const glm::vec2 *>(slot.buffer->Map());
+    if (!mapped) return;
+    auto & snapshot = raster_depth_bounds_snapshot_;
+    snapshot.pyramid.resize(1);
+    snapshot.pyramid[0].resize(texel_count);
+    std::memcpy(snapshot.pyramid[0].data(), mapped, byte_size);
+    slot.buffer->Unmap();
+    snapshot.dimensions = slot.dimensions;
+    snapshot.camera = slot.camera;
+    snapshot.world_to_ndc_reversed_z = slot.world_to_ndc_reversed_z;
+    snapshot.frame_index = source_frame;
+    auto dimensions = slot.dimensions;
+    while (dimensions.x > 1 || dimensions.y > 1) {
+        const glm::uvec2 parent_dimensions = dimensions;
+        dimensions = glm::uvec2((dimensions.x + 1) / 2, (dimensions.y + 1) / 2);
+        auto & parent = snapshot.pyramid.emplace_back(
+            static_cast<size_t>(dimensions.x) * dimensions.y);
+        // Taken after emplace_back: growing the pyramid may reallocate it and invalidate references
+        const auto & child = snapshot.pyramid[snapshot.pyramid.size() - 2];
+        for (uint32_t y = 0; y < dimensions.y; ++y) {
+            for (uint32_t x = 0; x < dimensions.x; ++x) {
+                float hi_z = 0.0f;
+                float low_z = 1.0f;
+                bool valid = true;
+                for (uint32_t dy = 0; dy < 2; ++dy) {
+                    for (uint32_t dx = 0; dx < 2; ++dx) {
+                        const glm::uvec2 coord(x * 2 + dx, y * 2 + dy);
+                        if (coord.x >= parent_dimensions.x || coord.y >= parent_dimensions.y) {
+                            valid = false;
+                            continue;
+                        }
+                        const auto value = child[coord.y * parent_dimensions.x + coord.x];
+                        hi_z = std::max(hi_z, value.x);
+                        low_z = std::min(low_z, value.y);
+                    }
+                }
+                parent[y * dimensions.x + x] = valid ? glm::vec2(hi_z, low_z) : glm::vec2(0.0f);
+            }
+        }
+    }
+    snapshot.valid = true;
+}
+
+RendererView::RasterDepthBoundsReadbackSlot & RendererView::PrepareRasterDepthBoundsReadback(
+    uint64_t frame_index) {
+    auto & slot = raster_depth_bounds_readback_slots_[frame_index % 3];
+    slot.dimensions = glm::uvec2((film_width_ + 3) / 4, (film_height_ + 3) / 4);
+    slot.camera = camera_;
+    slot.world_to_ndc_reversed_z = view_common_params_->Camera.WorldToNDC_ReversedZ;
+    slot.frame_index = frame_index;
+    const size_t byte_size = static_cast<size_t>(slot.dimensions.x) * slot.dimensions.y * sizeof(glm::vec2);
+    if (!slot.buffer || slot.buffer->GetBufferSize() != byte_size) {
+        slot.buffer = RHI::Get().CreateBuffer(byte_size, RHIBufferUsageFlagBits::kReadback);
+    }
+    return slot;
+}
+
 void RendererView::InitFrame () {
 
     // Update persistent data first
@@ -451,6 +519,7 @@ void RendererView::InitFrame () {
         persistent_data_ = new RendererViewPersistentData();
         persistent_data_->Init();
     }
+    ResolveRasterDepthBoundsReadback(RHI::Get().GetFrameIndex());
 
     view_common_params_ = {};
     debug_common_params_ = {};

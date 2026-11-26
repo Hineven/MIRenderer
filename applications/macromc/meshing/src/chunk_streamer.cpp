@@ -6,6 +6,7 @@
 
 #include "meshing/chunk_streamer.h"
 #include "meshing/chunk_meshing_context.h"
+#include "profiler/profiler.h"
 #include "world/chunk_coord.h"
 
 #include <algorithm>
@@ -24,27 +25,54 @@ void ChunkStreamer::SetRegistry(ChunkRegistry* registry) { registry_ = registry;
 void ChunkStreamer::SetMeshingContext(ChunkMeshingContext* meshing) { meshing_ = meshing; }
 
 void ChunkStreamer::Tick(ChunkCoord cam_chunk) {
-    if (!registry_) return;
+    const glm::vec3 centre((cam_chunk.x + 0.5f) * static_cast<float>(kChunkSizeX),
+                           (cam_chunk.y + 0.5f) * static_cast<float>(kChunkSizeY),
+                           (cam_chunk.z + 0.5f) * static_cast<float>(kChunkSizeZ));
+    Tick(cam_chunk, centre);
+}
 
-    // 1. Reconcile the envelope with the player's chunk. No-op if the player
-    //    hasn't crossed a chunk border since last tick.
+void ChunkStreamer::Tick(ChunkCoord cam_chunk, const glm::vec3& camera_position) {
+    if (!registry_) return;
+    auto * profiler = Profiler::GetGlobal();
+    auto tick_scope = profiler ? profiler->Scope("chunk.tick") : Profiler::ScopeHandle {};
+
+    // 1. Reconcile the envelope with the player's chunk (acquire/release camera
+    //    residency leases). No-op if the player hasn't crossed a chunk border.
     UpdateEnvelope(cam_chunk);
 
-    // 2. Flush grace-expired unloads from previous ticks.
+    // 2. Lease-driven eviction: a coord whose last lease dropped enters grace.
+    const auto now = std::chrono::steady_clock::now();
+    for (const auto& coord : registry_->ConsumeNewlyUnleased()) {
+        if (!envelope_.contains(coord)) pending_unloads_.try_emplace(coord, now);
+    }
+
+    // 3. Flush grace-expired unloads from previous ticks.
     FlushGraceQueue();
 
-    // 3. Harvest finished async worldgen; mark newly-ready chunks + their
-    //    resident face neighbors dirty so S2 will (re-)mesh them. Only face
-    //    neighbors share boundary faces with the completed chunk.
-    auto newly_ready = registry_->Advance();
+    // 4. Harvest finished async worldgen; mark newly-ready chunks + their
+    // resident face neighbors dirty so S2 will (re-)mesh them. Only face
+    // neighbors share boundary faces with the completed chunk.
+    std::vector<ChunkCoord> newly_ready;
+    {
+        auto scope = profiler ? profiler->Scope("chunk.advance") : Profiler::ScopeHandle {};
+        newly_ready = registry_->Advance();
+    }
     for (const auto& coord : newly_ready) {
-        dirty_set_.insert(coord);
+        if (envelope_.contains(coord)) dirty_set_.insert(coord);
         for (const auto& offset : kFaceNeighborChunkOffsets) {
             const ChunkCoord nc{coord.x + offset.x, coord.y + offset.y, coord.z + offset.z};
             // Only neighbors already resident need a re-mesh; absent ones will
             // be meshed fresh after their own neighborhood becomes ready.
-            if (registry_->Find(nc)) dirty_set_.insert(nc);
+            if (registry_->Find(nc) && envelope_.contains(nc)) dirty_set_.insert(nc);
         }
+    }
+
+    // 5. Start loads with the in-flight budget the harvest just returned.
+    DispatchLoads(camera_position);
+    if (profiler) {
+        profiler->SetGauge("chunk.envelope", envelope_.size());
+        profiler->SetGauge("chunk.budgeted_loads", registry_->GetBudgetedLoadCount());
+        profiler->SetGauge("chunk.loading", registry_->GetLoadingCount());
     }
 }
 
@@ -68,36 +96,21 @@ bool ChunkStreamer::IsMeshHalo(ChunkCoord c) const {
     return cheb_xz > visual_xz || distance_y > RY + 1;
 }
 
-void ChunkStreamer::DispatchLoads() {
+void ChunkStreamer::DispatchLoads(const glm::vec3& camera_position) {
     if (!registry_ || config_.max_inflight_generations == 0) return;
     const size_t loading = registry_->GetLoadingCount();
     if (loading >= config_.max_inflight_generations) return;
-
-    std::vector<std::pair<ChunkCoord, LoadRequest>> queued;
-    for (const auto & [coord, request] : load_requests_) {
-        if (!registry_->Has(coord)) queued.emplace_back(coord, request);
-    }
-    std::sort(queued.begin(), queued.end(), [](const auto & a, const auto & b) {
-        if (a.second.priority != b.second.priority)
-            return a.second.priority > b.second.priority;
-        if (a.first.x != b.first.x) return a.first.x < b.first.x;
-        if (a.first.y != b.first.y) return a.first.y < b.first.y;
-        return a.first.z < b.first.z;
-    });
-    const size_t count = std::min(queued.size(), config_.max_inflight_generations - loading);
-    for (size_t i = 0; i < count; ++i) {
-        registry_->RequestLoad(queued[i].first, config_.shell_category,
-                               queued[i].second.sim, queued[i].second.priority);
-    }
+    auto * profiler = Profiler::GetGlobal();
+    auto scope = profiler ? profiler->Scope("chunk.dispatch") : Profiler::ScopeHandle {};
+    // The registry orders the intents by distance to the camera and re-keys
+    // them when the camera has moved since the previous refresh.
+    registry_->DispatchBudgetedLoads(config_.max_inflight_generations - loading, camera_position);
 }
 
 void ChunkStreamer::UpdateEnvelope(ChunkCoord cam_chunk) {
-    // Reconcile only after crossing a chunk border. Dispatch still runs on every
-    // tick so a large envelope drains within the worldgen task budget.
-    if (envelope_cam_chunk_ && *envelope_cam_chunk_ == cam_chunk) {
-        DispatchLoads();
-        return;
-    }
+    // Reconcile only after crossing a chunk border. Dispatch runs on every tick
+    // (see Tick) so a large envelope drains within the worldgen budget.
+    if (envelope_cam_chunk_ && *envelope_cam_chunk_ == cam_chunk) return;
 
     // Envelope = simulation / visual boxes plus one outer mesh-only ring,
     // clipped to the world height. The visual box uses the simulation halo's Y
@@ -108,102 +121,63 @@ void ChunkStreamer::UpdateEnvelope(ChunkCoord cam_chunk) {
     const int RV = std::max(0, config_.horizontal_visual_distance / static_cast<int>(kChunkSizeX));
     const int visual_xz = std::max(RV, R + 1);
     const int RXZ = visual_xz + 1;
+    const int min_y = std::max(-(RY + 2), -cam_chunk.y);
+    const int max_y = std::min(RY + 2, static_cast<int>(kWorldChunkCountY) - 1 - cam_chunk.y);
+    const size_t side = static_cast<size_t>(2 * RXZ + 1);
     std::unordered_set<ChunkCoord, ChunkCoordHash> new_envelope;
-    for (int dy = -(RY + 2); dy <= RY + 2; ++dy) {
+    std::unordered_set<ChunkCoord, ChunkCoordHash> new_visual_envelope;
+    new_envelope.reserve(side * side * static_cast<size_t>(max_y - min_y + 1));
+    // Every new entry becomes a budgeted load. The registry orders those by
+    // distance to the camera, so the streamer only states what is wanted and
+    // at which simulation state.
+    for (int dy = min_y; dy <= max_y; ++dy) {
         const int cy = cam_chunk.y + dy;
-        if (cy < 0 || cy >= static_cast<int>(kWorldChunkCountY)) continue;
         for (int dz = -RXZ; dz <= RXZ; ++dz) {
             for (int dx = -RXZ; dx <= RXZ; ++dx) {
-                new_envelope.insert({cam_chunk.x + dx, cy, cam_chunk.z + dz});
+                const ChunkCoord c{cam_chunk.x + dx, cy, cam_chunk.z + dz};
+                new_envelope.insert(c);
+                const int cheb_xz = std::max(std::abs(dx), std::abs(dz));
+                const int distance_y = std::abs(dy);
+                if (cheb_xz <= visual_xz && distance_y <= RY + 1) {
+                    new_visual_envelope.insert(c);
+                    // A ready chunk can leave and later re-enter the visual envelope
+                    // without another worldgen completion. Remesh it after its old
+                    // renderer host record has been removed by the visual-exit event.
+                    if (!visual_envelope_.contains(c)) dirty_set_.insert(c);
+                }
+                // kActive inside the simulation core; kBorderline on the simulation
+                // halo ring; kInactive for visual-only entries beyond the halo.
+                const bool in_sim_core = cheb_xz <= R && distance_y <= RY;
+                const bool in_sim_halo = cheb_xz <= R + 1 && distance_y <= RY + 1;
+                const ChunkSim target_sim = in_sim_core    ? ChunkSim::kActive
+                                          : in_sim_halo  ? ChunkSim::kBorderline
+                                                         : ChunkSim::kInactive;
+                if (!camera_leases_.count(c)) {
+                    camera_leases_[c] = registry_->AcquireLease(c, config_.shell_category,
+                        target_sim, mi::TaskPriorities::kNormal, LeaseLoadMode::kBudgeted);
+                } else if (registry_->Has(c) && registry_->GetSimState(c) != target_sim) {
+                    registry_->SetSimState(c, target_sim);
+                }
+                pending_unloads_.erase(c);  // player re-entered; cancel deferred unload
             }
         }
     }
 
-    auto now = std::chrono::steady_clock::now();
-
-    // Entries: reconcile simulation state for the whole overlapping envelope;
-    // only newly entered chunks need a registry load request. Pending unloads
-    // are cancelled for every entry that is inside again.
-    //
-    // Generation priority is distance-based: nearest chunks generate first so
-    // the player sees terrain appear near->far. We map chebyshev distance
-    // [0 .. max_cheb] into a priority window [kLow .. kGenPrioCeil], scaled by
-    // the FULL visual radius so ordering stays near-first across the whole
-    // union envelope (not just the simulation core). kGenPrioCeil sits just
-    // BELOW the mesh task priority range. Mesh tasks use
-    // ChunkMeshingContext::ComputePriority which returns up to
-    // (max_priority_distance - 1) == 127 by default; by keeping worldgen <= 127
-    // as well, a near mesh task (127) never loses to a far worldgen task, and a
-    // near worldgen task (127) ties with a near mesh task — mesh is what the
-    // player ultimately waits on. The registry is unaware of the player/camera;
-    // the streamer computes the priority and hands it over.
-    constexpr mi::TaskPriority kGenPrioFloor = mi::TaskPriorities::kLow;   // farthest
-    constexpr mi::TaskPriority kGenPrioCeil  = 127;                          // nearest (<= mesh max)
-    const int max_cheb = std::max({RXZ, RY + 2});
-    std::unordered_map<ChunkCoord, LoadRequest, ChunkCoordHash> new_load_requests;
-    std::unordered_set<ChunkCoord, ChunkCoordHash> new_visual_envelope;
-    for (const auto& c : new_envelope) {
-        const int cheb_xz = std::max(std::abs(c.x - cam_chunk.x), std::abs(c.z - cam_chunk.z));
-        const int distance_y = std::abs(c.y - cam_chunk.y);
-        if (cheb_xz <= visual_xz && distance_y <= RY + 1) {
-            new_visual_envelope.insert(c);
-            // A ready chunk can leave and later re-enter the visual envelope
-            // without another worldgen completion. Remesh it after its old
-            // renderer host record has been removed by the visual-exit event.
-            if (!visual_envelope_.count(c)) dirty_set_.insert(c);
-        }
-        const int cheb = std::max(cheb_xz, distance_y);
-        // kActive inside the simulation core; kBorderline on the simulation
-        // halo ring (unchanged from the pre-visual behaviour); kInactive for
-        // visual-only entries beyond the halo.
-        const bool in_sim_core = cheb_xz <= R && distance_y <= RY;
-        const bool in_sim_halo = cheb_xz <= R + 1 && distance_y <= RY + 1;
-        ChunkSim target_sim = in_sim_core    ? ChunkSim::kActive
-                              : in_sim_halo  ? ChunkSim::kBorderline
-                                             : ChunkSim::kInactive;
-
-        // Linear interp: cheb=0 -> ceil, cheb=max_cheb -> floor. Use a uint64
-        // intermediate to avoid uint32 overflow (the priority range is
-        // ~UINT32_MAX/4 wide; scaling by cheb could overflow uint32). Degenerate
-        // single-chunk envelopes (max_cheb == 0) skip the division entirely.
-        mi::TaskPriority span = kGenPrioCeil - kGenPrioFloor;
-        mi::TaskPriority gen_prio = kGenPrioCeil;
-        if (max_cheb > 0) {
-            gen_prio = static_cast<mi::TaskPriority>(
-                kGenPrioCeil - span * static_cast<uint64_t>(cheb) / max_cheb);
-        }
-
-        new_load_requests[c] = {target_sim, gen_prio};
-        if (registry_->Has(c)) {
-            if (registry_->GetSimState(c) != target_sim) {
-                registry_->SetSimState(c, target_sim);
-            }
-        }
-        pending_unloads_.erase(c);  // player re-entered; cancel deferred unload
-    }
-
-    // Visual exits need renderer removal even when the chunk stays registered
-    // as a mesh-only halo. Registry teardown still follows the separate grace
-    // queue below.
+    // Visual exit emits renderer removal; the chunk stays resident (camera lease
+    // covers the full envelope, not just the visual subset).
     for (const auto& c : visual_envelope_) {
-        if (!new_visual_envelope.count(c)) unloaded_chunks_.push_back(c);
+        if (!new_visual_envelope.contains(c)) unloaded_chunks_.push_back(c);
     }
 
-    // Exits: in the old envelope_ but not in new_envelope. Queue them for
-    // graceful unload. This catches exits even for chunks still kLoading
-    // (which a registry ready-snapshot scan would miss -> orphan chunks).
+    // Envelope exit releases the camera lease; grace unload follows once the last
+    // lease drops (a coord still leased by LOD/meshing stays resident).
     for (const auto& c : envelope_) {
-        if (new_envelope.count(c)) continue;  // still inside
-        if (!pending_unloads_.count(c)) {     // don't reset an existing timer
-            pending_unloads_[c] = now;
-        }
+        if (!new_envelope.contains(c)) camera_leases_.erase(c);
     }
 
     visual_envelope_ = std::move(new_visual_envelope);
     envelope_ = std::move(new_envelope);
     envelope_cam_chunk_ = cam_chunk;
-    load_requests_ = std::move(new_load_requests);
-    DispatchLoads();
 }
 
 void ChunkStreamer::FlushGraceQueue() {
@@ -212,7 +186,8 @@ void ChunkStreamer::FlushGraceQueue() {
     auto grace = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
         std::chrono::duration<double>(config_.unload_grace_seconds));
     for (auto it = pending_unloads_.begin(); it != pending_unloads_.end();) {
-        if ((now - it->second) >= grace) {
+        // A lease pins the chunk past its grace timer.
+        if ((now - it->second) >= grace && !registry_->HasLease(it->first)) {
             // Tear down meshing-side state before releasing the registry entry,
             // so the meshing context drops its TRef lease and cancels any
             // in-flight mesh task on this chunk.

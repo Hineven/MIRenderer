@@ -156,6 +156,130 @@ TEST_F(WorldTest, SubChunkFillAir) {
     EXPECT_TRUE(sc.IsEmpty());
 }
 
+// Sections and LOD nodes are written cell by cell. The subchunk becomes
+// uniform on the write that fills it with one index.
+TEST_F(WorldTest, SubChunkBecomesUniformWhenOneIndexFillsIt) {
+    SubChunk sc(0);
+    uint32_t written = 0;
+    for (uint32_t y = 0; y < kSubChunkSize; ++y) {
+        for (uint32_t z = 0; z < kSubChunkSize; ++z) {
+            for (uint32_t x = 0; x < kSubChunkSize; ++x) {
+                sc.SetIndex(x, y, z, 9);
+                ++written;
+                if (written < kBlocksPerSubChunk) EXPECT_TRUE(sc.IsMixed()) << written;
+            }
+        }
+    }
+    EXPECT_TRUE(sc.IsUniform());
+    EXPECT_EQ(sc.GetUniformIndex(), 9);
+    EXPECT_EQ(sc.GetIndices(), nullptr);
+    EXPECT_EQ(sc.GetIndex(0, 0, 0), 9);
+    EXPECT_EQ(sc.GetIndex(15, 15, 15), 9);
+
+    // A different index makes the subchunk mixed again; the others are intact.
+    sc.SetIndex(5, 5, 5, 4);
+    EXPECT_TRUE(sc.IsMixed());
+    EXPECT_EQ(sc.GetIndex(5, 5, 5), 4);
+    EXPECT_EQ(sc.GetIndex(0, 0, 0), 9);
+    // Two indices were present, so the tracking has ended: writing the same
+    // index back keeps the array until RecomputeState reads the cells.
+    sc.SetIndex(5, 5, 5, 9);
+    EXPECT_TRUE(sc.IsMixed());
+    EXPECT_EQ(sc.GetIndex(5, 5, 5), 9);
+    sc.RecomputeState();
+    EXPECT_TRUE(sc.IsUniform());
+    EXPECT_EQ(sc.GetUniformIndex(), 9);
+}
+
+TEST_F(WorldTest, SubChunkKeepsTwoIndicesMixed) {
+    SubChunk sc(0);
+    for (uint32_t y = 0; y < kSubChunkSize; ++y) {
+        for (uint32_t z = 0; z < kSubChunkSize; ++z) {
+            for (uint32_t x = 0; x < kSubChunkSize; ++x) {
+                sc.SetIndex(x, y, z, 9);
+            }
+        }
+    }
+    ASSERT_TRUE(sc.IsUniform());
+    sc.SetIndex(1, 2, 3, 4);
+    ASSERT_TRUE(sc.IsMixed());
+    sc.SetIndex(4, 5, 6, 7);
+    EXPECT_TRUE(sc.IsMixed());
+    EXPECT_EQ(sc.GetIndex(1, 2, 3), 4);
+    EXPECT_EQ(sc.GetIndex(4, 5, 6), 7);
+    EXPECT_EQ(sc.GetIndex(0, 0, 0), 9);
+}
+
+// RecomputeState reads the cells an external writer changed and starts the
+// tracking of the one non-air index from what it finds.
+TEST_F(WorldTest, SubChunkTrackingRestartsAfterExternalWrites) {
+    SubChunk sc(0);
+    sc.Allocate();
+    uint8_t* cells = sc.GetMutableIndices();
+    for (size_t i = 0; i < 100; ++i) cells[i] = 4;
+    sc.RecomputeState();
+    ASSERT_TRUE(sc.IsMixed());
+    for (uint32_t y = 0; y < kSubChunkSize; ++y) {
+        for (uint32_t z = 0; z < kSubChunkSize; ++z) {
+            for (uint32_t x = 0; x < kSubChunkSize; ++x) {
+                if (GetBlockIndexInSubChunk(x, y, z) >= 100) sc.SetIndex(x, y, z, 4);
+            }
+        }
+    }
+    EXPECT_TRUE(sc.IsUniform());
+    EXPECT_EQ(sc.GetUniformIndex(), 4);
+}
+
+// Without RecomputeState the subchunk knows nothing about cells written
+// through the array, so it keeps the array and still reads every cell.
+TEST_F(WorldTest, SubChunkExternalWriteWithoutRecomputeKeepsContent) {
+    SubChunk sc(0);
+    sc.Allocate();
+    sc.GetMutableIndices()[GetBlockIndexInSubChunk(0, 0, 0)] = 4;
+    for (uint32_t y = 0; y < kSubChunkSize; ++y) {
+        for (uint32_t z = 0; z < kSubChunkSize; ++z) {
+            for (uint32_t x = 0; x < kSubChunkSize; ++x) {
+                if (GetBlockIndexInSubChunk(x, y, z) != 0) sc.SetIndex(x, y, z, 4);
+            }
+        }
+    }
+    EXPECT_TRUE(sc.IsMixed());
+    for (uint32_t y = 0; y < kSubChunkSize; ++y) {
+        for (uint32_t z = 0; z < kSubChunkSize; ++z) {
+            for (uint32_t x = 0; x < kSubChunkSize; ++x) {
+                ASSERT_EQ(sc.GetIndex(x, y, z), 4);
+            }
+        }
+    }
+    sc.RecomputeState();
+    EXPECT_TRUE(sc.IsUniform());
+}
+
+TEST_F(WorldTest, ChunkWrittenCellByCellEncodesLikeAFilledOne) {
+    const ChunkCoord coord {1, 2, 3};
+    auto written = mi::Create<ChunkData>(coord);
+    auto filled = mi::Create<ChunkData>(coord);
+    for (uint32_t y = 0; y < kChunkSizeY; ++y) {
+        for (uint32_t z = 0; z < kChunkSizeZ; ++z) {
+            for (uint32_t x = 0; x < kChunkSizeX; ++x) {
+                written->SetBlock(x, y, z, BuiltinBlocks::kStoneId);
+            }
+        }
+    }
+    filled->Fill(BuiltinBlocks::kStoneId);
+    const auto encoded = EncodeChunk(*written);
+    EXPECT_EQ(encoded.size(), EncodeChunk(*filled).size());
+    auto decoded = mi::Create<ChunkData>(coord);
+    ASSERT_EQ(DecodeChunk(encoded, *decoded), ChunkCodecStatus::kOk);
+    for (uint32_t y = 0; y < kChunkSizeY; y += 7) {
+        for (uint32_t z = 0; z < kChunkSizeZ; z += 5) {
+            for (uint32_t x = 0; x < kChunkSizeX; x += 3) {
+                EXPECT_EQ(decoded->GetBlockId(x, y, z), BuiltinBlocks::kStoneId);
+            }
+        }
+    }
+}
+
 // =============================================================================
 // ChunkData Tests
 // =============================================================================

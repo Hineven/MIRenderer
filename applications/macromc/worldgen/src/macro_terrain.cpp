@@ -21,10 +21,15 @@
 #include "macro_terrain_internal.h"
 #include "core/infra.h"
 #include <xxhash.h>
+#include <zstd.h>
 #include <algorithm>
+#include <array>
+#include <new>
+#include <vector>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <stdexcept>
 
 MACROMC_WORLDGEN_NAMESPACE_BEGIN
 
@@ -32,6 +37,9 @@ namespace {
 
 constexpr uint32_t kCacheMagic = 0x4D435445;  // "MCTE"
 constexpr uint32_t kCacheVersion = 1;
+
+// zstd level for archive persistence: a one-time startup save, so favor ratio.
+constexpr int kArchiveZstdLevel = 6;
 
 struct PlaneDesc {
     const char* name;
@@ -74,6 +82,10 @@ void AllocateDerivedPlanes(MacroTerrainData& data) {
     X(albedo, float) \
     X(evaporation, float) \
     X(erosion_thickness, float)
+
+#define COUNT_PLANE(name, type) +1
+constexpr size_t kPlaneCount = 0 TERRAIN_PLANES(COUNT_PLANE);
+#undef COUNT_PLANE
 
 } // namespace
 
@@ -296,11 +308,52 @@ std::unique_ptr<MacroTerrainData> MacroTerrainGenerator::Generate(
     return data;
 }
 
+namespace {
+
+// Offsets of the padding bytes of MacroTerrainConfig.
+//
+// ConfigHash hashes the object representation, so equal values must also
+// produce equal padding. `MacroTerrainConfig config {}` aggregate-initializes
+// the members and leaves padding holding whatever was at that address, and
+// MSVC implements the copy of this trivially copyable struct as memcpy, which
+// carries that padding along. The padding is therefore found here instead:
+// default construction over storage filled with two different patterns writes
+// the members only, so the bytes that still differ between the two are
+// padding.
+std::vector<size_t> DetectConfigPadding() {
+    constexpr size_t size = sizeof(MacroTerrainConfig);
+    alignas(MacroTerrainConfig) unsigned char storage[size];
+    std::array<std::array<unsigned char, size>, 2> representations;
+    for (const unsigned char fill : {0x00, 0xFF}) {
+        std::memset(storage, fill, size);
+        const auto& object = *::new (static_cast<void*>(storage)) MacroTerrainConfig {};
+        std::memcpy(representations[fill ? 1 : 0].data(), &object, size);
+    }
+    std::vector<size_t> padding;
+    for (size_t offset = 0; offset < size; ++offset) {
+        if (representations[0][offset] != representations[1][offset]) padding.push_back(offset);
+    }
+    return padding;
+}
+
+// The padding ConfigHash writes, little-endian in offset order.
+//
+// Archives on disk were written while the padding was uninitialized. On the
+// usual startup path it held this value, so the macro terrain record, and
+// every exact chunk and LOD node keyed by the config hash, were stored under
+// the hash of this representation. Pinning the padding to it keeps them
+// valid. Changing it invalidates every archive.
+constexpr uint32_t kConfigHashPadding = 0x00007FFFu;
+
+} // namespace
+
 uint64_t MacroTerrainGenerator::ConfigHash(const MacroTerrainConfig& config) {
-    // Copy into a zero-initialized struct so padding bytes never leak into the
-    // hash (memberwise assignment leaves the canonical padding zeroed).
-    MacroTerrainConfig canonical{};
-    canonical = config;
+    static const std::vector<size_t> padding = DetectConfigPadding();
+    MacroTerrainConfig canonical = config;
+    auto* bytes = reinterpret_cast<unsigned char*>(&canonical);
+    for (size_t index = 0; index < padding.size(); ++index) {
+        bytes[padding[index]] = static_cast<unsigned char>(kConfigHashPadding >> (8 * (index & 3)));
+    }
     return XXH64(&canonical, sizeof(canonical), 0x5EED);
 }
 
@@ -403,6 +456,63 @@ std::unique_ptr<MacroTerrainData> MacroTerrainGenerator::Load(
     std::fclose(f);
     if (!ok) {
         MI_WARN("MacroTerrain Load: corrupt cache '{}', will regenerate", path);
+        return nullptr;
+    }
+    return data;
+}
+
+SerializedMacroTerrain MacroTerrainGenerator::Serialize(const MacroTerrainData& data) {
+    SerializedMacroTerrain out;
+    out.seed = data.GetConfig().seed;
+    out.config_hash = ConfigHash(data.GetConfig());
+    out.width = data.GetWidth();
+    out.height = data.GetHeight();
+    out.plane_format_version = kCacheVersion;
+    out.codec = kMacroTerrainCodecZstd;
+    out.planes.reserve(kPlaneCount);
+    data.VisitPlanes([&](const void* ptr, size_t size) {
+        std::vector<uint8_t> compressed(ZSTD_compressBound(size));
+        const size_t written = ZSTD_compress(compressed.data(), compressed.size(),
+            ptr, size, kArchiveZstdLevel);
+        if (ZSTD_isError(written)) {
+            throw std::runtime_error(std::string("MacroTerrain Serialize: zstd failed: ")
+                + ZSTD_getErrorName(written));
+        }
+        compressed.resize(written);
+        out.planes.push_back(std::move(compressed));
+    });
+    return out;
+}
+
+std::unique_ptr<MacroTerrainData> MacroTerrainGenerator::Deserialize(
+    const SerializedMacroTerrain& serialized, const MacroTerrainConfig& config) {
+    if (serialized.codec != kMacroTerrainCodecZstd
+        || serialized.plane_format_version != kCacheVersion
+        || serialized.seed != config.seed
+        || serialized.config_hash != ConfigHash(config)
+        || serialized.width != config.GridWidth()
+        || serialized.height != config.GridWidth()
+        || serialized.planes.size() != kPlaneCount) {
+        MI_WARN("MacroTerrain Deserialize: record does not match the config "
+            "(codec {}, format {}, seed {}, config hash {}, {}x{}, {} planes), will regenerate",
+            serialized.codec, serialized.plane_format_version, serialized.seed,
+            serialized.config_hash, serialized.width, serialized.height,
+            serialized.planes.size());
+        return nullptr;
+    }
+    auto data = std::make_unique<MacroTerrainData>(config);
+    data->FlowAccumulation().resize(data->GetCellCount());
+    AllocateDerivedPlanes(*data);
+    size_t plane_index = 0;
+    bool ok = true;
+    data->VisitPlanesMutable([&](void* ptr, size_t size) {
+        if (!ok || plane_index >= serialized.planes.size()) { ok = false; return; }
+        const auto& compressed = serialized.planes[plane_index++];
+        const size_t written = ZSTD_decompress(ptr, size, compressed.data(), compressed.size());
+        if (ZSTD_isError(written) || written != size) ok = false;
+    });
+    if (!ok) {
+        MI_WARN("MacroTerrain Deserialize: corrupt compressed planes, will regenerate");
         return nullptr;
     }
     return data;

@@ -47,6 +47,9 @@ static constexpr size_t kChunkSizeZ = 32;
 static constexpr size_t kWorldHeightY = 4096;
 static constexpr size_t kWorldChunkCountY = kWorldHeightY / kChunkSizeY;
 static constexpr size_t kBlocksPerChunk = kChunkSizeX * kChunkSizeY * kChunkSizeZ;
+static constexpr size_t kLodBoundaryAirMaskWords =
+    2 * (kChunkSizeY * kChunkSizeZ + kChunkSizeX * kChunkSizeZ
+        + kChunkSizeX * kChunkSizeY) / 64;
 static_assert(kWorldHeightY % kChunkSizeY == 0);
 
 // SubChunk dimensions (16x16x16, MC classic).

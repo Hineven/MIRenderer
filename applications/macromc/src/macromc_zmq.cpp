@@ -183,14 +183,51 @@ void MacroMCZmqServer::AppendApplicationRpcHandlers(std::vector<RpcHandler>& tab
         "get_gigavoxel_lfc_stats", "Get independent raster / RT LFC selections and streaming diagnostics.", "no params",
         [this](const json&) -> RpcOutcome {
             if (!app_->scene_) return RpcOutcome::Err("scene_not_ready", "scene_not_ready");
+            // Published on the next tick, so this reply carries the previous snapshot.
+            if (app_->lfc_service_) app_->lfc_service_->RequestNodeDebugInfo();
             json assets = json::array();
-            const auto selection_to_json = [](const mi::GigaVoxel * gv,
+            const auto selection_to_json = [this](const mi::GigaVoxel * gv,
                 const std::vector<mi::GigaVoxelLFCNodeKey> & selection) {
                 json result = json::array();
                 for (const auto & key : selection) {
                     json node = {{"level", key.level}, {"x", key.base_leaf_coord.x},
                         {"y", key.base_leaf_coord.y}, {"z", key.base_leaf_coord.z}};
+                    if (app_->lfc_service_) {
+                        const auto generation = app_->lfc_service_->GetNodeDebugInfo(
+                            {{key.base_leaf_coord.x, key.base_leaf_coord.y, key.base_leaf_coord.z}, key.level});
+                        if (generation) {
+                            node["generation_active"] = generation->active;
+                            node["generation_has_data"] = generation->has_data;
+                            node["generation_final_pending"] = generation->final_pending;
+                            node["generation_published"] = generation->published;
+                            node["generation_mesh_dirty"] = generation->mesh_dirty;
+                            node["generation_task_running"] = generation->task_running;
+                            node["generation_retiring"] = generation->retiring;
+                            node["generation_queued"] = generation->queued;
+                            node["generation_mesh_pins"] = generation->mesh_pins;
+                            node["generation_wants_mesh"] = generation->wants_mesh;
+                            node["generation_masks_ready"] = generation->masks_ready;
+                            node["generation_in_dirty"] = generation->in_dirty;
+                            node["generation_deferred"] = generation->deferred;
+                            node["generation_stamps"] = json::array({generation->data_stamp,
+                                generation->uploaded_data_stamp, generation->mesh_data_stamp});
+                            if (generation->has_data) {
+                                node["generation_source_kind"] = static_cast<uint8_t>(generation->source_kind);
+                                node["generation_source_revision"] = generation->source_revision;
+                            }
+                        }
+                    }
                     const auto info = gv->GetChunkDebugInfo(gv->GetLFCChunkId(key));
+                    node["registered"] = info.valid;
+                    if (info.valid) {
+                        node["host_valid"] = info.host_valid;
+                        node["device_valid"] = info.device_valid;
+                        node["device_empty"] = info.device_empty;
+                        node["residency_required"] = info.residency_required;
+                        node["stream_state"] = static_cast<uint32_t>(info.stream_state);
+                        node["host_revision"] = info.host_revision;
+                        node["device_revision"] = info.device_revision;
+                    }
                     if (info.valid && info.local_aabb.IsValid()) {
                         const glm::vec3 origin = mi::GigaVoxelChunkWorldOrigin(key.base_leaf_coord);
                         node["mesh_min"] = Vec3ToJson(info.local_aabb.min + origin);
@@ -209,21 +246,84 @@ void MacroMCZmqServer::AppendApplicationRpcHandlers(std::vector<RpcHandler>& tab
                 assets.push_back({
                     {"registered_nodes", stats.registered_nodes}, {"host_nodes", stats.host_nodes},
                     {"uploading_nodes", stats.uploading_nodes}, {"resident_nodes", stats.resident_nodes},
-                    {"ready_uploading_nodes", stats.ready_uploading_nodes},
+                    {"empty_nodes", stats.empty_nodes}, {"ready_uploading_nodes", stats.ready_uploading_nodes},
                     {"stale_uploading_nodes", stats.stale_uploading_nodes},
                     {"required_uploading_nodes", stats.required_uploading_nodes},
                     {"raster_nodes", stats.raster_nodes}, {"rt_nodes", stats.rt_nodes},
                     {"raster_fallback_nodes", stats.raster_fallback_nodes},
                     {"rt_fallback_nodes", stats.rt_fallback_nodes}, {"pending_requests", stats.pending_requests},
+                    {"raster_target_nodes", stats.raster_target_nodes},
+                    {"raster_occlusion_queries", stats.raster_occlusion_queries},
+                    {"raster_occluded_nodes", stats.raster_occluded_nodes},
+                    {"raster_occlusion_unknown_nodes", stats.raster_occlusion_unknown_nodes},
+                    {"raster_depth_frame_index", stats.raster_depth_frame_index},
+                    {"raster_depth_frame_age", stats.raster_depth_frame_age},
                     {"host_bytes", stats.host_bytes}, {"resident_bytes", stats.resident_bytes},
                     {"pending_bytes", stats.pending_bytes}, {"rt_instances_revision", stats.rt_instances_revision},
+                    {"registered_by_level", stats.registered_by_level},
+                    {"resident_by_level", stats.resident_by_level},
+                    {"raster_by_level", stats.raster_by_level}, {"rt_by_level", stats.rt_by_level},
+                    {"raster_unresolved_by_level", stats.raster_unresolved_by_level},
+                    {"rt_unresolved_by_level", stats.rt_unresolved_by_level},
                     {"raster_selection", selection_to_json(gv, gv->GetLFCRasterSelection())},
                     {"rt_selection", selection_to_json(gv, gv->GetLFCRTSelection())},
+                    {"raster_target_selection", selection_to_json(gv, gv->GetLFCRasterTargetSelection())},
+                    {"rt_target_selection", selection_to_json(gv, gv->GetLFCRTTargetSelection())},
                     {"raster_unresolved", selection_to_json(gv, gv->GetLFCRasterUnresolved())},
                     {"rt_unresolved", selection_to_json(gv, gv->GetLFCRTUnresolved())}
                 });
             }
             return RpcOutcome::Ok({{"assets", std::move(assets)}});
+        }
+    });
+    table.push_back({
+        "get_streaming_stats",
+        "Get the gameplay and render streaming snapshots. stream_age_ms counts from the first "
+        "streaming tick after the macro terrain was published.",
+        "no params",
+        [this](const json&) -> RpcOutcome {
+            MacroMCApp::GameplayDebugSnapshot g;
+            {
+                std::lock_guard lock(app_->gameplay_debug_mutex_);
+                g = app_->gameplay_debug_snapshot_;
+            }
+            json gameplay = {
+                {"tick_index", g.tick_index}, {"stream_age_ms", g.stream_age_ms},
+                {"chunks_ready_total", g.chunks_ready_total},
+                {"registry_entries", g.registry_entries}, {"envelope", g.envelope},
+                {"pending_unloads", g.pending_unloads}, {"dirty", g.dirty},
+                {"mesh_requests", g.mesh_requests}, {"meshes_in_flight", g.meshes_in_flight},
+                {"pending_uploads", g.pending_uploads}, {"pending_removals", g.pending_removals},
+                {"lfc_cached", g.lfc_cached}, {"lfc_jobs", g.lfc_jobs},
+                {"lfc_queue", g.lfc_queue}, {"lfc_deferred", g.lfc_deferred},
+                {"lfc_chunks_generated", g.lfc_chunks_generated},
+                {"lfc_pending_commands", g.lfc_pending_commands},
+                {"lfc_exact_hits", g.lfc_exact_hits}, {"lfc_exact_misses", g.lfc_exact_misses},
+                {"lfc_lod_hits", g.lfc_lod_hits}, {"lfc_generated_nodes", g.lfc_generated_nodes}
+            };
+            json render = nullptr;
+            if (app_->render_ctx_) {
+                const auto snapshot = app_->render_ctx_->GetDebugSnapshot();
+                const auto & s = snapshot.shells.streaming;
+                const auto & l = snapshot.shells.lfc;
+                render = {
+                    {"deferred_uploads", snapshot.deferred_chunk_uploads},
+                    {"host_only_chunks", s.host_only_chunks}, {"uploading_chunks", s.uploading_chunks},
+                    {"resident_chunks", s.resident_chunks}, {"evicting_chunks", s.evicting_chunks},
+                    {"resident_vc_chunks", s.resident_vc_chunks}, {"resident_tfc_chunks", s.resident_tfc_chunks},
+                    {"uploads_started", s.uploads_started}, {"uploads_published", s.uploads_published},
+                    {"chunks_evicted", s.chunks_evicted},
+                    {"host_bytes", s.host_bytes}, {"resident_bytes", s.resident_bytes},
+                    {"pending_bytes", s.pending_bytes},
+                    {"lfc_registered_nodes", l.registered_nodes}, {"lfc_host_nodes", l.host_nodes},
+                    {"lfc_uploading_nodes", l.uploading_nodes}, {"lfc_resident_nodes", l.resident_nodes},
+                    {"lfc_raster_nodes", l.raster_nodes}, {"lfc_rt_nodes", l.rt_nodes},
+                    {"lfc_raster_fallback_nodes", l.raster_fallback_nodes},
+                    {"lfc_rt_fallback_nodes", l.rt_fallback_nodes},
+                    {"lfc_pending_requests", l.pending_requests}
+                };
+            }
+            return RpcOutcome::Ok({{"gameplay", std::move(gameplay)}, {"render", std::move(render)}});
         }
     });
     table.push_back({

@@ -51,6 +51,22 @@ if(MSVC)
     target_compile_options(macromc_app PRIVATE /FS /Z7)
 endif()
 
+# Fixed-request LFC generation driver. This target does not initialize RHI.
+add_executable(macromc_lfc_headless
+    lfc_generation_headless.cpp
+    lfc_generation_service.cpp
+    lfc_generation_service.h
+)
+mi_apply_app_manifest(macromc_lfc_headless)
+target_link_libraries(macromc_lfc_headless PRIVATE
+    infra core renderer
+    macromc_registry macromc_world macromc_worldgen macromc_meshing
+    macromc_gigavoxel_bridge macromc_archive macromc_lod macromc_public_headers
+)
+if(MSVC)
+    target_compile_options(macromc_lfc_headless PRIVATE /FS /Z7)
+endif()
+
 # Copy the Nsight Aftermath runtime DLL next to the executable when Aftermath
 # is enabled (the rhi static lib cannot place it at the exe dir itself).
 if(WIN32 AND MI_ENABLE_AFTERMATH AND DEFINED MI_AFTERMATH_DLL)

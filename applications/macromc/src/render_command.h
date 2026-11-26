@@ -101,6 +101,7 @@ struct RegisterLFCNodeCmd {
 struct UploadLFCHostCmd {
     ShellId shell = kInvalidShellId;
     mi::GigaVoxelLFCNodeKey key {};
+    mi::GigaVoxelLFCNodeDesc desc {};
     mi::GigaVoxelHostMesh mesh {};
 };
 

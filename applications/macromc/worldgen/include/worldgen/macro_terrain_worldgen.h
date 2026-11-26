@@ -37,6 +37,8 @@
 
 MACROMC_WORLDGEN_NAMESPACE_BEGIN
 
+class ChunkArchive;
+
 class MacroTerrainWorldgen : public Worldgen {
 public:
     // Takes ownership of pre-generated macro data (offline tool / cache load).
@@ -47,7 +49,10 @@ public:
     // call Initialize once the task system is up. It kicks generation (or cache
     // load) on the TaskGraph; GenerateChunk blocks until the data is published.
     MacroTerrainWorldgen() = default;
-    void Initialize(const MacroTerrainConfig& config, std::string cache_path,
+    // The archive is the world save: macro terrain is loaded from it (validated
+    // by config hash) or generated and saved back. nullptr disables persistence
+    // (generation only). The archive must already be open.
+    void Initialize(const MacroTerrainConfig& config, ChunkArchive* archive,
                     size_t tile_cache_capacity = 256);
 
     ~MacroTerrainWorldgen() override;
@@ -55,6 +60,31 @@ public:
     void GenerateChunk(MACROMC_WORLD_NAMESPACE::WorldShellData* shell,
                        const MACROMC_WORLD_NAMESPACE::ChunkCoord& coord,
                        MACROMC_WORLD_NAMESPACE::ChunkData* out_data) override;
+
+    // Provisional coarse geometry for LFCGenerationService's far-field LOD
+    // nodes. Fills out_data's standard 32x64x32 lattice as one level-
+    // `lod_level` node anchored at `base_leaf_coord`, the minimum-corner leaf
+    // chunk of the region: horizontal cells are 2^lod_level meters, vertical
+    // cells 2^min(lod_level, full-height level) meters, where the full-height
+    // level (6 for the current 4096m world) is derived from world constants.
+    // From that level on a node spans the whole world column and
+    // base_leaf_coord.y must be 0. Negative X/Z coordinates are valid.
+    //
+    // Contract:
+    //   - Derived preview only, never chunk truth: exact GenerateChunk data
+    //     always supersedes it, and nothing gameplay-facing may read it.
+    //   - Same MacroTerrain/Meso data and material/strata rules as
+    //     GenerateChunk, but sampled once per cell center, with slope
+    //     differenced at the cell scale. Strata thinner than one cell
+    //     collapse: the cell containing a column's top solid block keeps the
+    //     surface material (matching the LOD mip rule), deeper cells resolve
+    //     soil/stone by their vertical midpoint.
+    //   - Deterministic for (seed, base_leaf_coord, lod_level). Runs on
+    //     worker threads like GenerateChunk and blocks until the macro data
+    //     is ready; leaves out_data empty on failure / out-of-world nodes.
+    void GenerateProvisionalChunk(const MACROMC_WORLD_NAMESPACE::ChunkCoord& base_leaf_coord,
+                                  uint8_t lod_level,
+                                  MACROMC_WORLD_NAMESPACE::ChunkData* out_data);
 
     MACROMC_WORLD_NAMESPACE::ShellCategory GetCategory() const override {
         return MACROMC_WORLD_NAMESPACE::ShellCategory::kTerrain;
@@ -79,8 +109,33 @@ public:
                                                  float sea_level);
 
 private:
+    // One vertical column's resolved strata, shared by the exact and the
+    // provisional generators: resolved once per horizontal sample and reused
+    // by all vertical cells covering that column.
+    struct ColumnStrata {
+        int height = 0;        // top solid block y (clamped to world bounds)
+        int water_level = 0;   // top water block y, 0 = dry
+        int soil_line = 0;     // first soil block y (height - soil_depth)
+        MACROMC_REGISTRY_NAMESPACE::BlockId stone = 0;
+        MACROMC_REGISTRY_NAMESPACE::BlockId soil = 0;
+        MACROMC_REGISTRY_NAMESPACE::BlockId surface = 0;
+    };
+
+    // Shared strata rules: resolve one column's material stack from a meso
+    // sample (height / water level) plus the macro climate, lithology and
+    // soil planes at world position (wx, wz). `slope` is tan(slope angle).
+    void ResolveColumnStrata(const MesoSample& sample, float slope,
+                             float wx, float wz, ColumnStrata& out);
+
+    // Material of the block cell spanning world y in [y0, y1]. The exact
+    // per-block path passes y0 == y1; `y_mid` is the cell's vertical center
+    // used by the coarse resolution decisions (water / soil midpoint tests).
+    MACROMC_REGISTRY_NAMESPACE::BlockId StrataBlockAt(const ColumnStrata& col,
+                                                      int64_t y0, int64_t y1,
+                                                      float y_mid) const;
+
     void EnsureBlockIds();
-    void StartAsync(const MacroTerrainConfig& config, std::string cache_path);
+    void StartAsync(const MacroTerrainConfig& config, ChunkArchive* archive);
 
     std::shared_ptr<const MacroTerrainData> macro_;
     std::shared_future<std::shared_ptr<const MacroTerrainData>> pending_;

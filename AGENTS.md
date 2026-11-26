@@ -145,7 +145,7 @@ Platform abstraction implementation:
 2. Install vcpkg and integrate with CMake
 3. Install dependencies via vcpkg:
 ```bash
-vcpkg install glm imgui[glfw-binding] stb gtest cpptrace xxhash cgltf happly nlohmann-json glfw3 openvdb tinyexr vulkan-memory-allocator directx-dxc argparse cppzmq
+vcpkg install glm imgui[glfw-binding] stb gtest cpptrace xxhash sqlite3 cgltf happly nlohmann-json glfw3 openvdb tinyexr vulkan-memory-allocator directx-dxc argparse cppzmq
 ```
 
 ### Build Commands

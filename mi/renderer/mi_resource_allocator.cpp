@@ -21,6 +21,13 @@
 
 MI_NAMESPACE_BEGIN
 
+// Initial element counts of the two per-chunk arrays (one non-empty subchunk
+// entry per subchunk, one material entry per triangle). An LFC scene streams
+// thousands of nodes, and every growth of an array stops all chunk uploads
+// until its copy has finished, so the arrays start at the scale of such a scene.
+static constexpr uint32_t kGigaVoxelChunkSubchunkMetadataInitialElements = 1u << 17;
+static constexpr uint32_t kGigaVoxelChunkMaterialInitialElements = 1u << 21;
+
 DeviceBindlessResourceAllocator::DeviceBindlessResourceAllocator():
 material_slots_(kMaxNumMaterials),
 geometry_slots_(kMaxNumGeometries),
@@ -194,7 +201,7 @@ volume_grid_slots_(kMaxNumVolumeGrids){
         };
         giga_voxel_chunk_non_empty_subchunk_metadata_buffer_ = Create<DefaultDeviceUberBufferArray>(
             std::vector{desc},
-            1, 1024,
+            1, kGigaVoxelChunkSubchunkMetadataInitialElements,
             this
         );
         giga_voxel_chunk_non_empty_subchunk_metadata_buffer_->SetName("GigaVoxelChunkNonEmptySubchunkMetadataBuffer");
@@ -208,7 +215,7 @@ volume_grid_slots_(kMaxNumVolumeGrids){
         };
         giga_voxel_chunk_material_buffer_ = Create<DefaultDeviceUberBufferArray>(
             std::vector{desc},
-            1, 1024,
+            1, kGigaVoxelChunkMaterialInitialElements,
             this
         );
         giga_voxel_chunk_material_buffer_->SetName("GigaVoxelChunkMaterialBuffer");

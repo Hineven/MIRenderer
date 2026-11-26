@@ -7,6 +7,8 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
+#include <cstdint>
 #include <memory>
 #include <future>
 #include <mutex>
@@ -41,6 +43,7 @@
 #include "gameplay/player_entity.h"
 #include "gameplay/player_intent.h"
 #include "macromc/fixed_step_accumulator.h"
+#include "macromc/stream_work_queue.h"
 #include "macromc/thread_command_queue.h"
 #include "ui/ui_host.h"
 #include "ui/debug_panel.h"
@@ -56,6 +59,8 @@ struct MacroMCStartConfig {
     uint32_t window_width = 1280;
     uint32_t window_height = 720;
     float window_scale = 1.0f;
+    float view_distance_m = 64000.0f;
+    uint32_t lfc_root_level = 11;
     // Executed once after startup; set from MACROMC_STARTUP_COMMAND.
     std::string startup_command;
     // Local pymi-compatible endpoint. Set MACROMC_ZMQ_ENDPOINT to override.
@@ -239,8 +244,15 @@ private:
         uint64_t meshes_in_flight = 0;
         uint64_t pending_uploads = 0;
         uint64_t pending_removals = 0;
+        uint64_t chunks_ready_total = 0;
+        // Wall-clock milliseconds since the macro terrain was published and the
+        // first streaming tick ran. UINT64_MAX while the world is not enterable.
+        uint64_t stream_age_ms = UINT64_MAX;
         uint64_t lfc_cached = 0;
         uint64_t lfc_jobs = 0;
+        uint64_t lfc_queue = 0;
+        uint64_t lfc_deferred = 0;
+        uint64_t lfc_chunks_generated = 0;
         uint64_t lfc_pending_commands = 0;
         uint64_t lfc_exact_hits = 0;
         uint64_t lfc_exact_misses = 0;
@@ -287,7 +299,8 @@ private:
     std::unique_ptr<gameplay::PlayerEntity> player_;
     float view_fov_y_rad_ = glm::radians(kDefaultViewFovYDegrees);
     float view_near_plane_ = 0.1f;
-    float view_far_plane_ = 1000.0f;
+    float view_far_plane_ = 64000.0f;
+    uint8_t lfc_root_level_ = 11;
     mutable std::mutex stream_position_mutex_;
     glm::dvec3 stream_position_ {};
 
@@ -312,6 +325,9 @@ private:
     // harvest, dirty-set production. Extracted out so it can be driven headless
     // (tests) or from a console command without depending on the renderer.
     mi::TRef<ChunkStreamer> streamer_;
+    // World save: owns macro terrain + exact/LOD chunk persistence for this
+    // world. Opened at init; the terrain worldgen and LFC service borrow it.
+    ChunkArchive archive_;
     std::unique_ptr<LFCGenerationService> lfc_service_;
     // CPU profiler (timers + counters + gauges). Installed as the global
     // profiler at init so worker threads (worldgen/mesh) can reach it via
@@ -319,13 +335,24 @@ private:
     mi::TRef<Profiler> profiler_;
 
     // --- Gameplay-owned mesh result pipeline ---
-    // Dirty requests remain here until a worker task is actually dispatched.
-    // Completed results are flattened into self-contained commands and leave
-    // through RenderCommandQueue. The render thread never reads these containers
-    // or ChunkMeshingContext.
+    // Dirty requests stay here until a worker task is actually dispatched, in
+    // mesh_queue_ order (nearest to the camera first); mesh_requests_ is the
+    // membership set that keeps a chunk in the queue at most once. Completed
+    // results are flattened into self-contained commands and leave through
+    // RenderCommandQueue, nearest first (upload_queue_). The render thread
+    // never reads these containers or ChunkMeshingContext.
     std::unordered_set<ChunkCoord, ChunkCoordHash> mesh_requests_;
+    macromc::StreamWorkQueue<ChunkCoord> mesh_queue_;
     std::unordered_set<ChunkCoord, ChunkCoordHash> meshes_in_flight_;
     std::unordered_map<ChunkCoord, RenderCommand, ChunkCoordHash> pending_uploads_;
+    macromc::StreamWorkQueue<ChunkCoord> upload_queue_;
+    // Camera of the last mesh-priority refresh (kStreamRefreshDistance cadence).
+    glm::vec3 mesh_key_camera_ {0.0f};
+    bool has_mesh_key_camera_ = false;
+    // Chunk and position the current tick streams around. Written once per
+    // tick by TickGameplay so S0 and S2 agree.
+    ChunkCoord stream_chunk_ {};
+    glm::vec3 stream_camera_ {0.0f};
     // Chunks whose grace unload happened (S0, from the streamer): their stale
     // gameplay-side results are dropped and a DestroyChunkMeshCmd is flushed at
     // the boundary to remove the renderer-side host record. Device residency
@@ -352,8 +379,14 @@ private:
     // future structure-placement generators that need shell context).
     macromc::MacroTerrainWorldgen terrain_worldgen_;  // initialized in InitWorldSubsystems
     bool terrain_spawn_resolved_ = false;             // one-shot spawn placement in S0
+    // Set once the spawn pose is applied and the published stream position
+    // reflects it. Streaming and stream_age_ms start on the first tick after.
+    std::atomic<bool> spawn_applied_{false};
+    bool stream_started_ = false;                     // gameplay thread
+    std::chrono::steady_clock::time_point stream_start_time_ {};  // gameplay thread
     macromc::EmptyWorldgen empty_worldgen_;
     ChunkGeneratorFn terrain_gen_fn_;
+    ProvisionalChunkGeneratorFn provisional_lod_gen_fn_;
     ChunkGeneratorFn empty_gen_fn_;
 
     // Game logic advances by exactly kFixedTickDt per tick. Physics uses
@@ -375,6 +408,7 @@ private:
     // Render-thread remote debugging. Suspension skips scene rendering while
     // command polling and RHI frame advancement continue.
     std::unique_ptr<MacroMCZmqServer> zmq_server_;
+    bool zmq_initialized_ = false;
     std::atomic<bool> render_suspended_{false};
     std::atomic<bool> one_frame_rendering_requested_{false};
     std::atomic<bool> debug_shader_reload_requested_{false};

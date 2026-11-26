@@ -18,6 +18,7 @@
 #include <renderer/r_geometry_buffer.h>
 
 #include "r_view_common.h"
+#include "r_debug.h"
 
 MI_NAMESPACE_BEGIN
 
@@ -75,6 +76,9 @@ void Renderer::Render_PrepareGigaVoxel(RendererView * view, [[maybe_unused]] Ren
     auto & data = ctx.giga_voxel_vc;
     data.draw_invocation_sorting_headers.clear();
     data.draw_indirect_commands.clear();
+    data.lod_debug_rows.clear();
+    data.d_lod_debug_rows = nullptr;
+    const bool collect_lod_debug = IsGigaVoxelLODDebugViewEnabled();
     // TODO per-subchunk culling for VC.
     auto SpawnDraws = [&] {
         for (auto & e : ctx.visible_renderables) {
@@ -87,6 +91,11 @@ void Renderer::Render_PrepareGigaVoxel(RendererView * view, [[maybe_unused]] Ren
                 if (!h.valid || h.IsEmpty() || !gv->IsChunkRasterVisible(id)) continue;
                 const auto * subchunks = gv->GetChunkSubchunkDrawRanges(id);
                 if (!subchunks) continue;
+                if (collect_lod_debug) {
+                    const int32_t level = gv->GetLFCLevel(id);
+                    data.lod_debug_rows.emplace_back(
+                        h.chunk_header_index, level >= 0 ? static_cast<uint32_t>(level) : 0xFu);
+                }
                 for (const auto & subchunk : *subchunks) {
                     if (subchunk.index_count == 0 || subchunk.vertex_count == 0) {
                         continue; // never draw an empty / non-existent subchunk
@@ -148,6 +157,18 @@ void Renderer::Render_PrepareGigaVoxel(RendererView * view, [[maybe_unused]] Ren
         // and prevent debug read-before-write warnings when the buffers are later bound for indirect draws.
         view->upload_context_.AddExtraBarrier(data.d_draw_commands.Raw());
         view->upload_context_.AddExtraBarrier(data.d_renderable_chunk_indices.Raw());
+    }
+
+    if (collect_lod_debug && !data.lod_debug_rows.empty()) {
+        std::sort(data.lod_debug_rows.begin(), data.lod_debug_rows.end(),
+            [](const glm::uvec2 & a, const glm::uvec2 & b) { return a.x < b.x; });
+        data.d_lod_debug_rows = RDGBuffer::Create(
+            RHIBufferUsageFlagBits::kStorage,
+            sizeof(glm::uvec2) * data.lod_debug_rows.size());
+        data.d_lod_debug_rows->SetName("GigaVoxelLODDebugRows");
+        view->upload_context_.Add(data.d_lod_debug_rows.Raw(), data.lod_debug_rows.data(),
+            sizeof(glm::uvec2) * data.lod_debug_rows.size());
+        view->upload_context_.AddExtraBarrier(data.d_lod_debug_rows.Raw());
     }
 }
 

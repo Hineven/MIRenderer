@@ -7,6 +7,8 @@
 #include "rdg/rdg_shader.h"
 #include "rdg/rdg_builder.h"
 #include "rdg/rdg_cmd.h"
+#include "rdg/rdg_helper.h"
+#include "rhi/rhi_buffer.h"
 #include "renderer/mi_cvar.h"
 #include "renderer/mi_renderer.h"
 #include "r_view_common.h"
@@ -36,6 +38,19 @@ public:
 };
 
 IMPLEMENT_RDG_COMPUTE_SHADER(ComputeHiZBufferShader, "mi/renderer/shaders/HiZBuffer.hlsl", "ComputeHiZBuffer");
+
+class RasterDepthBoundsShader : public RDGShader {
+public:
+    BEGIN_SHADER_PARAMETERS(Params)
+        SHADER_RESOURCE_PARAMETER(Texture2D, InDepthBuffer)
+        SHADER_RESOURCE_PARAMETER(RWStructuredBuffer, RWOutDepthBounds)
+    END_SHADER_PARAMETERS()
+    RDG_SHADER_USE_PARAMETERS(Params)
+    DECLARE_SHADER()
+    constexpr static uint32_t kTileSize = 16;
+};
+IMPLEMENT_RDG_COMPUTE_SHADER(RasterDepthBoundsShader,
+    "mi/renderer/shaders/RasterDepthBounds.hlsl", "ComputeRasterDepthBounds");
 
 void Renderer::Render_ComputeHiZBuffer(
     [[maybe_unused]] RendererView * view, RenderGraphBuilder & builder
@@ -94,6 +109,27 @@ void Renderer::Render_ComputeHiZBuffer(
             }
         )->SetName("ComputeHiZBuffer Level " + std::to_string(level));
     }
+
+    if (view->film_width_ == 0 || view->film_height_ == 0) return;
+    const uint64_t frame_index = RHI::Get().GetFrameIndex();
+    auto & readback_slot = view->PrepareRasterDepthBoundsReadback(frame_index);
+    const glm::uvec2 dimensions = readback_slot.dimensions;
+    const size_t byte_size = static_cast<size_t>(dimensions.x) * dimensions.y * sizeof(glm::vec2);
+    auto depth_bounds = RDGBuffer::Create(RHIBufferUsageFlagBits::kStorage, byte_size);
+    depth_bounds->SetName("Raster Depth Bounds");
+    depth_bounds->SetExport();
+    auto shader = lib.GetShader<RasterDepthBoundsShader>();
+    auto params = builder.Allocate<RasterDepthBoundsShader::ShaderParameters>();
+    params->InDepthBuffer = view->g_buffer_->G_depth_.Raw();
+    params->RWOutDepthBounds = depth_bounds.Raw();
+    const uint32_t groups_x = DivideAndRoundUp(dimensions.x, RasterDepthBoundsShader::kTileSize);
+    const uint32_t groups_y = DivideAndRoundUp(dimensions.y, RasterDepthBoundsShader::kTileSize);
+    builder.AddPass<RasterDepthBoundsShader>({}, shader, params,
+        [shader, params, groups_x, groups_y](RDGPass * pass, RHICommandQueueGraphics & queue) {
+            RDGCommandHelper::Dispatch(queue, shader, pass->GetParameterTableId(), groups_x, groups_y);
+        })->SetName("Compute Raster Depth Bounds");
+    Helpers::ReadbackWithRDG(builder, depth_bounds.Raw(), 0,
+        RHIBufferSpan {readback_slot.buffer.Raw(), 0, byte_size});
 }
 
 MI_NAMESPACE_END

@@ -61,6 +61,21 @@ TEST(ProfilerTest, TimerAccumulatesMultipleCalls) {
     EXPECT_LE(avg, static_cast<double>(m->max_ns));
 }
 
+TEST(ProfilerTest, RecordTimerAcceptsExternalIntervals) {
+    auto prof = Profiler::Create();
+    prof->RecordTimer("queue", 2500);
+    prof->RecordTimer("queue", 1500);
+    prof->MergeFrame();
+    const auto* m = FindMetric(prof->GetSnapshot(), "queue");
+    ASSERT_NE(m, nullptr);
+    EXPECT_EQ(m->type, MetricType::kTimer);
+    EXPECT_EQ(m->total_ns, 4000u);
+    EXPECT_EQ(m->call_count, 2u);
+    EXPECT_EQ(m->min_ns, 1500u);
+    EXPECT_EQ(m->max_ns, 2500u);
+    EXPECT_EQ(m->last_ns, 1500u);
+}
+
 TEST(ProfilerTest, CounterAccumulatesAcrossFrames) {
     auto prof = Profiler::Create();
     prof->Increment("chunks", 3);

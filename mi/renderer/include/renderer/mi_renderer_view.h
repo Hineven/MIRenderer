@@ -7,6 +7,9 @@
 #ifndef MI_RENDERER_VIEW_H
 #define MI_RENDERER_VIEW_H
 
+#include <array>
+#include <vector>
+
 #include <core/util/alloc.h>
 #include <rhi/rhi_fwd.h>
 #include <rhi/rhi_desc.h>
@@ -105,6 +108,26 @@ struct RendererView {
     // Mipmapped G_flags_ using bitwise OR, has the same dimensions as hzb_
     TRef<RDGTexture> or_flags_;
 
+    struct RasterDepthBoundsReadbackSlot {
+        TRef<RHIBuffer> buffer;
+        glm::uvec2 dimensions {};
+        Camera camera {};
+        glm::mat4 world_to_ndc_reversed_z {1.0f};
+        uint64_t frame_index = UINT64_MAX;
+    };
+    struct RasterDepthBoundsSnapshot {
+        std::vector<std::vector<glm::vec2>> pyramid;
+        glm::uvec2 dimensions {};
+        Camera camera {};
+        glm::mat4 world_to_ndc_reversed_z {1.0f};
+        uint64_t frame_index = UINT64_MAX;
+        bool valid = false;
+    };
+    std::array<RasterDepthBoundsReadbackSlot, 3> raster_depth_bounds_readback_slots_;
+    RasterDepthBoundsSnapshot raster_depth_bounds_snapshot_;
+    void ResolveRasterDepthBoundsReadback(uint64_t frame_index);
+    RasterDepthBoundsReadbackSlot & PrepareRasterDepthBoundsReadback(uint64_t frame_index);
+
     // Shared world radiance cache data
     TRef<WorldRadianceCacheData> world_cache_;
     // Shared data for light sampling
@@ -166,6 +189,7 @@ struct RendererView {
         TRef<RDGTexture> visualize_ray_tracing_scene_output_;
         TRef<RDGTexture> visualize_traced_rays_output_;
         TRef<RDGTexture> visualize_world_cache_output_;
+        TRef<RDGTexture> visualize_gigavoxel_lod_output_;
         TRef<RDGTexture> visualize_spatial_positions_output_;
     } debug_views_;
 

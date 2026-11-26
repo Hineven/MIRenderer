@@ -19,8 +19,9 @@
 //   - Grid cell (i,j) center sits at world (x,z) =
 //     (center_x-extent/2 + (i+0.5)*cell,
 //      center_z-extent/2 + (j+0.5)*cell); row-major j*W+i.
-//   - Generation is deterministic for a given config; results are cached to a
-//     binary file keyed by seed + config hash.
+//   - Generation is deterministic for a given config. At runtime the result is
+//     persisted inside the world archive (compressed per plane, keyed by config
+//     hash); the offline tool uses a standalone raw .bin cache (Save/Load).
 //   - Sampling outside the domain uses C0 edge extension (boundary value plus
 //     the continuation of the un-eroded synthesis field).
 //   - Generate() may run on any thread; it uses the TaskGraph for row-parallel
@@ -382,6 +383,24 @@ private:
     }
 };
 
+// Codec ids for the compressed archive serialization (independent of the raw
+// offline .bin cache format).
+inline constexpr uint32_t kMacroTerrainCodecZstd = 1;
+
+// Compressed, per-plane serialization used to persist macro terrain inside the
+// world archive. Each plane is zstd-compressed independently so no single blob
+// approaches SQLite's 1 GB limit. Plane order matches VisitPlanes; the raw
+// offline .bin cache (Save/Load) keeps its own uncompressed format.
+struct SerializedMacroTerrain {
+    uint64_t seed = 0;
+    uint64_t config_hash = 0;
+    int32_t width = 0;
+    int32_t height = 0;
+    uint32_t plane_format_version = 0;
+    uint32_t codec = 0;
+    std::vector<std::vector<uint8_t>> planes;
+};
+
 // =============================================================================
 // MacroTerrainGenerator — offline / startup pipeline driver.
 // =============================================================================
@@ -401,6 +420,13 @@ public:
     static bool Save(const MacroTerrainData& data, const std::string& path);
     static std::unique_ptr<MacroTerrainData> Load(
         const std::string& path, const MacroTerrainConfig& config);
+
+    // Compressed per-plane (de)serialization for archive persistence. Serialize
+    // throws std::runtime_error on compression failure. Deserialize returns
+    // nullptr on codec/version/seed/config-hash/dimension mismatch or corruption.
+    static SerializedMacroTerrain Serialize(const MacroTerrainData& data);
+    static std::unique_ptr<MacroTerrainData> Deserialize(
+        const SerializedMacroTerrain& serialized, const MacroTerrainConfig& config);
 
     static uint64_t ConfigHash(const MacroTerrainConfig& config);
     // Content hashes make bit-exact optimization checks directly comparable

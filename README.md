@@ -14,6 +14,7 @@
 * `gtest`
 * `cpptrace`
 * `xxhash`
+* `sqlite3`
 * `cgltf`
 * `happly`
 * `nlohmann-json`

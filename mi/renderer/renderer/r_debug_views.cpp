@@ -25,9 +25,20 @@ MI_NAMESPACE_BEGIN
     static CVar<int> CVar_DebugViewMode(
     "r.debug.view_mode",
     "Debug view mode. 0: visualize raytracing scene, 1: visualize traced rays, "
+    "2: world cache, 3: GigaVoxel raster LOD, 4: spatial positions, "
     "5: cloud channel (requires r.cloud.enable 1)",
     0
 );
+
+static CVar<bool> CVar_DebugGigaVoxelLODBoundaries(
+    "r.debug.gigavoxel_lod_boundaries",
+    "Show chunk boundaries in the GigaVoxel raster LOD debug view.",
+    true
+);
+
+bool IsGigaVoxelLODDebugViewEnabled() {
+    return CVar_DebugViewMode.Get() == 3;
+}
 
 static CVar<int> CVar_DebugViewVisualizeRayColors(
     "r.debug.visualize_ray_colors",
@@ -157,6 +168,28 @@ public:
 
 IMPLEMENT_RDG_COMPUTE_SHADER(VisualizeWorldCacheShader, "mi/renderer/shaders/VisualizeWorldCache.hlsl", "VisualizeWorldCache")
 
+class VisualizeGigaVoxelLODShader : public RDGShader {
+public:
+    struct VisualizeGigaVoxelLODUB {
+        uint32_t RowCount;
+        uint32_t ShowNodeBoundaries;
+        glm::uvec2 Padding;
+    };
+
+    BEGIN_SHADER_PARAMETERS(Params)
+        SHADER_UNIFORM_BUFFER(ViewCommonShaderParameters, View)
+        SHADER_UNIFORM_BUFFER(VisualizeGigaVoxelLODUB, UB)
+        SHADER_RESOURCE_PARAMETER(Texture2D, G_Depth)
+        SHADER_RESOURCE_PARAMETER(Texture2D, G_Visibility)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, GigaVoxelLODRows)
+        SHADER_RESOURCE_PARAMETER(RWTexture2D, RWDebugOutputTexture)
+    END_SHADER_PARAMETERS()
+    RDG_SHADER_USE_PARAMETERS(Params)
+    DECLARE_SHADER()
+};
+
+IMPLEMENT_RDG_COMPUTE_SHADER(VisualizeGigaVoxelLODShader, "mi/renderer/shaders/VisualizeGigaVoxelLOD.hlsl", "VisualizeGigaVoxelLOD")
+
 class VisualizeSpatialPositionsShader : public RDGShader {
 public:
     BEGIN_SHADER_PARAMETERS(Params)
@@ -277,6 +310,34 @@ void Renderer::Render_DebugView(RendererView *view, RenderGraphBuilder &builder)
         params->HashGrids_UB = HashGrids_UB;
         Helpers::AddComputePass(builder, shader, params, DivideAndRoundUp(view->film_width_, 8), DivideAndRoundUp(view->film_height_, 8));
     }
+    // Visualize the actual raster LOD of each GigaVoxel pixel.
+    if (IsGigaVoxelLODDebugViewEnabled()) {
+        view->debug_views_.visualize_gigavoxel_lod_output_ = builder.CreateTexture2D(
+            view->film_width_, view->film_height_, PixelFormatType::kR16G16B16A16_FLOAT,
+            RHITextureUsageFlagBits::kUnorderedAccess | RHITextureUsageFlagBits::kShaderResource
+            | RHITextureUsageFlagBits::kRenderTarget | RHITextureUsageFlagBits::kTransfer);
+        view->debug_views_.visualize_gigavoxel_lod_output_->SetName("Debug Vis GigaVoxel LOD");
+        const auto & data = ctx.giga_voxel_vc;
+        if (data.d_lod_debug_rows) {
+            auto shader = RDGShaderLibrary::Get().GetShader<VisualizeGigaVoxelLODShader>();
+            auto params = builder.Allocate<VisualizeGigaVoxelLODShader::Params>();
+            params->View = view->view_common_params_;
+            auto UB = builder.Allocate<VisualizeGigaVoxelLODShader::VisualizeGigaVoxelLODUB>();
+            UB->RowCount = static_cast<uint32_t>(data.lod_debug_rows.size());
+            UB->ShowNodeBoundaries = CVar_DebugGigaVoxelLODBoundaries.Get() ? 1 : 0;
+            UB->Padding = glm::uvec2 {0};
+            params->UB = UB;
+            params->G_Depth = view->g_buffer_->G_depth_.Raw();
+            params->G_Visibility = view->g_buffer_->G_visibility_.Raw();
+            params->GigaVoxelLODRows = data.d_lod_debug_rows.Raw();
+            params->RWDebugOutputTexture = view->debug_views_.visualize_gigavoxel_lod_output_.Raw();
+            Helpers::AddComputePass(builder, shader, params,
+                DivideAndRoundUp(view->film_width_, 8), DivideAndRoundUp(view->film_height_, 8));
+        } else {
+            Helpers::Clear(builder, view->debug_views_.visualize_gigavoxel_lod_output_.Raw(),
+                glm::vec4 {0, 0, 0, 1});
+        }
+    }
     // Visualize spatial positions
     {
         auto dbg_persistent = view->persistent_data_->debug_persistent_data_;
@@ -313,6 +374,7 @@ void Renderer::Render_DebugView(RendererView *view, RenderGraphBuilder &builder)
     } else if (CVar_DebugViewMode.Get() == 2) {
         Helpers::CopyTexture(builder, view->debug_views_.visualize_world_cache_output_.Raw(), view->debug_output_.Raw());
     } else if (CVar_DebugViewMode.Get() == 3) {
+        Helpers::CopyTexture(builder, view->debug_views_.visualize_gigavoxel_lod_output_.Raw(), view->debug_output_.Raw());
     } else if (CVar_DebugViewMode.Get() == 4) {
         Helpers::CopyTexture(builder, view->debug_views_.visualize_spatial_positions_output_.Raw(), view->debug_output_.Raw());
     } else if (CVar_DebugViewMode.Get() == 5 && view->cloud_lighting_) {

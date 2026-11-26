@@ -343,6 +343,9 @@ protected:
             TRef<RDGBuffer> d_draw_commands;
             // (RenderableIndex, GlobalChunkIndex) per draw, for the VS.
             TRef<RDGBuffer> d_renderable_chunk_indices;
+            // Sorted (chunk_header_index, level) rows derived from actual raster draws.
+            std::vector<glm::uvec2> lod_debug_rows;
+            TRef<RDGBuffer> d_lod_debug_rows;
         } giga_voxel_vc;
 
         struct LightStructure {

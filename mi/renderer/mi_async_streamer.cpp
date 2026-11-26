@@ -220,6 +220,18 @@ void AsyncStreamer::Flush() {
     if (state_->current_batch) SubmitCurrentBatch();
 }
 
+size_t AsyncStreamer::GetInFlightBatchCount() const {
+    return state_->in_flight_batches.size();
+}
+
+size_t AsyncStreamer::GetCachedRequestCount() const {
+    return state_->cached_requests.size();
+}
+
+size_t AsyncStreamer::GetFreeStagingPageCount() const {
+    return state_->free_pages.size();
+}
+
 TRef<AsyncStreamRequest> AsyncStreamer::TryUpload(
     std::span<const AsyncUploadDesc> uploads, AsyncStreamCachePolicy cache_policy) {
     assert(IsRenderThread());

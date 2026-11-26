@@ -23,7 +23,7 @@
 #include <rhi/rhi_desc.h>
 #include <rhi/rhi_types.h>
 
-#include "../../shaders/shared/SharedGigaVoxel.hlsl"
+#include <renderer/../../shaders/shared/SharedGigaVoxel.hlsl>
 
 MI_NAMESPACE_BEGIN
 
@@ -224,6 +224,16 @@ public:
     // ---- GPU access (for BLAS build / visibility buffer binding) ----
     RHIBuffer * GetGPUVertexBuffer() const { return gpu_vertex_buffer_.Raw(); }
     RHIBuffer * GetGPUIndexBuffer()  const { return gpu_index_buffer_.Raw(); }
+
+    // Cold-arena occupancy in elements: the allocation frontier and the
+    // capacity, per stream. For diagnostics.
+    void GetColdUsage(size_t & vertex_top, size_t & vertex_end,
+                      size_t & index_top, size_t & index_end) const {
+        vertex_top = cold_vertex_arena_->GetTop();
+        vertex_end = cold_vertex_arena_->GetEnd();
+        index_top = cold_index_arena_->GetTop();
+        index_end = cold_index_arena_->GetEnd();
+    }
     // Per-chunk geometry header buffer (GigaVoxelChunkHeader rows), bound as
     // the GigaVoxelChunkHeaderBuffer SRV for visibility decode + RT hits.
     RHIBuffer * GetGPUChunkHeaderBuffer() const { return gpu_chunk_header_buffer_.Raw(); }

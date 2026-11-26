@@ -5,6 +5,7 @@ find_package(unofficial-sqlite3 CONFIG REQUIRED)
 
 add_library(macromc_archive STATIC
     src/archive.cpp
+    src/archive_store.cpp
 )
 
 target_include_directories(macromc_archive PUBLIC

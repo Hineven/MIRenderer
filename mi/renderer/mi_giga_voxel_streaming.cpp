@@ -87,16 +87,27 @@ const GigaVoxel::LFCNodeRecord * GigaVoxel::FindLFCNode(GigaVoxelChunkId id) con
     return node != lfc_nodes_.end() ? &node->second : nullptr;
 }
 
+int32_t GigaVoxel::GetLFCLevel(GigaVoxelChunkId id) const {
+    const auto key = lfc_id_to_key_.find(id);
+    return key == lfc_id_to_key_.end() ? -1 : key->second.level;
+}
+
 bool GigaVoxel::IsChunkRasterVisible(GigaVoxelChunkId id) const {
     const auto key = lfc_id_to_key_.find(id);
-    if (key == lfc_id_to_key_.end()) return true;
+    if (key == lfc_id_to_key_.end()) {
+        const auto * record = FindChunkRecord(id);
+        return !record || !lfc_raster_suppressed_exact_.contains({record->coord, 0});
+    }
     return std::find(lfc_raster_selection_.begin(), lfc_raster_selection_.end(), key->second)
         != lfc_raster_selection_.end();
 }
 
 bool GigaVoxel::IsChunkRTVisible(GigaVoxelChunkId id) const {
     const auto key = lfc_id_to_key_.find(id);
-    if (key == lfc_id_to_key_.end()) return true;
+    if (key == lfc_id_to_key_.end()) {
+        const auto * record = FindChunkRecord(id);
+        return !record || !lfc_rt_suppressed_exact_.contains({record->coord, 0});
+    }
     return std::find(lfc_rt_selection_.begin(), lfc_rt_selection_.end(), key->second)
         != lfc_rt_selection_.end();
 }
@@ -112,18 +123,23 @@ GigaVoxelChunkDebugInfo GigaVoxel::GetChunkDebugInfo(GigaVoxelChunkId id) const 
     auto * record = FindChunkRecord(id);
     if (!record) return info;
     info.valid = true;
-    info.device_valid = record->current != nullptr;
+    const auto * lfc_node = FindLFCNode(id);
+    info.device_valid = lfc_node ? lfc_node->current_mesh_valid : record->current != nullptr;
+    info.device_empty = lfc_node && lfc_node->current_mesh_valid && lfc_node->current_mesh_empty;
     info.stream_state = record->stream_state;
     info.generation = record->generation;
     info.host_revision = record->host.revision;
     info.local_aabb = record->current ? record->current->local_aabb : record->host.local_aabb;
     info.distance_to_camera = record->distance_to_camera;
-    info.host_valid = !record->host.IsEmpty();
+    info.host_valid = lfc_node ? lfc_node->host_mesh_valid : !record->host.IsEmpty();
     info.residency_required = record->residency_required;
     info.representation = record->target_representation;
     if (const auto partition = chunk_partitions_.find(id); partition != chunk_partitions_.end()) {
         info.representation = partition->second.representation;
         info.partition_id = partition->second.id;
+    }
+    if (lfc_node && lfc_node->current_mesh_valid) {
+        info.device_revision = lfc_node->current_mesh_revision;
     }
     if (record->current) {
         info.residency = record->current->handle.residency;
@@ -147,7 +163,7 @@ GigaVoxelUpdateResult GigaVoxel::StartChunkUpload(GigaVoxelChunkId, ChunkRecord 
         static_cast<uint32_t>(host.indices.size()), GigaVoxelChunkResidency::kCold);
     if (!payload->handle.valid) {
         return allocator->CanGrowGigaVoxelStreamingBuffers()
-            ? GigaVoxelUpdateResult::kOutOfMemory : GigaVoxelUpdateResult::kStreamingBusy;
+            ? GigaVoxelUpdateResult::kOutOfMemory : GigaVoxelUpdateResult::kStreamingGrowthBlocked;
     }
     payload->handle.coord = record.coord;
     payload->handle.material_mode = record.target_representation == GigaVoxelChunkRepresentation::kLFC
@@ -168,8 +184,13 @@ GigaVoxelUpdateResult GigaVoxel::StartChunkUpload(GigaVoxelChunkId, ChunkRecord 
         ->AllocateRefCounted(subchunk_count).first;
     payload->subchunks.materials_device = GetChunkMaterialBuffer()
         ->AllocateRefCounted(static_cast<uint32_t>(host.triangle_materials.size())).first;
-    if (!payload->subchunks.subchunks_device || !payload->subchunks.materials_device)
-        return GigaVoxelUpdateResult::kStreamingBusy;
+    // The arrays grow by replacing their buffers, under the same gate as the
+    // geometry heap. A refused growth waits for the gate; a failure with the
+    // gate open is final for this attempt.
+    if (!payload->subchunks.subchunks_device || !payload->subchunks.materials_device) {
+        return allocator->CanGrowGigaVoxelStreamingBuffers()
+            ? GigaVoxelUpdateResult::kOutOfMemory : GigaVoxelUpdateResult::kStreamingGrowthBlocked;
+    }
 
     payload->subchunks.subchunks.reserve(subchunk_count);
     payload->subchunks.draw_ranges.reserve(subchunk_count);
@@ -229,8 +250,7 @@ GigaVoxelUpdateResult GigaVoxel::StartChunkUpload(GigaVoxelChunkId, ChunkRecord 
         + device_meta.size() * sizeof(GigaVoxelChunkNonEmptySubchunkMetadata)
         + sizeof(GigaVoxelChunkHeader);
 
-    if (!allocator->CanStartGigaVoxelStreamingUpload())
-        return GigaVoxelUpdateResult::kStreamingBusy;
+    if (!allocator->CanStartGigaVoxelStreamingUpload()) return GigaVoxelUpdateResult::kStreamingGrowthBlocked;
     allocator->BeginGigaVoxelStreamingUpload();
     auto request = Renderer::Get().GetAsyncStreamer().TryUpload(uploads);
     if (!request) {
@@ -248,16 +268,22 @@ GigaVoxelUpdateResult GigaVoxel::StartChunkUpload(GigaVoxelChunkId, ChunkRecord 
 }
 
 void GigaVoxel::RetireDevicePayload(GigaVoxelChunkId id, ChunkRecord & record) {
-    if (!record.current) return;
+    auto * lfc_node = FindLFCNode(id);
+    if (!record.current && (!lfc_node || !lfc_node->current_mesh_valid)) return;
     chunk_blas_dirty_.erase(id);
     chunk_handles_.erase(id);
     ReleaseChunkPartition(id);
     record.current = {};
+    if (lfc_node) {
+        lfc_node->current_mesh_valid = false;
+        lfc_node->current_mesh_empty = false;
+        lfc_node->current_mesh_revision = 0;
+        lfc_node->current_source_revision = 0;
+    }
     record.stream_state = record.pending ? GigaVoxelDeviceStreamState::kEvicting
                                          : GigaVoxelDeviceStreamState::kHostOnly;
     aabb_dirty_ = true;
-    const bool lfc = FindLFCNode(id) != nullptr;
-    if (!lfc) BumpInstancesRevision();
+    if (!lfc_node) BumpInstancesRevision();
     else if (IsChunkRTVisible(id)) ++lfc_rt_instances_revision_;
     SetDirty();
 }
@@ -271,6 +297,8 @@ void GigaVoxel::EvictDevice(GigaVoxelChunkId id, ChunkRecord & record) {
 
 void GigaVoxel::PublishDevicePayload(
     GigaVoxelChunkId id, ChunkRecord & record, TRef<DevicePayload> payload) {
+    auto * lfc_node = FindLFCNode(id);
+    const uint64_t lfc_source_revision = lfc_node ? lfc_node->pending_source_revision : 0;
     RetireDevicePayload(id, record);
     UpdateChunkPartition(id, record.coord, record.target_representation);
     record.current = std::move(payload);
@@ -278,14 +306,20 @@ void GigaVoxel::PublishDevicePayload(
     if (record.pending == record.current) {
         record.pending = {};
         record.upload = {};
+        if (lfc_node) lfc_node->pending_source_revision = 0;
+    }
+    if (lfc_node) {
+        lfc_node->current_mesh_valid = true;
+        lfc_node->current_mesh_empty = false;
+        lfc_node->current_mesh_revision = record.current->revision;
+        lfc_node->current_source_revision = lfc_source_revision;
     }
     record.stream_state = record.pending ? GigaVoxelDeviceStreamState::kUploading
                                          : GigaVoxelDeviceStreamState::kResident;
     chunk_blas_dirty_.insert(id);
     aabb_dirty_ = true;
     ++streaming_stats_.uploads_published;
-    const bool lfc = FindLFCNode(id) != nullptr;
-    if (!lfc) BumpInstancesRevision();
+    if (!lfc_node) BumpInstancesRevision();
     else if (IsChunkRTVisible(id)) ++lfc_rt_instances_revision_;
     SetDirty();
 }
@@ -506,10 +540,13 @@ void GigaVoxel::TickChunkStreaming(const glm::vec3 & camera_position, const Tran
     std::sort(candidates.begin(), candidates.end(), [](const auto & a, const auto & b) {
         return a.second->distance_to_camera < b.second->distance_to_camera;
     });
+    const bool may_start = OrderUploadCandidates(
+        candidates, [](const auto & candidate) { return candidate.first; }, false);
     size_t upload_bytes = 0;
     uint32_t uploads = 0;
     for (const auto & [id, record] : candidates) {
-        if (uploads >= streaming_config_.max_uploads_per_frame
+        if (!may_start
+            || uploads >= streaming_config_.max_uploads_per_frame
             || upload_bytes >= streaming_config_.max_upload_bytes_per_frame)
             break;
         const size_t source_bytes = record->host.GetSourceBytes();
@@ -519,7 +556,9 @@ void GigaVoxel::TickChunkStreaming(const glm::vec3 & camera_position, const Tran
             && tfc_bytes + source_bytes > streaming_config_.tfc_device_budget_bytes)
             continue;
         const auto result = StartChunkUpload(id, *record);
-        if (result == GigaVoxelUpdateResult::kStreamingBusy) break;
+        NoteUploadResult(id, result);
+        if (result == GigaVoxelUpdateResult::kStreamingGrowthBlocked
+            || result == GigaVoxelUpdateResult::kStreamingBusy) break;
         if (result != GigaVoxelUpdateResult::kSuccess) continue;
         upload_bytes += source_bytes;
         ++uploads;

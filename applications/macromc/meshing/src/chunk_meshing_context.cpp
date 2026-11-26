@@ -14,6 +14,7 @@
 #include "core/infra.h"
 #include "profiler/profiler.h"
 #include "world/chunk_coord.h"
+#include "world/chunk_registry.h"
 
 MACROMC_MESHING_NAMESPACE_BEGIN
 
@@ -64,14 +65,9 @@ mi::TRef<ChunkMeshingContext> ChunkMeshingContext::Create(const BlockRegistry& r
     return mi::TRef<ChunkMeshingContext>(new ChunkMeshingContext(registry));
 }
 
-uint32_t ChunkMeshingContext::ComputePriority(ChunkCoord a, ChunkCoord b, uint32_t max_distance) {
-    // Chebyshev (chessboard) distance in chunk grid; nearer => higher priority.
-    int32_t dx = std::abs(a.x - b.x);
-    int32_t dy = std::abs(a.y - b.y);
-    int32_t dz = std::abs(a.z - b.z);
-    int32_t dist = std::max({dx, dy, dz});
-    if (static_cast<uint32_t>(dist) >= max_distance) return 0;
-    return max_distance - static_cast<uint32_t>(dist);
+mi::TaskPriority ChunkMeshingContext::MeshTaskPriority(ChunkCoord coord,
+                                                         const glm::vec3& camera_position) {
+    return StreamTaskPriority(MakeStreamKey(camera_position, ChunkStreamExtent(coord)));
 }
 
 bool ChunkMeshingContext::RegisterChunk(ChunkCoord coord, mi::TRef<ChunkData> chunk) {
@@ -100,8 +96,14 @@ void ChunkMeshingContext::UnregisterChunk(ChunkCoord coord) {
     if (group) group->CancelAll();
 }
 
-mi::TaskRef ChunkMeshingContext::RequestMesh(ChunkCoord coord, ChunkCoord camera_chunk,
-                                             uint32_t max_priority_distance) {
+mi::TaskRef ChunkMeshingContext::RequestMesh(ChunkCoord coord, ChunkCoord camera_chunk) {
+    const glm::vec3 centre((camera_chunk.x + 0.5f) * static_cast<float>(kChunkSizeX),
+                           (camera_chunk.y + 0.5f) * static_cast<float>(kChunkSizeY),
+                           (camera_chunk.z + 0.5f) * static_cast<float>(kChunkSizeZ));
+    return RequestMesh(coord, centre);
+}
+
+mi::TaskRef ChunkMeshingContext::RequestMesh(ChunkCoord coord, const glm::vec3& camera_position) {
     using namespace MACROMC_WORLD_NAMESPACE;
     // Single-threaded (render/main, S2/S3): no lock. Snapshot the entry + the
     // neighbour TRefs here, then hand them to the worker task.
@@ -118,7 +120,7 @@ mi::TaskRef ChunkMeshingContext::RequestMesh(ChunkCoord coord, ChunkCoord camera
         }
     }
 
-    uint32_t priority = ComputePriority(coord, camera_chunk, max_priority_distance);
+    const mi::TaskPriority priority = MeshTaskPriority(coord, camera_position);
 
     // Capture exactly the chunks that can cull a boundary face. Every in-world
     // face neighbor must be ready before dispatch; treating a missing neighbor
@@ -185,13 +187,14 @@ mi::TaskRef ChunkMeshingContext::RequestMesh(ChunkCoord coord, ChunkCoord camera
     };
 
     auto task = mi::TaskGraph::Get().CreateTask(std::move(body))
-                   .SetPriority(static_cast<mi::TaskPriority>(priority))
+                   .SetPriority(priority)
                    .Done(false);  // attach to the group first; Fire() below
 
     // Attach the task to the chunk's group (single-threaded: no lock).
     it = chunks_.find(coord);
     if (it != chunks_.end()) {
         it->second.pending_task = task;
+        it->second.task_priority = priority;
         if (it->second.task_group) it->second.task_group->Add(task);
     }
 
@@ -200,13 +203,14 @@ mi::TaskRef ChunkMeshingContext::RequestMesh(ChunkCoord coord, ChunkCoord camera
     return task;
 }
 
-void ChunkMeshingContext::UpdatePriorities(ChunkCoord camera_chunk, uint32_t max_priority_distance) {
+void ChunkMeshingContext::UpdatePriorities(const glm::vec3& camera_position) {
     // Single-threaded: no lock. UpdatePriority itself is thread-safe.
     for (auto& [coord, entry] : chunks_) {
-        if (entry.pending_task) {
-            uint32_t prio = ComputePriority(coord, camera_chunk, max_priority_distance);
-            entry.pending_task->UpdatePriority(static_cast<mi::TaskPriority>(prio));
-        }
+        if (!entry.pending_task) continue;
+        const mi::TaskPriority priority = MeshTaskPriority(coord, camera_position);
+        if (priority == entry.task_priority) continue;
+        entry.task_priority = priority;
+        entry.pending_task->UpdatePriority(priority);
     }
 }
 

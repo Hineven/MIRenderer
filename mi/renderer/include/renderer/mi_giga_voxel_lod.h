@@ -42,10 +42,31 @@ GigaVoxelLFCNodeKey GetGigaVoxelLFCParentKey(GigaVoxelLFCNodeKey child);
 GigaVoxelLFCNodeKey GetGigaVoxelLFCChildKey(GigaVoxelLFCNodeKey parent, uint32_t child_index);
 uint32_t GetGigaVoxelLFCChildIndex(GigaVoxelLFCNodeKey parent, GigaVoxelLFCNodeKey child);
 
-// Bit 0 is X, bit 1 is Y and bit 2 is Z. Once a parent covers the full world
-// height, its Y bit is zero for all four children.
+// A child index packs its octant as bit 0 = X, bit 1 = Y, bit 2 = Z, and a
+// child_mask holds one such bit per child. Once a parent covers the full world
+// height (level > kGigaVoxelLFCFullHeightLevel) it no longer splits Y, so only
+// the four Y-bit-clear children (indices 0, 1, 4, 5) exist.
+inline constexpr uint32_t kGigaVoxelLFCChildCount = 8;
+inline constexpr uint32_t kGigaVoxelLFCChildYBit = 1u << 1;
 inline constexpr uint32_t kGigaVoxelLFCEmptyChildMask = 0;
 inline constexpr uint32_t kGigaVoxelLFCAllChildrenMask = 0xFF;
+inline constexpr uint32_t kGigaVoxelLFCHorizontalChildMask = 0x33;
+
+// The full set of geometric children a parent level may have, derived from the
+// same Y-split rule as GetGigaVoxelLFCChildKey. Use it instead of hard-coding
+// 0xFF / 0x33 when validating or enumerating children.
+uint32_t GetGigaVoxelLFCFullChildMask(uint8_t level);
+
+// Visit each geometric child index of a parent level (the bits of its full
+// child mask). Centralizes the full-height Y-split rule so callers never repeat
+// the `child < 8` loop plus a manual Y-bit skip.
+template<typename Fn>
+void ForEachGigaVoxelLFCChild(uint8_t level, Fn && fn) {
+    const uint32_t mask = GetGigaVoxelLFCFullChildMask(level);
+    for (uint32_t child = 0; child < kGigaVoxelLFCChildCount; ++child) {
+        if ((mask & (1u << child)) != 0) fn(child);
+    }
+}
 
 // RGB occupies bits 0..23 and bit 31 is the opaque flag. Atlas entries remain
 // unchanged for VC/TFC.
@@ -54,17 +75,20 @@ FORCEINLINE uint32_t PackGigaVoxelLFCDirectColor(uint32_t r, uint32_t g, uint32_
         | (opaque ? 0x80000000u : 0u);
 }
 
-enum class GigaVoxelLFCSourceKind : uint8_t {
-    kChunkDerived,
-    kFallback,
-    kProvisional,
-};
-
 struct GigaVoxelLFCNodeDesc {
+    // Parent-side topology summary: bit i marks geometric child i (X/Y/Z bit
+    // layout, see kGigaVoxelLFCChildYBit) as possibly non-empty. A child whose
+    // bit is clear is definitively empty: the resolver neither visits, requests
+    // nor registers it, which keeps the sparse tree from materializing air.
+    // Valid bits are exactly GetGigaVoxelLFCFullChildMask(level). This describes
+    // the CHILDREN; non_empty below describes this node's own content.
     uint32_t child_mask = 0;
-    GigaVoxelLFCSourceKind source_kind = GigaVoxelLFCSourceKind::kChunkDerived;
     uint64_t source_revision = 0;
     uint64_t source_fingerprint = 0;
+    // Whether this node's own logical coverage is empty (independent of whether
+    // its mesh has triangles). A registered node can become empty via a same-key
+    // revision update; that KnownEmpty version is a coverage proof. Distinct from
+    // child_mask, which never registers mask-0 children at all.
     bool non_empty = true;
 };
 
@@ -80,6 +104,9 @@ struct GigaVoxelLFCRequest {
     uint64_t minimum_revision = 0;
     float priority = 0.0f;
     GigaVoxelLFCRequestReasonFlags reason_mask {};
+    // Selection reasons keep generation state alive; this bit additionally
+    // requests a host payload upload or re-upload after renderer-side eviction.
+    bool needs_payload = false;
 };
 
 struct GigaVoxelLFCStreamingConfig {
@@ -108,6 +135,8 @@ struct GigaVoxelLFCStreamingConfig {
     uint32_t max_uploads_per_frame = 8;
     uint32_t max_blas_builds_per_frame = 4;
     uint32_t max_host_evictions_per_frame = 16;
+    uint32_t registration_grace_frames = 600;
+    uint32_t max_registration_removals_per_frame = 16;
 };
 
 struct GigaVoxelLFCStreamingStats {
@@ -115,6 +144,8 @@ struct GigaVoxelLFCStreamingStats {
     uint32_t host_nodes {};
     uint32_t uploading_nodes {};
     uint32_t resident_nodes {};
+    // Valid empty current versions satisfy coverage without device payloads.
+    uint32_t empty_nodes {};
     uint32_t ready_uploading_nodes {};
     uint32_t stale_uploading_nodes {};
     uint32_t required_uploading_nodes {};
@@ -123,10 +154,22 @@ struct GigaVoxelLFCStreamingStats {
     uint32_t raster_fallback_nodes {};
     uint32_t rt_fallback_nodes {};
     uint32_t pending_requests {};
+    uint32_t raster_target_nodes {};
+    uint32_t raster_occlusion_queries {};
+    uint32_t raster_occluded_nodes {};
+    uint32_t raster_occlusion_unknown_nodes {};
+    uint64_t raster_depth_frame_index = UINT64_MAX;
+    uint64_t raster_depth_frame_age = UINT64_MAX;
     size_t host_bytes {};
     size_t resident_bytes {};
     size_t pending_bytes {};
     uint64_t rt_instances_revision {};
+    std::array<uint32_t, kGigaVoxelLFCMaxLevel + 1> registered_by_level {};
+    std::array<uint32_t, kGigaVoxelLFCMaxLevel + 1> resident_by_level {};
+    std::array<uint32_t, kGigaVoxelLFCMaxLevel + 1> raster_by_level {};
+    std::array<uint32_t, kGigaVoxelLFCMaxLevel + 1> rt_by_level {};
+    std::array<uint32_t, kGigaVoxelLFCMaxLevel + 1> raster_unresolved_by_level {};
+    std::array<uint32_t, kGigaVoxelLFCMaxLevel + 1> rt_unresolved_by_level {};
 };
 
 // Pure resolver input. The renderer converts its node records to this compact
@@ -134,6 +177,8 @@ struct GigaVoxelLFCStreamingStats {
 struct GigaVoxelLFCResolverNode {
     GigaVoxelLFCNodeKey key {};
     AABB local_aabb {};
+    // Same topology summary as GigaVoxelLFCNodeDesc::child_mask: bit i = child i
+    // possibly non-empty; mask-0 children are definitively empty and skipped.
     uint32_t child_mask = 0;
     bool non_empty = true;
     bool ready = false;
@@ -141,6 +186,24 @@ struct GigaVoxelLFCResolverNode {
     bool externally_covered = false;
     // Ancestors refine around exact leaves instead of drawing over them.
     bool has_external_coverage = false;
+    // A ready version can be a valid empty mesh. Such a version satisfies
+    // coverage without producing a draw.
+    bool drawable = true;
+};
+
+struct GigaVoxelLFCDepthBoundsView {
+    std::span<const std::vector<glm::vec2>> pyramid;
+    glm::uvec2 dimensions {};
+    glm::mat4 world_to_ndc_reversed_z {1.0f};
+};
+
+bool IsGigaVoxelLFCAABBFullyOccluded(
+    const AABB & world_aabb, const GigaVoxelLFCDepthBoundsView & depth);
+
+class GigaVoxelLFCOcclusionQuery {
+public:
+    virtual ~GigaVoxelLFCOcclusionQuery() = default;
+    virtual bool IsFullyOccluded(const AABB & local_aabb) const = 0;
 };
 
 struct GigaVoxelLFCView {
@@ -152,17 +215,42 @@ struct GigaVoxelLFCView {
     float near_plane = 0.1f;
     float far_plane = 1000.0f;
     bool enable_frustum = false;
+    const GigaVoxelLFCOcclusionQuery * occlusion_query = nullptr;
+};
+
+struct GigaVoxelLFCTargetPlan {
+    // The ideal LOD cut. Revisions, readiness and fallback are derived from the
+    // LOD tree rather than stored in the target.
+    std::vector<GigaVoxelLFCNodeKey> selection;
 };
 
 struct GigaVoxelLFCResolveResult {
     std::vector<GigaVoxelLFCNodeKey> selected;
-    // Ready descendants withheld by an incomplete sibling group. Their payloads
-    // must stay resident so the group can finish its atomic switch next frame.
+    // Ready payloads needed to preserve the current split: visible descendants
+    // withheld by an incomplete sibling group, plus off-screen siblings whose
+    // readiness is still required even though they produce no draw this frame.
     std::vector<GigaVoxelLFCNodeKey> retained;
     // Ideal nodes that could not be covered by their own payload. The renderer
     // turns these into host requests only when no current host data can satisfy them.
     std::vector<GigaVoxelLFCNodeKey> unresolved;
+    // Exact L0 leaves withheld while a ready ancestor covers their whole sibling
+    // group. This keeps exact and LFC publication atomic without overlapping draws.
+    std::vector<GigaVoxelLFCNodeKey> suppressed_external;
+    // Every node state needed to prove the published coverage, including empty
+    // children and fully expanded ancestors that produce no draw or retained payload.
+    std::vector<GigaVoxelLFCNodeKey> dependencies;
 };
+
+GigaVoxelLFCTargetPlan ResolveGigaVoxelLFCTargetCoverage(
+    std::span<const GigaVoxelLFCResolverNode> nodes,
+    std::span<const GigaVoxelLFCNodeKey> previous_target,
+    const std::array<float, kGigaVoxelLFCMaxLevel + 1> & split_distances,
+    float hysteresis, const GigaVoxelLFCView & view);
+
+GigaVoxelLFCResolveResult ResolveGigaVoxelLFCPublishedCoverage(
+    const GigaVoxelLFCTargetPlan & target,
+    std::span<const GigaVoxelLFCResolverNode> nodes,
+    const GigaVoxelLFCView & view);
 
 GigaVoxelLFCResolveResult ResolveGigaVoxelLFCCoverage(
     std::span<const GigaVoxelLFCResolverNode> nodes,

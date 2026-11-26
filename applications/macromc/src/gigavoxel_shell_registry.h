@@ -61,12 +61,21 @@ public:
 
     bool Has(ShellId shell) const { return shells_.count(shell) > 0; }
     size_t GetShellCount() const { return shells_.size(); }
+    // Streaming budgets applied to every shell created afterwards. Set before
+    // the first CreateGigaVoxelShellCmd is applied.
+    void SetStreamingConfigs(const mi::GigaVoxelStreamingConfig & exact,
+                             const mi::GigaVoxelLFCStreamingConfig & lfc) {
+        exact_streaming_ = exact;
+        lfc_streaming_ = lfc;
+    }
     GigaVoxelShellDebugStats GetDebugStats() const;
     void DumpDebugInfo() const;
 
 private:
     mi::Scene * scene_ = nullptr;
     std::unordered_map<ShellId, mi::TRef<mi::GigaVoxelInstance>> shells_;
+    mi::GigaVoxelStreamingConfig exact_streaming_ {};
+    mi::GigaVoxelLFCStreamingConfig lfc_streaming_ {};
     // Dense shell index allocator (0..255, the low 8 bits of instance customIndex).
     // One per shell that has a GigaVoxel asset. Recycled on shell destroy.
     // Stored alongside the asset so HandleCommand(Create/Destroy) manages it.

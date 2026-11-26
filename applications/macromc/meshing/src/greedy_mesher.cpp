@@ -6,6 +6,7 @@
 
 #include "meshing/greedy_mesher.h"
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cstring>
@@ -73,6 +74,77 @@ FORCEINLINE uint32_t PackWeldKey(const glm::ivec3 & p) {
 }
 } // namespace
 
+bool GreedyMesher::IsUniformSubchunkHidden(const ChunkData& chunk, uint8_t subchunk_index,
+                                           const VoxelSource& source) const {
+    const SubChunk& sub = chunk.GetSubChunk(subchunk_index);
+    if (!sub.IsUniform()) return false;
+    const BlockId block = chunk.GetPalette().GetBlockData(sub.GetUniformIndex()).id;
+    if (!IsRenderable(block)) return true;
+    const BlockDefinition* def = registry_.GetDefinition(block);
+    if (!def) return true;
+
+    static constexpr BlockFace kPositive[3] = {BlockFace::kPosX, BlockFace::kPosY, BlockFace::kPosZ};
+    static constexpr BlockFace kNegative[3] = {BlockFace::kNegX, BlockFace::kNegY, BlockFace::kNegZ};
+    constexpr int n = static_cast<int>(kSubChunkSize);
+    const int size[3] = {static_cast<int>(kChunkSizeX), static_cast<int>(kChunkSizeY),
+                         static_cast<int>(kChunkSizeZ)};
+    const glm::ivec3 origin = SubChunkIndexToChunkLocalOrigin(subchunk_index);
+    const glm::ivec3 world_origin = ChunkCoordToBlockOrigin(chunk.GetCoord());
+    for (int axis = 0; axis < 3; ++axis) {
+        const int u = (axis + 1) % 3;
+        const int v = (axis + 2) % 3;
+        for (int sign = 0; sign < 2; ++sign) {
+            const bool positive = sign == 0;
+            const BlockFace owner_face = positive ? kPositive[axis] : kNegative[axis];
+            if (!def->IsFaceRendered(owner_face)) continue;
+            const BlockFace front_face = OppositeFace(owner_face);
+            // Interior cells face the block the subchunk itself is made of.
+            if (!IsFaceSolid(block, front_face)) return false;
+
+            // The boundary layer. Inside the chunk it is the outermost layer of
+            // the adjacent subchunk, which is usually empty or uniform itself.
+            const int shell = origin[axis] + (positive ? n : -1);
+            const bool inside = shell >= 0 && shell < size[axis];
+            if (inside) {
+                glm::ivec3 neighbour_origin(0);
+                neighbour_origin[axis] = shell;
+                neighbour_origin[u] = origin[u];
+                neighbour_origin[v] = origin[v];
+                const SubChunk& neighbour = chunk.GetSubChunk(ChunkLocalToSubChunkIndex(
+                    static_cast<uint32_t>(neighbour_origin.x),
+                    static_cast<uint32_t>(neighbour_origin.y),
+                    static_cast<uint32_t>(neighbour_origin.z)));
+                if (neighbour.IsEmpty()) return false;
+                if (neighbour.IsUniform()) {
+                    const BlockId front = chunk.GetPalette().GetBlockData(
+                        neighbour.GetUniformIndex()).id;
+                    if (!IsFaceSolid(front, front_face)) return false;
+                    continue;
+                }
+            }
+            for (int a = 0; a < n; ++a) {
+                for (int b = 0; b < n; ++b) {
+                    glm::ivec3 local(0);
+                    local[axis] = shell;
+                    local[u] = origin[u] + a;
+                    local[v] = origin[v] + b;
+                    BlockId front;
+                    if (inside) {
+                        front = chunk.GetBlockId(static_cast<uint32_t>(local.x),
+                                                  static_cast<uint32_t>(local.y),
+                                                  static_cast<uint32_t>(local.z));
+                    } else {
+                        const glm::ivec3 world = world_origin + local;
+                        front = source.GetBlockIdAtWorld(world.x, world.y, world.z);
+                    }
+                    if (!IsFaceSolid(front, front_face)) return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
 void GreedyMesher::MeshSubChunk(const ChunkData& chunk,
                                 const ChunkCoord& chunk_coord,
                                 uint8_t subchunk_index,
@@ -81,6 +153,10 @@ void GreedyMesher::MeshSubChunk(const ChunkData& chunk,
     (void) chunk_coord; // Neighbor lookup uses chunk.GetCoord(); kept for API symmetry.
     out_mesh.Clear();
     out_mesh.opaque = true;
+    // Below the surface a terrain node is uniform stone subchunks that show
+    // nothing. The full sweep probes all 4096 cells of each six times to find
+    // that out; this test reads six neighbour layers.
+    if (IsUniformSubchunkHidden(chunk, subchunk_index, source)) return;
 
     constexpr int kUnit = static_cast<int>(kSubChunkSize);
     const glm::ivec3 subchunk_origin = SubChunkIndexToChunkLocalOrigin(subchunk_index);
@@ -175,6 +251,8 @@ void GreedyMesher::MeshFaceDirection(const ChunkData& chunk,
     const F neighbor_face = OppositeFace(owner_face);
 
     const glm::ivec3 chunk_origin = ChunkCoordToBlockOrigin(chunk.GetCoord());
+    // Scratch for one sweep layer, reused across the layers.
+    std::vector<uint8_t> merged(cell_count);
 
     for (int L = 0; L < sweep_count; ++L) {
         for (int iu = 0; iu < n_u; ++iu) {
@@ -218,7 +296,7 @@ void GreedyMesher::MeshFaceDirection(const ChunkData& chunk,
         }
 
         // Greedy merge of the mask: merge contiguous same-owner cells into quads.
-        std::vector<uint8_t> merged(cell_count, 0);
+        std::fill(merged.begin(), merged.end(), 0);
         for (int iu = 0; iu < n_u; ++iu) {
             for (int iv = 0; iv < n_v; ++iv) {
                 const size_t cell = static_cast<size_t>(iu) * n_v + iv;

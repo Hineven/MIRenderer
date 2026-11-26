@@ -11,6 +11,8 @@
 
 MI_NAMESPACE_BEGIN
 
+bool IsGigaVoxelLODDebugViewEnabled();
+
 struct DebugPersistentData : public RefCounted<> {
     TRef<RDGBuffer> visualize_spatial_positions_;
     TRef<RDGBuffer> visualize_spatial_positions_count_;

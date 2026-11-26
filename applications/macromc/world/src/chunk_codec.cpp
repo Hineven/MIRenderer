@@ -93,7 +93,15 @@ private:
 
 std::vector<uint8_t> EncodeChunk(const ChunkData & chunk) {
     std::vector<uint8_t> out;
-    out.reserve(kHeaderSize + Palette::kMaxSize * 4 + kSubChunksPerChunk * (4 + kBlocksPerSubChunk));
+    // Only mixed subchunks carry block data. Reserving the worst case asked
+    // for about 135 KB per chunk, a large-allocation path on Windows that
+    // contends with the worker threads; callers encode on the gameplay thread.
+    size_t mixed = 0;
+    for (size_t i = 0; i < kSubChunksPerChunk; ++i) {
+        if (chunk.GetSubChunk(static_cast<uint8_t>(i)).IsMixed()) ++mixed;
+    }
+    out.reserve(kHeaderSize + Palette::kMaxSize * 4 + kSubChunksPerChunk * 4
+        + mixed * kBlocksPerSubChunk);
     out.insert(out.end(), std::begin(kMagic), std::end(kMagic));
     WriteU16(out, kChunkCodecVersion);
     WriteU16(out, static_cast<uint16_t>(kHeaderSize));

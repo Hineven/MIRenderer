@@ -106,6 +106,9 @@ public:
         uint64_t begin_ns_ = 0;
     };
     ScopeHandle Scope(const char* name);
+    // Records an interval whose begin timestamp was captured elsewhere, such as
+    // request queue latency. Scope() covers synchronous regions directly.
+    void RecordTimer(const char* name, uint64_t elapsed_ns);
 
     // --- Counter (monotonic). Adds delta to the named metric.
     void Increment(const char* name, uint64_t delta = 1);

@@ -50,6 +50,14 @@ int main(int argc, char** argv) {
         .help("Window and UI scale; scene rendering keeps the base 1280x720 resolution")
         .default_value(cfg.window_scale)
         .scan<'f', float>();
+    program.add_argument("--view-distance")
+        .help("View distance in meters; camera far is clamped to at least 64 km")
+        .default_value(cfg.view_distance_m)
+        .scan<'f', float>();
+    program.add_argument("--lfc-root-level")
+        .help("Highest LFC level seeded around the player (3-11)")
+        .default_value(static_cast<int>(cfg.lfc_root_level))
+        .scan<'i', int>();
     program.add_argument("--no-shader-popup")
         .help("Disable modal shader-compilation error popups")
         .default_value(false)
@@ -57,8 +65,16 @@ int main(int argc, char** argv) {
     try {
         program.parse_args(argc, argv);
         cfg.window_scale = program.get<float>("--scale");
+        cfg.view_distance_m = program.get<float>("--view-distance");
+        cfg.lfc_root_level = static_cast<uint32_t>(program.get<int>("--lfc-root-level"));
         if (!std::isfinite(cfg.window_scale) || cfg.window_scale <= 0.0f) {
             throw std::runtime_error("--scale must be a finite positive number");
+        }
+        if (!std::isfinite(cfg.view_distance_m) || cfg.view_distance_m < 512.0f) {
+            throw std::runtime_error("--view-distance must be at least 512 meters");
+        }
+        if (cfg.lfc_root_level < 3 || cfg.lfc_root_level > 11) {
+            throw std::runtime_error("--lfc-root-level must be in [3, 11]");
         }
     } catch (const std::exception& e) {
         std::cerr << e.what() << std::endl;

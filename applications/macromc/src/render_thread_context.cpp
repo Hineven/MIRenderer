@@ -13,7 +13,9 @@
 #include "core/thr.h"
 #include "core/platform.h"
 #include "macromc/frame_pacer.h"
+#include "renderer/mi_buffer_heap.h"
 #include "renderer/mi_renderer.h"
+#include "renderer/mi_resource_allocator.h"
 #include "renderer/mi_scene.h"
 
 MACROMC_NAMESPACE_BEGIN
@@ -176,6 +178,36 @@ void RenderThreadContext::DumpDebugInfo() {
            camera.forward.x, camera.forward.y, camera.forward.z,
            deferred_chunk_uploads_.size());
     if (shell_registry_) shell_registry_->DumpDebugInfo();
+    // The two gates of the streaming upload path: open upload sessions and
+    // unfinished buffer growths block growth, and unfinished growth blocks
+    // new uploads. A backlog of host-only nodes with nothing uploading points
+    // here. The per-chunk arrays grow under the same gates; their numbers are
+    // the highest allocated element and the capacity, in elements.
+    if (auto * alloc = mi::Renderer::Get().GetDeviceAllocator()) {
+        size_t vertex_top = 0, vertex_end = 0, index_top = 0, index_end = 0;
+        if (auto * heap = mi::GigaVoxel::GetGlobalGeometryHeap()) {
+            heap->GetColdUsage(vertex_top, vertex_end, index_top, index_end);
+        }
+        auto & streamer = mi::Renderer::Get().GetAsyncStreamer();
+        const auto array_usage = [alloc](const mi::DeviceUberBufferArrayInterface * array) {
+            const uint32_t element_size = array->GetElementSize(0);
+            return std::pair{array->GetAllocationLimitElementOffset(),
+                             static_cast<uint32_t>(array->GetRHI(0)->GetBufferSize() / element_size)};
+        };
+        const auto [subchunk_used, subchunk_capacity] =
+            array_usage(alloc->GetGigaVoxelChunkNonEmptySubchunkMetadataBuffer());
+        const auto [material_used, material_capacity] =
+            array_usage(alloc->GetGigaVoxelChunkMaterialBuffer());
+        MI_LOG(mi::MIInfraLogType::kInfo,
+               "MacroMC streaming gates: upload_sessions={} growth_checkpoints={} "
+               "in_flight_batches={} cached_requests={} free_staging_pages={} "
+               "cold_vertex={}/{} cold_index={}/{} subchunk_entries={}/{} material_entries={}/{}",
+               alloc->GetGigaVoxelStreamingUploadsActive(),
+               alloc->GetGigaVoxelGrowthCheckpointCount(),
+               streamer.GetInFlightBatchCount(), streamer.GetCachedRequestCount(),
+               streamer.GetFreeStagingPageCount(), vertex_top, vertex_end, index_top, index_end,
+               subchunk_used, subchunk_capacity, material_used, material_capacity);
+    }
 }
 
 void RenderThreadContext::TickRender() {

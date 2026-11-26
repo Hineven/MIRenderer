@@ -11,6 +11,7 @@
 #include <unordered_set>
 
 #include <renderer/mi_async_streamer.h>
+#include <renderer/mi_cvar.h>
 #include <renderer/mi_renderer_view.h>
 #include <rhi/rhi.h>
 #include <rhi/rhi_as.h>
@@ -20,6 +21,40 @@ MI_NAMESPACE_BEGIN
 namespace {
 
 using LFCKeySet = std::unordered_set<GigaVoxelLFCNodeKey, GigaVoxelLFCNodeKeyHash>;
+
+static CVar<bool> CVar_GigaVoxelLFCRasterOcclusion(
+    "r.gigavoxel.lfc.raster_occlusion",
+    "Use the N-2 HiZ/LowZ snapshot to stop refining fully occluded raster LFC parents.",
+    true
+);
+
+class RasterDepthBoundsOcclusionQuery final : public GigaVoxelLFCOcclusionQuery {
+public:
+    RasterDepthBoundsOcclusionQuery(
+        const RendererView::RasterDepthBoundsSnapshot & snapshot, const glm::mat4x3 & local_to_world)
+        : local_to_world_(local_to_world) {
+        depth_.pyramid = snapshot.pyramid;
+        depth_.dimensions = snapshot.dimensions;
+        depth_.world_to_ndc_reversed_z = snapshot.world_to_ndc_reversed_z;
+    }
+
+    bool IsFullyOccluded(const AABB & local_aabb) const override {
+        ++query_count;
+        const bool occluded = IsGigaVoxelLFCAABBFullyOccluded(
+            local_aabb.Transformed(local_to_world_), depth_);
+        if (occluded) ++occluded_count;
+        else ++unknown_count;
+        return occluded;
+    }
+
+    mutable uint32_t query_count = 0;
+    mutable uint32_t occluded_count = 0;
+    mutable uint32_t unknown_count = 0;
+
+private:
+    GigaVoxelLFCDepthBoundsView depth_ {};
+    glm::mat4x3 local_to_world_ {};
+};
 
 struct ChunkCoordHash {
     size_t operator () (GigaVoxelChunkCoord coord) const {
@@ -95,12 +130,11 @@ bool ValidHostMesh(const GigaVoxelHostMesh & mesh) {
 } // namespace
 
 GigaVoxelChunkId GigaVoxel::AllocateLFCChunkId() {
-    constexpr GigaVoxelChunkId kTag = 1ull << 63;
     std::vector<uint32_t> collided_slots;
     GigaVoxelChunkId result = kInvalidGigaVoxelChunkId;
     while (result == kInvalidGigaVoxelChunkId) {
         const uint32_t slot = lfc_chunk_id_slots_.AllocateSlot();
-        const GigaVoxelChunkId id = kTag | slot;
+        const GigaVoxelChunkId id = kLFCChunkIdTag | slot;
         if (!chunk_records_.contains(id) && !lfc_id_to_key_.contains(id)) {
             result = id;
         } else {
@@ -114,14 +148,15 @@ GigaVoxelChunkId GigaVoxel::AllocateLFCChunkId() {
 }
 
 void GigaVoxel::FreeLFCChunkId(GigaVoxelChunkId id) {
-    constexpr GigaVoxelChunkId kTag = 1ull << 63;
-    mi_assert((id & kTag) != 0, "Attempting to free a non-LFC chunk id.");
-    lfc_chunk_id_slots_.FreeSlot(static_cast<uint32_t>(id & ~kTag));
+    mi_assert((id & kLFCChunkIdTag) != 0, "Attempting to free a non-LFC chunk id.");
+    lfc_chunk_id_slots_.FreeSlot(static_cast<uint32_t>(id & ~kLFCChunkIdTag));
 }
 
 bool GigaVoxel::RegisterLFCNode(GigaVoxelLFCNodeKey key, const GigaVoxelLFCNodeDesc & desc) {
-    if (!ValidNodeKey(key) || (key.level == 0 && desc.child_mask != 0)) return false;
-    if (key.level > kGigaVoxelLFCFullHeightLevel && (desc.child_mask & ~0x33u) != 0) return false;
+    if (!ValidNodeKey(key)) return false;
+    // Only the geometric children of this level may be marked; this rejects both
+    // a non-zero mask on an L0 leaf and Y-bit children above the full-height level.
+    if ((desc.child_mask & ~GetGigaVoxelLFCFullChildMask(key.level)) != 0) return false;
 
     auto [it, inserted] = lfc_nodes_.try_emplace(key);
     auto & node = it->second;
@@ -131,9 +166,11 @@ bool GigaVoxel::RegisterLFCNode(GigaVoxelLFCNodeKey key, const GigaVoxelLFCNodeD
         node.stream.target_representation = GigaVoxelChunkRepresentation::kLFC;
         lfc_id_to_key_[node.id] = key;
     }
-    const bool became_empty = node.desc.non_empty && !desc.non_empty;
+    if (!inserted && desc.source_revision < node.desc.source_revision) return true;
+    const bool became_empty = !inserted && node.desc.non_empty && !desc.non_empty;
+    const bool became_nonempty = !inserted && !node.desc.non_empty && desc.non_empty;
     node.desc = desc;
-    if (became_empty) RetireLFCHost(node);
+    if (became_empty || became_nonempty) RetireLFCHost(node);
     return true;
 }
 
@@ -151,15 +188,42 @@ GigaVoxelUpdateResult GigaVoxel::UploadLFC_Async(
     ++stream.generation;
     stream.residency_required = !mesh.IsEmpty();
     stream.stream_state = stream.pending ? GigaVoxelDeviceStreamState::kUploading
-        : stream.current ? GigaVoxelDeviceStreamState::kResident : GigaVoxelDeviceStreamState::kHostOnly;
+        : node.current_mesh_valid ? GigaVoxelDeviceStreamState::kResident : GigaVoxelDeviceStreamState::kHostOnly;
+    node.host_mesh_valid = true;
     node.host_source_revision = node.desc.source_revision;
-    node.desc.non_empty = !mesh.IsEmpty();
     if (mesh.IsEmpty()) {
+        // The empty version publishes immediately. Any older upload is stale and
+        // must not replace it when its asynchronous request completes.
+        stream.pending = {};
+        stream.upload = {};
+        node.pending_source_revision = 0;
         RetireDevicePayload(node.id, stream);
-        node.current_source_revision = 0;
+        node.current_mesh_valid = true;
+        node.current_mesh_empty = true;
+        node.current_mesh_revision = host_revision;
+        node.current_source_revision = node.host_source_revision;
+        stream.stream_state = GigaVoxelDeviceStreamState::kResident;
         stream.residency_required = false;
     }
     return GigaVoxelUpdateResult::kSuccess;
+}
+
+GigaVoxelUpdateResult GigaVoxel::UploadLFC_Async(
+    GigaVoxelLFCNodeKey key, const GigaVoxelLFCNodeDesc & desc, const GigaVoxelHostMesh & mesh) {
+    const auto existing = lfc_nodes_.find(key);
+    if (existing != lfc_nodes_.end() && desc.source_revision < existing->second.desc.source_revision) {
+        MI_WARN("UploadLFC_Async: stale source revision for LFC node ({}, {}, {}, {}).", key.level, key.base_leaf_coord.x, key.base_leaf_coord.y, key.base_leaf_coord.z);
+        return GigaVoxelUpdateResult::kSuccess;
+    }
+    if (!ValidHostMesh(mesh)) {
+        MI_WARN("UploadLFC_Async: invalid host mesh for LFC node ({}, {}, {}, {}).", key.level, key.base_leaf_coord.x, key.base_leaf_coord.y, key.base_leaf_coord.z);
+        return GigaVoxelUpdateResult::kInvalidArgument;
+    }
+    if (!RegisterLFCNode(key, desc)) {
+        MI_WARN("UploadLFC_Async: failed to register LFC node ({}, {}, {}, {}).", key.level, key.base_leaf_coord.x, key.base_leaf_coord.y, key.base_leaf_coord.z);
+        return GigaVoxelUpdateResult::kInvalidArgument;
+    }
+    return UploadLFC_Async(key, mesh);
 }
 
 void GigaVoxel::RetireLFCHost(LFCNodeRecord & node) {
@@ -172,11 +236,11 @@ void GigaVoxel::RetireLFCHost(LFCNodeRecord & node) {
     node.stream.pending = {};
     node.stream.upload = {};
     node.stream.residency_required = false;
+    node.host_mesh_valid = false;
     node.host_source_revision = 0;
     node.pending_source_revision = 0;
-    if (node.stream.current) {
+    if (node.current_mesh_valid) {
         RetireDevicePayload(node.id, node.stream);
-        node.current_source_revision = 0;
     }
     node.stream.stream_state = GigaVoxelDeviceStreamState::kHostOnly;
 }
@@ -224,8 +288,12 @@ void GigaVoxel::ClearLFCNodes() {
     lfc_id_to_key_.clear();
     lfc_requests_.clear();
     lfc_payload_pending_.clear();
+    lfc_raster_target_selection_.clear();
+    lfc_rt_target_selection_.clear();
     lfc_raster_selection_.clear();
     lfc_rt_selection_.clear();
+    lfc_raster_suppressed_exact_.clear();
+    lfc_rt_suppressed_exact_.clear();
     lfc_raster_unresolved_.clear();
     lfc_rt_unresolved_.clear();
     lfc_stats_ = {};
@@ -249,12 +317,25 @@ std::vector<GigaVoxelLFCRequest> GigaVoxel::ConsumeLFCRequests() {
     return result;
 }
 
+std::vector<GigaVoxelChunkId> GigaVoxel::GetLFCDeviceWorkingChunkSet() const {
+    std::vector<GigaVoxelChunkId> result;
+    result.reserve(lfc_nodes_.size());
+    for (const auto & [key, node] : lfc_nodes_) {
+        if (node.host_mesh_valid || node.current_mesh_valid || node.stream.pending
+            || node.stream.stream_state == GigaVoxelDeviceStreamState::kEvicting
+            || chunk_blas_dirty_.contains(node.id)) {
+            result.push_back(node.id);
+        }
+    }
+    return result;
+}
+
 bool GigaVoxel::HasPendingLFCStreaming() const {
     for (const auto & [key, node] : lfc_nodes_) {
         const auto & stream = node.stream;
         if (stream.pending) return true;
-        if (stream.residency_required && !stream.host.IsEmpty()
-            && (!stream.current || stream.current->revision != stream.host.revision)) return true;
+        if (stream.residency_required && node.host_mesh_valid
+            && (!node.current_mesh_valid || node.current_mesh_revision != stream.host.revision)) return true;
     }
     return false;
 }
@@ -262,16 +343,29 @@ bool GigaVoxel::HasPendingLFCStreaming() const {
 void GigaVoxel::UpdateLFCStats() {
     lfc_stats_.registered_nodes = static_cast<uint32_t>(lfc_nodes_.size());
     lfc_stats_.host_nodes = lfc_stats_.uploading_nodes = lfc_stats_.resident_nodes = 0;
+    lfc_stats_.empty_nodes = 0;
     lfc_stats_.ready_uploading_nodes = lfc_stats_.stale_uploading_nodes = 0;
     lfc_stats_.required_uploading_nodes = 0;
     lfc_stats_.raster_nodes = static_cast<uint32_t>(lfc_raster_selection_.size());
     lfc_stats_.rt_nodes = static_cast<uint32_t>(lfc_rt_selection_.size());
+    lfc_stats_.raster_target_nodes = static_cast<uint32_t>(lfc_raster_target_selection_.size());
     lfc_stats_.raster_fallback_nodes = lfc_stats_.rt_fallback_nodes = 0;
+    lfc_stats_.raster_occlusion_queries = lfc_stats_.raster_occluded_nodes = 0;
+    lfc_stats_.raster_occlusion_unknown_nodes = 0;
+    lfc_stats_.raster_depth_frame_index = UINT64_MAX;
+    lfc_stats_.raster_depth_frame_age = UINT64_MAX;
     lfc_stats_.pending_requests = static_cast<uint32_t>(lfc_payload_pending_.size());
     lfc_stats_.host_bytes = lfc_stats_.resident_bytes = lfc_stats_.pending_bytes = 0;
+    lfc_stats_.registered_by_level.fill(0);
+    lfc_stats_.resident_by_level.fill(0);
+    lfc_stats_.raster_by_level.fill(0);
+    lfc_stats_.rt_by_level.fill(0);
+    lfc_stats_.raster_unresolved_by_level.fill(0);
+    lfc_stats_.rt_unresolved_by_level.fill(0);
     for (const auto & [key, node] : lfc_nodes_) {
+        ++lfc_stats_.registered_by_level[key.level];
         const auto & stream = node.stream;
-        if (!stream.host.IsEmpty()) {
+        if (node.host_mesh_valid) {
             ++lfc_stats_.host_nodes;
             lfc_stats_.host_bytes += stream.host.GetSourceBytes();
         }
@@ -283,23 +377,37 @@ void GigaVoxel::UpdateLFCStats() {
                 ++lfc_stats_.stale_uploading_nodes;
             if (stream.residency_required) ++lfc_stats_.required_uploading_nodes;
         }
-        if (stream.current) {
+        if (node.current_mesh_valid) {
             ++lfc_stats_.resident_nodes;
+            ++lfc_stats_.resident_by_level[key.level];
+            if (node.current_mesh_empty) ++lfc_stats_.empty_nodes;
+        }
+        if (stream.current) {
             lfc_stats_.resident_bytes += stream.current->source_bytes;
             if (stream.current->blas) lfc_stats_.resident_bytes += stream.current->blas->GetSize();
         }
     }
+    for (const auto & key : lfc_raster_selection_) ++lfc_stats_.raster_by_level[key.level];
+    for (const auto & key : lfc_rt_selection_) ++lfc_stats_.rt_by_level[key.level];
+    for (const auto & key : lfc_raster_unresolved_) ++lfc_stats_.raster_unresolved_by_level[key.level];
+    for (const auto & key : lfc_rt_unresolved_) ++lfc_stats_.rt_unresolved_by_level[key.level];
     lfc_stats_.rt_instances_revision = lfc_rt_instances_revision_;
 }
 
 void GigaVoxel::TickLFCStreaming(RendererView * view, const Transform & instance_transform) {
     if (!view || lfc_nodes_.empty()) {
+        const bool rt_changed = !lfc_rt_selection_.empty() || !lfc_rt_suppressed_exact_.empty();
+        lfc_raster_target_selection_.clear();
+        lfc_rt_target_selection_.clear();
         lfc_raster_selection_.clear();
         lfc_rt_selection_.clear();
+        lfc_raster_suppressed_exact_.clear();
+        lfc_rt_suppressed_exact_.clear();
         lfc_raster_unresolved_.clear();
         lfc_rt_unresolved_.clear();
         lfc_requests_.clear();
-    lfc_payload_pending_.clear();
+        lfc_payload_pending_.clear();
+        if (rt_changed) ++lfc_rt_instances_revision_;
         UpdateLFCStats();
         return;
     }
@@ -317,6 +425,12 @@ void GigaVoxel::TickLFCStreaming(RendererView * view, const Transform & instance
     local_view.near_plane = view->camera_.near_plane;
     local_view.far_plane = view->camera_.far_plane;
     local_view.enable_frustum = true;
+    const bool instance_unchanged = lfc_last_occlusion_transform_valid_
+        && lfc_last_occlusion_transform_.position == instance_transform.position
+        && lfc_last_occlusion_transform_.rotation == instance_transform.rotation
+        && lfc_last_occlusion_transform_.scale == instance_transform.scale;
+    lfc_last_occlusion_transform_ = instance_transform;
+    lfc_last_occlusion_transform_valid_ = true;
 
     auto raster_split_distances = lfc_config_.raster_split_distances;
     auto rt_split_distances = lfc_config_.rt_split_distances;
@@ -353,10 +467,14 @@ void GigaVoxel::TickLFCStreaming(RendererView * view, const Transform & instance
             local_view.position - box.max), glm::vec3(0.0f));
         node.stream.distance_to_camera = glm::length(delta);
         node_indices[key] = raster_nodes.size();
+        const bool raster_ready = node.current_mesh_valid
+            && node.current_source_revision >= node.desc.source_revision;
+        const bool rt_ready = raster_ready
+            && (node.current_mesh_empty || (node.stream.current && node.stream.current->blas));
         raster_nodes.push_back({key, box, node.desc.child_mask, node.desc.non_empty,
-            node.stream.current != nullptr});
+            raster_ready, false, false, !node.current_mesh_empty});
         rt_nodes.push_back({key, box, node.desc.child_mask, node.desc.non_empty,
-            node.stream.current != nullptr && node.stream.current->blas != nullptr});
+            rt_ready, false, false, !node.current_mesh_empty});
     }
     for (const auto & [coord, coverage] : exact_coverage) {
         const GigaVoxelLFCNodeKey leaf {coord, 0};
@@ -380,52 +498,86 @@ void GigaVoxel::TickLFCStreaming(RendererView * view, const Transform & instance
             parent = GetGigaVoxelLFCParentKey(parent);
         }
     }
-    auto raster = ResolveGigaVoxelLFCCoverage(raster_nodes, lfc_raster_selection_,
-        raster_split_distances, lfc_config_.raster_hysteresis, local_view);
+    const auto & depth_snapshot = view->raster_depth_bounds_snapshot_;
+    RasterDepthBoundsOcclusionQuery occlusion_query(
+        depth_snapshot, instance_transform.GetToWorldTransformMatrix());
+    const glm::uvec2 expected_depth_dimensions {
+        (view->film_width_ + 3) / 4, (view->film_height_ + 3) / 4
+    };
+    if (CVar_GigaVoxelLFCRasterOcclusion.Get() && !force_lfc_residency_
+        && depth_snapshot.valid && frame >= 2 && depth_snapshot.frame_index == frame - 2
+        && depth_snapshot.dimensions == expected_depth_dimensions
+        && depth_snapshot.camera == view->camera_ && instance_unchanged) {
+        local_view.occlusion_query = &occlusion_query;
+    }
+    auto raster_target = ResolveGigaVoxelLFCTargetCoverage(raster_nodes,
+        lfc_raster_target_selection_, raster_split_distances, lfc_config_.raster_hysteresis, local_view);
+    auto raster = ResolveGigaVoxelLFCPublishedCoverage(raster_target, raster_nodes, local_view);
+    local_view.occlusion_query = nullptr;
     local_view.enable_frustum = false;
-    auto rt = ResolveGigaVoxelLFCCoverage(rt_nodes, lfc_rt_selection_,
-        rt_split_distances, lfc_config_.rt_hysteresis, local_view);
+    auto rt_target = ResolveGigaVoxelLFCTargetCoverage(rt_nodes,
+        lfc_rt_target_selection_, rt_split_distances, lfc_config_.rt_hysteresis, local_view);
+    auto rt = ResolveGigaVoxelLFCPublishedCoverage(rt_target, rt_nodes, local_view);
 
-    if (lfc_rt_selection_ != rt.selected) ++lfc_rt_instances_revision_;
-    lfc_raster_selection_ = std::move(raster.selected);
-    lfc_rt_selection_ = std::move(rt.selected);
+    lfc_raster_target_selection_ = std::move(raster_target.selection);
+    lfc_rt_target_selection_ = std::move(rt_target.selection);
+
+    LFCKeySet raster_suppressed(raster.suppressed_external.begin(), raster.suppressed_external.end());
+    LFCKeySet rt_suppressed(rt.suppressed_external.begin(), rt.suppressed_external.end());
+    if (lfc_rt_selection_ != rt.selected || lfc_rt_suppressed_exact_ != rt_suppressed) {
+        ++lfc_rt_instances_revision_;
+    }
+    lfc_raster_selection_ = raster.selected;
+    lfc_rt_selection_ = rt.selected;
+    lfc_raster_suppressed_exact_ = std::move(raster_suppressed);
+    lfc_rt_suppressed_exact_ = std::move(rt_suppressed);
     lfc_raster_unresolved_ = raster.unresolved;
     lfc_rt_unresolved_ = rt.unresolved;
 
     LFCKeySet required;
     LFCKeySet raster_required;
     LFCKeySet rt_required;
-    for (const auto & key : lfc_raster_selection_) {
+    LFCKeySet raster_fallback_required;
+    LFCKeySet rt_fallback_required;
+    for (const auto & key : lfc_raster_target_selection_) {
         required.insert(key);
         raster_required.insert(key);
     }
-    for (const auto & key : raster.unresolved) {
-        required.insert(key);
-        raster_required.insert(key);
-    }
-    for (const auto & key : raster.retained) required.insert(key);
-    for (const auto & key : lfc_rt_selection_) {
+    for (const auto & key : lfc_rt_target_selection_) {
         required.insert(key);
         rt_required.insert(key);
     }
-    for (const auto & key : rt.unresolved) {
-        required.insert(key);
-        rt_required.insert(key);
-    }
-    for (const auto & key : rt.retained) required.insert(key);
+    const auto add_published_dependencies = [&](const GigaVoxelLFCResolveResult & result,
+                                                 LFCKeySet & fallback) {
+        for (const auto & key : result.selected) {
+            required.insert(key);
+            fallback.insert(key);
+        }
+        for (const auto & key : result.unresolved) {
+            required.insert(key);
+            fallback.insert(key);
+        }
+        for (const auto & key : result.retained) {
+            required.insert(key);
+            fallback.insert(key);
+        }
+        for (const auto & key : result.dependencies) required.insert(key);
+    };
+    add_published_dependencies(raster, raster_fallback_required);
+    add_published_dependencies(rt, rt_fallback_required);
 
     for (auto & [key, node] : lfc_nodes_) {
         auto & stream = node.stream;
+        if (node.last_required_frame == 0 || required.contains(key)) node.last_required_frame = frame;
         const float keep_distance = std::max(raster_split_distances[key.level],
             rt_split_distances[key.level]) + lfc_config_.residency_margin;
-        const bool retained = (stream.current || stream.pending)
+        const bool retained = (node.current_mesh_valid || stream.pending)
             && stream.distance_to_camera <= keep_distance;
-        stream.residency_required = force_lfc_residency_ ? !stream.host.IsEmpty()
+        stream.residency_required = force_lfc_residency_ ? node.host_mesh_valid
             : required.contains(key) || retained;
-        if (stream.current && !stream.residency_required) {
+        if (node.current_mesh_valid && !stream.residency_required) {
             ++stream.generation;
             RetireDevicePayload(node.id, stream);
-            node.current_source_revision = 0;
         }
     }
 
@@ -436,15 +588,13 @@ void GigaVoxel::TickLFCStreaming(RendererView * view, const Transform & instance
         if (stream.pending_generation != stream.generation || !stream.residency_required) {
             stream.pending = {};
             stream.upload = {};
-            stream.stream_state = stream.current ? GigaVoxelDeviceStreamState::kResident
+            stream.stream_state = node.current_mesh_valid ? GigaVoxelDeviceStreamState::kResident
                 : GigaVoxelDeviceStreamState::kHostOnly;
             continue;
         }
         if (published >= lfc_config_.max_blas_builds_per_frame) continue;
-        const uint64_t source_revision = node.pending_source_revision;
         auto payload = stream.pending;
         PublishDevicePayload(node.id, stream, std::move(payload));
-        node.current_source_revision = source_revision;
         ++published;
     }
 
@@ -482,7 +632,6 @@ void GigaVoxel::TickLFCStreaming(RendererView * view, const Transform & instance
                 const size_t bytes = GetLFCPayloadBudgetBytes(stream.current->source_bytes,
                     stream.current->blas ? stream.current->blas->GetSize() : 0, ray_traced_);
                 RetireDevicePayload(node->id, stream);
-                node->current_source_revision = 0;
                 device_bytes -= std::min(device_bytes, bytes);
             }
         }
@@ -493,7 +642,7 @@ void GigaVoxel::TickLFCStreaming(RendererView * view, const Transform & instance
     if (host_bytes > lfc_config_.host_budget_bytes) {
         std::vector<LFCNodeRecord *> victims;
         for (auto & [key, node] : lfc_nodes_) {
-            if (!node.stream.host.IsEmpty() && !node.stream.residency_required) victims.push_back(&node);
+            if (node.host_mesh_valid && !node.stream.residency_required) victims.push_back(&node);
         }
         std::sort(victims.begin(), victims.end(), [](const auto * a, const auto * b) {
             return a->stream.distance_to_camera > b->stream.distance_to_camera;
@@ -511,10 +660,31 @@ void GigaVoxel::TickLFCStreaming(RendererView * view, const Transform & instance
     std::unordered_map<GigaVoxelLFCNodeKey, GigaVoxelLFCRequest, GigaVoxelLFCNodeKeyHash> requests;
     LFCKeySet payload_pending;
     for (const auto & key : required) {
+        const bool is_raster_target = raster_required.contains(key);
+        const bool is_rt_target = rt_required.contains(key);
+        uint32_t exact = 0;
+        if (key.level == 0) {
+            const auto external = exact_coverage.find(key.base_leaf_coord);
+            if (external != exact_coverage.end()) exact = external->second;
+        }
+        GigaVoxelLFCRequestReasonFlags reasons;
+        if (is_raster_target && (exact & 1u) == 0) reasons |= GigaVoxelLFCRequestReasonFlagBits::kRaster;
+        if (is_rt_target && (exact & 2u) == 0) reasons |= GigaVoxelLFCRequestReasonFlagBits::kRT;
+        if ((raster_fallback_required.contains(key) && !is_raster_target)
+            || (rt_fallback_required.contains(key) && !is_rt_target)) {
+            reasons |= GigaVoxelLFCRequestReasonFlagBits::kFallback;
+        }
+
         const auto node_it = lfc_nodes_.find(key);
         if (node_it == lfc_nodes_.end()) {
+            if (reasons.flags == 0) continue;
+            const auto box = GetGigaVoxelLFCNodeLocalAABB(key);
+            const glm::vec3 delta = glm::max(glm::max(box.min - local_view.position,
+                local_view.position - box.max), glm::vec3(0.0f));
             GigaVoxelLFCRequest request {key};
-            request.reason_mask = GigaVoxelLFCRequestReasonFlagBits::kFallback;
+            request.priority = 1.0f / (1.0f + glm::length(delta));
+            request.reason_mask = reasons;
+            request.needs_payload = true;
             requests[key] = request;
             payload_pending.insert(key);
             continue;
@@ -525,13 +695,13 @@ void GigaVoxel::TickLFCStreaming(RendererView * view, const Transform & instance
         request.key = key;
         request.minimum_revision = node.desc.source_revision;
         request.priority = 1.0f / (1.0f + node.stream.distance_to_camera);
-        if (raster_required.contains(key)) request.reason_mask |= GigaVoxelLFCRequestReasonFlagBits::kRaster;
-        if (rt_required.contains(key)) request.reason_mask |= GigaVoxelLFCRequestReasonFlagBits::kRT;
-        if (!raster_required.contains(key) && !rt_required.contains(key))
-            request.reason_mask |= GigaVoxelLFCRequestReasonFlagBits::kFallback;
+        request.reason_mask = reasons;
         requests[key] = request;
-        if (node.stream.host.IsEmpty() || node.host_source_revision < node.desc.source_revision)
+        if (reasons.flags != 0
+            && (!node.host_mesh_valid || node.host_source_revision < node.desc.source_revision)) {
             payload_pending.insert(key);
+            requests[key].needs_payload = true;
+        }
     }
     LFCKeySet request_keys;
     for (const auto & [key, request] : lfc_requests_) request_keys.insert(key);
@@ -549,7 +719,7 @@ void GigaVoxel::TickLFCStreaming(RendererView * view, const Transform & instance
             || (current != requests.end() && old != lfc_requests_.end()
                 && old->second.minimum_revision != current->second.minimum_revision)) {
             lfc_request_outbox_[key] = GigaVoxelLFCRequest{key, revision, priority,
-                GigaVoxelLFCRequestReasonFlags(new_reasons)};
+                GigaVoxelLFCRequestReasonFlags(new_reasons), payload_pending.contains(key)};
         }
     }
     lfc_requests_ = std::move(requests);
@@ -558,20 +728,35 @@ void GigaVoxel::TickLFCStreaming(RendererView * view, const Transform & instance
     std::vector<LFCNodeRecord *> candidates;
     for (auto & [key, node] : lfc_nodes_) {
         auto & stream = node.stream;
-        if (stream.residency_required && !stream.pending && !stream.host.IsEmpty()
-            && (!stream.current || stream.current->revision != stream.host.revision)) {
+        if (stream.residency_required && !stream.pending && node.host_mesh_valid
+            && (!node.current_mesh_valid || node.current_mesh_revision != stream.host.revision)) {
             candidates.push_back(&node);
         }
     }
     std::sort(candidates.begin(), candidates.end(), [](const auto * a, const auto * b) {
         return a->stream.distance_to_camera < b->stream.distance_to_camera;
     });
+    const bool may_start = OrderUploadCandidates(
+        candidates, [](const LFCNodeRecord * node) { return node->id; }, true);
     size_t upload_bytes = 0;
     uint32_t uploads = 0;
     for (auto * node : candidates) {
         auto & stream = node->stream;
-        if (uploads >= lfc_config_.max_uploads_per_frame
+        if (!may_start
+            || uploads >= lfc_config_.max_uploads_per_frame
             || upload_bytes >= lfc_config_.max_upload_bytes_per_frame) break;
+        if (stream.host.IsEmpty()) {
+            // An empty mesh is a valid version that publishes without a
+            // transfer. A node that lost its device state while it was neither
+            // required nor within retention distance is restored only here:
+            // there is nothing to upload for it, so skipping it would leave it
+            // unresolved for good.
+            const auto key = lfc_id_to_key_.find(node->id);
+            if (key == lfc_id_to_key_.end()) continue;
+            GigaVoxelHostMesh mesh = stream.host;
+            (void)UploadLFC_Async(key->second, std::move(mesh));
+            continue;
+        }
         const size_t bytes = stream.host.GetSourceBytes();
         const size_t budgeted_bytes = GetLFCPayloadBudgetBytes(bytes, 0, ray_traced_);
         if ((uploads > 0 && upload_bytes + bytes > lfc_config_.max_upload_bytes_per_frame)
@@ -579,21 +764,48 @@ void GigaVoxel::TickLFCStreaming(RendererView * view, const Transform & instance
             || budgeted_bytes > lfc_config_.device_budget_bytes - device_bytes) continue;
         node->pending_source_revision = node->host_source_revision;
         const auto result = StartChunkUpload(node->id, stream);
-        if (result == GigaVoxelUpdateResult::kStreamingBusy) break;
+        NoteUploadResult(node->id, result);
+        if (result == GigaVoxelUpdateResult::kStreamingGrowthBlocked
+            || result == GigaVoxelUpdateResult::kStreamingBusy) break;
         if (result != GigaVoxelUpdateResult::kSuccess) continue;
         upload_bytes += bytes;
         device_bytes += budgeted_bytes;
         ++uploads;
     }
+    std::vector<GigaVoxelLFCNodeKey> stale_registrations;
+    for (const auto & [key, node] : lfc_nodes_) {
+        if (required.contains(key) || node.stream.pending) continue;
+        const float keep_distance = std::max(raster_split_distances[key.level],
+            rt_split_distances[key.level]) + lfc_config_.residency_margin;
+        if (node.stream.distance_to_camera <= keep_distance
+            || frame < node.last_required_frame
+            || frame - node.last_required_frame < lfc_config_.registration_grace_frames) continue;
+        stale_registrations.push_back(key);
+        if (stale_registrations.size() >= lfc_config_.max_registration_removals_per_frame) break;
+    }
+    for (const auto & key : stale_registrations) RemoveLFCNode(key);
 
     UpdateLFCStats();
-    for (const auto & selected : lfc_raster_selection_) {
-        if (std::ranges::any_of(raster.unresolved, [&](const auto & key) { return IsAncestor(selected, key); }))
-            ++lfc_stats_.raster_fallback_nodes;
+    lfc_stats_.raster_occlusion_queries = occlusion_query.query_count;
+    lfc_stats_.raster_occluded_nodes = occlusion_query.occluded_count;
+    lfc_stats_.raster_occlusion_unknown_nodes = occlusion_query.unknown_count;
+    if (depth_snapshot.valid && depth_snapshot.frame_index <= frame) {
+        lfc_stats_.raster_depth_frame_index = depth_snapshot.frame_index;
+        lfc_stats_.raster_depth_frame_age = frame - depth_snapshot.frame_index;
     }
-    for (const auto & selected : lfc_rt_selection_) {
-        if (std::ranges::any_of(rt.unresolved, [&](const auto & key) { return IsAncestor(selected, key); }))
-            ++lfc_stats_.rt_fallback_nodes;
+    // any_of over an empty unresolved list can never count a fallback; skip the
+    // selected-by-unresolved scans entirely in the common fully-resolved case.
+    if (!raster.unresolved.empty()) {
+        for (const auto & selected : lfc_raster_selection_) {
+            if (std::ranges::any_of(raster.unresolved, [&](const auto & key) { return IsAncestor(selected, key); }))
+                ++lfc_stats_.raster_fallback_nodes;
+        }
+    }
+    if (!rt.unresolved.empty()) {
+        for (const auto & selected : lfc_rt_selection_) {
+            if (std::ranges::any_of(rt.unresolved, [&](const auto & key) { return IsAncestor(selected, key); }))
+                ++lfc_stats_.rt_fallback_nodes;
+        }
     }
 }
 

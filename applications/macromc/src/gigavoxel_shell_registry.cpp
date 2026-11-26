@@ -32,6 +32,8 @@ void GigaVoxelShellRegistry::HandleCommand(const CreateGigaVoxelShellCmd & cmd) 
     shell_indices_.erase(cmd.shell);
     auto gv = mi::GigaVoxel::Create();
     if (!gv) return;
+    gv->SetStreamingConfig(exact_streaming_);
+    gv->SetLFCStreamingConfig(lfc_streaming_);
     // Assign a dense shell index (low 8 bits of instance customIndex).
     uint8_t idx;
     if (!shell_index_free_.empty()) {
@@ -113,10 +115,15 @@ void GigaVoxelShellRegistry::HandleCommand(const RegisterLFCNodeCmd & cmd) {
 void GigaVoxelShellRegistry::HandleCommand(const UploadLFCHostCmd & cmd) {
     auto it = shells_.find(cmd.shell);
     if (it == shells_.end()) return;
-    const auto result = it->second->GetGigaVoxel()->UploadLFC_Async(cmd.key, cmd.mesh);
+    auto * giga_voxel = it->second->GetGigaVoxel();
+    const auto result = giga_voxel->UploadLFC_Async(cmd.key, cmd.desc, cmd.mesh);
     if (result != mi::GigaVoxelUpdateResult::kSuccess) {
-        MI_WARN("LFC host upload failed: shell={} level={} result={}",
-            static_cast<uint32_t>(cmd.shell), cmd.key.level, static_cast<int>(result));
+        MI_WARN("LFC host upload failed: shell={} level={} coord=({}, {}, {}) result={} "
+            "subchunks={} vertices={} indices={} materials={}",
+            static_cast<uint32_t>(cmd.shell), cmd.key.level, cmd.key.base_leaf_coord.x,
+            cmd.key.base_leaf_coord.y, cmd.key.base_leaf_coord.z, static_cast<int>(result),
+            cmd.mesh.subchunk_metadata.size(), cmd.mesh.vertices.size(), cmd.mesh.indices.size(),
+            cmd.mesh.triangle_materials.size());
     }
 }
 
@@ -154,6 +161,7 @@ GigaVoxelShellDebugStats GigaVoxelShellRegistry::GetDebugStats() const {
         total.lfc.host_nodes += l.host_nodes;
         total.lfc.uploading_nodes += l.uploading_nodes;
         total.lfc.resident_nodes += l.resident_nodes;
+        total.lfc.empty_nodes += l.empty_nodes;
         total.lfc.ready_uploading_nodes += l.ready_uploading_nodes;
         total.lfc.stale_uploading_nodes += l.stale_uploading_nodes;
         total.lfc.required_uploading_nodes += l.required_uploading_nodes;

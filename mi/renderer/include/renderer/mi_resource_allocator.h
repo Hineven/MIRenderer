@@ -314,6 +314,9 @@ public:
     // Close an upload session. Call only after the session's uploads completed
     // on the GPU, otherwise a subsequent growth may race the pending writes.
     void EndGigaVoxelStreamingUpload();
+    // State of the two streaming gates, for diagnostics (render thread).
+    uint32_t GetGigaVoxelStreamingUploadsActive() const { return giga_voxel_streaming_uploads_active_; }
+    size_t GetGigaVoxelGrowthCheckpointCount() const { return giga_voxel_growth_checkpoints_.size(); }
     // Track an independent graphics submission whose checkpoint covers a
     // shared-buffer growth. Growth stays blocked until the checkpoint completes.
     void TrackGigaVoxelStreamingBufferGrowth(RHIQueueCheckpoint checkpoint);

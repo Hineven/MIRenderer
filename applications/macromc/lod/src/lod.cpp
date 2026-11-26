@@ -40,74 +40,350 @@ uint64_t ComputeNodeFingerprint(const LodNodeData & node) {
     return XXH64(&node.source_revision, sizeof(node.source_revision), hash);
 }
 
-// VoxelSource over one LOD node (the meshing center) plus its same-level
-// neighbors.
-//
-// GreedyMesher probes neighbor positions at pseudo-world coordinates
-// ChunkCoordToBlockOrigin(chunk.GetCoord()) + local: it treats every LOD cell
-// as one block and offsets by the node's base leaf chunk. Two same-level nodes
-// 2^level chunks apart are NOT adjacent in that space, so probes are first
-// translated onto the shared level-`level` lattice, where one LOD cell really
-// is 2^level blocks and adjacent nodes are adjacent:
-//
-//   shared = lattice_origin(center) + (probe - pseudo_origin(center))
-//
-// with lattice_origin = (base_leaf_coord / node_step) * (32, 64, 32). The node
-// step is 2^level chunks horizontally, and 2^level chunks vertically up to
-// kLodFullHeightLevel with a single full-height node step beyond it (nodes at
-// those levels all start at world bottom). Queries that miss every provided
-// node return air, keeping boundary faces (conservative), matching the
-// VoxelSource contract.
+struct FaceLayout {
+    uint32_t word_offset;
+    uint32_t word_count;
+    uint32_t u_size;
+    uint32_t v_size;
+};
+
+FaceLayout GetFaceLayout(BlockFace face) {
+    switch (face) {
+        case BlockFace::kPosX: return {0, 32, kChunkSizeZ, kChunkSizeY};
+        case BlockFace::kNegX: return {32, 32, kChunkSizeZ, kChunkSizeY};
+        case BlockFace::kPosY: return {64, 16, kChunkSizeX, kChunkSizeZ};
+        case BlockFace::kNegY: return {80, 16, kChunkSizeX, kChunkSizeZ};
+        case BlockFace::kPosZ: return {96, 32, kChunkSizeX, kChunkSizeY};
+        case BlockFace::kNegZ: return {128, 32, kChunkSizeX, kChunkSizeY};
+        default: mi_check(false, "Invalid LOD boundary face.");
+    }
+    return {};
+}
+
+uint32_t GetFaceAxis(BlockFace face) {
+    return static_cast<uint32_t>(face) / 2;
+}
+
+bool IsPositiveFace(BlockFace face) {
+    return (static_cast<uint32_t>(face) & 1u) == 0;
+}
+
+glm::ivec3 MakeFaceCell(BlockFace face, uint32_t u, uint32_t v) {
+    glm::ivec3 local(0);
+    const uint32_t axis = GetFaceAxis(face);
+    const uint32_t u_axis = axis == 0 ? 2 : 0;
+    const uint32_t v_axis = axis == 1 ? 2 : 1;
+    const glm::ivec3 dimensions(kChunkSizeX, kChunkSizeY, kChunkSizeZ);
+    local[axis] = IsPositiveFace(face) ? dimensions[axis] - 1 : 0;
+    local[u_axis] = static_cast<int32_t>(u);
+    local[v_axis] = static_cast<int32_t>(v);
+    return local;
+}
+
+uint32_t GetFaceCellIndex(BlockFace face, uint32_t x, uint32_t y, uint32_t z) {
+    const glm::ivec3 local(x, y, z);
+    const uint32_t axis = GetFaceAxis(face);
+    const uint32_t u_axis = axis == 0 ? 2 : 0;
+    const uint32_t v_axis = axis == 1 ? 2 : 1;
+    const auto layout = GetFaceLayout(face);
+    return static_cast<uint32_t>(local[v_axis]) * layout.u_size
+        + static_cast<uint32_t>(local[u_axis]);
+}
+
+glm::ivec3 GetLodCellSize(uint8_t level) {
+    const int32_t horizontal = static_cast<int32_t>(LodHierarchy::GetLevelScale(level));
+    const int32_t vertical = static_cast<int32_t>(LodHierarchy::GetLevelScale(
+        std::min(level, kLodFullHeightLevel)));
+    return {horizontal, vertical, horizontal};
+}
+
+// Face `face` of `parent` from the masks of its children on that face. A cell
+// of the face holds air when any of the child cells it covers on the same
+// face does. A missing child counts as air. Only the children on the face are
+// read; the other entries of `by_index` may be null.
+void FoldFaceMask(LodNodeKey parent, BlockFace face,
+                  const std::array<const LodNodeData *, kLodChildCount> & by_index,
+                  LodBoundaryAirMask & out) {
+    const bool vertical_merge = parent.level <= kLodFullHeightLevel;
+    constexpr uint32_t kChildHalfX = static_cast<uint32_t>(kChunkSizeX / 2);
+    constexpr uint32_t kChildHalfY = static_cast<uint32_t>(kChunkSizeY / 2);
+    constexpr uint32_t kChildHalfZ = static_cast<uint32_t>(kChunkSizeZ / 2);
+    const auto layout = GetFaceLayout(face);
+    const uint32_t normal_axis = GetFaceAxis(face);
+    const uint32_t u_axis = normal_axis == 0 ? 2 : 0;
+    const uint32_t v_axis = normal_axis == 1 ? 2 : 1;
+    const uint32_t v_fold = v_axis == 1 && !vertical_merge ? 1 : 2;
+    const glm::ivec3 dimensions(kChunkSizeX, kChunkSizeY, kChunkSizeZ);
+    for (uint32_t v = 0; v < layout.v_size; ++v) {
+        for (uint32_t u = 0; u < layout.u_size; ++u) {
+            const auto parent_local = MakeFaceCell(face, u, v);
+            const uint32_t child_index = (parent_local.x / kChildHalfX)
+                | ((vertical_merge ? parent_local.y / kChildHalfY : 0u) << 1)
+                | ((parent_local.z / kChildHalfZ) << 2);
+            const auto * child = by_index[child_index];
+            bool contains_air = child == nullptr;
+            for (uint32_t dv = 0; dv < v_fold && !contains_air; ++dv) {
+                for (uint32_t du = 0; du < 2 && !contains_air; ++du) {
+                    auto child_local = parent_local;
+                    child_local[normal_axis] = IsPositiveFace(face)
+                        ? dimensions[normal_axis] - 1 : 0;
+                    child_local[u_axis] = (parent_local[u_axis] % (dimensions[u_axis] / 2)) * 2 + du;
+                    if (v_fold == 2) {
+                        child_local[v_axis] = (parent_local[v_axis] % (dimensions[v_axis] / 2)) * 2 + dv;
+                    }
+                    contains_air = !child->boundary_air.IsFaceValid(face)
+                        || child->boundary_air.ContainsAir(
+                            face, child_local.x, child_local.y, child_local.z);
+                }
+            }
+            out.SetContainsAir(
+                face, parent_local.x, parent_local.y, parent_local.z, contains_air);
+        }
+    }
+    out.valid_faces |= 1u << static_cast<uint32_t>(face);
+}
+
+} // namespace
+
+uint32_t LodBoundaryAirMask::GetFaceCellCount(BlockFace face) {
+    const auto layout = GetFaceLayout(face);
+    return layout.u_size * layout.v_size;
+}
+
+uint32_t LodBoundaryAirMask::GetFaceWordOffset(BlockFace face) {
+    return GetFaceLayout(face).word_offset;
+}
+
+uint32_t LodBoundaryAirMask::GetFaceWordCount(BlockFace face) {
+    return GetFaceLayout(face).word_count;
+}
+
+uint32_t LodBoundaryAirMask::GetFaceUSize(BlockFace face) {
+    return GetFaceLayout(face).u_size;
+}
+
+uint32_t LodBoundaryAirMask::GetFaceVSize(BlockFace face) {
+    return GetFaceLayout(face).v_size;
+}
+
+glm::ivec3 LodBoundaryAirMask::GetFaceCell(BlockFace face, uint32_t index) {
+    const auto layout = GetFaceLayout(face);
+    mi_check(index < layout.u_size * layout.v_size, "LOD boundary cell index is out of range.");
+    return MakeFaceCell(face, index % layout.u_size, index / layout.u_size);
+}
+
+bool LodBoundaryAirMask::IsFaceValid(BlockFace face) const {
+    return (valid_faces & (1u << static_cast<uint32_t>(face))) != 0;
+}
+
+bool LodBoundaryAirMask::ContainsAir(
+    BlockFace face, uint32_t x, uint32_t y, uint32_t z) const {
+    if (!IsFaceValid(face)) return true;
+    const auto layout = GetFaceLayout(face);
+    const uint32_t index = GetFaceCellIndex(face, x, y, z);
+    return (words[layout.word_offset + index / 64] & (1ull << (index % 64))) != 0;
+}
+
+void LodBoundaryAirMask::SetContainsAir(
+    BlockFace face, uint32_t x, uint32_t y, uint32_t z, bool contains_air) {
+    const auto layout = GetFaceLayout(face);
+    const uint32_t index = GetFaceCellIndex(face, x, y, z);
+    auto & word = words[layout.word_offset + index / 64];
+    const uint64_t bit = 1ull << (index % 64);
+    if (contains_air) word |= bit;
+    else word &= ~bit;
+}
+
+// Cell (u, v) of a face reads the block at the face's outermost block layer,
+// at local[u_axis] = u and local[v_axis] = v (see MakeFaceCell). The face
+// cuts through a grid of 16x16 subchunk faces. Terrain chunks are mostly
+// empty or uniform subchunks, so each subchunk face is classified once and
+// only mixed subchunks pay a per-block lookup. This runs for every leaf of
+// every LOD reduction; the per-block form through ChunkData::GetBlockId cost
+// about as much as generating the chunk.
+void LodBoundaryAirMask::SetFaceFromChunk(BlockFace face, const ChunkData & chunk) {
+    const auto layout = GetFaceLayout(face);
+    const uint32_t axis = GetFaceAxis(face);
+    const uint32_t u_axis = axis == 0 ? 2u : 0u;
+    const uint32_t v_axis = axis == 1 ? 2u : 1u;
+    const bool positive = IsPositiveFace(face);
+    std::fill_n(words.begin() + layout.word_offset, layout.word_count, 0);
+
+    // Air by palette index, resolved once per face instead of once per block.
+    // Slot 0 is air by the palette's invariant.
+    const Palette & palette = chunk.GetPalette();
+    std::array<uint64_t, 4> air_by_index {};
+    for (uint32_t index = 0; index < palette.GetSize(); ++index) {
+        if (palette.GetEntries()[index].id == kAirBlockId) {
+            air_by_index[index >> 6] |= 1ull << (index & 63u);
+        }
+    }
+    const auto is_air = [&air_by_index](uint8_t index) {
+        return ((air_by_index[index >> 6] >> (index & 63u)) & 1u) != 0;
+    };
+
+    // A 16-cell row of a subchunk face starts at bit v * u_size + u0. With
+    // 32 cells per row and 64-bit words such a row never straddles a word.
+    static_assert(kChunkSizeX == 32 && kChunkSizeZ == 32,
+                  "Subchunk face rows must sit inside one mask word.");
+    constexpr uint32_t n = kSubChunkSize;
+    uint32_t chunk_local[3] {};
+    chunk_local[axis] = positive
+        ? (axis == 1 ? static_cast<uint32_t>(kChunkSizeY) : static_cast<uint32_t>(kChunkSizeX)) - 1u
+        : 0u;
+    // Block coordinate inside the subchunk along the face normal.
+    const uint32_t fixed = positive ? n - 1u : 0u;
+    for (uint32_t sv = 0; sv < layout.v_size / n; ++sv) {
+        chunk_local[v_axis] = sv * n;
+        for (uint32_t su = 0; su < layout.u_size / n; ++su) {
+            chunk_local[u_axis] = su * n;
+            const SubChunk & sub = chunk.GetSubChunk(
+                ChunkLocalToSubChunkIndex(chunk_local[0], chunk_local[1], chunk_local[2]));
+            const bool all_air = sub.IsEmpty() || (sub.IsUniform() && is_air(sub.GetUniformIndex()));
+            const uint8_t * indices = (!all_air && !sub.IsUniform()) ? sub.GetIndices() : nullptr;
+            for (uint32_t j = 0; j < n; ++j) {
+                uint32_t row = 0;
+                if (all_air) {
+                    row = (1u << n) - 1u;
+                } else if (indices) {
+                    for (uint32_t i = 0; i < n; ++i) {
+                        const uint32_t lx = axis == 0 ? fixed : i;
+                        const uint32_t ly = axis == 1 ? fixed : j;
+                        const uint32_t lz = axis == 2 ? fixed : (axis == 0 ? i : j);
+                        row |= static_cast<uint32_t>(is_air(indices[GetBlockIndexInSubChunk(lx, ly, lz)])) << i;
+                    }
+                }
+                if (row == 0) continue;
+                const uint32_t bit = (sv * n + j) * layout.u_size + su * n;
+                words[layout.word_offset + bit / 64] |= static_cast<uint64_t>(row) << (bit % 64);
+            }
+        }
+    }
+    valid_faces |= 1u << static_cast<uint32_t>(face);
+}
+
+namespace {
+
+// VoxelSource over a center LOD node and exact, same-level or different-level
+// neighbors. Contact masks make a finer neighbor conservative over a coarse
+// face and let one coarse mask satisfy several finer faces.
 class LodVoxelSource final : public VoxelSource {
 public:
     LodVoxelSource(const LodNodeData & center, std::span<const LodNodeData> nodes)
-        : horizontal_step_(static_cast<int32_t>(LodHierarchy::GetLevelScale(center.key.level))),
-          vertical_step_(static_cast<int32_t>(LodHierarchy::GetLevelScale(
-              std::min(center.key.level, kLodFullHeightLevel)))),
-          pseudo_origin_(ChunkCoordToBlockOrigin(center.chunk->GetCoord())),
-          lattice_origin_(ChunkCoordToBlockOrigin(LatticeKeyOf(center.key))) {
+        : center_(center),
+          center_cell_size_(GetLodCellSize(center.key.level)),
+          pseudo_origin_(ChunkCoordToBlockOrigin(center.chunk->GetCoord())) {
         for (const auto & node : nodes) {
-            if (!node.chunk) continue;
-            lookup_.emplace(LatticeKeyOf(node.key), &node);
+            if (node.key.level > kLodMaxLevel) continue;
+            by_level_[node.key.level].emplace(node.key.base_leaf_coord, &node);
         }
     }
 
     BlockId GetBlockIdAtWorld(int32_t bx, int32_t by, int32_t bz) const override {
-        const int32_t shared_x = lattice_origin_.x + (bx - pseudo_origin_.x);
-        const int32_t shared_y = lattice_origin_.y + (by - pseudo_origin_.y);
-        const int32_t shared_z = lattice_origin_.z + (bz - pseudo_origin_.z);
-        const ChunkCoord node_key {
-            FloorDivLod(shared_x, static_cast<int32_t>(kChunkSizeX)),
-            FloorDivLod(shared_y, static_cast<int32_t>(kChunkSizeY)),
-            FloorDivLod(shared_z, static_cast<int32_t>(kChunkSizeZ))
-        };
-        const auto it = lookup_.find(node_key);
-        if (it == lookup_.end()) return kAirBlockId;
-        const uint32_t lx = static_cast<uint32_t>(
-            shared_x - it->first.x * static_cast<int32_t>(kChunkSizeX));
-        const uint32_t ly = static_cast<uint32_t>(
-            shared_y - it->first.y * static_cast<int32_t>(kChunkSizeY));
-        const uint32_t lz = static_cast<uint32_t>(
-            shared_z - it->first.z * static_cast<int32_t>(kChunkSizeZ));
-        return it->second->chunk->GetBlockId(lx, ly, lz);
+        const glm::ivec3 local(bx, by, bz);
+        const glm::ivec3 cell = local - pseudo_origin_;
+        const glm::ivec3 dimensions(kChunkSizeX, kChunkSizeY, kChunkSizeZ);
+        if (glm::all(glm::greaterThanEqual(cell, glm::ivec3(0)))
+            && glm::all(glm::lessThan(cell, dimensions))) {
+            return center_.chunk->GetBlockId(cell.x, cell.y, cell.z);
+        }
+
+        BlockFace neighbor_face = BlockFace::kPosX;
+        uint32_t outside_axis = 0;
+        if (cell.x < 0) neighbor_face = BlockFace::kPosX;
+        else if (cell.x >= dimensions.x) neighbor_face = BlockFace::kNegX;
+        else if (cell.y < 0) { neighbor_face = BlockFace::kPosY; outside_axis = 1; }
+        else if (cell.y >= dimensions.y) { neighbor_face = BlockFace::kNegY; outside_axis = 1; }
+        else if (cell.z < 0) { neighbor_face = BlockFace::kPosZ; outside_axis = 2; }
+        else if (cell.z >= dimensions.z) { neighbor_face = BlockFace::kNegZ; outside_axis = 2; }
+        else return kAirBlockId;
+
+        const glm::ivec3 world = pseudo_origin_ + cell * center_cell_size_;
+        // Exact-region masks can overlap finer LFC coverage near the exact
+        // envelope. Air in one representation does not hide solid contact in
+        // another, so keep looking through the available levels.
+        for (uint32_t level = center_.key.level; level <= kLodMaxLevel; ++level) {
+            // Most levels hold nothing for a given mesh; hashing the lookup
+            // key for them dominated the boundary probes of low-level nodes.
+            if (by_level_[level].empty()) continue;
+            const BlockId id = ReadContactAtLevel(level, neighbor_face, world);
+            if (id != kAirBlockId) return id;
+        }
+
+        // Evaluate each finer representation independently. Air or missing
+        // coverage keeps that representation conservative, while another
+        // overlapping representation can still establish a solid contact.
+        for (int32_t level = static_cast<int32_t>(center_.key.level) - 1; level >= 0; --level) {
+            if (by_level_[level].empty()) continue;
+            const auto fine_size = GetLodCellSize(static_cast<uint8_t>(level));
+            bool contact_solid = true;
+            for (int32_t z = 0; z < center_cell_size_.z && contact_solid; z += fine_size.z) {
+                for (int32_t y = 0; y < center_cell_size_.y && contact_solid; y += fine_size.y) {
+                    for (int32_t x = 0; x < center_cell_size_.x && contact_solid; x += fine_size.x) {
+                        if ((outside_axis == 0 && x != 0) || (outside_axis == 1 && y != 0)
+                            || (outside_axis == 2 && z != 0)) continue;
+                        const glm::ivec3 fine_world = world + glm::ivec3(x, y, z);
+                        if (ReadContactAtLevel(level, neighbor_face, fine_world) == kAirBlockId) {
+                            contact_solid = false;
+                        }
+                    }
+                }
+            }
+            if (contact_solid) return BuiltinBlocks::kStoneId;
+        }
+        return kAirBlockId;
     }
 
 private:
-    // A node's base leaf chunk coordinate expressed in same-level node steps;
-    // two adjacent nodes differ by exactly one step on this grid.
-    ChunkCoord LatticeKeyOf(const LodNodeKey & key) const {
-        return ChunkCoord {
-            FloorDivLod(key.base_leaf_coord.x, horizontal_step_),
-            FloorDivLod(key.base_leaf_coord.y, vertical_step_),
-            FloorDivLod(key.base_leaf_coord.z, horizontal_step_)
+    BlockId ReadContactAtLevel(uint32_t level, BlockFace face, const glm::ivec3 & world) const {
+        const auto cell_size = GetLodCellSize(static_cast<uint8_t>(level));
+        const auto level_scale = static_cast<int32_t>(LodHierarchy::GetLevelScale(static_cast<uint8_t>(level)));
+        const glm::ivec3 extent(kChunkSizeX * cell_size.x,
+            kChunkSizeY * cell_size.y, kChunkSizeZ * cell_size.z);
+        ChunkCoord base {
+            FloorDivLod(world.x, extent.x) * level_scale,
+            0,
+            FloorDivLod(world.z, extent.z) * level_scale
         };
+        if (level <= kLodFullHeightLevel) {
+            base.y = FloorDivLod(world.y, extent.y) * level_scale;
+        }
+        const auto & nodes = by_level_[level];
+        const auto [begin, end] = nodes.equal_range(base);
+        for (auto it = begin; it != end; ++it) {
+            const BlockId id = ReadContactCell(*it->second, face, world);
+            if (id != kAirBlockId) return id;
+        }
+        return kAirBlockId;
     }
 
-    int32_t horizontal_step_;
-    int32_t vertical_step_;
+    BlockId ReadContactCell(
+        const LodNodeData & node, BlockFace face, const glm::ivec3 & world) const {
+        const auto cell_size = GetLodCellSize(node.key.level);
+        const glm::ivec3 origin = ChunkCoordToBlockOrigin(node.key.base_leaf_coord);
+        const glm::ivec3 relative = world - origin;
+        const glm::ivec3 local(
+            FloorDivLod(relative.x, cell_size.x),
+            FloorDivLod(relative.y, cell_size.y),
+            FloorDivLod(relative.z, cell_size.z));
+        if (glm::any(glm::lessThan(local, glm::ivec3(0)))
+            || local.x >= static_cast<int32_t>(kChunkSizeX)
+            || local.y >= static_cast<int32_t>(kChunkSizeY)
+            || local.z >= static_cast<int32_t>(kChunkSizeZ)) return kAirBlockId;
+        if (node.key.level == 0 && node.chunk) {
+            return node.chunk->GetBlockId(local.x, local.y, local.z);
+        }
+        if (node.boundary_air.ContainsAir(face, local.x, local.y, local.z)) return kAirBlockId;
+        if (!node.chunk) return BuiltinBlocks::kStoneId;
+        const BlockId id = node.chunk->GetBlockId(local.x, local.y, local.z);
+        return id != kAirBlockId ? id : kAirBlockId;
+    }
+
+    const LodNodeData & center_;
+    glm::ivec3 center_cell_size_;
     glm::ivec3 pseudo_origin_;
-    glm::ivec3 lattice_origin_;
-    std::unordered_map<ChunkCoord, const LodNodeData *, ChunkCoordHash> lookup_;
+    std::array<std::unordered_multimap<ChunkCoord, const LodNodeData *, ChunkCoordHash>,
+        kLodMaxLevel + 1> by_level_ {};
 };
 
 } // namespace
@@ -131,7 +407,7 @@ LodNodeKey LodHierarchy::GetParentKey(LodNodeKey child) {
     LodNodeKey parent {child.base_leaf_coord, static_cast<uint8_t>(child.level + 1)};
     parent.base_leaf_coord.x = FloorDivLod(parent.base_leaf_coord.x, parent_span) * parent_span;
     parent.base_leaf_coord.z = FloorDivLod(parent.base_leaf_coord.z, parent_span) * parent_span;
-    if (parent.level <= kLodFullHeightLevel) {
+    if (parent.level < kLodFullHeightLevel) {
         parent.base_leaf_coord.y = FloorDivLod(parent.base_leaf_coord.y, parent_span) * parent_span;
     } else {
         // Above the full-height level every node spans the whole world column,
@@ -142,7 +418,7 @@ LodNodeKey LodHierarchy::GetParentKey(LodNodeKey child) {
 }
 
 LodNodeKey LodHierarchy::GetChildKey(LodNodeKey parent, uint32_t child_index) {
-    mi_check(parent.level > 0 && child_index < 8, "Invalid MacroMC LOD child.");
+    mi_check(parent.level > 0 && child_index < kLodChildCount, "Invalid MacroMC LOD child.");
     const uint8_t child_level = static_cast<uint8_t>(parent.level - 1);
     const int32_t child_scale = static_cast<int32_t>(GetLevelScale(child_level));
     LodNodeKey child {parent.base_leaf_coord, child_level};
@@ -167,6 +443,12 @@ uint32_t LodHierarchy::GetChildIndex(LodNodeKey parent, LodNodeKey child) {
     return x | (y << 1) | (z << 2);
 }
 
+uint32_t LodHierarchy::GetFullChildMask(uint8_t level) {
+    if (level == 0) return 0;
+    if (level <= kLodFullHeightLevel) return kLodAllChildrenMask;
+    return kLodHorizontalChildMask;
+}
+
 bool LodNodeData::IsEmpty() const {
     return !chunk || chunk->CountNonEmptySubChunks() == 0;
 }
@@ -178,8 +460,8 @@ LodNodeData LodSimplifier::BuildParent(LodNodeKey parent, std::span<const LodNod
     constexpr uint32_t kChildHalfY = static_cast<uint32_t>(kChunkSizeY / 2);
     constexpr uint32_t kChildHalfZ = static_cast<uint32_t>(kChunkSizeZ / 2);
 
-    std::array<const LodNodeData *, 8> by_index {};
-    std::array<bool, 8> nonempty {};
+    std::array<const LodNodeData *, kLodChildCount> by_index {};
+    std::array<bool, kLodChildCount> nonempty {};
     LodNodeData result;
     result.key = parent;
     result.chunk = mi::Create<ChunkData>(parent.base_leaf_coord);
@@ -193,7 +475,7 @@ LodNodeData LodSimplifier::BuildParent(LodNodeKey parent, std::span<const LodNod
     }
     // Resolve emptiness once per child: IsEmpty() walks the subchunk table and
     // must not be repeated from the per-cell fold loop below.
-    for (uint32_t child_index = 0; child_index < 8; ++child_index) {
+    for (uint32_t child_index = 0; child_index < kLodChildCount; ++child_index) {
         nonempty[child_index] = by_index[child_index] != nullptr && !by_index[child_index]->IsEmpty();
     }
     if (result.source_revision != UINT64_MAX) ++result.source_revision;
@@ -238,7 +520,11 @@ LodNodeData LodSimplifier::BuildParent(LodNodeKey parent, std::span<const LodNod
         }
     }
 
-    for (uint32_t child_index = 0; child_index < 8; ++child_index) {
+    for (uint32_t face_index = 0; face_index < 6; ++face_index) {
+        FoldFaceMask(parent, static_cast<BlockFace>(face_index), by_index, result.boundary_air);
+    }
+
+    for (uint32_t child_index = 0; child_index < kLodChildCount; ++child_index) {
         if (!nonempty[child_index]) continue;
         result.child_mask |= 1u << child_index;
         const auto encoded = EncodeChunk(*by_index[child_index]->chunk);
@@ -251,6 +537,24 @@ LodNodeData LodSimplifier::BuildParent(LodNodeKey parent, std::span<const LodNod
         result.source_fingerprint = XXH64(&child_hash, sizeof(child_hash), result.source_fingerprint);
     }
     if (result.source_fingerprint == 0 && !result.IsEmpty()) result.source_fingerprint = ComputeNodeFingerprint(result);
+    if (!result.IsEmpty()) {
+        result.source_fingerprint = XXH64(&result.boundary_air.valid_faces,
+            sizeof(result.boundary_air.valid_faces), result.source_fingerprint);
+        result.source_fingerprint = XXH64(result.boundary_air.words.data(),
+            sizeof(result.boundary_air.words), result.source_fingerprint);
+    }
+    return result;
+}
+
+LodBoundaryAirMask LodSimplifier::FoldFace(
+    LodNodeKey parent, BlockFace face, std::span<const LodNodeData> face_children) {
+    mi_check(parent.level > 0, "An LOD parent must have a positive level.");
+    std::array<const LodNodeData *, kLodChildCount> by_index {};
+    for (const auto & child : face_children) {
+        by_index[LodHierarchy::GetChildIndex(parent, child.key)] = &child;
+    }
+    LodBoundaryAirMask result;
+    FoldFaceMask(parent, face, by_index, result);
     return result;
 }
 
@@ -260,14 +564,14 @@ LodMesher::LodMesher(const BlockRegistry & registry)
     : mesher_(new GreedyMesher(registry)) {}
 
 VoxelMeshJobResult LodMesher::Mesh(
-    const LodNodeData & node, std::span<const LodNodeData> same_level_neighbors) const {
+    const LodNodeData & node, std::span<const LodNodeData> neighbors) const {
     VoxelMeshJobResult result;
     result.Init();
     if (!node.chunk) return result;
     std::vector<LodNodeData> storage;
-    storage.reserve(same_level_neighbors.size() + 1);
+    storage.reserve(neighbors.size() + 1);
     storage.push_back(node);
-    storage.insert(storage.end(), same_level_neighbors.begin(), same_level_neighbors.end());
+    storage.insert(storage.end(), neighbors.begin(), neighbors.end());
     LodVoxelSource source(storage.front(), storage);
     for (uint8_t subchunk = 0; subchunk < kSubChunksPerChunk; ++subchunk) {
         if (node.chunk->GetSubChunk(subchunk).IsEmpty()) continue;

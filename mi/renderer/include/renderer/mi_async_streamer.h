@@ -77,6 +77,11 @@ public:
         std::span<const AsyncUploadDesc> uploads,
         AsyncStreamCachePolicy cache_policy = AsyncStreamCachePolicy::kCache);
 
+    // Queue occupancy, for diagnostics (render thread).
+    size_t GetInFlightBatchCount() const;
+    size_t GetCachedRequestCount() const;
+    size_t GetFreeStagingPageCount() const;
+
 private:
     struct State;
 

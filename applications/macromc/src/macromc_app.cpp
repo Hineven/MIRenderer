@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cmath>
 #include <iostream>
+#include <thread>
 #include <utility>
 
 #include <glm/glm.hpp>
@@ -208,15 +209,21 @@ void MacroMCApp::InitWorldSubsystems() {
     block_registry_ = &GetGlobalBlockRegistry();
     block_registry_->RegisterBuiltinBlocks();
 
-    // Macro terrain: async generation (or binary cache load) on the TaskGraph.
-    // Chunk workers block on the readiness gate until the data is published;
-    // S0 resolves the terrain-aware spawn once it lands.
+    // World save: open the archive before anything that persists into it. Macro
+    // terrain and exact/LOD chunks all live in this one database per world.
+    if (archive_.Open("cache/macromc_world.sqlite3") != ArchiveStatus::kOk) {
+        MI_WARN("MacroMC world archive open failed: {}", archive_.GetLastError());
+    }
+
+    // Macro terrain: async load-from-archive (or generation + save) on the
+    // TaskGraph. Chunk workers block on the readiness gate until the data is
+    // published; S0 resolves the terrain-aware spawn once it lands.
     uint64_t terrain_generator_identity = 0;
     {
         macromc::MacroTerrainConfig terrain_config {};
         terrain_config.seed = 12345;
         terrain_generator_identity = macromc::MacroTerrainGenerator::ConfigHash(terrain_config);
-        terrain_worldgen_.Initialize(terrain_config, "cache/macro_terrain_12345.bin");
+        terrain_worldgen_.Initialize(terrain_config, archive_.IsOpen() ? &archive_ : nullptr);
     }
 
     // WorldData owns the chunk data; ChunkRegistry only tracks state. Create the
@@ -257,6 +264,9 @@ void MacroMCApp::InitWorldSubsystems() {
                           const ChunkCoord& coord, ChunkData* out_data) {
         gen->GenerateChunk(null_shell, coord, out_data);
     };
+    provisional_lod_gen_fn_ = [gen = &terrain_worldgen_](LodNodeKey key, ChunkData * out_data) {
+        gen->GenerateProvisionalChunk(key.base_leaf_coord, key.level, out_data);
+    };
     empty_gen_fn_ = [gen = &empty_worldgen_, null_shell](
                         const ChunkCoord& coord, ChunkData* out_data) {
         gen->GenerateChunk(null_shell, coord, out_data);
@@ -276,7 +286,10 @@ void MacroMCApp::InitWorldSubsystems() {
             auto shell = world_data_->GetShell(primary_terrain_shell_);
             if (!shell) return nullptr;
             ChunkData* raw = chunk.Raw();
-            if (lfc_service_) lfc_service_->SaveExact(coord, chunk, 1);
+            if (lfc_service_) {
+                lfc_service_->SaveExact(coord, chunk, 1);
+                lfc_service_->NotifyExactInstall(coord, chunk);
+            }
             shell->SetChunk(coord, std::move(chunk));
             return raw;
         });
@@ -285,7 +298,10 @@ void MacroMCApp::InitWorldSubsystems() {
             if (primary_terrain_shell_ == kInvalidShellId || !world_data_) return;
             auto shell = world_data_->GetShell(primary_terrain_shell_);
             if (shell) {
-                if (lfc_service_) lfc_service_->SaveExact(coord, shell->GetChunk(coord), 1);
+                if (lfc_service_) {
+                    lfc_service_->SaveExact(coord, shell->GetChunk(coord), 1);
+                    lfc_service_->NotifyExactUnload(coord);
+                }
                 shell->RemoveChunk(coord);
             }
         });
@@ -309,7 +325,6 @@ void MacroMCApp::InitWorldSubsystems() {
     }
 
     LFCGenerationService::Config lfc_config;
-    lfc_config.database_path = "cache/macromc_world.sqlite3";
     lfc_config.shell = primary_terrain_shell_;
     constexpr char kRegistryIdentity[] = "macromc.builtin-blocks.v1";
     lfc_config.identity = {
@@ -317,11 +332,23 @@ void MacroMCApp::InitWorldSubsystems() {
         XXH64(kRegistryIdentity, sizeof(kRegistryIdentity) - 1, 0)
     };
     lfc_config.content_revision = 2;
+    lfc_config.chunk_generator = &terrain_gen_fn_;
+    lfc_config.provisional_generator = &provisional_lod_gen_fn_;
+    lfc_config.root_level = lfc_root_level_;
+    lfc_config.root_radius = lfc_root_level_ >= 11 ? 1 : 2;
+    // Final data is refined to L5 (1 km nodes). Coarser requested nodes stay
+    // provisional unless the archive already holds them: one L6 node needs its
+    // 262k leaves generated before it can be reduced.
+    lfc_config.max_final_level = 5;
+    // The service's in-flight units and the streamer's worldgen budget add up
+    // to the 8192 streaming tasks whose priority the camera movement re-keys.
+    lfc_config.max_outstanding_units = 4096;
+    lfc_config.max_retained_nodes = 131072;
 
     lfc_service_ = std::make_unique<LFCGenerationService>();
-    if (!lfc_service_->Initialize(std::move(lfc_config), chunk_registry_.Raw(),
-        &terrain_gen_fn_, block_registry_, &render_ctx_->Queue())) {
-        MI_WARN("MacroMC LFC service is disabled because its archive could not be opened.");
+    if (!lfc_service_->Initialize(std::move(lfc_config), &archive_, chunk_registry_.Raw(),
+        block_registry_, &render_ctx_->Queue())) {
+        MI_WARN("MacroMC LFC service is disabled because the world archive is unavailable.");
         lfc_service_.reset();
     } else {
         chunk_registry_->SetChunkExternalLoadSink(
@@ -382,6 +409,8 @@ void MacroMCApp::Initialize(std::unique_ptr<MIInfraInterface> infra, const Macro
 
     InitRenderer();
 
+    view_far_plane_ = std::max(cfg.view_distance_m, 64000.0f);
+    lfc_root_level_ = static_cast<uint8_t>(cfg.lfc_root_level);
     view_->film_width_ = cfg.window_width;
     view_->film_height_ = cfg.window_height;
     view_->camera_.fov_Y = view_fov_y_rad_;
@@ -414,6 +443,20 @@ void MacroMCApp::Initialize(std::unique_ptr<MIInfraInterface> infra, const Macro
     }, [this] {
         return IsRenderSuspended();
     }, ResolveFrameRateHz(window_), bypass_render_thread_);
+    // The renderer's defaults admit 8 uploads and 4 publishes per frame, about
+    // 500 exact chunks per second. The visual envelope holds 3267, so a load
+    // would take over six seconds on that gate alone. LOD meshes are small
+    // (about a megabyte at most), so their gate is wider still: the ideal cut
+    // of a horizon view counts several thousand nodes.
+    {
+        mi::GigaVoxelStreamingConfig exact_streaming;
+        exact_streaming.max_uploads_per_frame = 32;
+        exact_streaming.max_blas_builds_per_frame = 32;
+        mi::GigaVoxelLFCStreamingConfig lfc_streaming;
+        lfc_streaming.max_uploads_per_frame = 128;
+        lfc_streaming.max_blas_builds_per_frame = 128;
+        render_ctx_->ShellRegistry().SetStreamingConfigs(exact_streaming, lfc_streaming);
+    }
 
     // Publish the initial view for the render thread and the streaming position
     // before any thread starts.
@@ -489,7 +532,8 @@ void MacroMCApp::Initialize(std::unique_ptr<MIInfraInterface> infra, const Macro
     zmq_config.bind_endpoint = cfg.zmq_endpoint;
     zmq_config.enable = cfg.zmq_enable;
     zmq_server_ = std::make_unique<MacroMCZmqServer>(this, zmq_config);
-    zmq_server_->Initialize();
+    // Initialize the socket on its polling thread. ZMQ sockets cannot migrate
+    // between threads without an external full memory fence.
 
     if (!cfg.startup_command.empty()) {
         MI_INFO("MacroMC: executing startup command: {}", cfg.startup_command);
@@ -522,6 +566,12 @@ void MacroMCApp::Destroy() {
     // any subsystem they touch (registry/streamer/profiler/RHI).
     stop_requested_.store(true);
     if (gameplay_thread_.joinable()) gameplay_thread_.join();
+    if (zmq_server_ && zmq_initialized_ && !bypass_render_thread_ && render_ctx_) {
+        auto* server = zmq_server_.get();
+        while (!render_ctx_->ExecuteOnRenderThread([server] { server->Destroy(); })) {
+            std::this_thread::yield();
+        }
+    }
     if (render_ctx_) render_ctx_->Stop();
 
     zmq_server_.reset();
@@ -537,6 +587,7 @@ void MacroMCApp::Destroy() {
         lfc_service_->Close();
         lfc_service_.reset();
     }
+    archive_.Close();  // world save closed after the service drains its writes
 
     streamer_ = nullptr;  // release first: it holds raw ptrs to the below.
     Profiler::SetGlobal(nullptr);  // workers must not reach a dangling profiler.
@@ -614,6 +665,10 @@ void MacroMCApp::TickGameplay(float physics_dt) {
     // the stages observe the world. In bypass this drains on the same thread.
     main_to_gameplay_.Drain();
     ++tick_index_;
+    // S0 and S2 stream around the same point within a tick.
+    const glm::dvec3 stream_position = GetStreamPosition();
+    stream_chunk_ = BlockWorldToChunkCoord(glm::ivec3(glm::floor(stream_position)));
+    stream_camera_ = glm::vec3(stream_position);
     // Time the whole gameplay tick. Individual stages also self-time.
     auto tick_scope = profiler_ ? profiler_->Scope("tick.total") : Profiler::ScopeHandle{};
 
@@ -659,9 +714,17 @@ void MacroMCApp::TickGameplay(float physics_dt) {
     snapshot.meshes_in_flight = meshes_in_flight_.size();
     snapshot.pending_uploads = pending_uploads_.size();
     snapshot.pending_removals = pending_removals_.size();
+    snapshot.chunks_ready_total = chunk_registry_ ? chunk_registry_->GetReadyTotal() : 0;
+    snapshot.stream_age_ms = stream_started_
+        ? std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - stream_start_time_).count()
+        : UINT64_MAX;
     if (lfc_service_) {
-        snapshot.lfc_cached = lfc_service_->GetCachedNodeCount();
-        snapshot.lfc_jobs = lfc_service_->GetInflightJobCount();
+        snapshot.lfc_cached = lfc_service_->GetNodeCount();
+        snapshot.lfc_jobs = lfc_service_->GetOutstandingUnitCount();
+        snapshot.lfc_queue = lfc_service_->GetQueuedUnitCount();
+        snapshot.lfc_deferred = lfc_service_->GetDeferredUnitCount();
+        snapshot.lfc_chunks_generated = lfc_service_->GetGeneratedChunkCount();
         snapshot.lfc_pending_commands = lfc_service_->GetPendingCommandCount();
         snapshot.lfc_exact_hits = lfc_service_->GetExactHitCount();
         snapshot.lfc_exact_misses = lfc_service_->GetExactMissCount();
@@ -692,28 +755,42 @@ void MacroMCApp::StageS0_Registry() {
     if (!terrain_spawn_resolved_) {
         auto macro = terrain_worldgen_.TryGetMacroData();
         if (!macro) return;
+        terrain_spawn_resolved_ = true;
+        glm::dvec3 spawn = kInitialPlayerPosition;
         float sx = 0.0f, sy = 0.0f, sz = 0.0f;
         if (macro->FindSpawn(0.0f, 0.0f, 50000.0f, sx, sy, sz)) {
-            player_->SnapTo(glm::dvec3(sx, sy, sz));
+            spawn = glm::dvec3(sx, sy, sz);
         }
-        terrain_spawn_resolved_ = true;
+        // The frame thread owns the player and publishes the stream position.
+        // Applying the pose there keeps this thread from streaming around the
+        // pre-spawn pose for the frames the teleport would otherwise need to
+        // propagate.
+        const bool posted = PostToMainThread([this, spawn] {
+            player_->SnapTo(spawn);
+            PublishPlayerView();
+            spawn_applied_.store(true, std::memory_order_release);
+        });
+        if (!posted) {
+            player_->SnapTo(spawn);
+            spawn_applied_.store(true, std::memory_order_release);
+        }
+    }
+    if (!spawn_applied_.load(std::memory_order_acquire)) return;
+    if (!stream_started_) {
+        stream_started_ = true;
+        stream_start_time_ = std::chrono::steady_clock::now();
     }
 
     // Compute the player chunk and drive the streamer. The streamer does
     // envelope diff, graceful unload, worldgen harvest, and dirty-set
     // production — everything that does not depend on the renderer. The
-    // position comes from the frame thread's published snapshot, not from the
-    // render camera (S0 must not touch render/view state).
-    ChunkCoord cam_chunk{};
-    {
-        glm::ivec3 cam_block = glm::ivec3(glm::floor(GetStreamPosition()));
-        cam_chunk = BlockWorldToChunkCoord(cam_block);
-    }
-    streamer_->Tick(cam_chunk);
+    // position is this tick's snapshot of the frame thread's published
+    // position, not the render camera (S0 must not touch render/view state).
+    streamer_->Tick(stream_chunk_, stream_camera_);
 
     if (lfc_service_ && render_ctx_) {
         const auto requests = render_ctx_->ConsumeLFCRequests();
-        lfc_service_->Tick(cam_chunk, requests);
+        lfc_service_->Tick(stream_camera_, requests);
     }
 
     // A visual exit (including visual -> mesh-only halo) or a completed grace
@@ -755,11 +832,28 @@ void MacroMCApp::StageS2_Derivation() {
     auto stage_scope = profiler_ ? profiler_->Scope("stage.S2_derivation") : Profiler::ScopeHandle{};
     if (!chunk_registry_ || !meshing_context_ || !streamer_) return;
 
+    // Re-key both queues and the pending mesh tasks once the camera has moved
+    // by a chunk. Keys are bucketed, so only chunks whose bucket changed
+    // reach the TaskGraph.
+    if (!has_mesh_key_camera_
+        || glm::length(stream_camera_ - mesh_key_camera_) >= macromc::kStreamRefreshDistance) {
+        mesh_key_camera_ = stream_camera_;
+        has_mesh_key_camera_ = true;
+        mesh_queue_.SetCamera(stream_camera_);
+        mesh_queue_.Refresh([this](const ChunkCoord& coord) { return mesh_requests_.contains(coord); });
+        upload_queue_.SetCamera(stream_camera_);
+        upload_queue_.Refresh([this](const ChunkCoord& coord) { return pending_uploads_.contains(coord); });
+        meshing_context_->UpdatePriorities(stream_camera_);
+    }
+
     // Keep dirty requests until dispatch succeeds. A chunk can become dirty
     // again while its previous mesh is running; that newer request must survive
     // completion of the old task so the final voxel state is eventually meshed.
-    auto dirty = streamer_->ConsumeDirtySet();
-    mesh_requests_.insert(dirty.begin(), dirty.end());
+    for (const auto& coord : streamer_->ConsumeDirtySet()) {
+        if (mesh_requests_.insert(coord).second) {
+            mesh_queue_.Push(coord, ChunkStreamExtent(coord));
+        }
+    }
 
     // Result bookkeeping is gameplay-thread-only. Once GetResult returns, the
     // worker no longer writes the result and it can be flattened into a command.
@@ -787,60 +881,58 @@ void MacroMCApp::StageS2_Derivation() {
         cmd.indices = std::move(flat.indices);
         cmd.triangle_materials = std::move(flat.triangle_materials);
         // Empty meshes are commands too: they replace stale geometry in the
-        // renderer when a remesh removes every visible face.
+        // renderer when a remesh removes every visible face. A newer mesh of a
+        // chunk that is already waiting replaces it in place.
+        const bool newly_queued = !pending_uploads_.contains(coord);
         pending_uploads_[coord] = RenderCommand(std::move(cmd));
+        if (newly_queued) upload_queue_.Push(coord, ChunkStreamExtent(coord));
         it = meshes_in_flight_.erase(it);
     }
 
-    ChunkCoord cam_chunk;
-    {
-        glm::ivec3 cam_block = glm::ivec3(glm::floor(GetStreamPosition()));
-        cam_chunk = BlockWorldToChunkCoord(cam_block);
+    // Keep mesh tasks bounded alongside the streamer's worldgen budget. Requests
+    // left in the queue are retried by later ticks after results are harvested.
+    constexpr size_t kMaxMeshesInFlight = 2048;
+    mi::TRef<WorldShellData> shell;
+    if (world_data_ && primary_terrain_shell_ != kInvalidShellId) {
+        shell = world_data_->GetShell(primary_terrain_shell_);
     }
 
-    // Keep mesh tasks bounded alongside the streamer's worldgen budget. Requests
-    // left in mesh_requests_ are retried by later ticks after results are harvested.
-    constexpr size_t kMaxMeshesInFlight = 2048;
-
-    // Register each ready chunk before requesting its mesh. RequestMesh rejects
-    // an incomplete six-face neighborhood, leaving the request queued until the
-    // missing neighbors become ready in this or a later tick.
-    for (auto it = mesh_requests_.begin(); it != mesh_requests_.end();) {
-        if (meshes_in_flight_.size() >= kMaxMeshesInFlight) break;
-        const ChunkCoord coord = *it;
+    // Dispatch nearest-first. Register each ready chunk before requesting its
+    // mesh. RequestMesh rejects an incomplete six-face neighborhood, leaving the
+    // request queued until the missing neighbors become ready in this or a
+    // later tick.
+    mesh_queue_.Visit([&](const macromc::StreamWorkQueue<ChunkCoord>::Entry& entry)
+                          -> macromc::StreamVisit {
+        if (meshes_in_flight_.size() >= kMaxMeshesInFlight) return macromc::StreamVisit::kStop;
+        const ChunkCoord coord = entry.item;
+        const auto request = mesh_requests_.find(coord);
+        if (request == mesh_requests_.end()) return macromc::StreamVisit::kConsume;
         if (!chunk_registry_->Find(coord)) {
-            it = mesh_requests_.erase(it);
-            continue;
+            mesh_requests_.erase(request);
+            return macromc::StreamVisit::kConsume;
         }
-        if (meshes_in_flight_.contains(coord)) {
-            ++it;
-            continue;
-        }
-
-        mi::TRef<ChunkData> chunk;
-        if (world_data_ && primary_terrain_shell_ != kInvalidShellId) {
-            auto shell = world_data_->GetShell(primary_terrain_shell_);
-            if (shell) chunk = shell->GetChunk(coord);
-        }
+        // Dirty again while its previous mesh runs: wait for that result.
+        if (meshes_in_flight_.contains(coord)) return macromc::StreamVisit::kKeep;
+        mi::TRef<ChunkData> chunk = shell ? shell->GetChunk(coord) : mi::TRef<ChunkData> {};
         if (!chunk) {
-            it = mesh_requests_.erase(it);
-            continue;
+            mesh_requests_.erase(request);
+            return macromc::StreamVisit::kConsume;
         }
 
         meshing_context_->RegisterChunk(coord, chunk);
         if (streamer_->IsMeshHalo(coord)) {
-            it = mesh_requests_.erase(it);
-            continue;
+            mesh_requests_.erase(request);
+            return macromc::StreamVisit::kConsume;
         }
-        if (meshing_context_->RequestMesh(coord, cam_chunk)) {
+        if (meshing_context_->RequestMesh(coord, stream_camera_)) {
             // A completed command from an older revision is superseded now.
             pending_uploads_.erase(coord);
             meshes_in_flight_.insert(coord);
-            it = mesh_requests_.erase(it);
-        } else {
-            ++it;
+            mesh_requests_.erase(request);
+            return macromc::StreamVisit::kConsume;
         }
-    }
+        return macromc::StreamVisit::kKeep;
+    });
 }
 
 void MacroMCApp::StageBoundary() {
@@ -853,7 +945,10 @@ void MacroMCApp::StageBoundary() {
     // both the current command and the remaining commands intact for next tick.
     // Removals flush independently of uploads: an empty pending_uploads_ must
     // not skip the destroy commands queued by this tick's grace unloads.
-    constexpr size_t kMaxCommandsPerTick = 32;
+    // At 60 ticks per second the cap lets 3840 exact chunks per second through,
+    // so the visual envelope (3267 chunks) crosses in under a second while the
+    // render thread still sees a bounded amount of work per frame.
+    constexpr size_t kMaxCommandsPerTick = 64;
     size_t commands_this_tick = 0;
     for (auto it = pending_removals_.begin(); it != pending_removals_.end();) {
         if (commands_this_tick >= kMaxCommandsPerTick) break;
@@ -861,12 +956,19 @@ void MacroMCApp::StageBoundary() {
         it = pending_removals_.erase(it);
         ++commands_this_tick;
     }
-    for (auto it = pending_uploads_.begin(); it != pending_uploads_.end();) {
-        if (commands_this_tick >= kMaxCommandsPerTick) break;
-        if (!shell_it->second.UploadChunk(it->second)) break;
-        it = pending_uploads_.erase(it);
+    // Nearest chunks first, so what the player looks at reaches the render
+    // thread ahead of the far side of the envelope.
+    upload_queue_.Visit([&](const macromc::StreamWorkQueue<ChunkCoord>::Entry& entry)
+                            -> macromc::StreamVisit {
+        if (commands_this_tick >= kMaxCommandsPerTick) return macromc::StreamVisit::kStop;
+        const auto it = pending_uploads_.find(entry.item);
+        // Superseded or dropped while queued.
+        if (it == pending_uploads_.end()) return macromc::StreamVisit::kConsume;
+        if (!shell_it->second.UploadChunk(it->second)) return macromc::StreamVisit::kStop;
+        pending_uploads_.erase(it);
         ++commands_this_tick;
-    }
+        return macromc::StreamVisit::kConsume;
+    });
 }
 
 void MacroMCApp::StageS4_LoosePhysics() {
@@ -878,6 +980,10 @@ void MacroMCApp::StageS4_LoosePhysics() {
 
 void MacroMCApp::RenderFrame() {
     if (!view_ || !scene_ || !render_ctx_) return;
+    if (zmq_server_ && !zmq_initialized_) {
+        zmq_server_->Initialize();
+        zmq_initialized_ = true;
+    }
     ++render_frame_count_;
 
     const RenderCameraSnapshot snap = render_ctx_->GetView();
@@ -1379,12 +1485,14 @@ void MacroMCApp::DumpGameplayDebugInfo() {
            pending_removals_.size());
     if (lfc_service_) {
         MI_LOG(MIInfraLogType::kInfo,
-            "MacroMC LFC service cached={} jobs={} pending_commands={} exact_hits={} "
-            "exact_misses={} lod_hits={} generated_nodes={}",
-            lfc_service_->GetCachedNodeCount(), lfc_service_->GetInflightJobCount(),
+            "MacroMC LFC service nodes={} retained={} outstanding={} queued={} "
+            "pending_commands={} exact_hits={} exact_misses={} lod_hits={} "
+            "generated_chunks={} generated_nodes={}",
+            lfc_service_->GetNodeCount(), lfc_service_->GetRetainedNodeCount(),
+            lfc_service_->GetOutstandingUnitCount(), lfc_service_->GetQueuedUnitCount(),
             lfc_service_->GetPendingCommandCount(), lfc_service_->GetExactHitCount(),
             lfc_service_->GetExactMissCount(), lfc_service_->GetLodHitCount(),
-            lfc_service_->GetGeneratedNodeCount());
+            lfc_service_->GetGeneratedChunkCount(), lfc_service_->GetGeneratedNodeCount());
     }
 }
 

@@ -41,6 +41,12 @@ LodNodeData MakeNode(ChunkCoord base, uint8_t level) {
     return node;
 }
 
+void BuildOwnBoundaryMask(LodNodeData & node) {
+    for (uint32_t face = 0; face < 6; ++face) {
+        node.boundary_air.SetFaceFromChunk(static_cast<BlockFace>(face), *node.chunk);
+    }
+}
+
 } // namespace
 
 // ============================================================================
@@ -111,6 +117,13 @@ TEST_F(LodTest, FullHeightHierarchyCollapsesVerticalAxis) {
     EXPECT_EQ(LodHierarchy::GetChildKey(parent, 2), LodHierarchy::GetChildKey(parent, 0));
     EXPECT_EQ(LodHierarchy::GetChildKey(parent, 3), LodHierarchy::GetChildKey(parent, 1));
     EXPECT_EQ(LodHierarchy::GetChildKey(parent, 7), LodHierarchy::GetChildKey(parent, 5));
+
+    for (const int32_t y : {-64, -32, 0, 32, 64}) {
+        const LodNodeKey child {ChunkCoord{0, y, 0}, 5};
+        const LodNodeKey full_height_parent = LodHierarchy::GetParentKey(child);
+        EXPECT_EQ(full_height_parent.level, 6u);
+        EXPECT_EQ(full_height_parent.base_leaf_coord, ChunkCoord(0, 0, 0));
+    }
 }
 
 // ============================================================================
@@ -364,6 +377,8 @@ TEST_F(LodTest, SameLevelNeighborCullsSharedFaces) {
     LodNodeData east = MakeNode(ChunkCoord{0, 0, 0}, 1);
     west.chunk->SetBlock(31, 0, 0, BuiltinBlocks::kStoneId);
     east.chunk->SetBlock(0, 0, 0, BuiltinBlocks::kStoneId);
+    BuildOwnBoundaryMask(west);
+    BuildOwnBoundaryMask(east);
 
     LodMesher mesher(GetGlobalBlockRegistry());
     const VoxelMeshJobResult isolated = mesher.Mesh(west, {});
@@ -374,11 +389,28 @@ TEST_F(LodTest, SameLevelNeighborCullsSharedFaces) {
     EXPECT_EQ(merged.GetTotalTriangleCount(), 10u); // +X face culled
 }
 
+TEST_F(LodTest, SameLevelFineAirMaskKeepsContactFace) {
+    LodNodeData west = MakeNode(ChunkCoord{-2, 0, 0}, 1);
+    LodNodeData east = MakeNode(ChunkCoord{0, 0, 0}, 1);
+    west.chunk->SetBlock(31, 0, 0, BuiltinBlocks::kStoneId);
+    east.chunk->SetBlock(0, 0, 0, BuiltinBlocks::kStoneId);
+    BuildOwnBoundaryMask(west);
+    BuildOwnBoundaryMask(east);
+    // Fine-contact air conservatively preserves the face at the same level.
+    east.boundary_air.SetContainsAir(BlockFace::kNegX, 0, 0, 0, true);
+
+    LodMesher mesher(GetGlobalBlockRegistry());
+    const LodNodeData east_neighbors[] = {east};
+    EXPECT_EQ(mesher.Mesh(west, east_neighbors).GetTotalTriangleCount(), 12u);
+}
+
 TEST_F(LodTest, SameLevelVerticalNeighborCullsSharedFaces) {
     LodNodeData bottom = MakeNode(ChunkCoord{0, 0, 0}, 1);
     LodNodeData top = MakeNode(ChunkCoord{0, 2, 0}, 1);
     bottom.chunk->SetBlock(0, 63, 0, BuiltinBlocks::kStoneId);
     top.chunk->SetBlock(0, 0, 0, BuiltinBlocks::kStoneId);
+    BuildOwnBoundaryMask(bottom);
+    BuildOwnBoundaryMask(top);
 
     LodMesher mesher(GetGlobalBlockRegistry());
     const VoxelMeshJobResult isolated = mesher.Mesh(bottom, {});
@@ -395,6 +427,8 @@ TEST_F(LodTest, SameLevelNeighborCullingWorksWithNegativeCoordinates) {
     LodNodeData east = MakeNode(ChunkCoord{-4, 0, -8}, 2);
     west.chunk->SetBlock(31, 5, 3, BuiltinBlocks::kStoneId);
     east.chunk->SetBlock(0, 5, 3, BuiltinBlocks::kStoneId);
+    BuildOwnBoundaryMask(west);
+    BuildOwnBoundaryMask(east);
 
     LodMesher mesher(GetGlobalBlockRegistry());
     const VoxelMeshJobResult isolated = mesher.Mesh(west, {});
@@ -403,4 +437,188 @@ TEST_F(LodTest, SameLevelNeighborCullingWorksWithNegativeCoordinates) {
     const LodNodeData east_neighbors[] = {east};
     const VoxelMeshJobResult merged = mesher.Mesh(west, east_neighbors);
     EXPECT_EQ(merged.GetTotalTriangleCount(), 10u);
+}
+
+TEST_F(LodTest, ExactContactAirControlsCrossLevelCulling) {
+    auto west = MakeNode(ChunkCoord{-2, 0, 0}, 1);
+    west.chunk->SetBlock(31, 0, 0, BuiltinBlocks::kStoneId);
+    auto exact = MakeNode(ChunkCoord{0, 0, 0}, 0);
+    exact.chunk->Fill(BuiltinBlocks::kStoneId);
+    exact.boundary_air.SetFaceFromChunk(BlockFace::kNegX, *exact.chunk);
+    exact.chunk = nullptr;
+
+    LodMesher mesher(GetGlobalBlockRegistry());
+    const LodNodeData solid_neighbors[] = {exact};
+    EXPECT_EQ(mesher.Mesh(west, solid_neighbors).GetTotalTriangleCount(), 10u);
+
+    auto with_air = MakeNode(ChunkCoord{0, 0, 0}, 0);
+    with_air.chunk->Fill(BuiltinBlocks::kStoneId);
+    with_air.chunk->SetBlock(0, 0, 0, kAirBlockId);
+    with_air.boundary_air.SetFaceFromChunk(BlockFace::kNegX, *with_air.chunk);
+    with_air.chunk = nullptr;
+    const LodNodeData air_neighbors[] = {with_air};
+    EXPECT_EQ(mesher.Mesh(west, air_neighbors).GetTotalTriangleCount(), 12u);
+}
+
+TEST_F(LodTest, CoarseNeighborMaskControlsFineContactFaces) {
+    auto west = MakeNode(ChunkCoord{-2, 0, 0}, 1);
+    west.chunk->SetBlock(31, 0, 0, BuiltinBlocks::kStoneId);
+    auto coarse = MakeNode(ChunkCoord{0, 0, 0}, 2);
+    coarse.chunk->Fill(BuiltinBlocks::kStoneId);
+    coarse.boundary_air.SetFaceFromChunk(BlockFace::kNegX, *coarse.chunk);
+    coarse.chunk = nullptr;
+
+    LodMesher mesher(GetGlobalBlockRegistry());
+    const LodNodeData solid_neighbors[] = {coarse};
+    EXPECT_EQ(mesher.Mesh(west, solid_neighbors).GetTotalTriangleCount(), 10u);
+    coarse.boundary_air.SetContainsAir(BlockFace::kNegX, 0, 0, 0, true);
+    const LodNodeData air_neighbors[] = {coarse};
+    EXPECT_EQ(mesher.Mesh(west, air_neighbors).GetTotalTriangleCount(), 12u);
+}
+
+TEST_F(LodTest, MixedCoverageUsesSolidContactFromSameLevelNode) {
+    auto west = MakeNode(ChunkCoord{-2, 0, 0}, 1);
+    west.chunk->SetBlock(31, 0, 0, BuiltinBlocks::kStoneId);
+    auto exact_region = MakeNode(ChunkCoord{0, 0, 0}, 1);
+    BuildOwnBoundaryMask(exact_region);
+    exact_region.chunk = nullptr;
+    auto lfc = MakeNode(ChunkCoord{0, 0, 0}, 1);
+    lfc.chunk->Fill(BuiltinBlocks::kStoneId);
+    BuildOwnBoundaryMask(lfc);
+
+    LodMesher mesher(GetGlobalBlockRegistry());
+    const LodNodeData neighbors[] = {exact_region, lfc};
+    EXPECT_EQ(mesher.Mesh(west, neighbors).GetTotalTriangleCount(), 10u);
+    const LodNodeData reversed[] = {lfc, exact_region};
+    EXPECT_EQ(mesher.Mesh(west, reversed).GetTotalTriangleCount(), 10u);
+}
+
+TEST_F(LodTest, MixedCoverageUsesSolidContactFromFinerNode) {
+    auto west = MakeNode(ChunkCoord{-2, 0, 0}, 1);
+    west.chunk->SetBlock(31, 0, 0, BuiltinBlocks::kStoneId);
+    auto coarse = MakeNode(ChunkCoord{0, 0, 0}, 2);
+    BuildOwnBoundaryMask(coarse);
+    coarse.chunk = nullptr;
+    auto middle = MakeNode(ChunkCoord{0, 0, 0}, 1);
+    BuildOwnBoundaryMask(middle);
+    auto exact = MakeNode(ChunkCoord{0, 0, 0}, 0);
+    exact.chunk->Fill(BuiltinBlocks::kStoneId);
+    BuildOwnBoundaryMask(exact);
+
+    LodMesher mesher(GetGlobalBlockRegistry());
+    const LodNodeData neighbors[] = {coarse, middle, exact};
+    EXPECT_EQ(mesher.Mesh(west, neighbors).GetTotalTriangleCount(), 10u);
+}
+
+TEST_F(LodTest, BoundaryAirMaskPropagatesUpTheLodChain) {
+    const LodNodeKey l1_key {{2, 0, 0}, 1};
+    std::vector<LodNodeData> exact_children;
+    for (uint32_t index = 0; index < 8; ++index) {
+        auto child = MakeNode(LodHierarchy::GetChildKey(l1_key, index).base_leaf_coord, 0);
+        child.chunk->Fill(BuiltinBlocks::kStoneId);
+        BuildOwnBoundaryMask(child);
+        exact_children.push_back(std::move(child));
+    }
+    exact_children[1].chunk->SetBlock(31, 2, 3, kAirBlockId);
+    BuildOwnBoundaryMask(exact_children[1]);
+    auto l1 = LodSimplifier::BuildParent(l1_key, exact_children);
+    EXPECT_TRUE(l1.boundary_air.ContainsAir(BlockFace::kPosX, 31, 1, 1));
+    EXPECT_FALSE(l1.boundary_air.ContainsAir(BlockFace::kPosX, 31, 0, 0));
+
+    const LodNodeKey l2_key {{0, 0, 0}, 2};
+    std::vector<LodNodeData> l1_children;
+    for (uint32_t index = 0; index < 8; ++index) {
+        auto child = MakeNode(LodHierarchy::GetChildKey(l2_key, index).base_leaf_coord, 1);
+        BuildOwnBoundaryMask(child);
+        l1_children.push_back(std::move(child));
+    }
+    l1_children[1] = l1;
+    const auto l2 = LodSimplifier::BuildParent(l2_key, l1_children);
+    EXPECT_TRUE(l2.boundary_air.ContainsAir(BlockFace::kPosX, 31, 0, 0));
+    EXPECT_FALSE(l2.boundary_air.ContainsAir(BlockFace::kPosX, 31, 2, 2));
+}
+
+// SetFaceFromChunk classifies whole subchunk faces when it can. The smoke test
+// puts empty, uniform and mixed subchunks in one chunk and compares the result
+// with a per-block reference on every face.
+TEST_F(LodTest, BoundaryAirMaskMatchesPerBlockReferenceOnEveryFace) {
+    auto node = MakeNode(ChunkCoord{3, 2, -5}, 0);
+    const ChunkData* chunk = node.chunk.Raw();
+    // Mixed subchunks: a scattered pattern with pockets of air.
+    for (uint32_t y = 0; y < kChunkSizeY; ++y) {
+        for (uint32_t z = 0; z < kChunkSizeZ; ++z) {
+            for (uint32_t x = 0; x < kChunkSizeX; ++x) {
+                const uint32_t pattern = (x * 7 + y * 13 + z * 3 + ((x * y) ^ (z * 5))) % 11;
+                if (pattern < 3) node.chunk->SetBlock(x, y, z, BuiltinBlocks::kStoneId);
+            }
+        }
+    }
+    // A uniform region, and a fully solid block that touches the chunk shell.
+    for (uint32_t y = 32; y < 48; ++y) {
+        for (uint32_t z = 16; z < 32; ++z) {
+            for (uint32_t x = 16; x < 32; ++x) node.chunk->SetBlock(x, y, z, BuiltinBlocks::kStoneId);
+        }
+    }
+    for (uint32_t y = 0; y < 16; ++y) {
+        for (uint32_t z = 0; z < 32; ++z) {
+            for (uint32_t x = 0; x < 32; ++x) node.chunk->SetBlock(x, y, z, BuiltinBlocks::kStoneId);
+        }
+    }
+    for (uint32_t face = 0; face < 6; ++face) {
+        LodBoundaryAirMask mask;
+        mask.SetFaceFromChunk(static_cast<BlockFace>(face), *chunk);
+        const uint32_t count = LodBoundaryAirMask::GetFaceCellCount(static_cast<BlockFace>(face));
+        for (uint32_t index = 0; index < count; ++index) {
+            const glm::ivec3 local = LodBoundaryAirMask::GetFaceCell(static_cast<BlockFace>(face), index);
+            EXPECT_EQ(mask.ContainsAir(static_cast<BlockFace>(face), local.x, local.y, local.z),
+                      chunk->GetBlockId(local.x, local.y, local.z) == kAirBlockId)
+                << "face " << face << " cell " << index;
+        }
+    }
+}
+
+// The generation service folds a neighbour's face from the children on that
+// face when the neighbour itself holds no final data. That mask has to be the
+// one the built neighbour carries, so a mesh reads the same contact whether
+// the same-level node or the finer level is at hand.
+TEST_F(LodTest, FoldFaceMatchesTheFaceOfTheBuiltParent) {
+    const LodNodeKey l2_key {{0, 0, 0}, 2};
+    std::vector<LodNodeData> l1_children;
+    for (uint32_t index = 0; index < 8; ++index) {
+        const LodNodeKey l1_key = LodHierarchy::GetChildKey(l2_key, index);
+        std::vector<LodNodeData> exact_children;
+        for (uint32_t leaf = 0; leaf < 8; ++leaf) {
+            auto child = MakeNode(LodHierarchy::GetChildKey(l1_key, leaf).base_leaf_coord, 0);
+            for (uint32_t y = 0; y < kChunkSizeY; ++y) {
+                for (uint32_t z = 0; z < kChunkSizeZ; ++z) {
+                    for (uint32_t x = 0; x < kChunkSizeX; ++x) {
+                        const uint32_t pattern = (x * 7 + y * 13 + z * 3 + ((x * y) ^ (z * 5))) % 11;
+                        if (pattern < 6) child.chunk->SetBlock(x, y, z, BuiltinBlocks::kStoneId);
+                    }
+                }
+            }
+            BuildOwnBoundaryMask(child);
+            exact_children.push_back(std::move(child));
+        }
+        l1_children.push_back(LodSimplifier::BuildParent(l1_key, exact_children));
+    }
+    const LodNodeData l2 = LodSimplifier::BuildParent(l2_key, l1_children);
+    for (uint32_t face = 0; face < 6; ++face) {
+        // Child index bits: 0 for X, 1 for Y, 2 for Z; an even face is the
+        // positive one.
+        const uint32_t axis_bit = 1u << (face / 2);
+        const bool positive = (face & 1u) == 0;
+        std::vector<LodNodeData> face_children;
+        for (uint32_t index = 0; index < 8; ++index) {
+            if (((index & axis_bit) != 0) == positive) face_children.push_back(l1_children[index]);
+        }
+        const LodBoundaryAirMask folded = LodSimplifier::FoldFace(
+            l2_key, static_cast<BlockFace>(face), face_children);
+        EXPECT_EQ(folded.valid_faces, 1u << face) << "face " << face;
+        const uint32_t offset = LodBoundaryAirMask::GetFaceWordOffset(static_cast<BlockFace>(face));
+        const uint32_t count = LodBoundaryAirMask::GetFaceWordCount(static_cast<BlockFace>(face));
+        EXPECT_TRUE(std::equal(folded.words.begin() + offset, folded.words.begin() + offset + count,
+                               l2.boundary_air.words.begin() + offset))
+            << "face " << face;
+    }
 }

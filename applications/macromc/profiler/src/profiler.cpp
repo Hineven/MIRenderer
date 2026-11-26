@@ -93,22 +93,22 @@ Profiler::ScopeHandle Profiler::Scope(const char* name) {
     return ScopeHandle(this, name, NowNs());
 }
 
+void Profiler::RecordTimer(const char* name, uint64_t elapsed_ns) {
+    std::lock_guard lock(thread_data_->mu);
+    auto& local = thread_data_->per_thread[std::this_thread::get_id()];
+    auto& acc = local[name];
+    acc.type = MetricType::kTimer;
+    acc.total_ns += elapsed_ns;
+    acc.call_count += 1;
+    if (elapsed_ns < acc.min_ns) acc.min_ns = elapsed_ns;
+    if (elapsed_ns > acc.max_ns) acc.max_ns = elapsed_ns;
+    acc.last_ns = elapsed_ns;
+}
+
 void Profiler::ScopeHandle::Finish() {
     if (!profiler_) return;
-    uint64_t elapsed = [] {
-        uint64_t end = NowNs();
-        return end;  // begin_ns_ subtracted by caller
-    }();
-    elapsed = (elapsed >= begin_ns_) ? (elapsed - begin_ns_) : 0;
-    std::lock_guard lock(profiler_->thread_data_->mu);
-    auto& local = profiler_->thread_data_->per_thread[std::this_thread::get_id()];
-    auto& acc = local[name_];
-    acc.type = MetricType::kTimer;
-    acc.total_ns += elapsed;
-    acc.call_count += 1;
-    if (elapsed < acc.min_ns) acc.min_ns = elapsed;
-    if (elapsed > acc.max_ns) acc.max_ns = elapsed;
-    acc.last_ns = elapsed;
+    const uint64_t end = NowNs();
+    profiler_->RecordTimer(name_, end >= begin_ns_ ? end - begin_ns_ : 0);
     profiler_ = nullptr;  // idempotent
 }
 

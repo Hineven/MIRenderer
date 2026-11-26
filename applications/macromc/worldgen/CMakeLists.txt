@@ -17,6 +17,10 @@ target_include_directories(macromc_worldgen PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
 
+# zstd compresses macro terrain planes for archive persistence (already present
+# as a transitive dependency; no new install required).
+find_package(zstd CONFIG REQUIRED)
+
 target_link_libraries(macromc_worldgen PUBLIC
     core
     macromc_world
@@ -25,6 +29,7 @@ target_link_libraries(macromc_worldgen PUBLIC
     macromc_public_headers
     glm::glm
 )
+target_link_libraries(macromc_worldgen PRIVATE zstd::libzstd macromc_archive)
 
 # Fix MSVC PDB lock
 if(MSVC)

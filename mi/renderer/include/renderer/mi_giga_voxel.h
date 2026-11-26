@@ -7,6 +7,7 @@
 #ifndef MI_GIGA_VOXEL_H
 #define MI_GIGA_VOXEL_H
 
+#include <algorithm>
 #include <cstdint>
 #include <unordered_map>
 #include <unordered_set>
@@ -214,6 +215,8 @@ struct GigaVoxelChunkDebugInfo {
     uint32_t chunk_header_index = UINT32_MAX;
     bool valid {};
     bool device_valid {};
+    // LFC empty meshes are valid published versions without a DevicePayload.
+    bool device_empty {};
     bool host_valid {};
     bool residency_required {};
 };
@@ -227,7 +230,10 @@ enum class GigaVoxelUpdateResult : uint8_t {
     kHotPressure,
     // Cold buffer growth or a per-chunk metadata/material allocation failed.
     kOutOfMemory,
-    // A shared-buffer growth is pending or another cold upload is being replaced.
+    // A shared streaming buffer has to grow before this upload, and the growth
+    // waits for the open upload sessions or for an earlier growth to finish.
+    kStreamingGrowthBlocked,
+    // Another upload of the chunk is in flight, or the streamer has no room.
     kStreamingBusy,
     // Malformed upload data or an unknown chunk id.
     kInvalidArgument,
@@ -303,20 +309,31 @@ public:
     // already-simplified meshes; the renderer never reads voxel ChunkData.
     bool RegisterLFCNode(GigaVoxelLFCNodeKey key, const GigaVoxelLFCNodeDesc & desc);
     GigaVoxelUpdateResult UploadLFC_Async(GigaVoxelLFCNodeKey key, const GigaVoxelHostMesh & mesh);
+    // Publishes the description and mesh as one source-revision unit. A stale
+    // unit is ignored without changing the currently registered version.
+    GigaVoxelUpdateResult UploadLFC_Async(
+        GigaVoxelLFCNodeKey key, const GigaVoxelLFCNodeDesc & desc, const GigaVoxelHostMesh & mesh);
     void RemoveLFCNode(GigaVoxelLFCNodeKey key);
     void ClearLFCNodes();
     void EvictLFCHost(GigaVoxelLFCNodeKey key);
     GigaVoxelChunkId GetLFCChunkId(GigaVoxelLFCNodeKey key) const;
+    // Returns the LFC level, or -1 for an exact VC/TFC chunk.
+    int32_t GetLFCLevel(GigaVoxelChunkId id) const;
     void SetLFCStreamingConfig(const GigaVoxelLFCStreamingConfig & config) { lfc_config_ = config; }
     const GigaVoxelLFCStreamingConfig & GetLFCStreamingConfig() const { return lfc_config_; }
     const GigaVoxelLFCStreamingStats & GetLFCStreamingStats() const { return lfc_stats_; }
     const std::vector<GigaVoxelLFCNodeKey> & GetLFCRasterSelection() const { return lfc_raster_selection_; }
     const std::vector<GigaVoxelLFCNodeKey> & GetLFCRTSelection() const { return lfc_rt_selection_; }
+    const std::vector<GigaVoxelLFCNodeKey> & GetLFCRasterTargetSelection() const { return lfc_raster_target_selection_; }
+    const std::vector<GigaVoxelLFCNodeKey> & GetLFCRTTargetSelection() const { return lfc_rt_target_selection_; }
     const std::vector<GigaVoxelLFCNodeKey> & GetLFCRasterUnresolved() const { return lfc_raster_unresolved_; }
     const std::vector<GigaVoxelLFCNodeKey> & GetLFCRTUnresolved() const { return lfc_rt_unresolved_; }
     // Coalesced updates include zero-reason cancellations for previously requested
     // nodes. Consuming the snapshot acknowledges all updates returned so far.
     std::vector<GigaVoxelLFCRequest> ConsumeLFCRequests();
+    // Enumerates LODTree records with host or device work. The records remain the
+    // sole owners of streaming state; this index does not extend their lifetime.
+    std::vector<GigaVoxelChunkId> GetLFCDeviceWorkingChunkSet() const;
     bool HasPendingLFCStreaming() const;
 
     // Chunk handles contain the union of resident VC/TFC/LFC payloads. These
@@ -528,6 +545,12 @@ protected:
         uint64_t host_source_revision = 0;
         uint64_t pending_source_revision = 0;
         uint64_t current_source_revision = 0;
+        uint64_t current_mesh_revision = 0;
+        uint64_t last_required_frame = 0;
+        // Empty meshes are valid versions; payload size does not imply presence.
+        bool host_mesh_valid = false;
+        bool current_mesh_valid = false;
+        bool current_mesh_empty = false;
     };
 
     ChunkRecord * FindChunkRecord(GigaVoxelChunkId id);
@@ -541,6 +564,28 @@ protected:
     void FreeLFCChunkId(GigaVoxelChunkId id);
 
     GigaVoxelUpdateResult StartChunkUpload(GigaVoxelChunkId id, ChunkRecord & record);
+    // Leads `candidates` with streaming_growth_waiter_; `get_id` returns the
+    // chunk id of a candidate and `lfc_list` tells whether the ids carry the
+    // LFC tag. Returns false when the waiter belongs to the other candidate
+    // list: that list then starts no upload until the waiter's growth happened.
+    template<typename T, typename GetId>
+    bool OrderUploadCandidates(std::vector<T> & candidates, GetId get_id, bool lfc_list) {
+        if (streaming_growth_waiter_ == kInvalidGigaVoxelChunkId) return true;
+        if (((streaming_growth_waiter_ & kLFCChunkIdTag) != 0) != lfc_list) return false;
+        const auto lead = std::find_if(candidates.begin(), candidates.end(), [&](const T & candidate) {
+            return get_id(candidate) == streaming_growth_waiter_;
+        });
+        // A waiter that is no candidate any more uploaded or lost its request.
+        if (lead == candidates.end()) streaming_growth_waiter_ = kInvalidGigaVoxelChunkId;
+        else std::rotate(candidates.begin(), lead, lead + 1);
+        return true;
+    }
+    // Books the result of a candidate's StartChunkUpload: a refusal that waits
+    // for growth makes the chunk the waiter, any other result ends its lead.
+    void NoteUploadResult(GigaVoxelChunkId id, GigaVoxelUpdateResult result) {
+        if (result == GigaVoxelUpdateResult::kStreamingGrowthBlocked) streaming_growth_waiter_ = id;
+        else if (streaming_growth_waiter_ == id) streaming_growth_waiter_ = kInvalidGigaVoxelChunkId;
+    }
     void PublishDevicePayload(GigaVoxelChunkId id, ChunkRecord & record, TRef<DevicePayload> payload);
     void RetireDevicePayload(GigaVoxelChunkId id, ChunkRecord & record);
     void EvictDevice(GigaVoxelChunkId id, ChunkRecord & record);
@@ -557,6 +602,15 @@ protected:
     GigaVoxelStreamingConfig streaming_config_ {};
     GigaVoxelStreamingStats streaming_stats_ {};
     uint64_t last_streaming_tick_frame_ {static_cast<uint64_t>(-1)};
+    // The chunk whose last upload was refused with kStreamingGrowthBlocked.
+    // Growth of a shared streaming buffer (the geometry heap, the per-chunk
+    // arrays) replaces the buffer, so it waits until every upload session has
+    // ended; see DeviceBindlessResourceAllocator::CanGrowGigaVoxelStreamingBuffers.
+    // The candidates in front of the one that needs the growth fit without it
+    // and open a session every tick before the loop reaches that chunk. The
+    // refused chunk therefore leads the attempts of its own streaming tick and
+    // keeps the other tick from starting uploads, until its upload started.
+    GigaVoxelChunkId streaming_growth_waiter_ = kInvalidGigaVoxelChunkId;
     bool aabb_dirty_ {true};
     TRef<DeviceGigaVoxel> device_giga_voxel_;
 
@@ -579,8 +633,12 @@ protected:
     std::unordered_map<GigaVoxelChunkId, GigaVoxelLFCNodeKey> lfc_id_to_key_;
     GigaVoxelLFCStreamingConfig lfc_config_ {};
     GigaVoxelLFCStreamingStats lfc_stats_ {};
+    std::vector<GigaVoxelLFCNodeKey> lfc_raster_target_selection_;
+    std::vector<GigaVoxelLFCNodeKey> lfc_rt_target_selection_;
     std::vector<GigaVoxelLFCNodeKey> lfc_raster_selection_;
     std::vector<GigaVoxelLFCNodeKey> lfc_rt_selection_;
+    std::unordered_set<GigaVoxelLFCNodeKey, GigaVoxelLFCNodeKeyHash> lfc_raster_suppressed_exact_;
+    std::unordered_set<GigaVoxelLFCNodeKey, GigaVoxelLFCNodeKeyHash> lfc_rt_suppressed_exact_;
     std::vector<GigaVoxelLFCNodeKey> lfc_raster_unresolved_;
     std::vector<GigaVoxelLFCNodeKey> lfc_rt_unresolved_;
     std::unordered_map<GigaVoxelLFCNodeKey, GigaVoxelLFCRequest, GigaVoxelLFCNodeKeyHash> lfc_requests_;
@@ -588,9 +646,12 @@ protected:
     std::unordered_map<GigaVoxelLFCNodeKey, GigaVoxelLFCRequest, GigaVoxelLFCNodeKeyHash> lfc_request_outbox_;
     uint64_t lfc_rt_instances_revision_ = 0;
     uint64_t lfc_last_streaming_tick_frame_ = static_cast<uint64_t>(-1);
+    Transform lfc_last_occlusion_transform_ {};
+    bool lfc_last_occlusion_transform_valid_ = false;
     bool force_lfc_residency_ = false;
     // The high-bit tag keeps internal ids separate from ordinary caller ids.
     // Live slots are recycled after their node and id mapping are removed.
+    static constexpr GigaVoxelChunkId kLFCChunkIdTag = 1ull << 63;
     ExtendableSlotAllocator lfc_chunk_id_slots_;
 
     // Monotonic revision. Bumped whenever the cached per-chunk BLAS instance

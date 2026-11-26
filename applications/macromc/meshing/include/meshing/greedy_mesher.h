@@ -114,6 +114,13 @@ private:
     // Should this block be rendered at all?
     bool IsRenderable(MACROMC_REGISTRY_NAMESPACE::BlockId block_id) const;
 
+    // True when a uniform subchunk cannot contribute a face: its block shows
+    // none of the six faces, or every cell across each face it does show is
+    // face-solid. Mirrors the per-cell rule of MeshFaceDirection exactly.
+    bool IsUniformSubchunkHidden(const MACROMC_WORLD_NAMESPACE::ChunkData& chunk,
+                                 uint8_t subchunk_index,
+                                 const VoxelSource& source) const;
+
     // Meshing primitive for one axis direction.
     // d            : axis index 0=X, 1=Y, 2=Z (sweep along this axis).
     // u, v         : the two transverse axes.

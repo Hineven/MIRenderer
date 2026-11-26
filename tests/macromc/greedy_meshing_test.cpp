@@ -391,10 +391,10 @@ TEST_F(MeshingSchedulerTest, DistancePriorityMeshesNearestFirst) {
     RegisterMissingAirFaceNeighbors(ChunkCoord{1,0,0});
     RegisterMissingAirFaceNeighbors(ChunkCoord{2,0,0});
 
-    // Camera at origin chunk (0,0,0). max distance 128.
-    auto t0 = ctx_->RequestMesh(ChunkCoord{0,0,0}, ChunkCoord{0,0,0}, 128);
-    auto t1 = ctx_->RequestMesh(ChunkCoord{1,0,0}, ChunkCoord{0,0,0}, 128);
-    auto t2 = ctx_->RequestMesh(ChunkCoord{2,0,0}, ChunkCoord{0,0,0}, 128);
+    // Camera at origin chunk (0,0,0).
+    auto t0 = ctx_->RequestMesh(ChunkCoord{0,0,0}, ChunkCoord{0,0,0});
+    auto t1 = ctx_->RequestMesh(ChunkCoord{1,0,0}, ChunkCoord{0,0,0});
+    auto t2 = ctx_->RequestMesh(ChunkCoord{2,0,0}, ChunkCoord{0,0,0});
 
     mi::TaskGraph::Get().WaitForTasks({t0, t1, t2});
 
@@ -402,11 +402,8 @@ TEST_F(MeshingSchedulerTest, DistancePriorityMeshesNearestFirst) {
     EXPECT_NE(ctx_->GetResult(ChunkCoord{1,0,0}), nullptr);
     EXPECT_NE(ctx_->GetResult(ChunkCoord{2,0,0}), nullptr);
 
-    // Verify priorities were assigned in decreasing order: t0 > t1 > t2.
-    // (ChunkCoord distance from camera: 0, 1, 2 => priority 128, 127, 126.)
-    // We can't read priority back directly, but we asserted all finished; the
-    // ordering is exercised by the scheduler. This test mainly ensures no
-    // deadlock and all results produced.
+    // Priorities follow the shared streaming key: the nearer chunk, the higher
+    // priority. This test ensures no deadlock and that all results are produced.
     SUCCEED() << "All distance-ordered chunks meshed successfully";
 }
 
@@ -422,6 +419,60 @@ TEST_F(MeshingSchedulerTest, RepeatedMeshConsumptionDoesNotExhaustTaskPool) {
         ASSERT_NE(task, nullptr) << "dispatch failed at iteration " << i;
         mi::TaskGraph::Get().WaitForTask(task);
         ASSERT_NE(ctx_->GetResult(center), nullptr) << "missing result at iteration " << i;
+    }
+}
+
+// MeshSubChunk skips a uniform subchunk when nothing across its six faces
+// lets a face show. The reference is the same chunk with every uniform
+// subchunk turned into a mixed one that holds the same blocks: the early-out
+// does not apply there, so the full sweep runs.
+TEST_F(GreedyMeshingTest, UniformSubchunkEarlyOutMatchesTheFullSweep) {
+    const ChunkCoord coord{3, 2, -5};
+    auto build = [&](ChunkData& chunk, bool force_mixed) {
+        for (uint32_t y = 0; y < kChunkSizeY; ++y) {
+            for (uint32_t z = 0; z < kChunkSizeZ; ++z) {
+                for (uint32_t x = 0; x < kChunkSizeX; ++x) {
+                    const uint32_t pattern = (x * 7 + y * 13 + z * 3 + ((x * y) ^ (z * 5))) % 11;
+                    if (pattern < 3) chunk.SetBlock(x, y, z, BuiltinBlocks::kStoneId);
+                }
+            }
+        }
+        // A uniform block of stone, and a solid slab that reaches the shell.
+        for (uint32_t y = 32; y < 48; ++y) {
+            for (uint32_t z = 16; z < 32; ++z) {
+                for (uint32_t x = 16; x < 32; ++x) chunk.SetBlock(x, y, z, BuiltinBlocks::kStoneId);
+            }
+        }
+        for (uint32_t y = 0; y < 16; ++y) {
+            for (uint32_t z = 0; z < 32; ++z) {
+                for (uint32_t x = 0; x < 32; ++x) chunk.SetBlock(x, y, z, BuiltinBlocks::kStoneId);
+            }
+        }
+        if (!force_mixed) return;
+        for (uint8_t index = 0; index < kSubChunksPerChunk; ++index) {
+            if (chunk.GetSubChunk(index).IsUniform()) chunk.GetSubChunk(index).Allocate();
+        }
+    };
+    auto fast_chunk = mi::Create<ChunkData>(coord);
+    auto reference_chunk = mi::Create<ChunkData>(coord);
+    build(*fast_chunk, false);
+    build(*reference_chunk, true);
+
+    // Air outside: the shell layers are probed through the voxel source.
+    SingleChunkVoxelSource fast_source(*fast_chunk, coord);
+    SingleChunkVoxelSource reference_source(*reference_chunk, coord);
+    for (uint32_t subchunk = 0; subchunk < kSubChunksPerChunk; ++subchunk) {
+        VoxelMesh fast, reference;
+        mesher_->MeshSubChunk(*fast_chunk, coord, static_cast<uint8_t>(subchunk), fast_source, fast);
+        mesher_->MeshSubChunk(*reference_chunk, coord, static_cast<uint8_t>(subchunk),
+                              reference_source, reference);
+        ASSERT_EQ(fast.indices, reference.indices) << "subchunk " << subchunk;
+        ASSERT_EQ(fast.triangle_materials, reference.triangle_materials) << "subchunk " << subchunk;
+        ASSERT_EQ(fast.opaque, reference.opaque) << "subchunk " << subchunk;
+        ASSERT_EQ(fast.vertices.size(), reference.vertices.size()) << "subchunk " << subchunk;
+        for (size_t i = 0; i < fast.vertices.size(); ++i) {
+            ASSERT_EQ(fast.vertices[i].position, reference.vertices[i].position) << "subchunk " << subchunk;
+        }
     }
 }
 

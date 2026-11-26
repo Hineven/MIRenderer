@@ -7,6 +7,8 @@
 #include "world/chunk_registry.h"
 #include "world/chunk_coord.h"
 #include "profiler/profiler.h"
+#include "core/infra.h"
+#include "core/thr.h"
 
 #include <atomic>
 #include <memory>
@@ -14,6 +16,32 @@
 #include <utility>
 
 MACROMC_WORLD_NAMESPACE_BEGIN
+
+namespace {
+
+// Times one chunk generation on the worker that runs it. Null-safe: a no-op
+// when no global profiler is installed.
+Profiler::ScopeHandle ProfilingScope(const char* name) {
+    auto* profiler = Profiler::GetGlobal();
+    return profiler ? profiler->Scope(name) : Profiler::ScopeHandle {};
+}
+
+} // namespace
+
+mi::TRef<ChunkData> RunChunkGenerator(const ChunkGeneratorFn& generator, const ChunkCoord& coord) {
+    auto gen_scope = ProfilingScope("worldgen.single");
+    auto chunk_scope = ProfilingScope("chunk.generate");
+    auto chunk = mi::Create<ChunkData>(coord);
+    generator(coord, chunk.Raw());
+    return chunk;
+}
+
+StreamExtent ChunkStreamExtent(ChunkCoord coord) {
+    const glm::vec3 min(static_cast<float>(coord.x * static_cast<int>(kChunkSizeX)),
+                        static_cast<float>(coord.y * static_cast<int>(kChunkSizeY)),
+                        static_cast<float>(coord.z * static_cast<int>(kChunkSizeZ)));
+    return {min, min + glm::vec3(kChunkSizeX, kChunkSizeY, kChunkSizeZ)};
+}
 
 ChunkRegistry::ChunkRegistry() = default;
 
@@ -51,11 +79,15 @@ bool ChunkRegistry::CompleteExternalLoad(const ChunkCoord& coord, uint64_t load_
         || it->second.gen_task_group || !chunk || !install_sink_) return false;
     auto & entry = it->second;
     entry.chunk = install_sink_(coord, entry.pending_category, std::move(chunk));
+    // Either way the entry stopped loading; Advance() drops it from loading_.
+    entry.presence = entry.chunk ? ChunkPresence::kReady : ChunkPresence::kAbsent;
+    --loading_count_;
     if (!entry.chunk) {
-        entry.presence = ChunkPresence::kAbsent;
+        // A sink that refuses the chunk leaves nothing to keep; drop the entry
+        // so the load can be retried.
+        chunks_.erase(it);
         return false;
     }
-    entry.presence = ChunkPresence::kReady;
     entry.sim = entry.pending_sim;
     externally_ready_.push_back(coord);
     return true;
@@ -77,6 +109,7 @@ void ChunkRegistry::LaunchGeneration(Entry& entry, const ChunkCoord& coord,
     // generator exists before requesting load for a category.)
     if (!gen || !*gen) {
         entry.presence = ChunkPresence::kAbsent;
+        --loading_count_;
         return;
     }
 
@@ -84,6 +117,7 @@ void ChunkRegistry::LaunchGeneration(Entry& entry, const ChunkCoord& coord,
     entry.gen_handle.result_ptr = std::make_shared<mi::TRef<ChunkData>>(mi::TRef<ChunkData>{});
     entry.gen_handle.done_flag = std::make_shared<std::atomic<bool>>(false);
     entry.presence = ChunkPresence::kLoading;
+    entry.load_priority = priority;
 
     // The worker creates the ChunkData, fills it via the injected generator,
     // and stashes the result into the shared slot. Advance() harvests it via
@@ -97,14 +131,7 @@ void ChunkRegistry::LaunchGeneration(Entry& entry, const ChunkCoord& coord,
 
     auto body = [coord, gen_copy = std::move(gen_copy), token, result, done_flag]() {
         if (token->IsCancelled()) return;
-        // Time a single chunk generation. Null-safe: no-op when no global profiler.
-        ::macromc::Profiler::ScopeHandle gen_scope =
-            []() -> ::macromc::Profiler::ScopeHandle {
-                auto* p = ::macromc::Profiler::GetGlobal();
-                return p ? p->Scope("worldgen.single") : ::macromc::Profiler::ScopeHandle{};
-            }();
-        auto chunk = mi::Create<ChunkData>(coord);
-        gen_copy(coord, chunk.Raw());
+        auto chunk = RunChunkGenerator(gen_copy, coord);
         if (token->IsCancelled()) return;
         *result = std::move(chunk);
         done_flag->store(true, std::memory_order_release);
@@ -120,6 +147,9 @@ void ChunkRegistry::LaunchGeneration(Entry& entry, const ChunkCoord& coord,
 
 void ChunkRegistry::RequestLoad(const ChunkCoord& coord, ShellCategory category,
                                 ChunkSim initial_sim, mi::TaskPriority priority) {
+    // The load fulfills any budgeted intent for this coord. Its queue entry
+    // goes stale and is dropped by the next dispatch or refresh.
+    budgeted_loads_.erase(coord);
     auto it = chunks_.find(coord);
     if (it != chunks_.end()) {
         // Already known: just bump sim if requested.
@@ -135,32 +165,34 @@ void ChunkRegistry::RequestLoad(const ChunkCoord& coord, ShellCategory category,
     entry.pending_sim = initial_sim;
     entry.load_generation = next_load_generation_++;
     if (next_load_generation_ == 0) next_load_generation_ = 1;
-    auto [inserted_it, _] = chunks_.emplace(coord, std::move(entry));
-    inserted_it->second.presence = ChunkPresence::kLoading;
+    const auto inserted = chunks_.emplace(coord, std::move(entry)).first;
+    inserted->second.presence = ChunkPresence::kLoading;
+    loading_.push_back(coord);
+    ++loading_count_;
     if (external_load_sink_ && external_load_sink_(
-        coord, category, priority, inserted_it->second.load_generation)) return;
-    LaunchGeneration(inserted_it->second, coord, priority);
+            coord, category, priority, inserted->second.load_generation)) return;
+    LaunchGeneration(inserted->second, coord, priority);
 }
 
 void ChunkRegistry::RequestUnload(const ChunkCoord& coord) {
+    // A leased chunk must not unload.
+    if (HasLease(coord)) return;
     auto it = chunks_.find(coord);
     if (it == chunks_.end()) return;
     std::erase(externally_ready_, coord);
+    budgeted_loads_.erase(coord);
 
     // Cancel any in-flight generation first (cooperative: running workers exit).
     if (it->second.gen_task_group) {
         it->second.gen_task_group->CancelAll();
     }
+    if (it->second.presence == ChunkPresence::kLoading) --loading_count_;
     // Notify the owning layer to drop its owning TRef (the registry never owned
     // the chunk data itself). Any external TRef leases (e.g. held by the meshing
     // context) keep the data alive until they too release.
     if (it->second.chunk && remove_sink_) {
         remove_sink_(coord);
     }
-    it->second.presence = ChunkPresence::kUnloading;
-    it->second.chunk = nullptr;
-    it->second.gen_task_group = nullptr;
-    it->second.gen_handle = {};
     chunks_.erase(it);
 }
 
@@ -177,13 +209,25 @@ void ChunkRegistry::SetSimState(const ChunkCoord& coord, ChunkSim sim) {
 std::vector<ChunkCoord> ChunkRegistry::Advance() {
     std::vector<ChunkCoord> newly_ready = std::move(externally_ready_);
     externally_ready_.clear();
-    for (auto& [coord, entry] : chunks_) {
-        if (entry.presence != ChunkPresence::kLoading) continue;
-        if (!entry.gen_handle.done_flag) continue;
+    size_t still_loading = 0;
+    for (size_t read = 0; read < loading_.size(); ++read) {
+        const ChunkCoord coord = loading_[read];
+        auto it = chunks_.find(coord);
+        // Completed externally or unloaded since the last pass.
+        if (it == chunks_.end() || it->second.presence != ChunkPresence::kLoading) continue;
+        Entry& entry = it->second;
+        if (!entry.gen_handle.done_flag) {
+            // Claimed by the external loader and still waiting for it.
+            loading_[still_loading++] = coord;
+            continue;
+        }
 
         // Non-blocking completion check: the generation worker sets done_flag
         // (release) after writing the result slot.
-        if (!entry.gen_handle.done_flag->load(std::memory_order_acquire)) continue;
+        if (!entry.gen_handle.done_flag->load(std::memory_order_acquire)) {
+            loading_[still_loading++] = coord;
+            continue;
+        }
 
         // Cancelled generation (token fired mid-run): drop to kAbsent and let a
         // future RequestLoad retry. done_flag may be true even on cancel if the
@@ -208,8 +252,7 @@ std::vector<ChunkCoord> ChunkRegistry::Advance() {
                 newly_ready.push_back(coord);
             }
         } else {
-            // Generation produced nothing (cancelled before writing). Reset so
-            // a later RequestLoad can re-launch.
+            // Generation produced nothing (cancelled before writing).
             entry.presence = ChunkPresence::kAbsent;
         }
 
@@ -217,9 +260,14 @@ std::vector<ChunkCoord> ChunkRegistry::Advance() {
         // group's TRef drop here.
         entry.gen_task_group = nullptr;
         entry.gen_handle = {};
+        // An absent entry holds no state worth keeping, and leaving it in the
+        // index would make a later RequestLoad a no-op. Drop it so the load
+        // can be retried.
+        if (entry.presence == ChunkPresence::kAbsent) chunks_.erase(it);
     }
-    // Counter: chunks that became ready this tick. Useful as a rate
-    // (chunks/s) to gauge worldgen throughput under streaming load.
+    loading_.resize(still_loading);
+    loading_count_ = still_loading;
+    ready_total_ += newly_ready.size();
     if (!newly_ready.empty()) {
         MI_PROF_INCREMENT(worldgen_chunks_ready, newly_ready.size());
     }
@@ -227,8 +275,9 @@ std::vector<ChunkCoord> ChunkRegistry::Advance() {
 }
 
 void ChunkRegistry::WaitForAll() {
-    for (auto& [coord, entry] : chunks_) {
-        if (entry.gen_task_group) entry.gen_task_group->WaitAll();
+    for (const auto& coord : loading_) {
+        const auto it = chunks_.find(coord);
+        if (it != chunks_.end() && it->second.gen_task_group) it->second.gen_task_group->WaitAll();
     }
 }
 
@@ -269,11 +318,7 @@ size_t ChunkRegistry::GetEntryCount() const {
 }
 
 size_t ChunkRegistry::GetLoadingCount() const {
-    size_t count = 0;
-    for (const auto & [coord, entry] : chunks_) {
-        if (entry.presence == ChunkPresence::kLoading) ++count;
-    }
-    return count;
+    return loading_count_;
 }
 
 ChunkRegistry::ActiveSnapshot ChunkRegistry::GetActiveSnapshot() const {
@@ -306,6 +351,128 @@ std::vector<ChunkCoord> ChunkRegistry::GetResidentRegions() const {
         seen.insert(ChunkToRegionCoord(coord));
     }
     return std::vector<ChunkCoord>(seen.begin(), seen.end());
+}
+
+// =============================================================================
+// Residency leases
+// =============================================================================
+
+namespace {
+// Gameplay thread only; the untagged main thread (bypass / tests) is allowed too.
+void AssertLeaseThread() {
+    mi_assert(mi::IsGameplayThread()
+        || mi::GetCurrentThreadType() == mi::ThreadType::kUnknown,
+        "ChunkLease acquire/release must run on the gameplay thread");
+}
+} // namespace
+
+ChunkLease::ChunkLease(ChunkLease&& other) noexcept
+    : registry_(other.registry_), coord_(other.coord_) {
+    other.registry_ = nullptr;
+}
+
+ChunkLease& ChunkLease::operator=(ChunkLease&& other) noexcept {
+    if (this != &other) {
+        Reset();
+        registry_ = other.registry_;
+        coord_ = other.coord_;
+        other.registry_ = nullptr;
+    }
+    return *this;
+}
+
+ChunkLease::~ChunkLease() { Reset(); }
+
+void ChunkLease::Reset() {
+    if (registry_) {
+        AssertLeaseThread();
+        registry_->ReleaseLease(coord_);
+        registry_ = nullptr;
+    }
+}
+
+ChunkLease ChunkRegistry::AcquireLease(const ChunkCoord& coord, ShellCategory category,
+                                       ChunkSim sim, mi::TaskPriority priority,
+                                       LeaseLoadMode mode) {
+    AssertLeaseThread();
+    ++lease_counts_[coord];
+    auto it = chunks_.find(coord);
+    if (it == chunks_.end()) {
+        if (mode == LeaseLoadMode::kImmediate) {
+            RequestLoad(coord, category, sim, priority);
+        } else if (!budgeted_loads_.contains(coord)) {
+            budgeted_loads_.emplace(coord, BudgetedLoad {category, sim});
+            budgeted_queue_.Push(coord, ChunkStreamExtent(coord));
+        }
+    } else if (sim != ChunkSim::kInactive && it->second.sim != sim) {
+        SetSimState(coord, sim);
+    }
+    return ChunkLease(this, coord);
+}
+
+void ChunkRegistry::ReleaseLease(const ChunkCoord& coord) {
+    AssertLeaseThread();
+    auto it = lease_counts_.find(coord);
+    if (it == lease_counts_.end()) return;
+    if (--it->second == 0) {
+        lease_counts_.erase(it);
+        newly_unleased_.push_back(coord);
+    }
+}
+
+bool ChunkRegistry::HasLease(const ChunkCoord& coord) const {
+    auto it = lease_counts_.find(coord);
+    return it != lease_counts_.end() && it->second > 0;
+}
+
+std::vector<ChunkCoord> ChunkRegistry::ConsumeNewlyUnleased() {
+    return std::move(newly_unleased_);
+}
+
+void ChunkRegistry::RefreshLoadPriorities(const glm::vec3& camera) {
+    last_key_camera_ = camera;
+    has_key_camera_ = true;
+    budgeted_queue_.SetCamera(camera);
+    budgeted_queue_.Refresh([this](const ChunkCoord& coord) {
+        return budgeted_loads_.contains(coord);
+    });
+    size_t still_loading = 0;
+    for (size_t read = 0; read < loading_.size(); ++read) {
+        const ChunkCoord coord = loading_[read];
+        auto it = chunks_.find(coord);
+        if (it == chunks_.end() || it->second.presence != ChunkPresence::kLoading) continue;
+        if (it->second.gen_task_group) {
+            const auto priority = StreamTaskPriority(MakeStreamKey(camera, ChunkStreamExtent(coord)));
+            if (priority != it->second.load_priority) {
+                it->second.load_priority = priority;
+                it->second.gen_task_group->SetPriorityAll(priority);
+            }
+        }
+        loading_[still_loading++] = coord;
+    }
+    loading_.resize(still_loading);
+    loading_count_ = still_loading;
+}
+
+size_t ChunkRegistry::DispatchBudgetedLoads(size_t max_count, const glm::vec3& camera) {
+    if (!has_key_camera_
+        || glm::length(camera - last_key_camera_) >= kStreamRefreshDistance) {
+        RefreshLoadPriorities(camera);
+    }
+    if (max_count == 0 || budgeted_loads_.empty()) return 0;
+    size_t dispatched = 0;
+    budgeted_queue_.Visit([&](const auto& entry) {
+        if (dispatched >= max_count) return StreamVisit::kStop;
+        const auto it = budgeted_loads_.find(entry.item);
+        // The intent was withdrawn by a direct RequestLoad or an unload.
+        if (it == budgeted_loads_.end()) return StreamVisit::kConsume;
+        const BudgetedLoad load = it->second;
+        budgeted_loads_.erase(it);
+        RequestLoad(entry.item, load.category, load.sim, StreamTaskPriority(entry.key));
+        ++dispatched;
+        return StreamVisit::kConsume;
+    });
+    return dispatched;
 }
 
 MACROMC_WORLD_NAMESPACE_END
