@@ -61,15 +61,20 @@ LOD miss、损坏或版本不匹配可以删除并重建。旧 LOD 不得覆盖�
 
 ## 3. Codec 与身份
 
-v0 codec 直接保存 `ChunkData` 的 palette 和 subchunk 状态，不先做熵压缩。解码时必须验证：
+codec（版本 1）直接保存 `ChunkData` 的 palette 和 subchunk 状态。空和均质的 subchunk 只存类型和索引。混合 subchunk 的 4096 个格子做游程编码：一段游程是一个 palette 索引加上沿 subchunk 存储顺序（x 最快，y 最慢）连续持有它的格子。一段写成「索引位」加「4 位的段长减一」，索引占 `bit_width(palette size - 1)` 位，所以一段最多 16 格，正好是一整行。位按低位在前打包，游程流的字节数以 u16 存在流的前面。游程编码不比 4096 字节的原始格子短时，subchunk 的 flags 第 0 位置 1，后面跟原始格子。
+
+选这个顺序的依据是 2026-11-26 对当时存档（5.4 GB，55.3 万个混合子块）的全量测量，一段按「索引位加 4 位」计：混合子块的原始格子共 2266 MB，沿 y 轴逐列游程是 359 MB，3D Morton 序沿曲线游程是 175 到 242 MB，列按 2D Morton 排再沿 y 轴游程是 125 MB，按层光栅是 123 MB。九种顺序逐子块取最优是 122 MB，只比按层光栅少 0.4%。地形以水平分层为主，光栅序是一条不断的路径，均质区域保持连续。
+
+解码时必须验证：
 
 - 数据长度、版本和 trailing bytes。
 - palette 数量和 slot 0 的 air 约定。
 - 所有 subchunk index 小于 palette size。
 - uniform／mixed 状态与 payload 长度一致。
+- 游程里的索引都属于 palette，各段格子数之和正好 4096，最后一段结束在声明长度的最后一个字节之内。
 - 内容 hash 与实际 payload 一致。
 
-BlockId 由注册顺序分配，因此数据库必须同时记录 registry identity。身份不匹配时返回 `kVersionMismatch`，不能按当前注册表静默解释旧 ID。
+BlockId 由注册顺序分配，因此数据库必须同时记录 registry identity。身份不匹配时返回 `kVersionMismatch`，不能按当前注册表静默解释旧 ID。`format_ver`／`codec` 与当前构建不同的记录同样返回 `kVersionMismatch`，由调用方重新生成；重新生成后的保存会覆盖这条旧格式的记录（见第 6 节）。
 
 ## 4. SQLite 后端
 
@@ -85,7 +90,7 @@ BlockId 由注册顺序分配，因此数据库必须同时记录 registry ident
 
 首版不实现压缩和 shard。记录保留 codec 字段，后续可以逐条升级压缩格式。
 
-当前 schema version 为 3，建表即包含 `child_mask` 与 `boundary_air_valid`／`boundary_air_hash`／`boundary_air`。不做 schema 迁移：非当前版本的数据库一律判非法，由调用方删除重建。记录层面同样只接受现况格式——`format_ver`／`codec` 不等于 `kChunkCodecVersion`、或 `simplifier_ver` 不等于当前 `kLodSimplifierVersion`（现为 4）的 LOD 记录按版本不匹配处理并重新生成。
+当前 schema version 为 3，建表即包含 `child_mask` 与 `boundary_air_valid`／`boundary_air_hash`／`boundary_air`。不做 schema 迁移：非当前版本的数据库一律判非法，由调用方删除重建。记录层面同样只接受现况格式——`format_ver`／`codec` 不等于当前的 `kChunkCodecVersion`（现为 1，写入 `format_ver`）、或 `simplifier_ver` 不等于当前 `kLodSimplifierVersion`（现为 4）的 LOD 记录按版本不匹配处理并重新生成。接触掩码继续存库：L1 及以上节点的掩码是子节点掩码的折叠，记录的是最细分辨率下接触面有没有空气，无法由节点自己的体素重算（2026-11-26 在 131 万行上比较过）。
 
 宏观地形（`MacroTerrainData`）作为世界生成的依赖数据随 archive 持久化：`macro_terrain_header` 单行存 config hash／seed／尺寸／格式版本／codec／平面数，`macro_terrain_plane` 按 `VisitPlanes` 顺序每平面一行 BLOB。原始约 1.3GB 超过 SQLite 单 BLOB 上限，故 worldgen 侧用 zstd 逐平面压缩后交给 archive 存 opaque 字节（archive 不依赖 worldgen 类型，也不碰压缩）。`SaveMacroTerrain`／`LoadMacroTerrain` 是同步接口（仿 `Flush` 用 promise 阻塞 writer 线程），供控制线程在 init/close 一次性调用；加载按 config hash 校验，不匹配返回空，调用方重新生成。离线 terrain_tool 仍用独立的 raw `.bin` 缓存（`MacroTerrainGenerator::Save`/`Load`），格式不变。
 
@@ -125,7 +130,7 @@ Advance / Flush / Close
 - `kCancelled`
 - `kIoError`
 
-同 key 写入由 writer 顺序和 revision 守卫保证新旧关系。较大 revision 可以覆盖旧值；同 revision 仅允许相同内容 hash 的重复保存，冲突 payload 返回 `kStale`。写入期间出现更新 revision 时必须再次保存，不能清除新版本的 dirty 状态。
+同 key 写入由 writer 顺序和 revision 守卫保证新旧关系。较大 revision 可以覆盖旧值；同 revision 仅允许相同内容 hash 的重复保存，冲突 payload 返回 `kStale`。写入期间出现更新 revision 时必须再次保存，不能清除新版本的 dirty 状态。守卫不保护对当前世界永远读不出来的记录：`chunk_exact` 里生成器或注册表身份不同的行、两张表里 `format_ver` 不同的行，任何 revision 的写入都会覆盖。
 
 ## 7. 保存与加载生命周期
 
@@ -154,3 +159,5 @@ Advance / Flush / Close
 阶段 A 不接真实 worldgen 流送，不实现 LOD 简化、压缩、shard 或游戏状态迁移。
 
 2026-11-23 验证结果：`macromc_world_test` 为 29/29，`macromc_archive_test` 为 7/7，`macromc_streaming_test` 为 18/18。新增覆盖包括 MFD 累加顺序、同 revision 冲突 payload、Flush completion 可见性和 exact 加载代际。真实 app 首轮写入 57,733 条 exact 和 62,010 条 LOD 记录，第二轮诊断采样为 exact 7,449 hits／0 misses、LOD 812 hits。绑定真实地形配置 hash 后的复测采样为 exact 9,357 hits／186 misses、LOD 577 hits，两轮均 orderly shutdown。数据库打开失败路径和队列背压尚无专项测试。
+
+2026-11-26 游程编码的验证：`macromc_world_test` 36/36，`macromc_archive_test` 11/11，`macromc_lod_test` 25/25。`macromc_lfc_headless` 在一份只含 schema 和宏观地形的临时存档上跑两遍：第一遍请求的 166 个节点在 1.0 s 内全部 final，写入 1,314 条 LOD 记录和 125 条 exact 记录；第二遍 166 个 LOD 节点和 125 个 exact 区块全部从存档加载，生成 0 个。两份测试存档里的全部记录（headless 的 1,439 条，app 的 439,953 条）由 codec 的 Python 移植逐条解码、重算 hash 并重新编码，与 C++ 写出的字节一致。app 在干净存档上于出生点闲置 180 s 的一次运行：存档从 0.40 GB 到 1.31 GB，其中 LOD payload 81 MB（同一批节点按旧编码是 629 MB），边界掩码 552 MB，宏观地形 397 MB，其余约 276 MB 是行开销和页内空隙。

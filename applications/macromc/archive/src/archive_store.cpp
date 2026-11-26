@@ -18,11 +18,11 @@ MACROMC_NAMESPACE_BEGIN
 ArchiveStatus ChunkArchive::Impl::SaveExact(const Request & request, ArchiveCompletion &) {
     // The revision guard keeps an older or conflicting payload of the same
     // world from replacing a newer one. A record written under another
-    // generator or registry identity can never be loaded by this world, so it
-    // is replaced regardless of its revision.
+    // generator or registry identity, or in another payload format, can never
+    // be loaded by this world, so it is replaced regardless of its revision.
     Statement statement;
     if (!Prepare("INSERT INTO chunk_exact(cx,cy,cz,revision,format_ver,codec,generator_id,registry_id,content_hash,payload,game_state) "
-                 "VALUES(?,?,?,?,0,0,?,?,?,?,NULL) "
+                 "VALUES(?,?,?,?,?,0,?,?,?,?,NULL) "
                  "ON CONFLICT(cx,cy,cz) DO UPDATE SET "
                  "revision=excluded.revision,format_ver=excluded.format_ver,codec=excluded.codec,"
                  "generator_id=excluded.generator_id,registry_id=excluded.registry_id,"
@@ -30,7 +30,8 @@ ArchiveStatus ChunkArchive::Impl::SaveExact(const Request & request, ArchiveComp
                  "WHERE excluded.revision > chunk_exact.revision "
                  "OR (excluded.revision = chunk_exact.revision AND excluded.content_hash = chunk_exact.content_hash) "
                  "OR chunk_exact.generator_id<>excluded.generator_id "
-                 "OR chunk_exact.registry_id<>excluded.registry_id;", statement)) {
+                 "OR chunk_exact.registry_id<>excluded.registry_id "
+                 "OR chunk_exact.format_ver<>excluded.format_ver;", statement)) {
         return ArchiveStatus::kIoError;
     }
     const auto coord = request.coord;
@@ -40,10 +41,11 @@ ArchiveStatus ChunkArchive::Impl::SaveExact(const Request & request, ArchiveComp
     sqlite3_bind_int(statement.value, 2, coord.y);
     sqlite3_bind_int(statement.value, 3, coord.z);
     sqlite3_bind_int64(statement.value, 4, static_cast<sqlite3_int64>(meta.revision));
-    sqlite3_bind_int64(statement.value, 5, static_cast<sqlite3_int64>(meta.identity.generator));
-    sqlite3_bind_int64(statement.value, 6, static_cast<sqlite3_int64>(meta.identity.registry));
-    sqlite3_bind_int64(statement.value, 7, static_cast<sqlite3_int64>(hash));
-    sqlite3_bind_blob(statement.value, 8, request.bytes.data(), static_cast<int>(request.bytes.size()), SQLITE_TRANSIENT);
+    sqlite3_bind_int(statement.value, 5, kChunkCodecVersion);
+    sqlite3_bind_int64(statement.value, 6, static_cast<sqlite3_int64>(meta.identity.generator));
+    sqlite3_bind_int64(statement.value, 7, static_cast<sqlite3_int64>(meta.identity.registry));
+    sqlite3_bind_int64(statement.value, 8, static_cast<sqlite3_int64>(hash));
+    sqlite3_bind_blob(statement.value, 9, request.bytes.data(), static_cast<int>(request.bytes.size()), SQLITE_TRANSIENT);
     if (!StepDone(statement.value)) return ArchiveStatus::kIoError;
     return sqlite3_changes(db) == 0 ? ArchiveStatus::kStale : ArchiveStatus::kOk;
 }
@@ -86,10 +88,12 @@ ArchiveStatus ChunkArchive::Impl::LoadExact(const Request & request, ArchiveComp
 }
 
 ArchiveStatus ChunkArchive::Impl::SaveLod(const Request & request, ArchiveCompletion &) {
+    // A record in another payload format is a miss on every load, so it gives
+    // way to the current one whatever the revisions (see SaveExact).
     Statement statement;
     if (!Prepare("INSERT INTO lod_node(level,nx,ny,nz,source_kind,source_rev,source_fingerprint,generator_id,registry_id,"
                  "simplifier_ver,child_mask,format_ver,codec,dirty,content_hash,boundary_air_valid,boundary_air_hash,boundary_air,payload) "
-                 "VALUES(?,?,?,?,?,?,?,?,?,?,?,0,0,?,?,?,?,?,?) "
+                 "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?,?) "
                  "ON CONFLICT(level,nx,ny,nz) DO UPDATE SET source_kind=excluded.source_kind,source_rev=excluded.source_rev,"
                  "source_fingerprint=excluded.source_fingerprint,generator_id=excluded.generator_id,registry_id=excluded.registry_id,"
                  "simplifier_ver=excluded.simplifier_ver,child_mask=excluded.child_mask,format_ver=excluded.format_ver,codec=excluded.codec,dirty=excluded.dirty,"
@@ -97,7 +101,8 @@ ArchiveStatus ChunkArchive::Impl::SaveLod(const Request & request, ArchiveComple
                  "boundary_air_hash=excluded.boundary_air_hash,boundary_air=excluded.boundary_air,payload=excluded.payload "
                  "WHERE excluded.source_rev > lod_node.source_rev "
                  "OR (excluded.source_rev = lod_node.source_rev AND excluded.simplifier_ver > lod_node.simplifier_ver) "
-                 "OR (excluded.source_rev = lod_node.source_rev AND excluded.content_hash = lod_node.content_hash);", statement)) {
+                 "OR (excluded.source_rev = lod_node.source_rev AND excluded.content_hash = lod_node.content_hash) "
+                 "OR lod_node.format_ver<>excluded.format_ver;", statement)) {
         return ArchiveStatus::kIoError;
     }
     const auto & key = request.lod_key;
@@ -114,17 +119,18 @@ ArchiveStatus ChunkArchive::Impl::SaveLod(const Request & request, ArchiveComple
     sqlite3_bind_int64(statement.value, 9, static_cast<sqlite3_int64>(meta.identity.registry));
     sqlite3_bind_int(statement.value, 10, static_cast<int>(meta.simplifier_version));
     sqlite3_bind_int(statement.value, 11, static_cast<int>(meta.child_mask));
-    sqlite3_bind_int(statement.value, 12, static_cast<int>(meta.dirty));
-    sqlite3_bind_int64(statement.value, 13, static_cast<sqlite3_int64>(hash));
-    sqlite3_bind_int(statement.value, 14, static_cast<int>(meta.boundary_air_valid_faces));
-    sqlite3_bind_int64(statement.value, 15, static_cast<sqlite3_int64>(ComputeBoundaryAirHash(meta)));
+    sqlite3_bind_int(statement.value, 12, kChunkCodecVersion);
+    sqlite3_bind_int(statement.value, 13, static_cast<int>(meta.dirty));
+    sqlite3_bind_int64(statement.value, 14, static_cast<sqlite3_int64>(hash));
+    sqlite3_bind_int(statement.value, 15, static_cast<int>(meta.boundary_air_valid_faces));
+    sqlite3_bind_int64(statement.value, 16, static_cast<sqlite3_int64>(ComputeBoundaryAirHash(meta)));
     if (meta.boundary_air_valid_faces != 0) {
-        sqlite3_bind_blob(statement.value, 16, meta.boundary_air.data(),
+        sqlite3_bind_blob(statement.value, 17, meta.boundary_air.data(),
             static_cast<int>(sizeof(meta.boundary_air)), SQLITE_TRANSIENT);
     } else {
-        sqlite3_bind_null(statement.value, 16);
+        sqlite3_bind_null(statement.value, 17);
     }
-    sqlite3_bind_blob(statement.value, 17, request.bytes.data(), static_cast<int>(request.bytes.size()), SQLITE_TRANSIENT);
+    sqlite3_bind_blob(statement.value, 18, request.bytes.data(), static_cast<int>(request.bytes.size()), SQLITE_TRANSIENT);
     if (!StepDone(statement.value)) return ArchiveStatus::kIoError;
     return sqlite3_changes(db) == 0 ? ArchiveStatus::kStale : ArchiveStatus::kOk;
 }

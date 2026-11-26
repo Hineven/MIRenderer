@@ -426,9 +426,17 @@ TEST_F(WorldTest, ChunkCodecUniformAndMixedRoundTrip) {
     EXPECT_EQ(EncodeChunk(decoded), encoded);
 }
 
+// Rewrites the payload hash of a record that was altered on purpose, so that
+// the decoder reaches the altered bytes instead of stopping at the hash.
+static void RefreshPayloadHash(std::vector<uint8_t> & record) {
+    const uint64_t hash = ComputeChunkPayloadHash(record);
+    for (uint32_t shift = 0; shift < 64; shift += 8) record[32 + shift / 8] = uint8_t(hash >> shift);
+}
+
 TEST_F(WorldTest, ChunkCodecRejectsCorruptionAndVersionMismatch) {
     ChunkData source({0, 0, 0});
     source.SetBlock(1, 2, 3, BlockData{BuiltinBlocks::kStoneId, 0});
+    source.SetBlock(20, 2, 3, BlockData{BuiltinBlocks::kDirtId, 4});
     auto encoded = EncodeChunk(source);
     ChunkData decoded({0, 0, 0});
 
@@ -440,18 +448,90 @@ TEST_F(WorldTest, ChunkCodecRejectsCorruptionAndVersionMismatch) {
     bad_hash.back() ^= 0x80;
     EXPECT_EQ(DecodeChunk(bad_hash, decoded), ChunkCodecStatus::kCorrupt);
 
-    // The first subchunk is mixed and its indices begin after the 48-byte
-    // header, two palette entries and the four-byte subchunk header.
-    auto bad_index = encoded;
-    ASSERT_GT(bad_index.size(), 60u);
-    bad_index[60] = 0xFF;
-    const uint64_t hash = ComputeChunkPayloadHash(bad_index);
-    for (uint32_t shift = 0; shift < 64; shift += 8) bad_index[32 + shift / 8] = uint8_t(hash >> shift);
+    // Subchunk 0 is mixed and run-coded. Its coding starts after the 48-byte
+    // header, three palette entries, the four-byte subchunk header and the
+    // two-byte length of the coding. Its first run holds air.
+    constexpr size_t kRunBytes = 48 + 3 * 4 + 4 + 2;
+    ASSERT_GT(encoded.size(), kRunBytes);
+
+    auto bad_length = encoded; // claims more bytes than the record holds
+    bad_length[kRunBytes - 1] = 0x7F;
+    RefreshPayloadHash(bad_length);
+    EXPECT_EQ(DecodeChunk(bad_length, decoded), ChunkCodecStatus::kCorrupt);
+
+    auto short_runs = encoded; // the runs stop short of the subchunk
+    ASSERT_GT(short_runs[kRunBytes - 2], 0);
+    --short_runs[kRunBytes - 2];
+    RefreshPayloadHash(short_runs);
+    EXPECT_EQ(DecodeChunk(short_runs, decoded), ChunkCodecStatus::kCorrupt);
+
+    auto bad_index = encoded; // the first run names palette entry 3 of 3
+    bad_index[kRunBytes] |= 0x3;
+    RefreshPayloadHash(bad_index);
     EXPECT_EQ(DecodeChunk(bad_index, decoded), ChunkCodecStatus::kCorrupt);
 
     auto trailing = encoded;
     trailing.push_back(0);
     EXPECT_EQ(DecodeChunk(trailing, decoded), ChunkCodecStatus::kCorrupt);
+}
+
+// Layers take few runs, and a subchunk whose runs would not be shorter than
+// its cells is stored raw. Both come back as the same blocks.
+TEST_F(WorldTest, ChunkCodecRunCodingRoundTrip) {
+    ChunkData source({-7, 3, 12});
+    // A stepped surface in the lowest subchunks: stone below, a grass layer,
+    // air above.
+    for (uint32_t z = 0; z < kChunkSizeZ; ++z) {
+        for (uint32_t x = 0; x < kChunkSizeX; ++x) {
+            const uint32_t height = 3 + (x + z) % 5;
+            for (uint32_t y = 0; y < height; ++y) {
+                source.SetBlock(x, y, z, BlockData{
+                    y + 1 == height ? BuiltinBlocks::kGrassId : BuiltinBlocks::kStoneId, 0});
+            }
+        }
+    }
+    // 128 states of one block push the palette past 128 entries, so a run
+    // costs 12 bits. Cells alternating between two of them then need more
+    // than the raw 4096 bytes.
+    for (uint32_t i = 0; i < 128; ++i) {
+        source.SetBlock(i % 32, 40 + i / 32, 0, BlockData{BuiltinBlocks::kSnowId, uint16_t(i + 1)});
+    }
+    for (uint32_t y = 48; y < 64; ++y) {
+        for (uint32_t z = 16; z < 32; ++z) {
+            for (uint32_t x = 0; x < 32; ++x) {
+                source.SetBlock(x, y, z, BlockData{BuiltinBlocks::kSnowId, uint16_t((x + y + z) % 2 + 1)});
+            }
+        }
+    }
+
+    const auto encoded = EncodeChunk(source);
+    ChunkData decoded({-7, 3, 12});
+    ASSERT_EQ(DecodeChunk(encoded, decoded), ChunkCodecStatus::kOk);
+    ExpectChunkContentEqual(source, decoded);
+    EXPECT_EQ(EncodeChunk(decoded), encoded);
+
+    // Walk the record: two subchunks hold nothing but alternating cells, so
+    // their runs would need more than the raw cells and they are stored raw.
+    // The six coded ones together take less space than those two.
+    size_t position = 48 + 4 * decoded.GetPalette().GetSize();
+    size_t raw = 0, coded_bytes = 0;
+    for (size_t i = 0; i < kSubChunksPerChunk; ++i) {
+        const bool mixed = encoded[position] == static_cast<uint8_t>(SubChunkState::kMixed);
+        const bool raw_cells = (encoded[position + 3] & 1) != 0;
+        position += 4;
+        if (!mixed) continue;
+        if (raw_cells) {
+            ++raw;
+            position += kBlocksPerSubChunk;
+            continue;
+        }
+        const size_t length = 2 + encoded[position] + (encoded[position + 1] << 8);
+        coded_bytes += length;
+        position += length;
+    }
+    EXPECT_EQ(raw, 2u);
+    EXPECT_EQ(position, encoded.size());
+    EXPECT_LT(coded_bytes, 2 * kBlocksPerSubChunk);
 }
 
 TEST_F(WorldTest, ChunkCodecFailureLeavesDestinationUnchanged) {

@@ -70,6 +70,17 @@ TRef<ChunkData> MakeChunk(ChunkCoord coord) {
     return chunk;
 }
 
+// Opens the test database outside the archive and runs one statement.
+static void UpdateDatabase(const std::filesystem::path & database, const char * sql) {
+    sqlite3 * db = nullptr;
+    ASSERT_EQ(sqlite3_open(database.string().c_str(), &db), SQLITE_OK);
+    char * error = nullptr;
+    const int result = sqlite3_exec(db, sql, nullptr, nullptr, &error);
+    if (error) sqlite3_free(error);
+    ASSERT_EQ(result, SQLITE_OK);
+    sqlite3_close(db);
+}
+
 TEST_F(ArchiveTest, ExactSaveCloseReopenAndLoad) {
     const ChunkCoord coord {1, 2, 3};
     const ArchiveExactMetadata metadata {7, {11, 22}};
@@ -131,7 +142,7 @@ TEST_F(ArchiveTest, LodAndMetadataRoundTrip) {
     const uint64_t invalid_load_id = archive_.RequestLodLoad(invalid_key);
     ASSERT_NE(invalid_load_id, 0);
     const auto invalid = CollectOne(ArchiveArtifactKind::kLod, invalid_load_id);
-    ASSERT_EQ(invalid.status, ArchiveStatus::kOk);
+    EXPECT_EQ(invalid.status, ArchiveStatus::kOk);
     EXPECT_EQ(invalid.lod_metadata.boundary_air_valid_faces, 0u);
 
     ASSERT_NE(archive_.RequestMetadataLoad("seed"), 0);
@@ -223,19 +234,27 @@ TEST_F(ArchiveTest, ModifiedDatabasePayloadFailsChecksum) {
     const ChunkCoord coord {8, 0, 0};
     ASSERT_NE(archive_.RequestExactSave(coord, {1, {1, 1}}, MakeChunk(coord)), 0);
     archive_.Close();
-
-    sqlite3 * db = nullptr;
-    ASSERT_EQ(sqlite3_open(database_.string().c_str(), &db), SQLITE_OK);
-    char * error = nullptr;
-    const int result = sqlite3_exec(db, "UPDATE chunk_exact SET payload=randomblob(length(payload));", nullptr, nullptr, &error);
-    if (error) sqlite3_free(error);
-    ASSERT_EQ(result, SQLITE_OK);
-    sqlite3_close(db);
+    UpdateDatabase(database_, "UPDATE chunk_exact SET payload=randomblob(length(payload));");
 
     ASSERT_EQ(archive_.Open(database_), ArchiveStatus::kOk) << archive_.GetLastError();
     const uint64_t load_id = archive_.RequestExactLoad(coord);
     ASSERT_NE(load_id, 0);
     EXPECT_EQ(CollectOne(ArchiveArtifactKind::kExact, load_id).status, ArchiveStatus::kCorrupt);
+}
+
+TEST_F(ArchiveTest, ModifiedLodPayloadFailsChecksum) {
+    const ArchiveLodKey key {9, 0, 0, 2};
+    ArchiveLodMetadata metadata;
+    metadata.source_revision = 1;
+    metadata.simplifier_version = 3;
+    ASSERT_NE(archive_.RequestLodSave(key, metadata, MakeChunk({9, 0, 0})), 0);
+    archive_.Close();
+    UpdateDatabase(database_, "UPDATE lod_node SET payload=randomblob(length(payload));");
+
+    ASSERT_EQ(archive_.Open(database_), ArchiveStatus::kOk) << archive_.GetLastError();
+    const uint64_t load_id = archive_.RequestLodLoad(key);
+    ASSERT_NE(load_id, 0);
+    EXPECT_EQ(CollectOne(ArchiveArtifactKind::kLod, load_id).status, ArchiveStatus::kCorrupt);
 }
 
 TEST_F(ArchiveTest, ModifiedBoundaryAirFailsChecksum) {
@@ -247,20 +266,57 @@ TEST_F(ArchiveTest, ModifiedBoundaryAirFailsChecksum) {
     metadata.boundary_air[12] = 0x1234;
     ASSERT_NE(archive_.RequestLodSave(key, metadata, MakeChunk({9, 0, 0})), 0);
     archive_.Close();
-
-    sqlite3 * db = nullptr;
-    ASSERT_EQ(sqlite3_open(database_.string().c_str(), &db), SQLITE_OK);
-    char * error = nullptr;
-    const int result = sqlite3_exec(db,
-        "UPDATE lod_node SET boundary_air=zeroblob(1280);", nullptr, nullptr, &error);
-    if (error) sqlite3_free(error);
-    ASSERT_EQ(result, SQLITE_OK);
-    sqlite3_close(db);
+    UpdateDatabase(database_, "UPDATE lod_node SET boundary_air=zeroblob(1280);");
 
     ASSERT_EQ(archive_.Open(database_), ArchiveStatus::kOk) << archive_.GetLastError();
     const uint64_t load_id = archive_.RequestLodLoad(key);
     ASSERT_NE(load_id, 0);
     EXPECT_EQ(CollectOne(ArchiveArtifactKind::kLod, load_id).status, ArchiveStatus::kCorrupt);
+}
+
+// No migration: a database of another schema version does not open, older or
+// newer, and the caller recreates it.
+TEST_F(ArchiveTest, OtherSchemaVersionDoesNotOpen) {
+    archive_.Close();
+    for (const char * sql : {"PRAGMA user_version=2;", "PRAGMA user_version=99;"}) {
+        UpdateDatabase(database_, sql);
+        EXPECT_EQ(archive_.Open(database_), ArchiveStatus::kVersionMismatch) << sql;
+        EXPECT_FALSE(archive_.IsOpen());
+    }
+}
+
+// A record written in another payload format is a miss on every load. A save
+// replaces it whatever the revision guard says about the stored one.
+TEST_F(ArchiveTest, RecordOfAnotherPayloadFormatIsReplaced) {
+    const ChunkCoord coord {12, 0, 0};
+    const ArchiveExactMetadata exact {3, {1, 2}};
+    ASSERT_NE(archive_.RequestExactSave(coord, exact, MakeChunk(coord)), 0);
+    const ArchiveLodKey lod_key {13, 0, 0, 2};
+    ArchiveLodMetadata lod;
+    lod.source_revision = 3;
+    ASSERT_NE(archive_.RequestLodSave(lod_key, lod, MakeChunk({lod_key.x, lod_key.y, lod_key.z})), 0);
+    Collect();
+    archive_.Close();
+    // What a record of codec version 0 looks like to this build: another
+    // format, and another content than the current coding of the same chunk.
+    UpdateDatabase(database_, "UPDATE chunk_exact SET format_ver=99, content_hash=12345;"
+                              "UPDATE lod_node SET format_ver=99, content_hash=12345;");
+
+    ASSERT_EQ(archive_.Open(database_), ArchiveStatus::kOk) << archive_.GetLastError();
+    ASSERT_NE(archive_.RequestExactLoad(coord), 0);
+    EXPECT_EQ(CollectOne(ArchiveArtifactKind::kExact).status, ArchiveStatus::kVersionMismatch);
+    ASSERT_NE(archive_.RequestLodLoad(lod_key), 0);
+    EXPECT_EQ(CollectOne(ArchiveArtifactKind::kLod).status, ArchiveStatus::kVersionMismatch);
+
+    // The same revision as the stored record.
+    ASSERT_NE(archive_.RequestExactSave(coord, exact, MakeChunk(coord)), 0);
+    EXPECT_EQ(CollectOne(ArchiveArtifactKind::kExact).status, ArchiveStatus::kOk);
+    ASSERT_NE(archive_.RequestLodSave(lod_key, lod, MakeChunk({lod_key.x, lod_key.y, lod_key.z})), 0);
+    EXPECT_EQ(CollectOne(ArchiveArtifactKind::kLod).status, ArchiveStatus::kOk);
+    ASSERT_NE(archive_.RequestExactLoad(coord), 0);
+    EXPECT_EQ(CollectOne(ArchiveArtifactKind::kExact).status, ArchiveStatus::kOk);
+    ASSERT_NE(archive_.RequestLodLoad(lod_key), 0);
+    EXPECT_EQ(CollectOne(ArchiveArtifactKind::kLod).status, ArchiveStatus::kOk);
 }
 
 } // namespace
