@@ -16,6 +16,7 @@
 #include <core/base.h>
 #include <core/refcounted.h>
 #include <renderer/mi_aabb.h>
+#include <renderer/mi_camera.h>
 #include <renderer/mi_dirty_tracker.h>
 #include <renderer/mi_giga_voxel_heap.h>
 #include <renderer/mi_giga_voxel_lod.h>
@@ -319,13 +320,23 @@ public:
     GigaVoxelChunkId GetLFCChunkId(GigaVoxelLFCNodeKey key) const;
     // Returns the LFC level, or -1 for an exact VC/TFC chunk.
     int32_t GetLFCLevel(GigaVoxelChunkId id) const;
-    void SetLFCStreamingConfig(const GigaVoxelLFCStreamingConfig & config) { lfc_config_ = config; }
+    void SetLFCStreamingConfig(const GigaVoxelLFCStreamingConfig & config) {
+        lfc_config_ = config;
+        ++lfc_streaming_version_;
+    }
     const GigaVoxelLFCStreamingConfig & GetLFCStreamingConfig() const { return lfc_config_; }
     const GigaVoxelLFCStreamingStats & GetLFCStreamingStats() const { return lfc_stats_; }
     const std::vector<GigaVoxelLFCNodeKey> & GetLFCRasterSelection() const { return lfc_raster_selection_; }
     const std::vector<GigaVoxelLFCNodeKey> & GetLFCRTSelection() const { return lfc_rt_selection_; }
-    const std::vector<GigaVoxelLFCNodeKey> & GetLFCRasterTargetSelection() const { return lfc_raster_target_selection_; }
-    const std::vector<GigaVoxelLFCNodeKey> & GetLFCRTTargetSelection() const { return lfc_rt_target_selection_; }
+    // The known empty children of the ideal cut are appended on the first read after a tick.
+    const std::vector<GigaVoxelLFCNodeKey> & GetLFCRasterTargetSelection() const {
+        CompleteLFCTargetLists();
+        return lfc_raster_target_selection_;
+    }
+    const std::vector<GigaVoxelLFCNodeKey> & GetLFCRTTargetSelection() const {
+        CompleteLFCTargetLists();
+        return lfc_rt_target_selection_;
+    }
     const std::vector<GigaVoxelLFCNodeKey> & GetLFCRasterUnresolved() const { return lfc_raster_unresolved_; }
     const std::vector<GigaVoxelLFCNodeKey> & GetLFCRTUnresolved() const { return lfc_rt_unresolved_; }
     // Coalesced updates include zero-reason cancellations for previously requested
@@ -414,6 +425,22 @@ public:
     const std::vector<GigaVoxelSubchunkDrawRange> * GetChunkSubchunkDrawRanges(
         GigaVoxelChunkId id) const;
 
+    // Calls `fn(id, handle, draw_ranges)` for every chunk that the raster pass
+    // draws: the exact chunks that no LFC ancestor covers and the LFC nodes of
+    // the published raster coverage. The records are read in place; looking
+    // each chunk up by its id costs more than building the draw list.
+    template<typename Fn>
+    void ForEachRasterChunk(Fn && fn) const {
+        for (const auto & [id, record] : chunk_records_) {
+            if (!record.current || lfc_raster_suppressed_exact_.contains({record.coord, 0})) continue;
+            fn(id, record.current->handle, record.current->subchunks.draw_ranges);
+        }
+        for (const auto & [key, node] : lfc_nodes_) {
+            if (!node.raster_visible || !node.stream.current) continue;
+            fn(node.id, node.stream.current->handle, node.stream.current->subchunks.draw_ranges);
+        }
+    }
+
     // True if any chunk's BLAS needs (re)building. Polled by
     // GigaVoxelInstance::Update to decide whether to emit the BLAS-build pass.
     FORCEINLINE bool HasDirtyBLAS() const { return !chunk_blas_dirty_.empty(); }
@@ -472,6 +499,8 @@ protected:
     void UpdateChunkPartition(GigaVoxelChunkId id, GigaVoxelChunkCoord coord,
                               GigaVoxelChunkRepresentation representation);
     void ReleaseChunkPartition(GigaVoxelChunkId id);
+    // Keeps partition_is_tfc of the exact chunk record in step.
+    void NoteChunkPartition(GigaVoxelChunkId id, GigaVoxelChunkRepresentation representation);
 
     // Residency transitions. Synchronous render-thread operations that record GPU
     // copies; the old range is retired through its delayed keeper. Demotion moves
@@ -528,6 +557,10 @@ protected:
         GigaVoxelChunkCoord coord {};
         GigaVoxelHostMesh host;
         GigaVoxelChunkRepresentation target_representation {GigaVoxelChunkRepresentation::kVC};
+        // The representation of the chunk's partition, which exists once the
+        // chunk is published. The streaming tick reads it instead of looking
+        // the partition up.
+        bool partition_is_tfc {false};
         GigaVoxelDeviceStreamState stream_state {GigaVoxelDeviceStreamState::kHostOnly};
         uint64_t generation {};
         bool residency_required {false};
@@ -551,12 +584,73 @@ protected:
         bool host_mesh_valid = false;
         bool current_mesh_valid = false;
         bool current_mesh_empty = false;
+        // Children (by geometric child index bit, see child_mask) whose nodes
+        // are registered as known empty. The resolve treats them as satisfied
+        // and does not visit them.
+        uint32_t empty_child_mask = 0;
+        // State left by the last LFC streaming tick. The node's mesh is in the
+        // published raster / RT coverage, and it is a leaf of the raster / RT
+        // ideal cut. IsChunkRasterVisible and the draw list read these instead
+        // of looking the node's key up in a selection.
+        bool raster_visible = false;
+        bool rt_visible = false;
+        bool in_raster_target = false;
+        bool in_rt_target = false;
+        // The ideal cut descends into the children of the node.
+        bool refined_raster = false;
+        bool refined_rt = false;
+        // Either coverage needs the node.
+        bool required = false;
+        // The request state that the last tick compared against. `request_listed`
+        // holds while the node is required and non-empty, the cases that make a
+        // request entry.
+        bool request_listed = false;
+        bool request_payload_pending = false;
+        GigaVoxelLFCRequestReasonFlags request_reasons {};
+        uint64_t request_revision = 0;
+        float request_priority = 0.0f;
     };
+
+    // A table of LFC nodes, {key, record} per entry, and the map from a key
+    // to its entry.
+    using LFCTable = std::vector<std::pair<GigaVoxelLFCNodeKey, LFCNodeRecord>>;
+    using LFCPositions = std::unordered_map<GigaVoxelLFCNodeKey, uint32_t, GigaVoxelLFCNodeKeyHash>;
 
     ChunkRecord * FindChunkRecord(GigaVoxelChunkId id);
     const ChunkRecord * FindChunkRecord(GigaVoxelChunkId id) const;
     LFCNodeRecord * FindLFCNode(GigaVoxelChunkId id);
     const LFCNodeRecord * FindLFCNode(GigaVoxelChunkId id) const;
+    // The node of `key`, in either table.
+    LFCNodeRecord * FindLFCNodeByKey(GigaVoxelLFCNodeKey key);
+    const LFCNodeRecord * FindLFCNodeByKey(GigaVoxelLFCNodeKey key) const;
+    // The node of `key` in the table of the nodes with content (`empty`
+    // false) or of the known empty ones, appended when the table has none.
+    // The reference lasts until the next insertion or removal.
+    std::pair<LFCNodeRecord &, bool> EmplaceLFCNode(GigaVoxelLFCNodeKey key, bool empty);
+    // Removes the node of `key` from the table `empty` names.
+    void EraseLFCNode(GigaVoxelLFCNodeKey key, bool empty);
+    // Removes the entry at `index` of `nodes`: the last entry takes its place.
+    static void EraseLFCNodeAt(LFCTable & nodes, LFCPositions & positions, uint32_t index);
+    // Moves the node of `key` into the other table.
+    void MoveLFCNode(GigaVoxelLFCNodeKey key, bool to_empty);
+    // Sets empty_child_mask of the node `key` names from the known empty nodes
+    // among its geometric children.
+    void RefreshEmptyChildMask(LFCNodeRecord & node, GigaVoxelLFCNodeKey key);
+    // The same for the parent of `key`, when it has a node with content.
+    void RefreshParentEmptyChildMask(GigaVoxelLFCNodeKey key);
+    // Ends the request of a node that is no longer listed to the generator.
+    void CancelLFCNodeRequest(LFCNodeRecord & node, GigaVoxelLFCNodeKey key);
+    // The work on the registrations that a streaming tick leaves alone. A
+    // known empty node is required while the ideal cut descends into its
+    // parent, a node with content while the last tick needed it; one that
+    // nothing needs leaves after the registration grace.
+    void SweepLFCRegistrations(const glm::vec3 & local_position,
+        const std::array<float, kGigaVoxelLFCMaxLevel + 1> & raster_split_distances,
+        const std::array<float, kGigaVoxelLFCMaxLevel + 1> & rt_split_distances,
+        uint64_t frame, uint32_t interval);
+    // Appends the known empty children of the ideal cut to the two target
+    // lists. The streaming tick fills the lists with the nodes it visited.
+    void CompleteLFCTargetLists() const;
     void TickLFCStreaming(RendererView * view, const Transform & instance_transform);
     void UpdateLFCStats();
     void RetireLFCHost(LFCNodeRecord & node);
@@ -617,6 +711,9 @@ protected:
     // chunk id -> currently visible handle. Host records and pending payloads
     // live in chunk_records_ and never enter this index before publication.
     std::unordered_map<GigaVoxelChunkId, GigaVoxelChunkHandle> chunk_handles_;
+    // Chunks of chunk_handles_ in the hot region. Zero lets the residency tick
+    // skip its scan over the handles.
+    size_t hot_chunk_count_ = 0;
     // chunk ids whose current payload BLAS needs rebuilding this frame.
     std::unordered_set<GigaVoxelChunkId> chunk_blas_dirty_;
     // chunk id -> partition id. VC entries are unique; TFC entries share the
@@ -629,21 +726,98 @@ protected:
     std::unordered_map<GigaVoxelTFCPartitionGroupCoord, TFCPartitionGroup,
                        GigaVoxelTFCPartitionGroupCoordHash> tfc_partition_groups_;
 
-    std::unordered_map<GigaVoxelLFCNodeKey, LFCNodeRecord, GigaVoxelLFCNodeKeyHash> lfc_nodes_;
+    // The LFC nodes with content, one entry of {key, record} per node. The
+    // streaming tick walks every node several times per frame; in a hash map
+    // that walk follows a pointer per node. lfc_node_positions_ maps a key to
+    // its entry, and removing a node moves the last entry into its place.
+    LFCTable lfc_nodes_;
+    LFCPositions lfc_node_positions_;
+    // The nodes registered as known empty. They are coverage proofs without
+    // geometry: the resolve treats them as satisfied children of their parent
+    // (empty_child_mask), so they stay out of the resolver arrays and of the
+    // per-frame pass, and SweepLFCEmptyNodes looks after them.
+    LFCTable lfc_empty_nodes_;
+    LFCPositions lfc_empty_positions_;
+    // Known empty nodes per level, kept as they come and go.
+    std::array<uint32_t, kGigaVoxelLFCMaxLevel + 1> lfc_empty_by_level_ {};
     std::unordered_map<GigaVoxelChunkId, GigaVoxelLFCNodeKey> lfc_id_to_key_;
     GigaVoxelLFCStreamingConfig lfc_config_ {};
     GigaVoxelLFCStreamingStats lfc_stats_ {};
-    std::vector<GigaVoxelLFCNodeKey> lfc_raster_target_selection_;
-    std::vector<GigaVoxelLFCNodeKey> lfc_rt_target_selection_;
+    mutable std::vector<GigaVoxelLFCNodeKey> lfc_raster_target_selection_;
+    mutable std::vector<GigaVoxelLFCNodeKey> lfc_rt_target_selection_;
+    // The target lists hold the visited nodes only until CompleteLFCTargetLists runs.
+    mutable bool lfc_target_lists_partial_ = false;
     std::vector<GigaVoxelLFCNodeKey> lfc_raster_selection_;
     std::vector<GigaVoxelLFCNodeKey> lfc_rt_selection_;
     std::unordered_set<GigaVoxelLFCNodeKey, GigaVoxelLFCNodeKeyHash> lfc_raster_suppressed_exact_;
     std::unordered_set<GigaVoxelLFCNodeKey, GigaVoxelLFCNodeKeyHash> lfc_rt_suppressed_exact_;
     std::vector<GigaVoxelLFCNodeKey> lfc_raster_unresolved_;
     std::vector<GigaVoxelLFCNodeKey> lfc_rt_unresolved_;
-    std::unordered_map<GigaVoxelLFCNodeKey, GigaVoxelLFCRequest, GigaVoxelLFCNodeKeyHash> lfc_requests_;
-    std::unordered_set<GigaVoxelLFCNodeKey, GigaVoxelLFCNodeKeyHash> lfc_payload_pending_;
     std::unordered_map<GigaVoxelLFCNodeKey, GigaVoxelLFCRequest, GigaVoxelLFCNodeKeyHash> lfc_request_outbox_;
+    // Request state of the exact leaves and unknown nodes of the ideal cut,
+    // which have no LFC node record to keep it. Only keys with a reason stay;
+    // a key that is missing from a tick gets its cancellation from the sweep.
+    struct LFCUnregisteredRequest {
+        GigaVoxelLFCRequestReasonFlags reasons {};
+        float priority = 0.0f;
+        uint64_t tick = 0;
+    };
+    std::unordered_map<GigaVoxelLFCNodeKey, LFCUnregisteredRequest, GigaVoxelLFCNodeKeyHash> lfc_unregistered_requests_;
+    uint32_t lfc_payload_pending_ = 0;
+    uint64_t lfc_tick_serial_ = 0;
+    // Every change outside the streaming tick that its result depends on
+    // bumps the version. A frame whose view, version and exact chunk revision
+    // equal those of the last tick, with no transfer finished, keeps the
+    // selections, the residency and the requests of that tick.
+    uint64_t lfc_streaming_version_ = 1;
+    uint64_t lfc_streaming_version_seen_ = 0;
+    uint64_t lfc_instances_revision_seen_ = 0;
+    // A candidate that the last tick could not start waits for the next one.
+    bool lfc_streaming_retry_ = false;
+    // Transfers of LFC nodes in flight, polled for completion between ticks.
+    struct LFCTransfer {
+        GigaVoxelLFCNodeKey key {};
+        TRef<AsyncStreamRequest> request;
+    };
+    std::vector<LFCTransfer> lfc_transfers_;
+    // The view of the last tick and what it derived from the view.
+    Camera lfc_last_camera_ {};
+    glm::uvec2 lfc_last_film_size_ {0, 0};
+    bool lfc_last_occlusion_enabled_ = false;
+    glm::vec3 lfc_last_local_position_ {0.0f};
+    std::array<float, kGigaVoxelLFCMaxLevel + 1> lfc_last_raster_split_distances_ {};
+    std::array<float, kGigaVoxelLFCMaxLevel + 1> lfc_last_rt_split_distances_ {};
+    // Scratch of TickLFCStreaming, reused between frames. A position indexes
+    // the resolver arrays: the LFC nodes in the order of lfc_nodes_, then one
+    // exact leaf per resident exact chunk whose L0 node is not registered.
+    GigaVoxelLFCResolverWorkspace lfc_resolver_;
+    std::vector<GigaVoxelLFCResolverNode> lfc_raster_nodes_;
+    std::vector<GigaVoxelLFCResolverNode> lfc_rt_nodes_;
+    // Exact coverage of a position's L0 node: bit 0 raster, bit 1 RT.
+    std::vector<uint8_t> lfc_tick_coverage_;
+    std::vector<uint8_t> lfc_tick_required_;
+    std::vector<uint8_t> lfc_tick_raster_target_;
+    std::vector<uint8_t> lfc_tick_rt_target_;
+    // In the published raster / RT coverage.
+    std::vector<uint8_t> lfc_tick_raster_selected_;
+    std::vector<uint8_t> lfc_tick_rt_selected_;
+    // The ideal cut descends into the raster / RT node's children.
+    std::vector<uint8_t> lfc_tick_raster_refined_;
+    std::vector<uint8_t> lfc_tick_rt_refined_;
+    // In the published coverage, or unresolved or retained below an
+    // unpublished split.
+    std::vector<uint8_t> lfc_tick_raster_fallback_;
+    std::vector<uint8_t> lfc_tick_rt_fallback_;
+    // An ancestor of an unresolved node of either coverage.
+    std::vector<uint8_t> lfc_tick_unresolved_below_;
+    // Positions of the exact leaves after the LFC nodes.
+    std::vector<uint32_t> lfc_tick_exact_leaves_;
+    GigaVoxelLFCResolveOutput lfc_raster_resolve_;
+    GigaVoxelLFCResolveOutput lfc_rt_resolve_;
+    std::vector<GigaVoxelLFCNodeKey> lfc_tick_keys_;
+    std::vector<LFCNodeRecord *> lfc_tick_candidates_;
+    std::vector<LFCNodeRecord *> lfc_tick_victims_;
+    std::vector<GigaVoxelLFCNodeKey> lfc_tick_stale_;
     uint64_t lfc_rt_instances_revision_ = 0;
     uint64_t lfc_last_streaming_tick_frame_ = static_cast<uint64_t>(-1);
     Transform lfc_last_occlusion_transform_ {};

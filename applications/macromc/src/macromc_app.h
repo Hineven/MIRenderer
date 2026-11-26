@@ -167,7 +167,9 @@ private:
     void StageS4_LoosePhysics();
 
     // --- Rendering ---
-    void RenderFrame();
+    // Records one frame. Returns whether the scene was rendered; suspended
+    // frames only redisplay the last scene color.
+    bool RenderFrame();
 
     // Frame-rate player input controller: consumes input, applies look, and
     // publishes action events for the gameplay thread. Movement is integrated
@@ -231,8 +233,6 @@ private:
     ui::DebugPanel* debug_panel_ = nullptr;
     MacroMCConfig config_ {};
     std::filesystem::path config_path_ {};
-    float ui_fps_ = 0.0f;
-    float ui_frame_ms_ = 0.0f;
     uint64_t tick_index_ = 0;
     struct GameplayDebugSnapshot {
         uint64_t tick_index = 0;

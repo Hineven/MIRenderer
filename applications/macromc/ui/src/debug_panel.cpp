@@ -86,6 +86,16 @@ void DebugPanel::Build(UiBuilder& builder) {
         });
     };
 
+    // --- Frame ---------------------------------------------------------------
+    rows.push_back([](UiBuilder& b) { b.Separator(); });
+    text_row("Frame", UiColor::kAccent);
+    const DebugFrameTiming& frame = snapshot_.frame;
+    text_row(std::format("fps {:.1f}  frame {:.2f} ms", frame.fps, frame.frame_ms));
+    text_row(std::format("render thread {:.2f} ms  gpu {:.2f} ms",
+                         frame.work_ms, frame.gpu_ms));
+    text_row(std::format("wait rhi {:.2f} ms  wait gpu {:.2f} ms",
+                         frame.submit_wait_ms, frame.gpu_wait_ms));
+
     // --- Camera -----------------------------------------------------------
     const DebugCameraSnapshot& cam = snapshot_.camera;
     text_row("Camera", UiColor::kAccent);

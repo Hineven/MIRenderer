@@ -439,7 +439,7 @@ void MacroMCApp::Initialize(std::unique_ptr<MIInfraInterface> infra, const Macro
 #endif
     render_ctx_ = std::make_unique<RenderThreadContext>();
     render_ctx_->Initialize(rhi, scene_.get(), [this] {
-        RenderFrame();
+        return RenderFrame();
     }, [this] {
         return IsRenderSuspended();
     }, ResolveFrameRateHz(window_), bypass_render_thread_);
@@ -978,8 +978,8 @@ void MacroMCApp::StageS4_LoosePhysics() {
     // the bus for next tick's S1. Stub.
 }
 
-void MacroMCApp::RenderFrame() {
-    if (!view_ || !scene_ || !render_ctx_) return;
+bool MacroMCApp::RenderFrame() {
+    if (!view_ || !scene_ || !render_ctx_) return false;
     if (zmq_server_ && !zmq_initialized_) {
         zmq_server_->Initialize();
         zmq_initialized_ = true;
@@ -1156,6 +1156,8 @@ void MacroMCApp::RenderFrame() {
     if (ui_) ui_->RenderTo(builder, backbuffer);
     auto graph = builder.Compile("MacroMCFrame");
     graph->Execute(pool_.Raw());
+    // The timestamps of the graph exist after its execution.
+    render_ctx_->SetFrameProfiling(graph->GetProfilingContext());
 
     if (any_export_requests_pending) {
         RHI::Get().WaitForIdle();
@@ -1213,6 +1215,7 @@ void MacroMCApp::RenderFrame() {
     } else if (!frame_export_requests.empty() && zmq_server_) {
         zmq_server_->ReplyExportedFrame(frame_export_requests);
     }
+    return should_render_scene;
 }
 
 // =============================================================================
@@ -1572,9 +1575,6 @@ mi::CommandExecuteResult MacroMCApp::ExecuteConsoleCommand(const mi::CommandMatc
 // =============================================================================
 void MacroMCApp::TickUi(float frame_dt) {
     if (!ui_) return;
-    ui_frame_ms_ = frame_dt * 1000.0f;
-    const float fps = frame_dt > 0.0f ? 1.0f / frame_dt : 0.0f;
-    ui_fps_ = ui_fps_ > 0.0f ? ui_fps_ * 0.9f + fps * 0.1f : fps;
     ui_->BeginFrame(frame_dt);
     ui_->TickPanels();
     ui_->DrawPanels();
@@ -1598,8 +1598,13 @@ void MacroMCApp::ToggleConsole() {
 
 ui::UiStatus MacroMCApp::MakeUiStatus() const {
     ui::UiStatus status;
-    status.fps = ui_fps_;
-    status.frame_ms = ui_frame_ms_;
+    // The render thread renders at its own rate. This loop is paced to the
+    // display rate, so its own interval says nothing about the frame rate.
+    if (render_ctx_) {
+        const RenderFrameTiming timing = render_ctx_->GetFrameTiming();
+        status.fps = timing.frame > 0.0f ? 1.0f / timing.frame : 0.0f;
+        status.frame_ms = timing.frame * 1000.0f;
+    }
     status.frame_index = render_frame_count_.load(std::memory_order_relaxed);
     GameplayDebugSnapshot snapshot;
     {
@@ -1625,6 +1630,15 @@ ui::DebugPanelSnapshot MacroMCApp::MakeDebugPanelSnapshot() {
     result.camera.far_plane = view_far_plane_;
     result.render_suspended = IsRenderSuspended();
     result.bookmark_names = GetCameraBookmarkNames();
+    if (render_ctx_) {
+        const RenderFrameTiming timing = render_ctx_->GetFrameTiming();
+        result.frame.fps = timing.frame > 0.0f ? 1.0f / timing.frame : 0.0f;
+        result.frame.frame_ms = timing.frame * 1000.0f;
+        result.frame.work_ms = timing.work * 1000.0f;
+        result.frame.submit_wait_ms = timing.submit_wait * 1000.0f;
+        result.frame.gpu_wait_ms = timing.gpu_wait * 1000.0f;
+        result.frame.gpu_ms = timing.gpu * 1000.0f;
+    }
     {
         std::lock_guard lock(gameplay_debug_mutex_);
         const auto& s = gameplay_debug_snapshot_;

@@ -54,10 +54,21 @@ struct DebugRenderSnapshot {
     uint64_t rt_revision = 0;
 };
 
+// Frame timing of the render loop (RenderFrameTiming in render_thread_context.h).
+struct DebugFrameTiming {
+    float fps = 0.0f;
+    float frame_ms = 0.0f;
+    float work_ms = 0.0f;
+    float submit_wait_ms = 0.0f;
+    float gpu_wait_ms = 0.0f;
+    float gpu_ms = 0.0f;
+};
+
 // Everything the panel displays. The provider returns this by value; bookmark
 // names ride along (in the owner's storage order) so the panel never touches
 // MacroMCApp or renderer types.
 struct DebugPanelSnapshot {
+    DebugFrameTiming frame;
     DebugCameraSnapshot camera;
     DebugStreamingSnapshot streaming;
     DebugRenderSnapshot render;

@@ -8,12 +8,14 @@
 #define MACROMC_RENDER_THREAD_CONTEXT_H
 
 #include <atomic>
+#include <chrono>
 #include <deque>
 #include <future>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 #include <glm/glm.hpp>
 
@@ -23,6 +25,11 @@
 #include "rhi/rhi.h"
 #include "render_command.h"
 #include "gigavoxel_shell_registry.h"
+
+namespace mi {
+class RDGProfilingContext;
+struct RDGTimePeriod;
+}
 
 MACROMC_NAMESPACE_BEGIN
 
@@ -65,6 +72,22 @@ struct RenderDebugSnapshot {
     GigaVoxelShellDebugStats shells {};
 };
 
+// Frame timing of the render loop, in seconds. Each value is an exponential
+// average over the recent frames that rendered the scene.
+struct RenderFrameTiming {
+    // From the start of one TickRender to the start of the next one.
+    float frame = 0.0f;
+    // TickRender up to the frame-overlap wait: command dispatch, the render
+    // graph and its recording.
+    float work = 0.0f;
+    // The frame-overlap wait for the RHI thread to finish the previous frame.
+    float submit_wait = 0.0f;
+    // The frame-overlap wait for the GPU to finish the previous frame.
+    float gpu_wait = 0.0f;
+    // GPU time from the first to the last timestamp of the frame's graph.
+    float gpu = 0.0f;
+};
+
 class RenderThreadContext {
 public:
     RenderThreadContext() = default;
@@ -76,10 +99,11 @@ public:
     // Set up: create the sync point, install the render-frame callback (called
     // by the render loop to actually paint — the app binds it to its
     // RendererView/Renderer/scene), and create the GigaVoxelShellRegistry bound
-    // to the given scene. `bypass` controls whether a real render thread is
-    // spawned (false) or commands run inline (true).
+    // to the given scene. The callback returns whether it rendered the scene.
+    // `bypass` controls whether a real render thread is spawned (false) or
+    // commands run inline (true).
     void Initialize(mi::RHI& rhi, mi::Scene * scene,
-                    std::function<void()> render_frame_fn,
+                    std::function<bool()> render_frame_fn,
                     std::function<bool()> render_suspended_fn,
                     double suspended_frame_rate_hz, bool bypass);
 
@@ -119,22 +143,38 @@ public:
     bool ExecuteOnRenderThread(ThreadCommandQueue::Command command);
     RenderDebugSnapshot GetDebugSnapshot() const;
 
+    // --- Frame timing ---
+    // The timestamps of the frame that was just recorded. Its GPU time is read
+    // after the next frame-overlap wait, when the GPU has finished the frame.
+    void SetFrameProfiling(mi::TRef<mi::RDGProfilingContext> context);
+    RenderFrameTiming GetFrameTiming() const;
+
     RenderCommandQueue& Queue() { return command_queue_; }
     std::vector<GigaVoxelLFCRequestEnvelope> ConsumeLFCRequests();
     size_t GetDeferredChunkUploadCount() const { return deferred_chunk_uploads_.size(); }
     void RequestDebugDump() { debug_dump_requested_.store(true, std::memory_order_release); }
 
 private:
+    using FrameClock = std::chrono::steady_clock;
+
     void RenderThreadLoop();
     void DumpDebugInfo();
     void ApplyCommand(RenderCommand& cmd);
     void PublishLFCRequests();
     void CancelDeferredChunkUpload(ShellId shell, ChunkCoord coord);
     void CancelDeferredShellUploads(ShellId shell);
+    // Folds one rendered frame into the averages. The frame interval counts
+    // only when the previous tick rendered the scene as well, so a pause leaves
+    // no spike.
+    void NoteFrameTiming(FrameClock::time_point frame_start, FrameClock::time_point wait_start,
+                         FrameClock::time_point submitted, FrameClock::time_point finished,
+                         bool previous_tick_rendered);
+    // Reads the timestamps handed over by SetFrameProfiling.
+    void ResolveFrameProfiling();
 
     mi::RHI* rhi_ = nullptr;
     mi::Scene* scene_ = nullptr;
-    std::function<void()> render_frame_fn_;
+    std::function<bool()> render_frame_fn_;
     std::function<bool()> render_suspended_fn_;
     double suspended_frame_rate_hz_ = 60.0;
     bool bypass_ = true;
@@ -165,6 +205,19 @@ private:
     mi::TRef<mi::RHISyncPoint> previous_frame_sync_point_;
     // The sync point stays unsignaled until the first frame is submitted.
     bool first_frame_ = true;
+
+    // Frame timing. The averages are read from the UI thread; the rest is
+    // owned by the render side.
+    mutable std::mutex frame_timing_mutex_;
+    RenderFrameTiming frame_timing_;
+    FrameClock::time_point last_scene_frame_start_ {};
+    bool previous_tick_rendered_ = false;
+    // The timestamps of the frame just recorded, and those of the frame
+    // before it, which are read after the next frame-overlap wait.
+    mi::TRef<mi::RDGProfilingContext> frame_profiling_;
+    mi::TRef<mi::RDGProfilingContext> previous_profiling_;
+    // GPU time between consecutive timestamps of the last resolved graph.
+    std::vector<mi::RDGTimePeriod> last_gpu_periods_;
 
     // Render thread (non-bypass only).
     std::thread render_thread_;

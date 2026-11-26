@@ -189,6 +189,11 @@ struct GigaVoxelLFCResolverNode {
     // A ready version can be a valid empty mesh. Such a version satisfies
     // coverage without producing a draw.
     bool drawable = true;
+    // Children that are registered as known empty. They satisfy a split of
+    // this node like mask-0 children do: the resolve does not visit them and
+    // its results do not list them. A node of the array with non_empty false
+    // counts as a known empty child of its parent as well.
+    uint32_t empty_child_mask = 0;
 };
 
 struct GigaVoxelLFCDepthBoundsView {
@@ -257,6 +262,97 @@ GigaVoxelLFCResolveResult ResolveGigaVoxelLFCCoverage(
     std::span<const GigaVoxelLFCNodeKey> previous_selection,
     const std::array<float, kGigaVoxelLFCMaxLevel + 1> & split_distances,
     float hysteresis, const GigaVoxelLFCView & view);
+
+// Outputs of one resolve over a node array, by position. `unresolved` holds
+// keys: a node of the ideal cut can be missing from the array. The children of
+// an array node that are known empty are left out; AppendKnownEmptyChildren
+// adds them for callers that need them listed.
+struct GigaVoxelLFCResolveOutput {
+    // ResolveTarget: the leaves of the ideal cut.
+    std::vector<uint32_t> target;
+    std::vector<GigaVoxelLFCNodeKey> target_unregistered;
+    // ResolveTarget: the nodes whose children the ideal cut descends into.
+    std::vector<uint32_t> refined;
+    // ResolvePublished. `selected` is in visit order; `unresolved_positions`
+    // holds the positions of the registered part of `unresolved`.
+    std::vector<uint32_t> selected;
+    std::vector<uint32_t> retained;
+    std::vector<uint32_t> dependencies;
+    std::vector<uint32_t> suppressed_external;
+    std::vector<uint32_t> unresolved_positions;
+    std::vector<GigaVoxelLFCNodeKey> unresolved;
+};
+
+// Position of a node that the indexed array lacks.
+inline constexpr uint32_t kInvalidGigaVoxelLFCPosition = UINT32_MAX;
+
+// Scratch of the LFC resolvers. The streaming tick resolves four times per
+// frame over one node array of about ten thousand nodes. A resolve with this
+// workspace allocates nothing, finds a node by its key in one probe and marks
+// nodes by position, where the key based functions above build a hash table
+// per set and per call.
+class GigaVoxelLFCResolverWorkspace {
+public:
+    // Indexes the keys of the array and links every node to the position of
+    // its parent. The array is read through the span until the next call.
+    void SetNodes(std::span<const GigaVoxelLFCResolverNode> nodes);
+    // Marks the positions of the previous target. A key that the array lacks
+    // is ignored.
+    void MarkPreviousTarget(std::span<const GigaVoxelLFCNodeKey> previous_target);
+    // Marks by position, one byte per node. ResolveTarget reads them; a caller
+    // that keeps the marks itself writes them here.
+    std::span<uint8_t> GetPreviousTargetMarks() { return in_previous_target_; }
+    uint32_t Find(GigaVoxelLFCNodeKey key) const;
+    // The nearest node of the array strictly above `position`, or
+    // kInvalidGigaVoxelLFCPosition. Levels without a node are stepped over, as
+    // a walk by key does.
+    uint32_t GetAncestor(uint32_t position) const { return ancestors_[position]; }
+
+    // Both functions read `nodes`, which must list the keys of SetNodes in the
+    // same order. ResolveTarget fills the target of `output`.
+    void ResolveTarget(std::span<const GigaVoxelLFCResolverNode> nodes,
+        const std::array<float, kGigaVoxelLFCMaxLevel + 1> & split_distances,
+        float hysteresis, const GigaVoxelLFCView & view);
+    // Fills the published part of `output` for `target`, the positions of the
+    // ideal cut.
+    void ResolvePublished(std::span<const uint32_t> target,
+        std::span<const GigaVoxelLFCResolverNode> nodes, const GigaVoxelLFCView & view);
+    // Appends to `positions` every node of the array that is known empty and
+    // whose parent the last resolves refined (`by_refinement` true) or
+    // expanded in the target (`by_refinement` false). The resolves skip these
+    // nodes; a caller that lists them calls this afterwards.
+    void AppendKnownEmptyChildren(std::vector<uint32_t> & positions, bool by_refinement) const;
+
+    // The results of the last calls. Swap it out to keep one resolve's results
+    // while the workspace runs the next.
+    GigaVoxelLFCResolveOutput output;
+
+private:
+    void ResolveTargetNode(uint32_t position, GigaVoxelLFCNodeKey key, bool required_by_parent);
+    bool PublishNode(uint32_t position, GigaVoxelLFCNodeKey key, bool required_by_parent);
+
+    std::vector<GigaVoxelLFCNodeKey> table_keys_;
+    std::vector<uint32_t> table_positions_;
+    // The high byte of a slot's hash plus one; zero marks an empty slot.
+    std::vector<uint8_t> table_control_;
+    size_t table_mask_ = 0;
+    // Position of the direct parent, when the array has it: a node without
+    // one is a root of the resolve.
+    std::vector<uint32_t> parents_;
+    std::vector<uint32_t> ancestors_;
+    // Known empty children of a node, by geometric child index bit.
+    std::vector<uint32_t> empty_children_;
+    std::vector<uint8_t> in_previous_target_;
+    std::vector<uint8_t> expanded_before_;
+    std::vector<uint8_t> target_expanded_;
+    std::vector<uint8_t> selected_;
+    std::vector<uint8_t> refined_;
+    // Inputs of the resolve in progress.
+    std::span<const GigaVoxelLFCResolverNode> nodes_;
+    const std::array<float, kGigaVoxelLFCMaxLevel + 1> * split_distances_ = nullptr;
+    float hysteresis_ = 0.0f;
+    const GigaVoxelLFCView * view_ = nullptr;
+};
 
 MI_NAMESPACE_END
 

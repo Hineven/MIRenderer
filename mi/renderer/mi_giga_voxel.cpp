@@ -123,6 +123,7 @@ void GigaVoxel::UpdateChunkPartition(GigaVoxelChunkId id, GigaVoxelChunkCoord co
             partition.representation = representation;
             partition.coord = coord;
             chunk_partitions_[id] = std::move(partition);
+            NoteChunkPartition(id, representation);
             return;
         }
     }
@@ -141,6 +142,15 @@ void GigaVoxel::UpdateChunkPartition(GigaVoxelChunkId id, GigaVoxelChunkCoord co
 
     ReleaseChunkPartition(id);
     chunk_partitions_[id] = std::move(new_partition);
+    NoteChunkPartition(id, representation);
+}
+
+void GigaVoxel::NoteChunkPartition(GigaVoxelChunkId id, GigaVoxelChunkRepresentation representation) {
+    // An LFC node has no exact chunk record.
+    const auto record = chunk_records_.find(id);
+    if (record != chunk_records_.end()) {
+        record->second.partition_is_tfc = representation == GigaVoxelChunkRepresentation::kTFC;
+    }
 }
 
 void GigaVoxel::ReleaseChunkPartition(GigaVoxelChunkId id) {
@@ -156,6 +166,7 @@ void GigaVoxel::ReleaseChunkPartition(GigaVoxelChunkId id) {
         }
     }
     chunk_partitions_.erase(old);
+    NoteChunkPartition(id, GigaVoxelChunkRepresentation::kVC);
 }
 
 // Epsilon for geometry validity guards. Degenerate triangles (area below this)
@@ -1052,6 +1063,7 @@ bool GigaVoxel::DemoteChunkToCold(GigaVoxelChunkId id) {
 
     hit->second = new_h;
     record.current->handle = new_h;
+    --hot_chunk_count_;
     chunk_blas_dirty_.insert(id);
     BumpInstancesRevision();
     SetDirty();
@@ -1087,6 +1099,9 @@ void GigaVoxel::TickChunkResidency() {
     const uint64_t frame = RHI::Get().GetFrameIndex();
     if (last_residency_tick_frame_ == frame) return;
     last_residency_tick_frame_ = frame;
+    // Hot chunks exist only after an edit. Scanning the handle index for them
+    // costs a pass over every chunk of the asset.
+    if (hot_chunk_count_ == 0) return;
 
     // Proactive eviction: retire the oldest hot chunks once the fixed hot region
     // is close to full, keeping headroom for the next uploads (the freed slots
@@ -1141,6 +1156,7 @@ void GigaVoxel::ClearAllChunks() {
     }
     chunk_records_.clear();
     chunk_handles_.clear();
+    hot_chunk_count_ = 0;
     chunk_blas_dirty_.clear();
     chunk_partitions_.clear();
     tfc_partition_groups_.clear();
@@ -1245,7 +1261,10 @@ void GigaVoxel::BuildDirtyChunkBLAS_Async(DeviceBindlessResourceAllocator * allo
                 RHIPipelineStageFlagBits::kRayTracing | RHIPipelineStageFlagBits::kAccelerationStructureBuild,
                 RHIGPUAccessFlagBits::kAccelerationStructureWrite,
                 RHIGPUAccessFlagBits::kAccelerationStructureRW);
+            // The BLAS makes the node ready for the RT coverage: the next
+            // streaming tick resolves again.
             if (FindLFCNode(id)) {
+                ++lfc_streaming_version_;
                 if (IsChunkRTVisible(id)) ++lfc_rt_instances_revision_;
             } else {
                 regular_rt_changed = true;
@@ -1315,15 +1334,16 @@ void GigaVoxelInstance::RebuildCachedInstances() {
     // chunk's local-to-world placement so moving/rotating the GigaVoxelInstance
     // relocates every chunk consistently.
     const Transform & instance_transform = GetTransform();
-    for (const auto & [id, h] : giga_voxel_->chunk_handles_) {
-        if (!giga_voxel_->IsChunkRTVisible(id)) continue;
-        const auto * record = giga_voxel_->FindChunkRecord(id);
-        if (!record || !record->current) continue;
-        const auto & blas = record->current->blas;
-        if (!blas) continue;
+    // The records are read in place, LFC nodes and exact chunks separately.
+    // Every LFC node would otherwise cost a lookup of its key, its record and
+    // its partition to decide whether it is traced.
+    const auto append_chunk = [&](GigaVoxelChunkId id, const GigaVoxel::ChunkRecord & record,
+                                  bool rt_visible) {
+        if (!rt_visible || !record.current || !record.current->blas) return;
+        const GigaVoxelChunkHandle & h = record.current->handle;
         auto pit = giga_voxel_->chunk_partitions_.find(id);
-        const glm::vec3 origin = GigaVoxelChunkWorldOrigin(record->coord);
-        const AABB & local_aabb = record->current->local_aabb;
+        const glm::vec3 origin = GigaVoxelChunkWorldOrigin(record.coord);
+        const AABB & local_aabb = record.current->local_aabb;
         AABB chunk_local_aabb(local_aabb.min + origin, local_aabb.max + origin);
         instance_local_aabb.Encapsulate(chunk_local_aabb);
         // PTLAS uses world-space bounds. Transform every corner so rotation and
@@ -1331,7 +1351,7 @@ void GigaVoxelInstance::RebuildCachedInstances() {
         AABB world_aabb = chunk_local_aabb.Transformed(instance_transform);
 
         RenderableBLASInstance inst {};
-        inst.blas = blas.Raw();
+        inst.blas = record.current->blas.Raw();
         // Vertices are chunk-local: the per-chunk TLAS instance transform carries
         // the chunk's world placement (further transformed by the instance
         // transform). RT hit shaders read it via ObjectToWorld3x4().
@@ -1353,12 +1373,18 @@ void GigaVoxelInstance::RebuildCachedInstances() {
             GigaVoxelInstance::kClassRegistrator.GetClassIndex();
         // Per-chunk partition: each chunk lives in its own partition (assigned by
         // the GigaVoxel partition allocator). Falls back to partition 0 if a chunk
-        // has not yet been assigned one.
+        // has not been assigned one.
         inst.partition_index =
             (pit != giga_voxel_->chunk_partitions_.end()) ? pit->second.id : 0;
         // PTLAS requires a world-space explicit_aabb.
         inst.explicit_aabb = world_aabb;
         cached_instances_.push_back(inst);
+    };
+    for (const auto & [id, record] : giga_voxel_->chunk_records_) {
+        append_chunk(id, record, giga_voxel_->IsChunkRTVisible(id));
+    }
+    for (const auto & [key, node] : giga_voxel_->lfc_nodes_) {
+        append_chunk(node.id, node.stream, node.rt_visible);
     }
     instances_revision_seen_ = giga_voxel_->instances_revision_;
     lfc_rt_instances_revision_seen_ = giga_voxel_->lfc_rt_instances_revision_;

@@ -7,6 +7,7 @@
 #include <renderer/mi_giga_voxel_lod.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <functional>
 #include <unordered_set>
@@ -26,13 +27,6 @@ bool KeyLess(const GigaVoxelLFCNodeKey & a, const GigaVoxelLFCNodeKey & b) {
     if (a.base_leaf_coord.y != b.base_leaf_coord.y) return a.base_leaf_coord.y < b.base_leaf_coord.y;
     if (a.base_leaf_coord.z != b.base_leaf_coord.z) return a.base_leaf_coord.z < b.base_leaf_coord.z;
     return a.base_leaf_coord.x < b.base_leaf_coord.x;
-}
-
-bool IsAncestor(GigaVoxelLFCNodeKey ancestor, GigaVoxelLFCNodeKey node) {
-    if (ancestor.level <= node.level) return false;
-    auto parent = GetGigaVoxelLFCParentKey(node);
-    while (parent.level < ancestor.level) parent = GetGigaVoxelLFCParentKey(parent);
-    return parent == ancestor;
 }
 
 float DistanceToAABB(const AABB & box, const glm::vec3 & point) {
@@ -224,95 +218,315 @@ bool IsGigaVoxelLFCAABBFullyOccluded(
     return nearest_z < region_low_z;
 }
 
+// =============================================================================
+// Resolver workspace
+// =============================================================================
+
+void GigaVoxelLFCResolverWorkspace::SetNodes(std::span<const GigaVoxelLFCResolverNode> nodes) {
+    // At most half full: a lookup passes only a few other keys before it
+    // reaches an empty slot.
+    const size_t capacity = std::bit_ceil(std::max<size_t>(8, nodes.size() * 2 + 2));
+    if (capacity != table_control_.size()) {
+        table_keys_.resize(capacity);
+        table_positions_.resize(capacity);
+        table_control_.assign(capacity, 0);
+    } else {
+        std::fill(table_control_.begin(), table_control_.end(), 0);
+    }
+    table_mask_ = capacity - 1;
+    const GigaVoxelLFCNodeKeyHash hash;
+    for (uint32_t position = 0; position < nodes.size(); ++position) {
+        const size_t digest = hash(nodes[position].key);
+        size_t slot = digest & table_mask_;
+        while (table_control_[slot] != 0) slot = (slot + 1) & table_mask_;
+        table_keys_[slot] = nodes[position].key;
+        table_positions_[slot] = position;
+        table_control_[slot] = static_cast<uint8_t>((digest >> 56) | 1);
+    }
+    parents_.resize(nodes.size());
+    ancestors_.resize(nodes.size());
+    for (uint32_t position = 0; position < nodes.size(); ++position) {
+        const auto key = nodes[position].key;
+        parents_[position] = kInvalidGigaVoxelLFCPosition;
+        ancestors_[position] = kInvalidGigaVoxelLFCPosition;
+        if (key.level >= kGigaVoxelLFCMaxLevel) continue;
+        auto ancestor_key = GetGigaVoxelLFCParentKey(key);
+        while (true) {
+            const uint32_t ancestor = Find(ancestor_key);
+            if (ancestor != kInvalidGigaVoxelLFCPosition) {
+                ancestors_[position] = ancestor;
+                if (ancestor_key.level == key.level + 1) parents_[position] = ancestor;
+                break;
+            }
+            if (ancestor_key.level >= kGigaVoxelLFCMaxLevel) break;
+            ancestor_key = GetGigaVoxelLFCParentKey(ancestor_key);
+        }
+    }
+    // A known empty child satisfies the split of its parent like a mask-0 one.
+    // The resolve skips it, so it costs neither a lookup nor a visit.
+    empty_children_.resize(nodes.size());
+    for (uint32_t position = 0; position < nodes.size(); ++position) {
+        empty_children_[position] = nodes[position].empty_child_mask;
+    }
+    for (uint32_t position = 0; position < nodes.size(); ++position) {
+        const uint32_t parent = parents_[position];
+        if (nodes[position].non_empty || parent == kInvalidGigaVoxelLFCPosition) continue;
+        empty_children_[parent] |= 1u << GetGigaVoxelLFCChildIndex(nodes[parent].key, nodes[position].key);
+    }
+    in_previous_target_.assign(nodes.size(), 0);
+    expanded_before_.assign(nodes.size(), 0);
+    target_expanded_.assign(nodes.size(), 0);
+    selected_.assign(nodes.size(), 0);
+    refined_.assign(nodes.size(), 0);
+}
+
+void GigaVoxelLFCResolverWorkspace::MarkPreviousTarget(
+    std::span<const GigaVoxelLFCNodeKey> previous_target) {
+    for (const auto key : previous_target) {
+        const uint32_t position = Find(key);
+        if (position != kInvalidGigaVoxelLFCPosition) in_previous_target_[position] = 1;
+    }
+}
+
+uint32_t GigaVoxelLFCResolverWorkspace::Find(GigaVoxelLFCNodeKey key) const {
+    const size_t digest = GigaVoxelLFCNodeKeyHash {}(key);
+    const uint8_t control = static_cast<uint8_t>((digest >> 56) | 1);
+    size_t slot = digest & table_mask_;
+    while (table_control_[slot] != 0) {
+        if (table_control_[slot] == control && table_keys_[slot] == key) return table_positions_[slot];
+        slot = (slot + 1) & table_mask_;
+    }
+    return kInvalidGigaVoxelLFCPosition;
+}
+
+void GigaVoxelLFCResolverWorkspace::ResolveTarget(
+    std::span<const GigaVoxelLFCResolverNode> nodes,
+    const std::array<float, kGigaVoxelLFCMaxLevel + 1> & split_distances,
+    float hysteresis, const GigaVoxelLFCView & view) {
+    output.target.clear();
+    output.target_unregistered.clear();
+    output.refined.clear();
+    nodes_ = nodes;
+    split_distances_ = &split_distances;
+    hysteresis_ = hysteresis;
+    view_ = &view;
+    // Every ancestor of a node of the previous target was expanded. The walk
+    // stops at the first marked ancestor: the walk that marked it went on to
+    // the root, so the ancestors above are marked as well.
+    std::fill(expanded_before_.begin(), expanded_before_.end(), 0);
+    std::fill(refined_.begin(), refined_.end(), 0);
+    for (uint32_t position = 0; position < nodes.size(); ++position) {
+        if (!in_previous_target_[position]) continue;
+        for (uint32_t ancestor = ancestors_[position]; ancestor != kInvalidGigaVoxelLFCPosition;
+             ancestor = ancestors_[ancestor]) {
+            if (expanded_before_[ancestor]) break;
+            expanded_before_[ancestor] = 1;
+        }
+    }
+    for (uint32_t position = 0; position < nodes.size(); ++position) {
+        if (parents_[position] == kInvalidGigaVoxelLFCPosition) {
+            ResolveTargetNode(position, nodes[position].key, false);
+        }
+    }
+}
+
+void GigaVoxelLFCResolverWorkspace::ResolveTargetNode(
+    uint32_t position, GigaVoxelLFCNodeKey key, bool required_by_parent) {
+    const bool visible = IsAABBVisible(
+        position == kInvalidGigaVoxelLFCPosition ? GetGigaVoxelLFCNodeLocalAABB(key)
+                                                 : nodes_[position].local_aabb,
+        *view_);
+    if (!visible && !required_by_parent) return;
+    if (position == kInvalidGigaVoxelLFCPosition) {
+        // An unknown node is still part of the ideal cut. Publication turns
+        // it into a data request without changing the desired LOD.
+        output.target_unregistered.push_back(key);
+        return;
+    }
+    const auto & node = nodes_[position];
+    if (node.externally_covered || !node.non_empty) {
+        output.target.push_back(position);
+        return;
+    }
+
+    const float distance = DistanceToAABB(node.local_aabb, view_->position);
+    const float threshold = (*split_distances_)[key.level];
+    bool should_refine = key.level > 0 && (node.child_mask != 0 || node.has_external_coverage);
+    if (node.has_external_coverage) {
+        should_refine = true;
+    } else if (should_refine) {
+        if (in_previous_target_[position]) {
+            should_refine = distance < threshold - hysteresis_;
+        } else {
+            should_refine = expanded_before_[position]
+                ? distance < threshold + hysteresis_ : distance < threshold;
+        }
+    }
+
+    if (should_refine && visible && view_->enable_frustum && view_->occlusion_query
+        && !node.has_external_coverage && view_->occlusion_query->IsFullyOccluded(node.local_aabb)) {
+        // Keep the occluded parent in the cut. Its descendants stop consuming
+        // generation bandwidth while the parent remains available for fallback.
+        should_refine = false;
+    }
+
+    if (should_refine) {
+        refined_[position] = 1;
+        output.refined.push_back(position);
+        ForEachGigaVoxelLFCChild(key.level, [&](uint32_t child) {
+            if ((empty_children_[position] & (1u << child)) != 0) return;
+            const auto child_key = GetGigaVoxelLFCChildKey(key, child);
+            const uint32_t child_position = Find(child_key);
+            const bool external = child_position != kInvalidGigaVoxelLFCPosition
+                && nodes_[child_position].externally_covered;
+            // A mask-0 child without external coverage is definitively empty:
+            // skip it entirely (no visit, request or registration).
+            if ((node.child_mask & (1u << child)) == 0 && !external) return;
+            ResolveTargetNode(child_position, child_key, true);
+        });
+        return;
+    }
+    output.target.push_back(position);
+}
+
+void GigaVoxelLFCResolverWorkspace::ResolvePublished(
+    std::span<const uint32_t> target, std::span<const GigaVoxelLFCResolverNode> nodes,
+    const GigaVoxelLFCView & view) {
+    output.selected.clear();
+    output.retained.clear();
+    output.dependencies.clear();
+    output.suppressed_external.clear();
+    output.unresolved_positions.clear();
+    output.unresolved.clear();
+    nodes_ = nodes;
+    view_ = &view;
+    // The ancestors of the target were expanded; see ResolveTarget.
+    std::fill(target_expanded_.begin(), target_expanded_.end(), 0);
+    std::fill(selected_.begin(), selected_.end(), 0);
+    for (const uint32_t position : target) {
+        for (uint32_t ancestor = ancestors_[position]; ancestor != kInvalidGigaVoxelLFCPosition;
+             ancestor = ancestors_[ancestor]) {
+            if (target_expanded_[ancestor]) break;
+            target_expanded_[ancestor] = 1;
+        }
+    }
+    for (uint32_t position = 0; position < nodes.size(); ++position) {
+        if (parents_[position] == kInvalidGigaVoxelLFCPosition) {
+            PublishNode(position, nodes[position].key, false);
+        }
+    }
+    // Suppression is derived only from the final selection. An ancestor that
+    // was selected tentatively and then rolled back cannot hide exact geometry.
+    for (uint32_t position = 0; position < nodes.size(); ++position) {
+        if (!nodes[position].externally_covered) continue;
+        for (uint32_t ancestor = ancestors_[position]; ancestor != kInvalidGigaVoxelLFCPosition;
+             ancestor = ancestors_[ancestor]) {
+            if (selected_[ancestor]) {
+                output.suppressed_external.push_back(position);
+                break;
+            }
+        }
+    }
+}
+
+bool GigaVoxelLFCResolverWorkspace::PublishNode(
+    uint32_t position, GigaVoxelLFCNodeKey key, bool required_by_parent) {
+    const bool visible = IsAABBVisible(
+        position == kInvalidGigaVoxelLFCPosition ? GetGigaVoxelLFCNodeLocalAABB(key)
+                                                 : nodes_[position].local_aabb,
+        *view_);
+    if (!visible && !required_by_parent) return true;
+    if (position == kInvalidGigaVoxelLFCPosition) {
+        output.unresolved.push_back(key);
+        return false;
+    }
+    const auto & node = nodes_[position];
+    if (node.externally_covered) return true;
+    if (!node.non_empty) {
+        // Empty is a coverage proof. Losing this registration would turn a
+        // satisfied child back into an unknown one.
+        output.dependencies.push_back(position);
+        return true;
+    }
+
+    if (target_expanded_[position]) {
+        // `selected` ends with the nodes selected below this one, and it holds
+        // exactly the nodes that are selected at the moment.
+        const size_t selected_begin = output.selected.size();
+        bool complete = true;
+        ForEachGigaVoxelLFCChild(key.level, [&](uint32_t child) {
+            if ((empty_children_[position] & (1u << child)) != 0) return;
+            const auto child_key = GetGigaVoxelLFCChildKey(key, child);
+            const uint32_t child_position = Find(child_key);
+            const bool external = child_position != kInvalidGigaVoxelLFCPosition
+                && nodes_[child_position].externally_covered;
+            // mask-0 children are definitively empty and already satisfied.
+            if ((node.child_mask & (1u << child)) == 0 && !external) return;
+            if (!PublishNode(child_position, child_key, true)) complete = false;
+        });
+        if (complete) {
+            // An expanded ancestor is still needed for topology, hysteresis
+            // and a later fallback even though its own mesh is not drawn.
+            output.dependencies.push_back(position);
+            return true;
+        }
+        // The split is not published. The nodes selected below stay withheld.
+        for (size_t i = selected_begin; i < output.selected.size(); ++i) {
+            selected_[output.selected[i]] = 0;
+        }
+        output.retained.insert(output.retained.end(), output.selected.begin() + selected_begin,
+                               output.selected.end());
+        output.selected.resize(selected_begin);
+    }
+
+    if (node.ready) {
+        output.dependencies.push_back(position);
+        if (visible && node.drawable) {
+            if (!selected_[position]) {
+                selected_[position] = 1;
+                output.selected.push_back(position);
+            }
+        } else if (!visible) {
+            output.retained.push_back(position);
+        }
+        return true;
+    }
+    output.unresolved.push_back(key);
+    output.unresolved_positions.push_back(position);
+    return false;
+}
+
+void GigaVoxelLFCResolverWorkspace::AppendKnownEmptyChildren(
+    std::vector<uint32_t> & positions, bool by_refinement) const {
+    const auto & marks = by_refinement ? refined_ : target_expanded_;
+    for (uint32_t position = 0; position < nodes_.size(); ++position) {
+        const uint32_t parent = parents_[position];
+        if (nodes_[position].non_empty || parent == kInvalidGigaVoxelLFCPosition) continue;
+        if (marks[parent]) positions.push_back(position);
+    }
+}
+
+// =============================================================================
+// Key based interface
+// =============================================================================
+
 GigaVoxelLFCTargetPlan ResolveGigaVoxelLFCTargetCoverage(
     std::span<const GigaVoxelLFCResolverNode> nodes,
     std::span<const GigaVoxelLFCNodeKey> previous_target,
     const std::array<float, kGigaVoxelLFCMaxLevel + 1> & split_distances,
     float hysteresis, const GigaVoxelLFCView & view) {
-    using Key = GigaVoxelLFCNodeKey;
-    std::unordered_map<Key, size_t, GigaVoxelLFCNodeKeyHash> lookup;
-    std::unordered_set<Key, GigaVoxelLFCNodeKeyHash> previous;
-    std::unordered_set<Key, GigaVoxelLFCNodeKeyHash> previously_expanded;
-    for (size_t i = 0; i < nodes.size(); ++i) lookup.emplace(nodes[i].key, i);
-    previous.reserve(previous_target.size());
-    for (const auto & key : previous_target) previous.insert(key);
-    for (const auto & key : previous_target) {
-        if (key.level >= kGigaVoxelLFCMaxLevel) continue;
-        auto ancestor = GetGigaVoxelLFCParentKey(key);
-        while (true) {
-            previously_expanded.insert(ancestor);
-            if (ancestor.level >= kGigaVoxelLFCMaxLevel) break;
-            ancestor = GetGigaVoxelLFCParentKey(ancestor);
-        }
-    }
-
-    std::vector<Key> roots;
-    roots.reserve(nodes.size());
-    for (const auto & node : nodes) {
-        if (node.key.level == kGigaVoxelLFCMaxLevel
-            || !lookup.contains(GetGigaVoxelLFCParentKey(node.key))) {
-            roots.push_back(node.key);
-        }
-    }
-    std::sort(roots.begin(), roots.end(), KeyLess);
-
-    std::unordered_set<Key, GigaVoxelLFCNodeKeyHash> selected;
-    std::function<void(Key, bool)> resolve = [&](Key key, bool required_by_parent) {
-        const bool visible = IsAABBVisible(GetGigaVoxelLFCNodeLocalAABB(key), view);
-        if (!visible && !required_by_parent) return;
-        const auto it = lookup.find(key);
-        if (it == lookup.end()) {
-            // An unknown node is still part of the ideal cut. Publication turns
-            // it into a data request without changing the desired LOD.
-            selected.insert(key);
-            return;
-        }
-        const auto & node = nodes[it->second];
-        if (node.externally_covered || !node.non_empty) {
-            selected.insert(key);
-            return;
-        }
-
-        const float distance = DistanceToAABB(node.local_aabb, view.position);
-        const float threshold = split_distances[key.level];
-        bool should_refine = key.level > 0 && (node.child_mask != 0 || node.has_external_coverage);
-        if (node.has_external_coverage) {
-            should_refine = true;
-        } else if (should_refine) {
-            if (previous.contains(key)) {
-                should_refine = distance < threshold - hysteresis;
-            } else {
-                should_refine = previously_expanded.contains(key)
-                    ? distance < threshold + hysteresis : distance < threshold;
-            }
-        }
-
-        if (should_refine && visible && view.enable_frustum && view.occlusion_query
-            && !node.has_external_coverage && view.occlusion_query->IsFullyOccluded(node.local_aabb)) {
-            // Keep the occluded parent in the cut. Its descendants stop consuming
-            // generation bandwidth while the parent remains available for fallback.
-            should_refine = false;
-        }
-
-        if (should_refine) {
-            ForEachGigaVoxelLFCChild(key.level, [&](uint32_t child) {
-                const auto child_key = GetGigaVoxelLFCChildKey(key, child);
-                const auto child_it = lookup.find(child_key);
-                const bool external = child_it != lookup.end()
-                    && nodes[child_it->second].externally_covered;
-                // A mask-0 child without external coverage is definitively empty:
-                // skip it entirely (no visit, request or registration).
-                if ((node.child_mask & (1u << child)) == 0 && !external) return;
-                resolve(child_key, true);
-            });
-            return;
-        }
-        selected.insert(key);
-    };
-    for (const auto & root : roots) resolve(root, false);
-
+    GigaVoxelLFCResolverWorkspace workspace;
+    workspace.SetNodes(nodes);
+    workspace.MarkPreviousTarget(previous_target);
+    workspace.ResolveTarget(nodes, split_distances, hysteresis, view);
+    // The ideal cut ends at the known empty children as well.
+    std::vector<uint32_t> target(workspace.output.target);
+    workspace.AppendKnownEmptyChildren(target, true);
     GigaVoxelLFCTargetPlan result;
-    result.selection.assign(selected.begin(), selected.end());
+    result.selection.reserve(target.size() + workspace.output.target_unregistered.size());
+    for (const uint32_t position : target) result.selection.push_back(nodes[position].key);
+    result.selection.insert(result.selection.end(), workspace.output.target_unregistered.begin(),
+                            workspace.output.target_unregistered.end());
     std::sort(result.selection.begin(), result.selection.end(), KeyLess);
     return result;
 }
@@ -321,122 +535,33 @@ GigaVoxelLFCResolveResult ResolveGigaVoxelLFCPublishedCoverage(
     const GigaVoxelLFCTargetPlan & target,
     std::span<const GigaVoxelLFCResolverNode> nodes,
     const GigaVoxelLFCView & view) {
-    using Key = GigaVoxelLFCNodeKey;
-    std::unordered_map<Key, size_t, GigaVoxelLFCNodeKeyHash> lookup;
-    std::unordered_set<Key, GigaVoxelLFCNodeKeyHash> target_expanded;
-    for (size_t i = 0; i < nodes.size(); ++i) lookup.emplace(nodes[i].key, i);
+    GigaVoxelLFCResolverWorkspace workspace;
+    workspace.SetNodes(nodes);
+    std::vector<uint32_t> target_positions;
+    target_positions.reserve(target.selection.size());
     for (const auto & key : target.selection) {
-        if (key.level >= kGigaVoxelLFCMaxLevel) continue;
-        auto ancestor = GetGigaVoxelLFCParentKey(key);
-        while (true) {
-            target_expanded.insert(ancestor);
-            if (ancestor.level >= kGigaVoxelLFCMaxLevel) break;
-            ancestor = GetGigaVoxelLFCParentKey(ancestor);
-        }
+        const uint32_t position = workspace.Find(key);
+        if (position != kInvalidGigaVoxelLFCPosition) target_positions.push_back(position);
     }
-
-    std::vector<Key> roots;
-    roots.reserve(nodes.size());
-    for (const auto & node : nodes) {
-        if (node.key.level == kGigaVoxelLFCMaxLevel
-            || !lookup.contains(GetGigaVoxelLFCParentKey(node.key))) {
-            roots.push_back(node.key);
-        }
-    }
-    std::sort(roots.begin(), roots.end(), KeyLess);
-
-    std::unordered_map<Key, std::vector<Key>, GigaVoxelLFCNodeKeyHash> external_by_ancestor;
-    for (const auto & node : nodes) {
-        if (!node.externally_covered) continue;
-        auto ancestor = node.key;
-        while (ancestor.level < kGigaVoxelLFCMaxLevel) {
-            ancestor = GetGigaVoxelLFCParentKey(ancestor);
-            if (lookup.contains(ancestor)) external_by_ancestor[ancestor].push_back(node.key);
-        }
-    }
-
+    workspace.ResolvePublished(target_positions, nodes, view);
     GigaVoxelLFCResolveResult result;
-    std::unordered_set<Key, GigaVoxelLFCNodeKeyHash> selected;
-    std::unordered_set<Key, GigaVoxelLFCNodeKeyHash> retained;
-    std::unordered_set<Key, GigaVoxelLFCNodeKeyHash> unresolved;
-    std::unordered_set<Key, GigaVoxelLFCNodeKeyHash> dependencies;
-    std::unordered_set<Key, GigaVoxelLFCNodeKeyHash> visited;
-    std::function<bool(Key, bool)> publish = [&](Key key, bool required_by_parent) -> bool {
-        const bool visible = IsAABBVisible(GetGigaVoxelLFCNodeLocalAABB(key), view);
-        if (!visible && !required_by_parent) return true;
-        const auto it = lookup.find(key);
-        if (it == lookup.end()) {
-            unresolved.insert(key);
-            return false;
-        }
-        const auto & node = nodes[it->second];
-        if (node.externally_covered) return true;
-        if (!node.non_empty) {
-            // Empty is a coverage proof. Losing this registration would turn a
-            // satisfied child back into an unknown one.
-            dependencies.insert(key);
-            return true;
-        }
-
-        if (target_expanded.contains(key)) {
-            bool complete = true;
-            ForEachGigaVoxelLFCChild(key.level, [&](uint32_t child) {
-                const auto child_key = GetGigaVoxelLFCChildKey(key, child);
-                const auto child_it = lookup.find(child_key);
-                const bool external = child_it != lookup.end()
-                    && nodes[child_it->second].externally_covered;
-                // mask-0 children are definitively empty and already satisfied.
-                if ((node.child_mask & (1u << child)) == 0 && !external) return;
-                if (!publish(child_key, true)) complete = false;
-            });
-            if (complete) {
-                // An expanded ancestor is still needed for topology, hysteresis
-                // and a later fallback even though its own mesh is not drawn.
-                dependencies.insert(key);
-                return true;
-            }
-            for (auto selected_it = selected.begin(); selected_it != selected.end();) {
-                if (IsAncestor(key, *selected_it)) {
-                    retained.insert(*selected_it);
-                    selected_it = selected.erase(selected_it);
-                } else ++selected_it;
-            }
-        }
-
-        if (node.ready) {
-            dependencies.insert(key);
-            if (visible && node.drawable) {
-                if (visited.insert(key).second) selected.insert(key);
-            } else if (!visible) {
-                retained.insert(key);
-            }
-            return true;
-        }
-        unresolved.insert(key);
-        return false;
+    const auto & out = workspace.output;
+    const auto keys_of = [&](std::vector<uint32_t> positions) {
+        std::vector<GigaVoxelLFCNodeKey> keys;
+        keys.reserve(positions.size());
+        for (const uint32_t position : positions) keys.push_back(nodes[position].key);
+        std::sort(keys.begin(), keys.end(), KeyLess);
+        return keys;
     };
-    for (const auto & root : roots) publish(root, false);
-
-    std::unordered_set<Key, GigaVoxelLFCNodeKeyHash> suppressed_external;
-    // Suppression is derived only from the final selection. An ancestor that was
-    // selected tentatively and then rolled back cannot hide exact geometry.
-    for (const auto & key : selected) {
-        const auto external = external_by_ancestor.find(key);
-        if (external != external_by_ancestor.end()) {
-            suppressed_external.insert(external->second.begin(), external->second.end());
-        }
-    }
-
-    result.selected.assign(selected.begin(), selected.end());
-    result.retained.assign(retained.begin(), retained.end());
-    result.unresolved.assign(unresolved.begin(), unresolved.end());
-    result.suppressed_external.assign(suppressed_external.begin(), suppressed_external.end());
-    result.dependencies.assign(dependencies.begin(), dependencies.end());
-    std::sort(result.selected.begin(), result.selected.end(), KeyLess);
-    std::sort(result.retained.begin(), result.retained.end(), KeyLess);
+    // The known empty children of an expanded node prove its coverage.
+    std::vector<uint32_t> dependencies(out.dependencies);
+    workspace.AppendKnownEmptyChildren(dependencies, false);
+    result.selected = keys_of(out.selected);
+    result.retained = keys_of(out.retained);
+    result.unresolved = out.unresolved;
+    result.suppressed_external = keys_of(out.suppressed_external);
+    result.dependencies = keys_of(dependencies);
     std::sort(result.unresolved.begin(), result.unresolved.end(), KeyLess);
-    std::sort(result.suppressed_external.begin(), result.suppressed_external.end(), KeyLess);
-    std::sort(result.dependencies.begin(), result.dependencies.end(), KeyLess);
     return result;
 }
 
@@ -445,9 +570,32 @@ GigaVoxelLFCResolveResult ResolveGigaVoxelLFCCoverage(
     std::span<const GigaVoxelLFCNodeKey> previous_selection,
     const std::array<float, kGigaVoxelLFCMaxLevel + 1> & split_distances,
     float hysteresis, const GigaVoxelLFCView & view) {
-    const auto target = ResolveGigaVoxelLFCTargetCoverage(
-        nodes, previous_selection, split_distances, hysteresis, view);
-    return ResolveGigaVoxelLFCPublishedCoverage(target, nodes, view);
+    GigaVoxelLFCResolverWorkspace workspace;
+    workspace.SetNodes(nodes);
+    workspace.MarkPreviousTarget(previous_selection);
+    workspace.ResolveTarget(nodes, split_distances, hysteresis, view);
+    // Keys missing from the array are left out of the expanded set: nothing
+    // visits them.
+    std::vector<uint32_t> target_positions(workspace.output.target);
+    workspace.ResolvePublished(target_positions, nodes, view);
+
+    GigaVoxelLFCResolveResult result;
+    const auto & out = workspace.output;
+    const auto keys_of = [&](std::vector<uint32_t> positions, bool known_empty) {
+        if (known_empty) workspace.AppendKnownEmptyChildren(positions, false);
+        std::vector<GigaVoxelLFCNodeKey> keys;
+        keys.reserve(positions.size());
+        for (const uint32_t position : positions) keys.push_back(nodes[position].key);
+        std::sort(keys.begin(), keys.end(), KeyLess);
+        return keys;
+    };
+    result.selected = keys_of(out.selected, false);
+    result.retained = keys_of(out.retained, false);
+    result.unresolved = out.unresolved;
+    result.suppressed_external = keys_of(out.suppressed_external, false);
+    result.dependencies = keys_of(out.dependencies, true);
+    std::sort(result.unresolved.begin(), result.unresolved.end(), KeyLess);
+    return result;
 }
 
 MI_NAMESPACE_END

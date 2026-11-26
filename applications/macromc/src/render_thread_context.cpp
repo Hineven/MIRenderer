@@ -8,11 +8,13 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <utility>
 
 #include "core/thr.h"
 #include "core/platform.h"
 #include "macromc/frame_pacer.h"
+#include "rdg/rdg.h"
 #include "renderer/mi_buffer_heap.h"
 #include "renderer/mi_renderer.h"
 #include "renderer/mi_resource_allocator.h"
@@ -20,12 +22,24 @@
 
 MACROMC_NAMESPACE_BEGIN
 
+namespace {
+
+// The frame averages follow a change of the frame time over about this long.
+constexpr float kFrameTimingTimeConstant = 0.25f;
+
+float Seconds(std::chrono::steady_clock::time_point begin,
+              std::chrono::steady_clock::time_point end) {
+    return std::chrono::duration<float>(end - begin).count();
+}
+
+} // namespace
+
 RenderThreadContext::~RenderThreadContext() {
     Stop();
 }
 
 void RenderThreadContext::Initialize(mi::RHI& rhi, mi::Scene * scene,
-                                     std::function<void()> render_frame_fn,
+                                     std::function<bool()> render_frame_fn,
                                      std::function<bool()> render_suspended_fn,
                                      double suspended_frame_rate_hz, bool bypass) {
     rhi_ = &rhi;
@@ -208,9 +222,27 @@ void RenderThreadContext::DumpDebugInfo() {
                streamer.GetFreeStagingPageCount(), vertex_top, vertex_end, index_top, index_end,
                subchunk_used, subchunk_capacity, material_used, material_capacity);
     }
+    // GPU time per graph section, longest first. One line per pass segment
+    // between consecutive timestamps of the last resolved frame.
+    std::vector<std::pair<float, const mi::RDGTimePeriod *>> periods;
+    periods.reserve(last_gpu_periods_.size());
+    for (const auto & period : last_gpu_periods_) periods.emplace_back(period.duration, &period);
+    std::sort(periods.begin(), periods.end(), [](const auto & a, const auto & b) {
+        return a.first > b.first;
+    });
+    MI_LOG(mi::MIInfraLogType::kInfo, "MacroMC GPU sections (ms), {} in the last frame:",
+           periods.size());
+    for (size_t i = 0; i < periods.size() && i < 24; ++i) {
+        const auto & period = *periods[i].second;
+        std::string path;
+        for (const auto & name : period.class_names) path += name + "/";
+        MI_LOG(mi::MIInfraLogType::kInfo, "  {:8.3f} {}{}", periods[i].first * 1000.0f,
+               path, period.pass_name);
+    }
 }
 
 void RenderThreadContext::TickRender() {
+    const auto frame_start = FrameClock::now();
     function_queue_.Drain();
     mi::Renderer::Get().GetAsyncStreamer().Tick();
     // 1. Apply queued gameplay commands (chunk uploads, shell lifecycle).
@@ -221,7 +253,7 @@ void RenderThreadContext::TickRender() {
     }
 
     // 2. Paint. The callback is bound by the app to its RendererView/Renderer.
-    if (render_frame_fn_) render_frame_fn_();
+    const bool scene_rendered = render_frame_fn_ ? render_frame_fn_() : false;
     {
         RenderDebugSnapshot snapshot;
         snapshot.deferred_chunk_uploads = static_cast<uint32_t>(deferred_chunk_uploads_.size());
@@ -235,16 +267,24 @@ void RenderThreadContext::TickRender() {
     //    the frame-before-last to finish (host future + GPU fence), then submit
     //    this frame. See THREAD_MODEL.md and viewer_app.cpp.
     if (!rhi_) return;
-    // The sync point stays unsignaled until the first frame is submitted.
+    // The first frame has no previous frame to wait for and no interval.
+    bool timed = false;
     if (first_frame_) {
         first_frame_ = false;
     } else {
+        const auto wait_start = FrameClock::now();
         if (previous_frame_future_.valid()) previous_frame_future_.wait();
+        const auto submitted = FrameClock::now();
         if (previous_frame_sync_point_) {
             previous_frame_sync_point_->Wait();
             previous_frame_sync_point_->Reset();
         }
+        ResolveFrameProfiling();
+        NoteFrameTiming(frame_start, wait_start, submitted, FrameClock::now(),
+                        previous_tick_rendered_);
+        timed = true;
     }
+    previous_tick_rendered_ = scene_rendered && timed;
     // Drain delayed frees; must happen between the frame wait and AdvanceFrame.
     if (scene_) scene_->AdvanceFrameForDelayedDestruction();
     if (auto *alloc = mi::Renderer::Get().GetDeviceAllocator())
@@ -277,6 +317,56 @@ void RenderThreadContext::RenderThreadLoop() {
     }
 
     mi::SetCurrentThreadType(mi::ThreadType::kUnknown);
+}
+
+void RenderThreadContext::SetFrameProfiling(mi::TRef<mi::RDGProfilingContext> context) {
+    frame_profiling_ = std::move(context);
+}
+
+RenderFrameTiming RenderThreadContext::GetFrameTiming() const {
+    std::lock_guard lock(frame_timing_mutex_);
+    return frame_timing_;
+}
+
+void RenderThreadContext::NoteFrameTiming(
+    std::chrono::steady_clock::time_point frame_start, std::chrono::steady_clock::time_point wait_start,
+    std::chrono::steady_clock::time_point submitted, std::chrono::steady_clock::time_point finished,
+    bool previous_tick_rendered) {
+    const float interval = previous_tick_rendered
+        ? std::chrono::duration<float>(frame_start - last_scene_frame_start_).count() : 0.0f;
+    last_scene_frame_start_ = frame_start;
+    std::lock_guard lock(frame_timing_mutex_);
+    // The weight of a sample follows the time it represents. The first frame
+    // takes its parts as they are.
+    const float reference = interval > 0.0f ? interval : frame_timing_.frame;
+    const float alpha = reference > 0.0f
+        ? 1.0f - std::exp(-reference / kFrameTimingTimeConstant) : 1.0f;
+    const auto smooth = [alpha](float & value, float sample) { value += (sample - value) * alpha; };
+    if (interval > 0.0f) smooth(frame_timing_.frame, interval);
+    smooth(frame_timing_.work, Seconds(frame_start, wait_start));
+    smooth(frame_timing_.submit_wait, Seconds(wait_start, submitted));
+    smooth(frame_timing_.gpu_wait, Seconds(submitted, finished));
+}
+
+void RenderThreadContext::ResolveFrameProfiling() {
+    // The context of the frame before last: the frame-overlap wait has made
+    // sure that the GPU finished it. The context of the previous frame was
+    // recorded after that wait and waits here for the next one.
+    if (!previous_profiling_) {
+        previous_profiling_ = std::move(frame_profiling_);
+        return;
+    }
+    std::vector<mi::RDGTimePeriod> periods;
+    if (!previous_profiling_->ResolveTimestampPeriods(
+            periods, *rhi_, mi::RHI::RHITimestampQueryMode::kNonBlocking)) return;
+    previous_profiling_ = std::move(frame_profiling_);
+    float total = 0.0f;
+    for (const auto & period : periods) total += period.duration;
+    last_gpu_periods_ = std::move(periods);
+    std::lock_guard lock(frame_timing_mutex_);
+    const float alpha = frame_timing_.frame > 0.0f
+        ? 1.0f - std::exp(-frame_timing_.frame / kFrameTimingTimeConstant) : 1.0f;
+    frame_timing_.gpu += (total - frame_timing_.gpu) * alpha;
 }
 
 MACROMC_NAMESPACE_END

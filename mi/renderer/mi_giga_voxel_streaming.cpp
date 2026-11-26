@@ -73,18 +73,111 @@ const GigaVoxel::ChunkRecord * GigaVoxel::FindChunkRecord(GigaVoxelChunkId id) c
     return nullptr;
 }
 
+GigaVoxel::LFCNodeRecord * GigaVoxel::FindLFCNodeByKey(GigaVoxelLFCNodeKey key) {
+    if (auto position = lfc_node_positions_.find(key); position != lfc_node_positions_.end()) {
+        return &lfc_nodes_[position->second].second;
+    }
+    if (auto position = lfc_empty_positions_.find(key); position != lfc_empty_positions_.end()) {
+        return &lfc_empty_nodes_[position->second].second;
+    }
+    return nullptr;
+}
+
+const GigaVoxel::LFCNodeRecord * GigaVoxel::FindLFCNodeByKey(GigaVoxelLFCNodeKey key) const {
+    if (auto position = lfc_node_positions_.find(key); position != lfc_node_positions_.end()) {
+        return &lfc_nodes_[position->second].second;
+    }
+    if (auto position = lfc_empty_positions_.find(key); position != lfc_empty_positions_.end()) {
+        return &lfc_empty_nodes_[position->second].second;
+    }
+    return nullptr;
+}
+
 GigaVoxel::LFCNodeRecord * GigaVoxel::FindLFCNode(GigaVoxelChunkId id) {
     const auto key = lfc_id_to_key_.find(id);
-    if (key == lfc_id_to_key_.end()) return nullptr;
-    const auto node = lfc_nodes_.find(key->second);
-    return node != lfc_nodes_.end() ? &node->second : nullptr;
+    return key == lfc_id_to_key_.end() ? nullptr : FindLFCNodeByKey(key->second);
 }
 
 const GigaVoxel::LFCNodeRecord * GigaVoxel::FindLFCNode(GigaVoxelChunkId id) const {
     const auto key = lfc_id_to_key_.find(id);
-    if (key == lfc_id_to_key_.end()) return nullptr;
-    const auto node = lfc_nodes_.find(key->second);
-    return node != lfc_nodes_.end() ? &node->second : nullptr;
+    return key == lfc_id_to_key_.end() ? nullptr : FindLFCNodeByKey(key->second);
+}
+
+std::pair<GigaVoxel::LFCNodeRecord &, bool> GigaVoxel::EmplaceLFCNode(GigaVoxelLFCNodeKey key, bool empty) {
+    auto & positions = empty ? lfc_empty_positions_ : lfc_node_positions_;
+    if (const auto position = positions.find(key); position != positions.end()) {
+        return {(empty ? lfc_empty_nodes_ : lfc_nodes_)[position->second].second, false};
+    }
+    auto & nodes = empty ? lfc_empty_nodes_ : lfc_nodes_;
+    nodes.emplace_back();
+    nodes.back().first = key;
+    positions.emplace(key, static_cast<uint32_t>(nodes.size() - 1));
+    if (empty) ++lfc_empty_by_level_[key.level];
+    return {nodes.back().second, true};
+}
+
+void GigaVoxel::EraseLFCNodeAt(LFCTable & nodes, LFCPositions & positions, uint32_t index) {
+    positions.erase(nodes[index].first);
+    const uint32_t last = static_cast<uint32_t>(nodes.size() - 1);
+    if (index != last) {
+        nodes[index] = std::move(nodes[last]);
+        positions[nodes[index].first] = index;
+    }
+    nodes.pop_back();
+}
+
+void GigaVoxel::EraseLFCNode(GigaVoxelLFCNodeKey key, bool empty) {
+    auto & positions = empty ? lfc_empty_positions_ : lfc_node_positions_;
+    auto & nodes = empty ? lfc_empty_nodes_ : lfc_nodes_;
+    const auto position = positions.find(key);
+    if (position == positions.end()) return;
+    EraseLFCNodeAt(nodes, positions, position->second);
+    if (empty) --lfc_empty_by_level_[key.level];
+}
+
+void GigaVoxel::MoveLFCNode(GigaVoxelLFCNodeKey key, bool to_empty) {
+    auto & from_positions = to_empty ? lfc_node_positions_ : lfc_empty_positions_;
+    auto & from_nodes = to_empty ? lfc_nodes_ : lfc_empty_nodes_;
+    auto & to_positions = to_empty ? lfc_empty_positions_ : lfc_node_positions_;
+    auto & to_nodes = to_empty ? lfc_empty_nodes_ : lfc_nodes_;
+    const auto position = from_positions.find(key);
+    if (position == from_positions.end()) return;
+    const uint32_t index = position->second;
+    auto entry = std::move(from_nodes[index]);
+    EraseLFCNodeAt(from_nodes, from_positions, index);
+    to_nodes.push_back(std::move(entry));
+    to_positions.emplace(key, static_cast<uint32_t>(to_nodes.size() - 1));
+    lfc_empty_by_level_[key.level] += to_empty ? 1 : -1;
+}
+
+void GigaVoxel::RefreshEmptyChildMask(LFCNodeRecord & node, GigaVoxelLFCNodeKey key) {
+    node.empty_child_mask = 0;
+    ForEachGigaVoxelLFCChild(key.level, [&](uint32_t child) {
+        if (lfc_empty_positions_.contains(GetGigaVoxelLFCChildKey(key, child))) {
+            node.empty_child_mask |= 1u << child;
+        }
+    });
+}
+
+void GigaVoxel::RefreshParentEmptyChildMask(GigaVoxelLFCNodeKey key) {
+    if (key.level >= kGigaVoxelLFCMaxLevel) return;
+    const auto parent_key = GetGigaVoxelLFCParentKey(key);
+    const auto parent = lfc_node_positions_.find(parent_key);
+    if (parent != lfc_node_positions_.end()) {
+        RefreshEmptyChildMask(lfc_nodes_[parent->second].second, parent_key);
+    }
+}
+
+void GigaVoxel::CancelLFCNodeRequest(LFCNodeRecord & node, GigaVoxelLFCNodeKey key) {
+    // The same change the streaming tick reports for a node that stops being listed.
+    const uint32_t sent_reasons = node.request_listed ? node.request_reasons.flags : 0u;
+    if (sent_reasons != 0u || node.request_payload_pending) {
+        lfc_request_outbox_[key] = GigaVoxelLFCRequest{key, node.request_revision, node.request_priority,
+            GigaVoxelLFCRequestReasonFlags {}, false};
+    }
+    node.request_listed = false;
+    node.request_reasons = {};
+    node.request_payload_pending = false;
 }
 
 int32_t GigaVoxel::GetLFCLevel(GigaVoxelChunkId id) const {
@@ -93,23 +186,16 @@ int32_t GigaVoxel::GetLFCLevel(GigaVoxelChunkId id) const {
 }
 
 bool GigaVoxel::IsChunkRasterVisible(GigaVoxelChunkId id) const {
-    const auto key = lfc_id_to_key_.find(id);
-    if (key == lfc_id_to_key_.end()) {
-        const auto * record = FindChunkRecord(id);
-        return !record || !lfc_raster_suppressed_exact_.contains({record->coord, 0});
-    }
-    return std::find(lfc_raster_selection_.begin(), lfc_raster_selection_.end(), key->second)
-        != lfc_raster_selection_.end();
+    // An LFC node carries the raster coverage of the last streaming tick.
+    if (const auto * node = FindLFCNode(id)) return node->raster_visible;
+    const auto * record = FindChunkRecord(id);
+    return !record || !lfc_raster_suppressed_exact_.contains({record->coord, 0});
 }
 
 bool GigaVoxel::IsChunkRTVisible(GigaVoxelChunkId id) const {
-    const auto key = lfc_id_to_key_.find(id);
-    if (key == lfc_id_to_key_.end()) {
-        const auto * record = FindChunkRecord(id);
-        return !record || !lfc_rt_suppressed_exact_.contains({record->coord, 0});
-    }
-    return std::find(lfc_rt_selection_.begin(), lfc_rt_selection_.end(), key->second)
-        != lfc_rt_selection_.end();
+    if (const auto * node = FindLFCNode(id)) return node->rt_visible;
+    const auto * record = FindChunkRecord(id);
+    return !record || !lfc_rt_suppressed_exact_.contains({record->coord, 0});
 }
 
 const std::vector<GigaVoxelSubchunkDrawRange> * GigaVoxel::GetChunkSubchunkDrawRanges(
@@ -271,7 +357,14 @@ void GigaVoxel::RetireDevicePayload(GigaVoxelChunkId id, ChunkRecord & record) {
     auto * lfc_node = FindLFCNode(id);
     if (!record.current && (!lfc_node || !lfc_node->current_mesh_valid)) return;
     chunk_blas_dirty_.erase(id);
-    chunk_handles_.erase(id);
+    // The handle leaving the index is hot only while its chunk is.
+    {
+        const auto handle = chunk_handles_.find(id);
+        if (handle != chunk_handles_.end()) {
+            if (handle->second.residency == GigaVoxelChunkResidency::kHot) --hot_chunk_count_;
+            chunk_handles_.erase(handle);
+        }
+    }
     ReleaseChunkPartition(id);
     record.current = {};
     if (lfc_node) {
@@ -303,6 +396,7 @@ void GigaVoxel::PublishDevicePayload(
     UpdateChunkPartition(id, record.coord, record.target_representation);
     record.current = std::move(payload);
     chunk_handles_[id] = record.current->handle;
+    if (record.current->handle.residency == GigaVoxelChunkResidency::kHot) ++hot_chunk_count_;
     if (record.pending == record.current) {
         record.pending = {};
         record.upload = {};
@@ -358,12 +452,8 @@ void GigaVoxel::UpdateStreamingStats() {
         if (record.current) {
             stats.resident_bytes += record.current->source_bytes;
             if (record.current->blas) stats.resident_bytes += record.current->blas->GetSize();
-            const auto partition = chunk_partitions_.find(id);
-            if (partition != chunk_partitions_.end()
-                && partition->second.representation == GigaVoxelChunkRepresentation::kTFC)
-                ++stats.resident_tfc_chunks;
-            else
-                ++stats.resident_vc_chunks;
+            if (record.partition_is_tfc) ++stats.resident_tfc_chunks;
+            else ++stats.resident_vc_chunks;
         }
         if (record.pending) stats.pending_bytes += record.pending->source_bytes;
     }
@@ -436,6 +526,12 @@ void GigaVoxel::TickChunkStreaming(const glm::vec3 & camera_position, const Tran
 
     const glm::vec3 half_chunk(kGigaVoxelChunkSizeX * 0.5f,
         kGigaVoxelChunkSizeY * 0.5f, kGigaVoxelChunkSizeZ * 0.5f);
+    // One pass updates every exact chunk: residency, representation,
+    // publication of finished uploads, the TFC byte count and the upload
+    // candidates.
+    std::vector<std::pair<GigaVoxelChunkId, ChunkRecord *>> candidates;
+    size_t tfc_bytes = 0;
+    uint32_t published = 0;
     for (auto & [id, record] : chunk_records_) {
         const glm::vec3 center = instance_transform.TransformPoint(
             GigaVoxelChunkWorldOrigin(record.coord) + half_chunk);
@@ -470,9 +566,9 @@ void GigaVoxel::TickChunkStreaming(const glm::vec3 & camera_position, const Tran
                 && record.current->handle.residency == GigaVoxelChunkResidency::kHot) {
                 representation_ready = DemoteChunkToCold(id);
             }
-            const auto partition = chunk_partitions_.find(id);
-            if (representation_ready && partition != chunk_partitions_.end()
-                && partition->second.representation != record.target_representation) {
+            // A published chunk has its partition; the record keeps its representation.
+            if (representation_ready
+                && record.partition_is_tfc != (record.target_representation == GigaVoxelChunkRepresentation::kTFC)) {
                 UpdateChunkPartition(id, record.coord, record.target_representation);
                 BumpInstancesRevision();
                 SetDirty();
@@ -480,20 +576,34 @@ void GigaVoxel::TickChunkStreaming(const glm::vec3 & camera_position, const Tran
         }
         if (!record.residency_required && record.current)
             EvictDevice(id, record);
-    }
 
-    size_t tfc_bytes = 0;
-    for (const auto & [id, record] : chunk_records_) {
-        if (record.current) {
-            const auto partition = chunk_partitions_.find(id);
-            if (partition != chunk_partitions_.end()
-                && partition->second.representation == GigaVoxelChunkRepresentation::kTFC)
-                tfc_bytes += record.current->source_bytes
-                    + (record.current->blas ? record.current->blas->GetSize() : 0);
+        // A finished upload publishes, up to the per-frame limit. A stale one is dropped.
+        if (record.pending && record.upload && record.upload->IsReady()) {
+            if (record.pending_generation != record.generation || !record.residency_required) {
+                record.pending = {};
+                record.upload = {};
+                record.stream_state = record.current ? GigaVoxelDeviceStreamState::kResident
+                                                     : GigaVoxelDeviceStreamState::kHostOnly;
+            } else if (published < streaming_config_.max_blas_builds_per_frame) {
+                auto payload = record.pending;
+                PublishDevicePayload(id, record, std::move(payload));
+                ++published;
+            }
+        }
+
+        if (record.current && record.partition_is_tfc) {
+            tfc_bytes += record.current->source_bytes
+                + (record.current->blas ? record.current->blas->GetSize() : 0);
         }
         if (record.pending && record.target_representation == GigaVoxelChunkRepresentation::kTFC)
             tfc_bytes += record.pending->source_bytes;
+
+        // An upload candidate: a required mesh whose device copy is missing or old.
+        if (record.residency_required && !record.pending && !record.host.IsEmpty()
+            && (!record.current || record.current->revision != record.host.revision))
+            candidates.emplace_back(id, &record);
     }
+
     if (tfc_bytes > streaming_config_.tfc_device_budget_bytes) {
         std::vector<std::pair<GigaVoxelChunkId, ChunkRecord *>> victims;
         for (auto & [id, record] : chunk_records_) {
@@ -515,28 +625,6 @@ void GigaVoxel::TickChunkStreaming(const glm::vec3 & camera_position, const Tran
         }
     }
 
-    uint32_t published = 0;
-    for (auto & [id, record] : chunk_records_) {
-        if (!record.pending || !record.upload || !record.upload->IsReady()) continue;
-        if (record.pending_generation != record.generation || !record.residency_required) {
-            record.pending = {};
-            record.upload = {};
-            record.stream_state = record.current ? GigaVoxelDeviceStreamState::kResident
-                                                 : GigaVoxelDeviceStreamState::kHostOnly;
-            continue;
-        }
-        if (published >= streaming_config_.max_blas_builds_per_frame) continue;
-        auto payload = record.pending;
-        PublishDevicePayload(id, record, std::move(payload));
-        ++published;
-    }
-
-    std::vector<std::pair<GigaVoxelChunkId, ChunkRecord *>> candidates;
-    for (auto & [id, record] : chunk_records_) {
-        if (record.residency_required && !record.pending && !record.host.IsEmpty()
-            && (!record.current || record.current->revision != record.host.revision))
-            candidates.emplace_back(id, &record);
-    }
     std::sort(candidates.begin(), candidates.end(), [](const auto & a, const auto & b) {
         return a.second->distance_to_camera < b.second->distance_to_camera;
     });

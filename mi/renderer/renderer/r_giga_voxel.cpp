@@ -87,16 +87,15 @@ void Renderer::Render_PrepareGigaVoxel(RendererView * view, [[maybe_unused]] Ren
             auto * gv = gv_inst->GetGigaVoxel();
             if (!gv) continue;
             uint32_t renderable_index = e->GetIndex();
-            for (const auto & [id, h] : gv->GetChunkHandles()) {
-                if (!h.valid || h.IsEmpty() || !gv->IsChunkRasterVisible(id)) continue;
-                const auto * subchunks = gv->GetChunkSubchunkDrawRanges(id);
-                if (!subchunks) continue;
+            gv->ForEachRasterChunk([&](GigaVoxelChunkId id, const GigaVoxelChunkHandle & h,
+                                       const std::vector<GigaVoxelSubchunkDrawRange> & ranges) {
+                if (!h.valid || h.IsEmpty()) return;
                 if (collect_lod_debug) {
                     const int32_t level = gv->GetLFCLevel(id);
                     data.lod_debug_rows.emplace_back(
                         h.chunk_header_index, level >= 0 ? static_cast<uint32_t>(level) : 0xFu);
                 }
-                for (const auto & subchunk : *subchunks) {
+                for (const auto & subchunk : ranges) {
                     if (subchunk.index_count == 0 || subchunk.vertex_count == 0) {
                         continue; // never draw an empty / non-existent subchunk
                     }
@@ -114,7 +113,7 @@ void Renderer::Render_PrepareGigaVoxel(RendererView * view, [[maybe_unused]] Ren
                     hdr.indirect_command = cmd;
                     data.draw_invocation_sorting_headers.push_back(hdr);
                 }
-            }
+            });
         }
     };
     SpawnDraws();

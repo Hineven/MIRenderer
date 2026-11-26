@@ -59,9 +59,19 @@ MacroMCZmqServer::MacroMCZmqServer(MacroMCApp* app, const Config& cfg)
 
 nlohmann::json MacroMCZmqServer::GetStatusJson() {
     const RenderCameraSnapshot snapshot = app_->render_ctx_->GetView();
+    // Averaged frame timing of the render thread, in milliseconds.
+    const RenderFrameTiming timing = app_->render_ctx_->GetFrameTiming();
     return {
         {"frame_index", app_->render_frame_count_.load(std::memory_order_relaxed)},
         {"is_suspended", app_->render_suspended_.load(std::memory_order_relaxed)},
+        {"frame_ms", timing.frame * 1000.0},
+        // Work of the render thread per frame, up to the frame-overlap wait.
+        {"render_thread_ms", timing.work * 1000.0},
+        // Frame-overlap waits for the RHI thread and for the GPU.
+        {"rhi_wait_ms", timing.submit_wait * 1000.0},
+        {"gpu_wait_ms", timing.gpu_wait * 1000.0},
+        // GPU time from the first to the last timestamp of the frame's graph.
+        {"gpu_ms", timing.gpu * 1000.0},
         {"camera", {
             {"position", Vec3ToJson(snapshot.position)},
             {"direction", Vec3ToJson(snapshot.forward)},
