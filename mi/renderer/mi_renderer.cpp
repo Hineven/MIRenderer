@@ -353,6 +353,9 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
     TRef<RDGBuffer> ptlas_write_data_buffer {};
     RHIPartitionedTLASInstancesInput ptlas_instances_input {};
     bool ptlas_need_rebuild {};
+    // Write-instance records in the backend's layout, read when the upload
+    // context fires at the end of this function.
+    std::vector<uint64_t> ptlas_write_data;
     // Prepare PTLAS build
     {
         auto scene_ds = view->scene_->GetDeviceScene();
@@ -555,9 +558,14 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
             auto write_instance_stride = RHI::Get().GetPartitionedTLASWriteInstanceStride();
             size_t write_data_size = instance_count * write_instance_stride;
             ptlas_write_data_buffer = builder.CreateBuffer(RHIBufferUsageFlagBits::kAccelerationStructureBuildInput, write_data_size);
-            void * opaque_write_data = builder.Allocate(write_data_size);
-            RHI::Get().CreatePartitionedTLASWriteInstances(instance_count, write_instances.data(), opaque_write_data);
-            view->upload_context_.Add(ptlas_write_data_buffer.Raw(), opaque_write_data, write_data_size);
+            // Not the builder's allocator: it caps one allocation at the size
+            // of its block, 512 KB, about five thousand records. The element
+            // type keeps the 64-bit device addresses of the records aligned.
+            ptlas_write_data.resize((write_data_size + sizeof(uint64_t) - 1) / sizeof(uint64_t));
+            RHI::Get().CreatePartitionedTLASWriteInstances(instance_count, write_instances.data(),
+                ptlas_write_data.data());
+            view->upload_context_.Add(ptlas_write_data_buffer.Raw(), ptlas_write_data.data(),
+                write_data_size);
         }
     }
 

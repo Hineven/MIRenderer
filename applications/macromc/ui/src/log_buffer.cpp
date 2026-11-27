@@ -73,6 +73,14 @@ void LogBuffer::Clear() {
     last_drained_seq_ = next_seq_ ? next_seq_ - 1 : 0;
 }
 
+void LogBuffer::SetCapacity(size_t capacity) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    capacity_ = capacity ? capacity : 1;
+    while (entries_.size() > capacity_) {
+        entries_.pop_front();
+    }
+}
+
 size_t LogBuffer::GetSize() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return entries_.size();

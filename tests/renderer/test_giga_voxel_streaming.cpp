@@ -869,6 +869,87 @@ void RunLFCDependencyRetentionScenario(bool force_transfer_queue_fallback) {
     }
 }
 
+// A node of the ideal cut is requested while it is unknown and registers
+// later. The tick after the registration is the node pass's request under the
+// same key; the sweep of the requests sent to unknown nodes must leave it.
+void RunLFCRequestAfterRegistrationScenario(bool force_transfer_queue_fallback) {
+    GigaVoxelStreamingHarness harness(force_transfer_queue_fallback);
+    ASSERT_TRUE(harness.IsValid()) << "harness initialization failed";
+    auto & asset = harness.asset();
+    GigaVoxelLFCStreamingConfig config;
+    config.raster_split_distances.fill(1000.0f);
+    config.raster_split_distances[0] = 0.0f;
+    config.rt_split_distances.fill(0.0f);
+    config.raster_node_screen_size = config.rt_node_screen_size = 0.0f;
+    config.raster_hysteresis = config.rt_hysteresis = 0.0f;
+    config.residency_margin = 0.0f;
+    asset.SetLFCStreamingConfig(config);
+    harness.view().camera_.position = {-32.0f, 16.0f, 16.0f};
+    harness.view().camera_.direction = {1.0f, 0.0f, 0.0f};
+    harness.view().camera_.far_plane = 10000.0f;
+
+    const auto find_request = [](const std::vector<GigaVoxelLFCRequest> & requests,
+                                 GigaVoxelLFCNodeKey key) -> const GigaVoxelLFCRequest * {
+        const auto it = std::find_if(requests.begin(), requests.end(),
+            [&](const auto & request) { return request.key == key; });
+        return it != requests.end() ? &*it : nullptr;
+    };
+    const auto has_reason = [](const GigaVoxelLFCRequest & request,
+                               GigaVoxelLFCRequestReasonFlagBits bit) {
+        return (request.reason_mask.flags & static_cast<uint32_t>(bit)) != 0u;
+    };
+
+    // Only the root is known. Its children are requested as unknown nodes.
+    const GigaVoxelLFCNodeKey root {{0, 0, 0}, 1};
+    GigaVoxelLFCNodeDesc root_desc;
+    root_desc.child_mask = 0x0F;
+    root_desc.source_revision = 1;
+    ASSERT_TRUE(asset.RegisterLFCNode(root, root_desc));
+    std::array<GigaVoxelLFCNodeKey, 4> children {
+        GetGigaVoxelLFCChildKey(root, 0), GetGigaVoxelLFCChildKey(root, 1),
+        GetGigaVoxelLFCChildKey(root, 2), GetGigaVoxelLFCChildKey(root, 3)
+    };
+    harness.StepFrame();
+    const auto unknown_requests = asset.ConsumeLFCRequests();
+    for (const auto & child : children) {
+        const auto * request = find_request(unknown_requests, child);
+        ASSERT_NE(request, nullptr);
+        EXPECT_TRUE(has_reason(*request, GigaVoxelLFCRequestReasonFlagBits::kRaster));
+        EXPECT_TRUE(request->needs_payload);
+    }
+
+    // One child registers with content but without a mesh; another registers
+    // empty and leaves the ideal cut.
+    GigaVoxelLFCNodeDesc content_desc;
+    content_desc.source_revision = 1;
+    ASSERT_TRUE(asset.RegisterLFCNode(children[0], content_desc));
+    auto empty_desc = content_desc;
+    empty_desc.non_empty = false;
+    ASSERT_TRUE(asset.RegisterLFCNode(children[1], empty_desc));
+    harness.StepFrame();
+    const auto registered_requests = asset.ConsumeLFCRequests();
+    const auto * content = find_request(registered_requests, children[0]);
+    ASSERT_NE(content, nullptr);
+    EXPECT_TRUE(has_reason(*content, GigaVoxelLFCRequestReasonFlagBits::kRaster));
+    EXPECT_TRUE(content->needs_payload);
+    EXPECT_EQ(content->minimum_revision, 1u);
+    const auto * empty = find_request(registered_requests, children[1]);
+    ASSERT_NE(empty, nullptr);
+    EXPECT_EQ(empty->reason_mask.flags, 0u);
+    EXPECT_FALSE(empty->needs_payload);
+    EXPECT_EQ(find_request(registered_requests, children[2]), nullptr);
+    EXPECT_EQ(find_request(registered_requests, children[3]), nullptr);
+
+    // The mesh arrives. The request stays and drops its payload flag.
+    ASSERT_EQ(asset.UploadLFC_Async(children[0],
+        MakeLFCHostMesh(MakeQuadChunk(0.0f, 0), 0x804020)), GigaVoxelUpdateResult::kSuccess);
+    harness.StepFrame();
+    const auto * uploaded = find_request(asset.ConsumeLFCRequests(), children[0]);
+    ASSERT_NE(uploaded, nullptr);
+    EXPECT_TRUE(has_reason(*uploaded, GigaVoxelLFCRequestReasonFlagBits::kRaster));
+    EXPECT_FALSE(uploaded->needs_payload);
+}
+
 } // namespace
 
 TEST(RendererGigaVoxelStreamingTest, StreamingLifecycleDedicatedTransferQueue) {
@@ -909,6 +990,14 @@ TEST(RendererGigaVoxelStreamingTest, LFCDependencyRetentionDedicatedTransferQueu
 
 TEST(RendererGigaVoxelStreamingTest, LFCDependencyRetentionForcedTransferFallback) {
     RunLFCDependencyRetentionScenario(true);
+}
+
+TEST(RendererGigaVoxelStreamingTest, LFCRequestAfterRegistrationDedicatedTransferQueue) {
+    RunLFCRequestAfterRegistrationScenario(false);
+}
+
+TEST(RendererGigaVoxelStreamingTest, LFCRequestAfterRegistrationForcedTransferFallback) {
+    RunLFCRequestAfterRegistrationScenario(true);
 }
 
 int main(int argc, char ** argv) {

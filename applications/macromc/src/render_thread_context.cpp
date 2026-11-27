@@ -32,6 +32,23 @@ float Seconds(std::chrono::steady_clock::time_point begin,
     return std::chrono::duration<float>(end - begin).count();
 }
 
+// The periods of a resolved graph as GPU sections, longest first. A section
+// is the run of passes between two consecutive timestamps.
+std::vector<RenderGpuSection> SortGpuSections(const std::vector<mi::RDGTimePeriod> & periods) {
+    std::vector<RenderGpuSection> sections;
+    sections.reserve(periods.size());
+    for (const auto & period : periods) {
+        RenderGpuSection section;
+        for (const auto & name : period.class_names) section.name += name + "/";
+        section.name += period.pass_name;
+        section.ms = period.duration * 1000.0f;
+        sections.push_back(std::move(section));
+    }
+    std::sort(sections.begin(), sections.end(),
+              [](const RenderGpuSection & a, const RenderGpuSection & b) { return a.ms > b.ms; });
+    return sections;
+}
+
 } // namespace
 
 RenderThreadContext::~RenderThreadContext() {
@@ -48,6 +65,7 @@ void RenderThreadContext::Initialize(mi::RHI& rhi, mi::Scene * scene,
     render_suspended_fn_ = std::move(render_suspended_fn);
     suspended_frame_rate_hz_ = suspended_frame_rate_hz;
     bypass_ = bypass;
+    frame_samples_.resize(kFrameSampleHistory);
     if (rhi_) {
         previous_frame_sync_point_ = rhi_->CreateSyncPoint();
     }
@@ -224,25 +242,17 @@ void RenderThreadContext::DumpDebugInfo() {
     }
     // GPU time per graph section, longest first. One line per pass segment
     // between consecutive timestamps of the last resolved frame.
-    std::vector<std::pair<float, const mi::RDGTimePeriod *>> periods;
-    periods.reserve(last_gpu_periods_.size());
-    for (const auto & period : last_gpu_periods_) periods.emplace_back(period.duration, &period);
-    std::sort(periods.begin(), periods.end(), [](const auto & a, const auto & b) {
-        return a.first > b.first;
-    });
+    const std::vector<RenderGpuSection> sections = SortGpuSections(last_gpu_periods_);
     MI_LOG(mi::MIInfraLogType::kInfo, "MacroMC GPU sections (ms), {} in the last frame:",
-           periods.size());
-    for (size_t i = 0; i < periods.size() && i < 24; ++i) {
-        const auto & period = *periods[i].second;
-        std::string path;
-        for (const auto & name : period.class_names) path += name + "/";
-        MI_LOG(mi::MIInfraLogType::kInfo, "  {:8.3f} {}{}", periods[i].first * 1000.0f,
-               path, period.pass_name);
+           sections.size());
+    for (size_t i = 0; i < sections.size() && i < 24; ++i) {
+        MI_LOG(mi::MIInfraLogType::kInfo, "  {:8.3f} {}", sections[i].ms, sections[i].name);
     }
 }
 
 void RenderThreadContext::TickRender() {
     const auto frame_start = FrameClock::now();
+    ++render_tick_;
     function_queue_.Drain();
     mi::Renderer::Get().GetAsyncStreamer().Tick();
     // 1. Apply queued gameplay commands (chunk uploads, shell lifecycle).
@@ -322,12 +332,29 @@ void RenderThreadContext::RenderThreadLoop() {
 }
 
 void RenderThreadContext::SetFrameProfiling(mi::TRef<mi::RDGProfilingContext> context) {
+    // Called while the frame is being recorded, so the current tick is its own.
+    frame_profiling_tick_ = render_tick_;
     frame_profiling_ = std::move(context);
 }
 
 RenderFrameTiming RenderThreadContext::GetFrameTiming() const {
     std::lock_guard lock(frame_timing_mutex_);
     return frame_timing_;
+}
+
+std::vector<RenderFrameSample> RenderThreadContext::GetFrameHistory() const {
+    std::lock_guard lock(frame_timing_mutex_);
+    std::vector<RenderFrameSample> result;
+    result.reserve(frame_sample_count_);
+    for (size_t i = 0; i < frame_sample_count_; ++i) {
+        result.push_back(frame_samples_[(frame_sample_begin_ + i) % kFrameSampleHistory]);
+    }
+    return result;
+}
+
+std::shared_ptr<const std::vector<RenderGpuSection>> RenderThreadContext::GetGpuSections() const {
+    std::lock_guard lock(frame_timing_mutex_);
+    return gpu_sections_;
 }
 
 void RenderThreadContext::NoteFrameTiming(
@@ -337,6 +364,10 @@ void RenderThreadContext::NoteFrameTiming(
     const float interval = previous_tick_rendered
         ? std::chrono::duration<float>(frame_start - last_scene_frame_start_).count() : 0.0f;
     last_scene_frame_start_ = frame_start;
+    const float work = Seconds(frame_start, wait_start);
+    const float rhi_wait = Seconds(wait_start, submitted);
+    const float gpu_wait = Seconds(submitted, finished);
+    const uint64_t tick = render_tick_;
     std::lock_guard lock(frame_timing_mutex_);
     // The weight of a sample follows the time it represents. The first frame
     // takes its parts as they are.
@@ -345,9 +376,34 @@ void RenderThreadContext::NoteFrameTiming(
         ? 1.0f - std::exp(-reference / kFrameTimingTimeConstant) : 1.0f;
     const auto smooth = [alpha](float & value, float sample) { value += (sample - value) * alpha; };
     if (interval > 0.0f) smooth(frame_timing_.frame, interval);
-    smooth(frame_timing_.work, Seconds(frame_start, wait_start));
-    smooth(frame_timing_.submit_wait, Seconds(wait_start, submitted));
-    smooth(frame_timing_.gpu_wait, Seconds(submitted, finished));
+    smooth(frame_timing_.work, work);
+    smooth(frame_timing_.submit_wait, rhi_wait);
+    smooth(frame_timing_.gpu_wait, gpu_wait);
+    // The history holds the frames that follow a rendered one, like the frame
+    // average: a pause leaves no gapless sample.
+    if (interval <= 0.0f) return;
+    if (frame_sample_count_ == kFrameSampleHistory) {
+        frame_sample_begin_ = (frame_sample_begin_ + 1) % kFrameSampleHistory;
+        --frame_sample_count_;
+    }
+    RenderFrameSample & sample =
+        frame_samples_[(frame_sample_begin_ + frame_sample_count_) % kFrameSampleHistory];
+    ++frame_sample_count_;
+    sample = RenderFrameSample{tick, interval * 1000.0f, work * 1000.0f, rhi_wait * 1000.0f,
+                               gpu_wait * 1000.0f, -1.0f};
+}
+
+void RenderThreadContext::NoteSampleGpuTime(uint64_t tick, float gpu_ms) {
+    // The samples are ordered by tick, so the search stops at the older ones.
+    for (size_t i = frame_sample_count_; i > 0; --i) {
+        RenderFrameSample & sample =
+            frame_samples_[(frame_sample_begin_ + i - 1) % kFrameSampleHistory];
+        if (sample.index < tick) break;
+        if (sample.index == tick) {
+            sample.gpu_ms = gpu_ms;
+            break;
+        }
+    }
 }
 
 void RenderThreadContext::ResolveFrameProfiling() {
@@ -356,19 +412,30 @@ void RenderThreadContext::ResolveFrameProfiling() {
     // recorded after that wait and waits here for the next one.
     if (!previous_profiling_) {
         previous_profiling_ = std::move(frame_profiling_);
+        previous_profiling_tick_ = frame_profiling_tick_;
         return;
     }
     std::vector<mi::RDGTimePeriod> periods;
     if (!previous_profiling_->ResolveTimestampPeriods(
             periods, *rhi_, mi::RHI::RHITimestampQueryMode::kNonBlocking)) return;
+    const uint64_t resolved_tick = previous_profiling_tick_;
     previous_profiling_ = std::move(frame_profiling_);
+    previous_profiling_tick_ = frame_profiling_tick_;
     float total = 0.0f;
     for (const auto & period : periods) total += period.duration;
+    // Building the sections copies strings, so it stays out of the lock.
+    std::vector<RenderGpuSection> sections;
+    if (++resolved_frame_count_ % kGpuSectionPeriod == 0) sections = SortGpuSections(periods);
     last_gpu_periods_ = std::move(periods);
     std::lock_guard lock(frame_timing_mutex_);
     const float alpha = frame_timing_.frame > 0.0f
         ? 1.0f - std::exp(-frame_timing_.frame / kFrameTimingTimeConstant) : 1.0f;
     frame_timing_.gpu += (total - frame_timing_.gpu) * alpha;
+    NoteSampleGpuTime(resolved_tick, total * 1000.0f);
+    if (!sections.empty()) {
+        gpu_sections_ = std::make_shared<const std::vector<RenderGpuSection>>(
+            std::move(sections));
+    }
 }
 
 MACROMC_NAMESPACE_END

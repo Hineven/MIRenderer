@@ -39,9 +39,6 @@
 
 #include "gigavoxel_bridge/gigavoxel_bridge.h"
 
-#include "ui/console_panel.h"
-#include "ui/status_panel.h"
-
 #include <renderer/mi_giga_voxel.h>
 #include <renderer/mi_texture.h>
 #include <core/pixel_format.h>
@@ -120,6 +117,27 @@ int ResolveFrameRateHz(GLFWwindow* window) {
 // never starts underwater while the macro terrain is still generating. The
 // terrain-aware spawn replaces it in S0 once the macro data is published.
 constexpr glm::dvec3 kInitialPlayerPosition {0.0, 600.0, 0.0};
+
+// Gameplay ticks between two publications of the profiler metrics to the
+// debug UI.
+constexpr uint64_t kMetricsPublishTicks = 6;
+
+ui::DebugMetric ToDebugMetric(const MetricSnapshot& metric) {
+    ui::DebugMetric result;
+    result.name = metric.name;
+    switch (metric.type) {
+    case MetricType::kTimer: result.type = ui::DebugMetricType::kTimer; break;
+    case MetricType::kCounter: result.type = ui::DebugMetricType::kCounter; break;
+    default: result.type = ui::DebugMetricType::kGauge; break;
+    }
+    result.total_ns = metric.total_ns;
+    result.call_count = metric.call_count;
+    result.min_ns = metric.min_ns;
+    result.max_ns = metric.max_ns;
+    result.last_ns = metric.last_ns;
+    result.value = metric.value;
+    return result;
+}
 
 // ActionState -> PlayerIntent. This is the single translation point; gameplay
 // libraries receive action events, never physical input or held state.
@@ -340,6 +358,10 @@ void MacroMCApp::InitWorldSubsystems() {
     // provisional unless the archive already holds them: one L6 node needs its
     // 262k leaves generated before it can be reduced.
     lfc_config.max_final_level = 5;
+    // The raster asks for final data within 4 km. Farther raster requests, up
+    // to the L5 nodes it resolves to, stay provisional for the same reason. A
+    // request by ray tracing is not limited.
+    lfc_config.raster_final_distance = 4000.0f;
     // The service's in-flight units and the streamer's worldgen budget add up
     // to the 8192 streaming tasks whose priority the camera movement re-keys.
     lfc_config.max_outstanding_units = 4096;
@@ -468,35 +490,44 @@ void MacroMCApp::Initialize(std::unique_ptr<MIInfraInterface> infra, const Macro
     InitWorldSubsystems();
 
 #if MACROMC_ENABLE_DEBUG_UI
-    ui_ = std::make_unique<ui::UiHost>();
-    ui::UiConfig ui_config;
-    ui_config.show_console = config_.show_console;
+    ui_ = std::make_unique<ui::DebugUi>();
+    ui::DebugUi::Config ui_config;
     ui_config.display_scale = cfg.window_scale;
     if (ui_->Initialize(window_, ui_config)) {
-        auto* console = ui_->AddPanel<ui::ConsolePanel>();
-        console->SetVisible(config_.show_console);
-        console->SetHistory(config_.console_history);
-        debug_panel_ = ui_->AddPanel<ui::DebugPanel>();
-        debug_panel_->SetVisible(config_.show_debug);
-        debug_panel_->SetProvider([this] { return MakeDebugPanelSnapshot(); });
-        debug_panel_->on_toggle_suspend = [this] { SetRenderSuspended(!IsRenderSuspended()); };
-        debug_panel_->on_step = [this](uint32_t count) { RequestDebugFrames(count); };
-        debug_panel_->on_reload_shaders = [this] { RequestShaderReload(); };
-        debug_panel_->on_dump_diagnostics = [this] { RequestDebugDump(); };
-        debug_panel_->on_save_bookmark = [this](const std::string& name) {
+        ui_->SetHistory(config_.console_history);
+        // The menu is open: the windows follow its state and the saved choices.
+        // The overlay keeps the window, so a saved one brings the window.
+        if (config_.debug_overlay) config_.show_debug = true;
+        ui_->SetDebugOverlay(config_.debug_overlay);
+        ui_->SetConsoleVisible(config_.show_console);
+        UpdateDebugVisibility();
+        ui_->SetProvider([this] { return MakeDebugSnapshot(); });
+        ui_->on_toggle_suspend = [this] { SetRenderSuspended(!IsRenderSuspended()); };
+        ui_->on_step = [this](uint32_t count) { RequestDebugFrames(count); };
+        ui_->on_reload_shaders = [this] { RequestShaderReload(); };
+        ui_->on_dump_diagnostics = [this] { RequestDebugDump(); };
+        // The profiler is merged on the gameplay thread; the command goes there.
+        ui_->on_reset_profiler = [this] { ui_->ExecuteCommand("mc profiler reset"); };
+        ui_->on_save_bookmark = [this](const std::string& name) {
             (void)SaveCameraBookmark(name);
         };
-        debug_panel_->on_apply_bookmark = [this](size_t index) {
+        ui_->on_apply_bookmark = [this](size_t index) {
             (void)ApplyCameraBookmark(index);
         };
-        debug_panel_->on_update_bookmark = [this](size_t index) {
+        ui_->on_update_bookmark = [this](size_t index) {
             (void)UpdateCameraBookmark(index);
         };
-        debug_panel_->on_delete_bookmark = [this](size_t index) {
+        ui_->on_delete_bookmark = [this](size_t index) {
             (void)DeleteCameraBookmark(index);
         };
-        auto* status = ui_->AddPanel<ui::StatusPanel>();
-        status->SetProvider([this] { return MakeUiStatus(); });
+        ui_->on_teleport = [this](const glm::dvec3& position, std::optional<float> yaw,
+                                  std::optional<float> pitch) {
+            TeleportPlayer(position, yaw, pitch);
+            MI_INFO("Teleported to ({:.1f}, {:.1f}, {:.1f}).", position.x, position.y, position.z);
+        };
+        ui_->on_console_visibility = [this](bool visible) { SetConsoleVisible(visible); };
+        ui_->on_debug_visibility = [this](bool visible) { ShowDebugWindow(visible); };
+        ui_->on_overlay_changed = [this](bool enabled) { SetDebugOverlay(enabled); };
         ui_->SetCommandDispatcher([this](std::string_view line) -> mi::CommandExecuteResult {
             auto match = mi::CommandRegistry::Get().Match(line);
             if (!match || match->kind != mi::CommandMatchKind::kFull) {
@@ -517,8 +548,7 @@ void MacroMCApp::Initialize(std::unique_ptr<MIInfraInterface> infra, const Macro
 
     RegisterMacroMCCommands(*this);
 
-    // Keep the UI console and remote log RPC on the same infra stream. The
-    // callback is installed after UiHost, which otherwise replaces it.
+    // The UI console and the remote log RPC read the same infra stream.
     GetInfra().SetLogCallback(
         [this](MIInfraLogType type, const std::string& message, const std::string& location) {
             ui::UiLogLevel level = ui::UiLogLevel::kInfo;
@@ -702,6 +732,18 @@ void MacroMCApp::TickGameplay(float physics_dt) {
         MI_PROF_GAUGE(meshes_in_flight, meshes_in_flight_.size());
         MI_PROF_GAUGE(pending_uploads, pending_uploads_.size());
         profiler_->MergeFrame();
+        // The debug UI reads the metrics from the frame thread, which must
+        // not touch the profiler: hand over a copy ten times a second.
+        if (tick_index_ % kMetricsPublishTicks == 0) {
+            auto metrics = std::make_shared<std::vector<ui::DebugMetric>>();
+            const std::vector<MetricSnapshot> snapshot = profiler_->GetSnapshot();
+            metrics->reserve(snapshot.size());
+            for (const MetricSnapshot& metric : snapshot) {
+                metrics->push_back(ToDebugMetric(metric));
+            }
+            std::lock_guard lock(gameplay_debug_mutex_);
+            debug_metrics_ = std::move(metrics);
+        }
     }
 
     GameplayDebugSnapshot snapshot;
@@ -756,6 +798,12 @@ void MacroMCApp::StageS0_Registry() {
         auto macro = terrain_worldgen_.TryGetMacroData();
         if (!macro) return;
         terrain_spawn_resolved_ = true;
+        {
+            // The terrain map of the debug UI reads the planes, which do not
+            // change from here on.
+            std::lock_guard lock(gameplay_debug_mutex_);
+            debug_macro_terrain_ = macro;
+        }
         glm::dvec3 spawn = kInitialPlayerPosition;
         float sx = 0.0f, sy = 0.0f, sz = 0.0f;
         if (macro->FindSpawn(0.0f, 0.0f, 50000.0f, sx, sy, sz)) {
@@ -1508,8 +1556,9 @@ void MacroMCApp::SetMenuOpen(bool open) {
         if (open) (void) input_->ConsumeViewDelta();
     }
     if (ui_) {
-        SetConsoleVisible(open);
-        SetDebugVisible(open);
+        // Hiding the windows leaves what the menu shows the next time it opens.
+        ui_->SetConsoleVisible(open && config_.show_console);
+        UpdateDebugVisibility();
     }
     MI_LOG(MIInfraLogType::kInfo, "MacroMC: menu {}", open ? "open" : "closed");
 }
@@ -1537,9 +1586,11 @@ mi::CommandExecuteResult MacroMCApp::ExecuteConsoleCommand(const mi::CommandMatc
     const bool on_render = GetCurrentThreadType() == ThreadType::kRenderThread;
     const std::string_view name = match.command->GetName();
     const bool main_command = name.starts_with("mc.player.") || name.starts_with("mc.ui.")
-        || name.starts_with("mc.camera.") || name == "mc.menu";
+        || name.starts_with("mc.camera.") || name.starts_with("mc.map.") || name == "mc.menu";
     const bool gameplay_command = name.starts_with("mc.profiler.");
-    const bool thread_safe_command = name == "mc.debug.dump" || name == "mc.quit";
+    // These read state that any thread may read, or only ask for a stop.
+    const bool thread_safe_command = name == "mc.debug.dump" || name == "mc.quit" ||
+                                     name == "mc.map.sample";
 
     auto execute = [this, match] {
         const auto result = match.command->Execute(match);
@@ -1571,55 +1622,24 @@ mi::CommandExecuteResult MacroMCApp::ExecuteConsoleCommand(const mi::CommandMatc
 }
 
 // =============================================================================
-// UI panel data
+// UI
 // =============================================================================
 void MacroMCApp::TickUi(float frame_dt) {
     if (!ui_) return;
+    // While the game has the mouse captured, the windows must not react to it.
+    const bool interactive = !input_ || !input_->IsMouseCaptured();
     ui_->BeginFrame(frame_dt);
-    ui_->TickPanels();
-    ui_->DrawPanels();
+    ui_->Draw(interactive);
     ui_->EndFrame();
 }
 
 void MacroMCApp::ToggleConsole() {
-    if (!ui_) return;
-    const bool visible = !IsConsoleVisible();
-    SetConsoleVisible(visible);
-    if (!input_) return;
-    if (visible) {
-        input_->SetMouseCaptured(false);
-        input_->SetGameplayEnabled(false);
-        (void) input_->ConsumeViewDelta();
-    } else {
-        input_->SetMouseCaptured(!menu_open_);
-        input_->SetGameplayEnabled(!menu_open_);
-    }
+    SetConsoleVisible(!IsConsoleVisible());
 }
 
-ui::UiStatus MacroMCApp::MakeUiStatus() const {
-    ui::UiStatus status;
-    // The render thread renders at its own rate. This loop is paced to the
-    // display rate, so its own interval says nothing about the frame rate.
-    if (render_ctx_) {
-        const RenderFrameTiming timing = render_ctx_->GetFrameTiming();
-        status.fps = timing.frame > 0.0f ? 1.0f / timing.frame : 0.0f;
-        status.frame_ms = timing.frame * 1000.0f;
-    }
-    status.frame_index = render_frame_count_.load(std::memory_order_relaxed);
-    GameplayDebugSnapshot snapshot;
-    {
-        std::lock_guard lock(gameplay_debug_mutex_);
-        snapshot = gameplay_debug_snapshot_;
-    }
-    status.tick_index = snapshot.tick_index;
-    status.chunks = static_cast<uint32_t>(snapshot.registry_entries);
-    status.uploads_pending = static_cast<uint32_t>(snapshot.pending_uploads);
-    status.meshes_in_flight = static_cast<uint32_t>(snapshot.meshes_in_flight);
-    return status;
-}
-
-ui::DebugPanelSnapshot MacroMCApp::MakeDebugPanelSnapshot() {
-    ui::DebugPanelSnapshot result;
+ui::DebugSnapshot MacroMCApp::MakeDebugSnapshot() {
+    ui::DebugSnapshot result;
+    result.render_suspended = IsRenderSuspended();
     if (player_) {
         result.camera.position = player_->GetPosition();
         result.camera.yaw_degrees = glm::degrees(player_->GetYaw());
@@ -1628,42 +1648,117 @@ ui::DebugPanelSnapshot MacroMCApp::MakeDebugPanelSnapshot() {
     result.camera.fov_y_degrees = glm::degrees(view_fov_y_rad_);
     result.camera.near_plane = view_near_plane_;
     result.camera.far_plane = view_far_plane_;
-    result.render_suspended = IsRenderSuspended();
     result.bookmark_names = GetCameraBookmarkNames();
+    result.bookmark_positions = GetCameraBookmarkPositions();
+
+    // The render thread renders at its own rate. This loop is paced to the
+    // display rate, so its own interval says nothing about the frame rate.
     if (render_ctx_) {
         const RenderFrameTiming timing = render_ctx_->GetFrameTiming();
         result.frame.fps = timing.frame > 0.0f ? 1.0f / timing.frame : 0.0f;
         result.frame.frame_ms = timing.frame * 1000.0f;
         result.frame.work_ms = timing.work * 1000.0f;
-        result.frame.submit_wait_ms = timing.submit_wait * 1000.0f;
+        result.frame.rhi_wait_ms = timing.submit_wait * 1000.0f;
         result.frame.gpu_wait_ms = timing.gpu_wait * 1000.0f;
         result.frame.gpu_ms = timing.gpu * 1000.0f;
+
+        for (const RenderFrameSample& sample : render_ctx_->GetFrameHistory()) {
+            result.frame_history.push_back({sample.index, sample.frame_ms, sample.work_ms,
+                                            sample.rhi_wait_ms, sample.gpu_wait_ms,
+                                            sample.gpu_ms});
+        }
+        // The section names are copied once per published list.
+        const auto sections = render_ctx_->GetGpuSections();
+        if (sections && sections != debug_gpu_sections_source_) {
+            debug_gpu_sections_source_ = sections;
+            auto converted = std::make_shared<std::vector<ui::DebugGpuSection>>();
+            converted->reserve(sections->size());
+            for (const RenderGpuSection& section : *sections) {
+                converted->push_back({section.name, section.ms});
+            }
+            debug_gpu_sections_ = std::move(converted);
+        }
+        result.gpu_sections = debug_gpu_sections_;
+
+        const RenderDebugSnapshot render = render_ctx_->GetDebugSnapshot();
+        const mi::GigaVoxelStreamingStats& chunks = render.shells.streaming;
+        const mi::GigaVoxelLFCStreamingStats& lfc = render.shells.lfc;
+        static_assert(ui::DebugRenderSnapshot::kLfcLevels == mi::kGigaVoxelLFCMaxLevel + 1);
+        ui::DebugRenderSnapshot& out = result.render;
+        out.deferred_uploads = render.deferred_chunk_uploads;
+        out.vc_opaque_draws = render.giga_voxel_opaque_draws;
+        out.vc_masked_draws = render.giga_voxel_masked_draws;
+        out.chunks_host_only = chunks.host_only_chunks;
+        out.chunks_uploading = chunks.uploading_chunks;
+        out.chunks_resident = chunks.resident_chunks;
+        out.chunks_evicting = chunks.evicting_chunks;
+        out.chunks_resident_vc = chunks.resident_vc_chunks;
+        out.chunks_resident_tfc = chunks.resident_tfc_chunks;
+        out.uploads_started = chunks.uploads_started;
+        out.uploads_published = chunks.uploads_published;
+        out.chunks_evicted = chunks.chunks_evicted;
+        out.chunks_host_bytes = chunks.host_bytes;
+        out.chunks_resident_bytes = chunks.resident_bytes;
+        out.chunks_pending_bytes = chunks.pending_bytes;
+        out.lfc_registered = lfc.registered_nodes;
+        out.lfc_host = lfc.host_nodes;
+        out.lfc_uploading = lfc.uploading_nodes;
+        out.lfc_resident = lfc.resident_nodes;
+        out.lfc_empty = lfc.empty_nodes;
+        out.lfc_raster = lfc.raster_nodes;
+        out.lfc_rt = lfc.rt_nodes;
+        out.lfc_raster_fallback = lfc.raster_fallback_nodes;
+        out.lfc_rt_fallback = lfc.rt_fallback_nodes;
+        out.lfc_pending_requests = lfc.pending_requests;
+        out.lfc_raster_occluded = lfc.raster_occluded_nodes;
+        out.lfc_host_bytes = lfc.host_bytes;
+        out.lfc_resident_bytes = lfc.resident_bytes;
+        out.lfc_pending_bytes = lfc.pending_bytes;
+        out.lfc_registered_by_level = lfc.registered_by_level;
+        out.lfc_resident_by_level = lfc.resident_by_level;
+        out.lfc_raster_by_level = lfc.raster_by_level;
+        out.lfc_rt_by_level = lfc.rt_by_level;
     }
     {
         std::lock_guard lock(gameplay_debug_mutex_);
-        const auto& s = gameplay_debug_snapshot_;
-        result.streaming.registry_chunks = static_cast<uint32_t>(s.registry_entries);
-        result.streaming.envelope_chunks = static_cast<uint32_t>(s.envelope);
-        result.streaming.pending_uploads = static_cast<uint32_t>(s.pending_uploads);
-        result.streaming.meshes_in_flight = static_cast<uint32_t>(s.meshes_in_flight);
-        result.streaming.lfc_generation_jobs = static_cast<uint32_t>(s.lfc_jobs);
-        result.streaming.lfc_cached_nodes = static_cast<uint32_t>(s.lfc_cached);
-    }
-    if (render_ctx_) {
-        const auto snapshot = render_ctx_->GetDebugSnapshot();
-        const auto& s = snapshot.shells.lfc;
-        result.render.registered_nodes = s.registered_nodes;
-        result.render.host_nodes = s.host_nodes;
-        result.render.resident_nodes = s.resident_nodes;
-        result.render.uploading_nodes = s.uploading_nodes;
-        result.render.pending_requests = s.pending_requests;
-        result.render.raster_nodes = s.raster_nodes;
-        result.render.rt_nodes = s.rt_nodes;
-        result.render.raster_fallback_nodes = s.raster_fallback_nodes;
-        result.render.rt_fallback_nodes = s.rt_fallback_nodes;
-        result.render.rt_revision = s.rt_instances_revision;
+        const GameplayDebugSnapshot& s = gameplay_debug_snapshot_;
+        ui::DebugStreamingSnapshot& out = result.streaming;
+        out.tick_index = s.tick_index;
+        out.stream_age_ms = s.stream_age_ms;
+        out.registry_chunks = static_cast<uint32_t>(s.registry_entries);
+        out.envelope_chunks = static_cast<uint32_t>(s.envelope);
+        out.pending_unloads = static_cast<uint32_t>(s.pending_unloads);
+        out.dirty_chunks = static_cast<uint32_t>(s.dirty);
+        out.mesh_requests = static_cast<uint32_t>(s.mesh_requests);
+        out.meshes_in_flight = static_cast<uint32_t>(s.meshes_in_flight);
+        out.pending_uploads = static_cast<uint32_t>(s.pending_uploads);
+        out.pending_removals = static_cast<uint32_t>(s.pending_removals);
+        out.chunks_ready_total = static_cast<uint32_t>(s.chunks_ready_total);
+        out.lfc_jobs = static_cast<uint32_t>(s.lfc_jobs);
+        out.lfc_queued = static_cast<uint32_t>(s.lfc_queue);
+        out.lfc_deferred = static_cast<uint32_t>(s.lfc_deferred);
+        out.lfc_cached_nodes = static_cast<uint32_t>(s.lfc_cached);
+        out.lfc_chunks_generated = s.lfc_chunks_generated;
+        out.lfc_nodes_generated = s.lfc_generated_nodes;
+        out.lfc_pending_commands = static_cast<uint32_t>(s.lfc_pending_commands);
+        out.lfc_exact_hits = s.lfc_exact_hits;
+        out.lfc_exact_misses = s.lfc_exact_misses;
+        out.lfc_lod_hits = s.lfc_lod_hits;
+        result.metrics = debug_metrics_;
+        result.terrain = debug_macro_terrain_;
     }
     return result;
+}
+
+void MacroMCApp::TeleportPlayer(const glm::dvec3& position, std::optional<float> yaw_rad,
+                                std::optional<float> pitch_rad) {
+    if (!player_) return;
+    player_->SnapTo(position);
+    if (yaw_rad || pitch_rad) {
+        player_->SetViewAngles(yaw_rad.value_or(player_->GetYaw()),
+                               pitch_rad.value_or(player_->GetPitch()));
+    }
+    PublishPlayerView();
 }
 
 MacroMCCameraBookmark MacroMCApp::CaptureCameraBookmark(std::string name) const {
@@ -1681,11 +1776,7 @@ MacroMCCameraBookmark MacroMCApp::CaptureCameraBookmark(std::string name) const 
 
 void MacroMCApp::PersistConfig() {
     if (config_path_.empty()) return;
-    if (ui_) {
-        if (auto* console = ui_->Console()) config_.console_history = console->GetHistory();
-        config_.show_console = IsConsoleVisible();
-        config_.show_debug = IsDebugVisible();
-    }
+    if (ui_) config_.console_history = ui_->GetHistory();
     const auto result = SaveMacroMCConfig(config_path_, config_);
     if (!result.ok()) MI_WARN("MacroMC config save failed: {}", result.message);
 }
@@ -1769,34 +1860,74 @@ std::vector<std::string> MacroMCApp::GetCameraBookmarkNames() const {
     return names;
 }
 
+std::vector<glm::dvec3> MacroMCApp::GetCameraBookmarkPositions() const {
+    std::vector<glm::dvec3> positions;
+    positions.reserve(config_.bookmarks.size());
+    for (const auto& bookmark : config_.bookmarks) positions.push_back(bookmark.position);
+    return positions;
+}
+
+std::shared_ptr<const macromc::MacroTerrainData> MacroMCApp::GetMacroTerrain() const {
+    std::lock_guard lock(gameplay_debug_mutex_);
+    return debug_macro_terrain_;
+}
+
 void MacroMCApp::SetConsoleVisible(bool visible) {
-    if (ui_) {
-        if (auto* console = ui_->Console()) console->SetVisible(visible);
+    config_.show_console = visible;
+    if (ui_) ui_->SetConsoleVisible(visible);
+    // Outside the menu the console needs the mouse, and the game waits.
+    if (input_ && !menu_open_) {
+        input_->SetMouseCaptured(!visible);
+        input_->SetGameplayEnabled(!visible);
+        (void) input_->ConsumeViewDelta();
     }
-    if (config_.show_console != visible) {
-        config_.show_console = visible;
-        PersistConfig();
-    }
+    PersistConfig();
 }
 
 bool MacroMCApp::IsConsoleVisible() const {
-    if (!ui_) return false;
-    if (auto* console = ui_->Console()) {
-        return console->IsVisible();
-    }
-    return false;
+    return ui_ && ui_->IsConsoleVisible();
 }
 
-void MacroMCApp::SetDebugVisible(bool visible) {
-    if (debug_panel_) debug_panel_->SetVisible(visible);
-    if (config_.show_debug != visible) {
-        config_.show_debug = visible;
-        PersistConfig();
-    }
+void MacroMCApp::UpdateDebugVisibility() {
+    if (!ui_) return;
+    // With a closed menu the window takes no input, so it is up only as the
+    // overlay.
+    ui_->SetDebugVisible(config_.show_debug && (menu_open_ || config_.debug_overlay));
 }
 
 bool MacroMCApp::IsDebugVisible() const {
-    return debug_panel_ && debug_panel_->IsVisible();
+    return ui_ && ui_->IsDebugVisible();
+}
+
+void MacroMCApp::ShowDebugWindow(bool visible) {
+    config_.show_debug = visible;
+    // The overlay is the window kept up: hiding the window turns it off, and
+    // with a closed menu it is the only way to show the window.
+    if (!visible || !menu_open_) config_.debug_overlay = visible;
+    if (ui_) ui_->SetDebugOverlay(config_.debug_overlay);
+    UpdateDebugVisibility();
+    PersistConfig();
+}
+
+void MacroMCApp::SetDebugOverlay(bool enabled) {
+    // The overlay is the window kept up: it comes with the window.
+    config_.debug_overlay = enabled;
+    if (enabled) config_.show_debug = true;
+    if (ui_) ui_->SetDebugOverlay(enabled);
+    UpdateDebugVisibility();
+    PersistConfig();
+}
+
+bool MacroMCApp::IsDebugOverlay() const {
+    return config_.debug_overlay;
+}
+
+bool MacroMCApp::ShowDebugTab(const std::string& name) {
+    const auto tab = ui::ParseDebugTab(name);
+    if (!tab || !ui_) return false;
+    ui_->SelectTab(*tab);
+    ShowDebugWindow(true);
+    return true;
 }
 
 MACROMC_NAMESPACE_END

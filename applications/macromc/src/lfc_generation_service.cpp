@@ -115,6 +115,13 @@ StreamExtent NodeExtent(LodNodeKey key) {
                                        horizontal * static_cast<float>(kChunkSizeZ))};
 }
 
+// Zero inside the extent, the distance to the nearest point of it outside.
+float DistanceToExtent(const glm::vec3& point, const StreamExtent& extent) {
+    const glm::vec3 outside = glm::max(
+        glm::max(extent.min - point, point - extent.max), glm::vec3(0.0f));
+    return glm::length(outside);
+}
+
 // Chunk dimensions of the region a node of `level` covers. From the full-height
 // level on, a node spans the whole world column.
 glm::ivec3 RegionChunkSize(uint8_t level) {
@@ -424,6 +431,15 @@ bool LFCGenerationService::WantsMesh(const Node& node) const {
     return node.seeded || (node.requested && !node.shadowed);
 }
 
+bool LFCGenerationService::RequestsFinal(const Node& node) const {
+    if (!node.requested || node.shadowed || node.key.level > config_.max_final_level) return false;
+    if ((node.request.reason_mask.flags
+         & static_cast<uint32_t>(mi::GigaVoxelLFCRequestReasonFlagBits::kRT)) != 0) {
+        return true;
+    }
+    return DistanceToExtent(camera_, node.extent) <= config_.raster_final_distance;
+}
+
 // A resident exact chunk serves raster and ray tracing through its own mesh
 // and BLAS. Until that BLAS exists the renderer asks for the chunk's L0 node
 // for ray tracing only; meshing a second copy for those few frames buys
@@ -532,13 +548,32 @@ void LFCGenerationService::Plan(Node& node) {
     // produced for real.
     const bool can_provision = node.key.level > 0 && config_.provisional_generator
         && *config_.provisional_generator;
+    const bool request_final = RequestsFinal(node);
+    // A raster request earns final data within a distance of the camera only.
+    // A subtree that started is finished while the request stands: a reduced
+    // node is archived, the leaves it reduces from are not.
     const bool needs_final = node.parent_needs
         || (node.key.level == 0 && wants_coverage)
-        || (node.requested && !node.shadowed && node.key.level <= config_.max_final_level)
+        || request_final
+        || (node.expanded && node.requested && !node.shadowed
+            && node.key.level <= config_.max_final_level)
         || (node.mesh_users > 0 && !can_provision);
     const bool final = IsFinal(node);
     // A queued mesh would be built only to be refused by Publish.
     if (node.shadowed) node.queued &= ~UnitBit(Unit::kMesh);
+
+    // A request the camera distance gates is planned again when the camera
+    // moves the node across the distance (RefreshKeys).
+    const bool distance_gated = !final && node.requested && !node.shadowed
+        && node.key.level > 0 && node.key.level <= config_.max_final_level
+        && (node.request.reason_mask.flags
+            & static_cast<uint32_t>(mi::GigaVoxelLFCRequestReasonFlagBits::kRT)) == 0;
+    if (distance_gated != node.distance_gated) {
+        node.distance_gated = distance_gated;
+        if (distance_gated) distance_gated_.insert(node.key);
+        else distance_gated_.erase(node.key);
+    }
+    node.final_earned = request_final;
 
     if (!final) {
         // The archive may already hold this node: requested nodes from an
@@ -710,6 +745,9 @@ void LFCGenerationService::Expand(Node& node) {
         if (child.counted_missing) ++node.missing_children;
         Plan(child);
     });
+    // Every child was final already, a subtree released and taken up again
+    // within the retire grace: no completion will plan the reduction.
+    if (node.missing_children == 0) MarkDirty(node);
 }
 
 bool LFCGenerationService::FaceChildrenFinal(LodNodeKey region, uint32_t face) const {
@@ -738,9 +776,7 @@ LFCGenerationService::Contact LFCGenerationService::DescribeContact(
         // Final data comes for a node that a request or a parent still needs.
         const Node* source = neighbour == nodes_.end() ? nullptr : &neighbour->second;
         *pending = source != nullptr
-            && (source->parent_needs
-                || (source->requested && !source->shadowed
-                    && region.level <= config_.max_final_level));
+            && (source->parent_needs || RequestsFinal(*source));
     }
     if (FaceChildrenFinal(region, direction)) return Contact::kChildren;
     if (HasReadyExactFaceCoverage(region, direction)) return Contact::kExact;
@@ -758,9 +794,7 @@ bool LFCGenerationService::FinalContactsReady(const Node& node) const {
 }
 
 bool LFCGenerationService::OwnFinalPending(const Node& node) const {
-    return !node.final_data
-        && (node.parent_needs
-            || (node.requested && !node.shadowed && node.key.level <= config_.max_final_level));
+    return !node.final_data && (node.parent_needs || RequestsFinal(node));
 }
 
 bool LFCGenerationService::ReadContact(
@@ -921,6 +955,7 @@ void LFCGenerationService::Retire(Node& node) {
 void LFCGenerationService::Drop(NodeTableIterator it) {
     ClearNodeData(it->second);
     if (it->second.requested) --requested_by_level_[it->second.key.level];
+    if (it->second.distance_gated) distance_gated_.erase(it->first);
     nodes_.erase(it);
 }
 
@@ -1916,6 +1951,14 @@ void LFCGenerationService::RefreshKeys(const glm::vec3& camera) {
     // Deferred units are banded by distance to the previous camera.
     RebandDeferred();
     CompactRunning(&camera);
+    // The gate of a raster request is the camera distance. A node whose
+    // request earns final data again queues the work at its next plan.
+    for (const auto key : distance_gated_) {
+        const auto it = nodes_.find(key);
+        if (it != nodes_.end() && RequestsFinal(it->second) != it->second.final_earned) {
+            MarkDirty(it->second);
+        }
+    }
 }
 
 void LFCGenerationService::Tick(const glm::vec3& camera,
@@ -2141,6 +2184,7 @@ void LFCGenerationService::Close() {
     retiring_.clear();
     coverage_dirty_.clear();
     watched_.clear();
+    distance_gated_.clear();
     seed_keys_.clear();
     known_final_.clear();
     lod_loads_.clear();

@@ -5,8 +5,8 @@
  */
 
 // Console command registration for MacroMC. Commands are registered into the
-// global mi::CommandRegistry; results are printed through MI_LOG, which the
-// console panel consumes.
+// global mi::CommandRegistry; their results go through MI_LOG, which the
+// console shows.
 
 #include "macromc_app.h"
 
@@ -18,6 +18,7 @@
 #include "core/infra.h"
 #include "core/util/command_line.h"
 #include "profiler/profiler.h"
+#include "ui/debug_ui.h"
 
 MACROMC_NAMESPACE_BEGIN
 
@@ -36,6 +37,87 @@ std::string FormatMetric(const MetricSnapshot& m) {
     }
     const char* tag = (m.type == MetricType::kCounter) ? "[C]" : "[G]";
     return std::format("  {} {:<28} value={}", tag, m.name, m.value);
+}
+
+// Completion of a free token that takes one of `words`.
+mi::CommandTokenSpec::FreeCompletionFn CompleteWords(std::vector<std::string> words) {
+    return [words = std::move(words)](std::string_view prefix) {
+        std::vector<std::string> matches;
+        for (const std::string& word : words) {
+            if (word.starts_with(prefix)) matches.push_back(word);
+        }
+        return matches;
+    };
+}
+
+// The words the on/off arguments of the UI commands take.
+mi::CommandTokenSpec::FreeCompletionFn OnOffCompletion() {
+    return CompleteWords({"toggle", "on", "off"});
+}
+
+// The tab names of the debug window.
+mi::CommandTokenSpec::FreeCompletionFn DebugTabCompletion() {
+    std::vector<std::string> names;
+    for (const ui::DebugTabInfo& info : ui::DebugTabInfos()) names.push_back(info.name);
+    return CompleteWords(std::move(names));
+}
+
+// The layer names of the terrain map.
+mi::CommandTokenSpec::FreeCompletionFn TerrainLayerCompletion() {
+    std::vector<std::string> names;
+    for (const char* name : ui::TerrainMapLayerNames()) names.push_back(name);
+    return CompleteWords(std::move(names));
+}
+
+// The tab names of the debug window, as the usage line prints them.
+std::string DebugTabUsage() {
+    std::string usage = "mc ui tab <";
+    for (const ui::DebugTabInfo& info : ui::DebugTabInfos()) {
+        if (usage.back() != '<') usage += "|";
+        usage += info.name;
+    }
+    return usage + ">";
+}
+
+// Reads the on/off argument of a command: the entry of `args` at `index`, or
+// "toggle" when it is missing.
+bool ParseOnOff(const std::vector<std::string>& args, size_t index, bool current) {
+    const std::string arg = args.size() > index ? args[index] : std::string("toggle");
+    if (arg.empty() || arg == "toggle") return !current;
+    return arg == "1" || arg == "true" || arg == "on";
+}
+
+// The layer names of the terrain map, as the usage line prints them.
+std::string TerrainLayerUsage() {
+    std::string usage = "mc map layer <";
+    for (const char* name : ui::TerrainMapLayerNames()) {
+        if (usage.back() != '<') usage += "|";
+        usage += name;
+    }
+    return usage + ">";
+}
+
+// Reads the free arguments of a command from `first` on as doubles, one per
+// entry of `defaults`. An entry that is set fills in a missing argument; an
+// empty one makes the argument required. Nullopt on a missing or invalid one.
+std::optional<std::vector<double>> ParseDoubles(
+    const std::vector<std::string>& args, size_t first,
+    const std::vector<std::optional<double>>& defaults) {
+    std::vector<double> values;
+    for (size_t i = 0; i < defaults.size(); ++i) {
+        if (first + i < args.size()) {
+            try {
+                values.push_back(std::stod(args[first + i]));
+            } catch (const std::exception&) {
+                return std::nullopt;
+            }
+        } else if (defaults[i]) {
+            values.push_back(*defaults[i]);
+        } else {
+            return std::nullopt;
+        }
+    }
+    return values;
 }
 
 } // namespace
@@ -78,23 +160,132 @@ void RegisterMacroMCCommands(MacroMCApp& app) {
         {mi::CommandTokenSpec::KeywordSet({"mc"}),
          mi::CommandTokenSpec::KeywordSet({"ui"}),
          mi::CommandTokenSpec::KeywordSet({"console"}),
-         mi::CommandTokenSpec::Free("toggle", "visible")},
+         mi::CommandTokenSpec::Free("toggle", "on|off|toggle", OnOffCompletion())},
         [&app](const mi::CommandMatchResult& match) -> mi::CommandExecuteResult {
             if (!app.HasUi()) {
                 return {false, "MacroMC debug UI is disabled", {}};
             }
-            const std::string arg =
-                match.args.size() >= 4 ? match.args[3] : std::string("toggle");
-            bool visible = false;
-            if (arg.empty() || arg == "toggle") {
-                visible = !app.IsConsoleVisible();
-            } else {
-                visible = (arg == "1" || arg == "true" || arg == "on");
-            }
+            const bool visible = ParseOnOff(match.args, 3, app.IsConsoleVisible());
             app.SetConsoleVisible(visible);
             return {true, visible ? "console visible" : "console hidden", {}};
         },
-        "Show or hide the MacroMC console: mc.ui.console [1|0|toggle].");
+        "Show or hide the MacroMC console: mc ui console [on|off|toggle].");
+
+    mi::CommandRegistry::Get().MakeAndRegisterWithResult(
+        "mc.ui.debug",
+        {mi::CommandTokenSpec::KeywordSet({"mc"}),
+         mi::CommandTokenSpec::KeywordSet({"ui"}),
+         mi::CommandTokenSpec::KeywordSet({"debug"}),
+         mi::CommandTokenSpec::Free("toggle", "on|off|toggle", OnOffCompletion())},
+        [&app](const mi::CommandMatchResult& match) -> mi::CommandExecuteResult {
+            if (!app.HasUi()) {
+                return {false, "MacroMC debug UI is disabled", {}};
+            }
+            const bool visible = ParseOnOff(match.args, 3, app.IsDebugVisible());
+            app.ShowDebugWindow(visible);
+            return {true, visible ? "debug window shown" : "debug window hidden", {}};
+        },
+        "Show or hide the debug window: mc ui debug [on|off|toggle].\n"
+        "Shown, it stays up while the menu is closed.");
+
+    mi::CommandRegistry::Get().MakeAndRegisterWithResult(
+        "mc.ui.tab",
+        {mi::CommandTokenSpec::KeywordSet({"mc"}),
+         mi::CommandTokenSpec::KeywordSet({"ui"}),
+         mi::CommandTokenSpec::KeywordSet({"tab"}),
+         mi::CommandTokenSpec::Free({}, "tab", DebugTabCompletion())},
+        [&app](const mi::CommandMatchResult& match) -> mi::CommandExecuteResult {
+            if (!app.HasUi()) {
+                return {false, "MacroMC debug UI is disabled", {}};
+            }
+            const std::string name = match.args.size() > 3 ? match.args[3] : std::string{};
+            if (!app.ShowDebugTab(name)) {
+                return {false, "usage: " + DebugTabUsage(), {}};
+            }
+            return {true, "debug window on the " + name + " tab", {}};
+        },
+        "Show a tab of the debug window: mc ui tab <name>.");
+
+    // ---- Macro terrain map (the Terrain tab) ----
+    mi::CommandRegistry::Get().MakeAndRegisterWithResult(
+        "mc.map.view",
+        {mi::CommandTokenSpec::KeywordSet({"mc"}),
+         mi::CommandTokenSpec::KeywordSet({"map"}),
+         mi::CommandTokenSpec::KeywordSet({"view"}),
+         mi::CommandTokenSpec::Free({}, "x"),
+         mi::CommandTokenSpec::Free({}, "z"),
+         mi::CommandTokenSpec::Free({}, "width_m")},
+        [&app](const mi::CommandMatchResult& match) -> mi::CommandExecuteResult {
+            ui::DebugUi* ui = app.GetDebugUi();
+            const auto values = ui ? ParseDoubles(match.args, 3, {{}, {}, {}}) : std::nullopt;
+            if (!values) return {false, "usage: mc map view <x> <z> <width_m>", {}};
+            ui->SetTerrainView((*values)[0], (*values)[1], (*values)[2]);
+            app.ShowDebugTab("terrain");
+            return {true, std::format("terrain map centered on x {:.0f}, z {:.0f}, {:.0f} m wide",
+                                      (*values)[0], (*values)[1], (*values)[2]),
+                    {}};
+        },
+        "Show the terrain map centered on a world position, width_m meters wide.");
+
+    mi::CommandRegistry::Get().MakeAndRegisterWithResult(
+        "mc.map.layer",
+        {mi::CommandTokenSpec::KeywordSet({"mc"}),
+         mi::CommandTokenSpec::KeywordSet({"map"}),
+         mi::CommandTokenSpec::KeywordSet({"layer"}),
+         mi::CommandTokenSpec::Free({}, "layer", TerrainLayerCompletion())},
+        [&app](const mi::CommandMatchResult& match) -> mi::CommandExecuteResult {
+            const std::string name = match.args.size() > 3 ? match.args[3] : std::string{};
+            if (!app.GetDebugUi() || !app.GetDebugUi()->SetTerrainLayer(name)) {
+                return {false, "usage: " + TerrainLayerUsage(), {}};
+            }
+            app.ShowDebugTab("terrain");
+            return {true, "terrain map shows the " + name + " layer", {}};
+        },
+        "Color the terrain map by a layer of the macro terrain.");
+
+    mi::CommandRegistry::Get().MakeAndRegisterWithResult(
+        "mc.map.sample",
+        {mi::CommandTokenSpec::KeywordSet({"mc"}),
+         mi::CommandTokenSpec::KeywordSet({"map"}),
+         mi::CommandTokenSpec::KeywordSet({"sample"}),
+         mi::CommandTokenSpec::Free({}, "x"),
+         mi::CommandTokenSpec::Free({}, "z")},
+        [&app](const mi::CommandMatchResult& match) -> mi::CommandExecuteResult {
+            const auto values = ParseDoubles(match.args, 3, {{}, {}});
+            if (!values) return {false, "usage: mc map sample <x> <z>", {}};
+            const auto terrain = app.GetMacroTerrain();
+            if (!terrain) return {false, "the macro terrain is not loaded yet", {}};
+            return {true, ui::DescribeMacroTerrain(*terrain, (*values)[0], (*values)[1]), {}};
+        },
+        "Print the macro terrain at a world position: elevation, water, slope, landform,\n"
+        "lithology, surface material, soil, climate, drainage area and denudation.");
+
+    mi::CommandRegistry::Get().MakeAndRegisterWithResult(
+        "mc.map.tp",
+        {mi::CommandTokenSpec::KeywordSet({"mc"}),
+         mi::CommandTokenSpec::KeywordSet({"map"}),
+         mi::CommandTokenSpec::KeywordSet({"tp"}),
+         mi::CommandTokenSpec::Free({}, "x"),
+         mi::CommandTokenSpec::Free({}, "z"),
+         mi::CommandTokenSpec::Free("48", "altitude_m"),
+         mi::CommandTokenSpec::Free("-35", "pitch_deg")},
+        [&app](const mi::CommandMatchResult& match) -> mi::CommandExecuteResult {
+            ui::DebugUi* ui = app.GetDebugUi();
+            const auto values = ui ? ParseDoubles(match.args, 3, {{}, {}, {48.0}, {-35.0}})
+                                   : std::nullopt;
+            if (!values) {
+                return {false, "usage: mc map tp <x> <z> [altitude_m] [pitch_deg]", {}};
+            }
+            if (!ui->TeleportToTerrain((*values)[0], (*values)[1], static_cast<float>((*values)[2]),
+                                       static_cast<float>((*values)[3]))) {
+                return {false, "the macro terrain is not loaded yet", {}};
+            }
+            return {true, std::format("teleported above x {:.0f}, z {:.0f}, {:.0f} m over the ground",
+                                      (*values)[0], (*values)[1], (*values)[2]),
+                    {}};
+        },
+        "Teleport the player above the ground at a world position, as the Teleport button of\n"
+        "the terrain map does. The arrival looks north, down by pitch_deg.");
 
     // ---- Player (fly camera) ----
     mi::CommandRegistry::Get().MakeAndRegisterWithResult(
@@ -130,8 +321,7 @@ void RegisterMacroMCCommands(MacroMCApp& app) {
                 const glm::dvec3 position(std::stod(match.args[3]),
                                           std::stod(match.args[4]),
                                           std::stod(match.args[5]));
-                player->SnapTo(position);
-                app.PublishPlayerView();
+                app.TeleportPlayer(position, std::nullopt, std::nullopt);
                 return {true,
                         std::format("teleported to ({:.3f}, {:.3f}, {:.3f})",
                                     position.x, position.y, position.z),
@@ -191,7 +381,14 @@ void RegisterMacroMCCommands(MacroMCApp& app) {
             {mi::CommandTokenSpec::KeywordSet({"mc"}),
              mi::CommandTokenSpec::KeywordSet({"camera"}),
              mi::CommandTokenSpec::KeywordSet({action}),
-             mi::CommandTokenSpec::Free("", "name")},
+             mi::CommandTokenSpec::Free("", "name", [&app](std::string_view prefix) {
+                 // The saved names; save also takes a new one.
+                 std::vector<std::string> matches;
+                 for (const std::string& name : app.GetCameraBookmarkNames()) {
+                     if (name.starts_with(prefix)) matches.push_back(name);
+                 }
+                 return matches;
+             })},
             [&app, action](const mi::CommandMatchResult& match) -> mi::CommandExecuteResult {
                 const std::string name = match.args.size() > 3 ? match.args[3] : std::string{};
                 if (name.empty() && action != "save") {
@@ -258,16 +455,13 @@ void RegisterMacroMCCommands(MacroMCApp& app) {
         "mc.menu",
         {mi::CommandTokenSpec::KeywordSet({"mc"}),
          mi::CommandTokenSpec::KeywordSet({"menu"}),
-         mi::CommandTokenSpec::Free("toggle", "on|off|toggle")},
+         mi::CommandTokenSpec::Free("toggle", "on|off|toggle", OnOffCompletion())},
         [&app](const mi::CommandMatchResult& match) -> mi::CommandExecuteResult {
-            const std::string arg = match.args.size() > 2 ? match.args[2] : std::string("toggle");
-            const bool open = (arg.empty() || arg == "toggle")
-                                  ? !app.IsMenuOpen()
-                                  : (arg == "1" || arg == "true" || arg == "on");
+            const bool open = ParseOnOff(match.args, 2, app.IsMenuOpen());
             app.SetMenuOpen(open);
             return {true, open ? "menu open" : "menu closed", {}};
         },
-        "Open/close the menu placeholder (same as Esc): mc menu [1|0|toggle].");
+        "Open/close the menu placeholder (same as Esc): mc menu [on|off|toggle].");
 }
 
 MACROMC_NAMESPACE_END

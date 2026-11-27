@@ -44,6 +44,8 @@ public:
     // Copies up to max_count newest entries (0 = all). Safe from any thread.
     std::vector<UiLogEntry> Snapshot(size_t max_count = 0) const;
     void Clear();
+    // Changes the capacity, dropping the oldest entries when it shrinks.
+    void SetCapacity(size_t capacity);
 
     size_t GetCapacity() const { return capacity_; }
     size_t GetSize() const;

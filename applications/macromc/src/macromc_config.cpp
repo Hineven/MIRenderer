@@ -172,6 +172,13 @@ MacroMCConfigResult LoadMacroMCConfig(const std::filesystem::path& path,
             MarkSkipped(result, "show_debug: not a boolean");
         }
     }
+    if (j.contains("debug_overlay")) {
+        if (j["debug_overlay"].is_boolean()) {
+            out.debug_overlay = j["debug_overlay"].get<bool>();
+        } else {
+            MarkSkipped(result, "debug_overlay: not a boolean");
+        }
+    }
 
     return result;
 }
@@ -199,6 +206,7 @@ MacroMCConfigResult SaveMacroMCConfig(const std::filesystem::path& path,
     j["console_history"] = config.console_history;
     j["show_console"] = config.show_console;
     j["show_debug"] = config.show_debug;
+    j["debug_overlay"] = config.debug_overlay;
 
     std::filesystem::path tmp = path;
     tmp += ".tmp";

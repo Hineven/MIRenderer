@@ -16,7 +16,12 @@
 * 2026-11-26 帧率显示：状态栏原来显示的是主线程循环的间隔，主线程按显示器刷新率限速，所以恒为 60。现在状态栏和调试面板显示渲染线程的帧率，调试面板另有渲染线程自身耗时、等 RHI 线程、等 GPU 和 GPU 时间四项；`get_status` 返回 `frame_ms`、`render_thread_ms`、`rhi_wait_ms`、`gpu_wait_ms`、`gpu_ms`；`mc debug dump` 打印上一帧 GPU 时间最长的 24 个图段。
 * 2026-11-26 渲染线程每帧遍历全部节点的问题：出生点机位下基线是渲染线程每帧 55 到 60 ms、16 到 19 fps，GPU 0.94 ms。改动后四次是 142 到 182 fps，渲染线程每帧 5.0 到 5.9 ms（LOD 生成占约 14 个核时）；一次运行里把工作线程限到 2 个，稳定后是 224 到 248 fps。改动：可见性判断不再线性查找；LFC resolve 和流送 tick 按下标工作，节点存连续数组；已知为空的登记单独存表，resolve 不访问它们，隔 64 帧扫一遍；相机、节点、精确区块都没变且没有传输完成时跳过 LFC tick；精确区块的 tick 合并成一遍。过程和测量陷阱见 HISTORICAL_LESSONS.md，测量脚本 `temp/pq/perf_probe.py`。
 * 2026-11-26 存档 payload 编码：混合子块按层光栅顺序做游程（索引位加 4 位的段长减一，codec 版本 1），schema 不变，接触掩码照旧存库。全量测量见 CHUNK_ARCHIVE_DESIGN.md 第 3 节。同一个改动里修了两处存档写入：`format_ver` 原来是 SQL 里写死的 0，现在写 `kChunkCodecVersion`；另一格式的记录在保存时无条件覆盖，旧存档打开后旧记录会随重新生成被替换。
-* 2026-11-27 alpha mask 方块和有朝向方块（未提交）：`BlockDefinition` 加了 `alpha_mask`、`mergeable`、`axis_oriented`，新增橡木原木和橡树树叶，贴图取自 Minecraft 1.20.4。VC 和 TFC 里含非 opaque 三角形的子块走带图集 alpha 测试的管线，不剔除背面；LFC 全 opaque。世界生成器在原点地面生成一棵占位橡树。实现说明见 gigavoxel_transparent_materials.md 第 10 节。
+* 2026-11-27 alpha mask 方块和有朝向方块：`BlockDefinition` 加了 `alpha_mask`、`mergeable`、`axis_oriented`，新增橡木原木和橡树树叶，贴图取自 Minecraft 1.20.4。VC 和 TFC 里含非 opaque 三角形的子块走带图集 alpha 测试的管线，不剔除背面；LFC 全 opaque。世界生成器在原点地面生成一棵占位橡树。实现说明见 gigavoxel_transparent_materials.md 第 10 节。
+* 2026-11-27 修了 LFC 请求在节点注册的那个 tick 被取消的问题：`TickLFCStreaming` 清扫未注册请求表时，跳过逐节点循环在这一 tick 已经重新请求的键。回归用例 `LFCRequestAfterRegistration*`（旧写法下失败）。修后出生点一次热启动，光栅选择里的 788 个节点在生成服务里全部是激活请求。过程见 HISTORICAL_LESSONS.md。
+* 2026-11-27 光栅请求的 final 限制在 4 km 内（`LFCGenerationService::Config::raster_final_distance`）。只有光栅原因的请求在 4 km 外拿 provisional 和存档里已有的 final；RT 请求不限距离。已经展开的子树在请求还在时跑完，因为只有归约出的 final 节点进存档，叶子块不进。相机把节点带进 4 km 时它会被重新规划。出生点一次热启动的读数：4 km 内光栅专属节点 3633 个全部是 final，4 km 外 956 个 provisional、159 个 final、264 个没有服务信息（没有查是什么）。
+* 2026-11-27 `Expand` 时子节点已经全部是 final 的，父节点会被标脏。原来这时没有任何路径去排 Reduce；请求在 60 tick 的退休宽限内来回变化时会卡住。这个缺口没有单独复现过。
+* 2026-11-27 修了 PTLAS 写入记录的 512 KB 暂存上限（原来取自 RDG builder 的线性分配器，每条 104 字节，最多 5041 个实例；现在放在渲染函数里的 vector）。超过 5041 个实例的机位没有重新跑过。
+* 待细想（2026-11-27）：BLAS 做成不透明的数据块，由渲染器交给 macromc 缓存。缓存职责在 macromc 侧，现在还没有内存内的缓存；原计划里 BLAS 在渲染器侧也有 cache。渲染器侧的 BLAS cache 和 async compute 构建排在这之后。
 * 未解决：
   * 原点的占位橡树在真实世界里看不到：原点地面在 y=464，水面到 y=500，树在水下约 36 m。真实存档在原点周围已经有 250 个精确区块，是加树之前生成的，生成器身份没有变，这些区块不会重新生成。要在原点看到树，得重新生成这些区块或者重置存档。
   * 非 opaque 子块整个不剔除背面（子块粒度，和 RT 的 BLAS 分组一致）。2026-11-27 一次 12 秒的出生点运行结束时，光栅 draw 有 5689 条 opaque、1261 条 masked，当时流送还在进行，masked 子块里是什么方块没有查。混合子块的 opaque 部分单独一条 draw 的拆分没有做，做法见 gigavoxel_transparent_materials.md 第 10.4 节。
@@ -37,8 +42,49 @@
   * 世界存档随运行时间增长：请求区域内 L1 到 L5 的 final 节点持续落盘，没有清理策略。2026-11-26 游程编码之后的一次测量（干净存档，出生点闲置 180 s）：存档从 0.40 GB 到 1.31 GB，其中 LOD payload 81 MB（同一批节点按旧编码是 629 MB）、边界掩码 552 MB、宏观地形 397 MB，其余约 276 MB 是行开销和页内空隙。改动前的记录是约每分钟 0.5 GB。现在体积主要在每行 1.28 KB 的边界掩码上（空节点也带），它还让一行达到约 1.4 KB，一个 4 KB 页只放得下两行。掩码没法由节点自己的体素精确重算（131 万行上比较过，最接近的规则仍差 231 个位），所以继续存库；抽样 23,440 个掩码，71% 全空气、22% 全实体，逐字节游程平均 3 字节，压缩掩码没有做。关闭时的保存背压和内存增长未专门测量。
   * 同一组运行里，紧接着的热启动 2 秒时有 880 个 LOD 节点和 4803 个精确区块命中，4 秒时驻留节点数回到冷启动结束时的水平；前 12 秒仍生成了 26.7 万个叶子块和 3.7 万个节点，存档多了 78 MB。原因没有查。
   * `VulkanSyncPoint::Wait` 超时（代码 2 s，注释写 500 ms）会终止进程。
+  * 启动时的相机占位位置会让 LFC 围绕原点发请求。宏观地形从存档加载完成之前，流送位置是 `(0, 600, 0)`，之后才跳到地形出生点（当前存档里离原点 6.2 km）。按「已展开的子树跑完」的规则，原点附近在这几个 tick 里开始展开的子树会全部做完并存档。2026-11-27 两次连续的热启动（出生点附近已是 final）：第一次启动后 9 秒已生成 30.5 万个叶子块，39 秒时 60.7 万个，服务节点表先到 9.0 万再回到 1.2 万；第二次前 9 秒生成 20.7 万个。出生点周围各节点的状态和之前相同。查临时存档：原点 4 km 内多了 24 个 final 的 L5 节点（约 80 万个叶子块，和两次的生成量对得上）。原点 4 km 内成为 final 之后，每次启动会变成围绕原点的一批加载和网格化。没有修；方向是出生点解析之前不发出 LFC 请求，或者启动时直接用上次的玩家位置。
+  * 修复后的冷启动生成量没有和带 bug 的基线（89 秒 218 万个叶子块）对比过；连续移动、传送时 4 km 边界两侧的表现没有验收。
+  * 离原点约 10 km 以外出现疑似 SSRT 精度不足和几何接缝的问题（2026-11-27 观察，未定位）。之后调试限制在原点 5 km 以内，远机位不作为这轮渲染验收的机位。
+  * 2026-11-27 的几项改动之后没有重测的条目：上文「热启动 2 秒时有 880 个 LOD 节点」和「前 12 秒仍生成 26.7 万个叶子块」两组数字。
+
+### RT 与光栅覆盖统一的开销（2026-11-27 分析，没有改产品代码）
+
+把 RT 的分裂阈值和屏幕尺寸阈值改成和光栅相同，量了一次，代码已改回。脚本 `temp/pq/lfc_cost.py`，数据在 `temp/pq/ui/lfccost_*`。
+* 规模：出生点 RT 集从 944 个节点、23 万三角形、24 MB（网格加 BLAS）变成 2903 个、58 万、61 MB；东北从 3451 个、290 万、282 MB 变成 4699 个、727 万、697 MB。
+* 稳态 GPU：三段射线合计基线约 0.21 ms，统一后相差 0.01 ms 以内；`BuildPartitionedTLAS` 各只取到一个样本（0.39 对 0.45 ms）。
+* 传送东北后的 60 秒：超过 50 ms 的帧 23 变 52，渲染线程单帧 `work` 最大 72 变 132 ms（BLAS 构建的驱动调用）；RT 集收敛时间都是约 11 秒。
+* 统一后 PTLAS 实例超过 5041，撞上一条的上限；实验里临时绕过后才量到东北的数据。
+* 统一后 final 级联停摆（服务节点表只剩 21 个种子根），是上面请求取消问题的结果：RT 集和光栅目标重合后没有 RT 专属节点。
+* 2026-11-27 定下走路线 2：远场走不依赖 RT 的 GI，近远场之间过渡。第一步把太阳光照换成阴影贴图，计划见 [SUN_SHADOW_MAP_PLAN.md](../planning/gigavoxel/SUN_SHADOW_MAP_PLAN.md)；VSM 在后。
+* 2026-11-27 阴影贴图讨论中已定的约束：光空间 clipmap，层级每层 2048²，最细层覆盖 128×128 m（1/16 m/texel），逐级覆盖到最远视距；近场 fallback 用单独的 RT 阴影 pass，不走 DI 管线；直接光先切到阴影图并关闭 DI 对太阳的采样，GI 和体积光照以后切；直接光采样采用沿光方向的 march，不用 PCSS，RT hit point 可以单点采样加 bias jitter；云阴影单独做 XZ 透射率图，暂不做；不做远场高度场步进；月亮阴影暂不做，只增加太阳方向变化功能。
+* 阴影贴图实施前的设计验收项：march 的层级接续和深度穿越判定；每帧采样预算与深度加速结构；视锥外 caster 的枚举和未流送区域的语义；活动图/更新图的跨帧生命周期；太阳方向变化时整套阴影帧的切换（若重建期间仍要使用旧帧，单个 pending 层级不够，需要两套完整帧或接受回退）；大世界坐标下的光空间局部坐标。
+
+### Debug UI（ImGui，未提交）
+
+代码在 `applications/macromc/ui/`。2026-11-27 按决定拆掉了自制的声明式 UI 抽象层，调试 UI 直接调 ImGui。成品游戏 UI 走单独的 3D 绘制流程和自定义 shader，不经过这一层。调试脚本在 `temp/pq/ui_*.py`，会话类是 `temp/pq/ui_session.py`。
+* 结构：一个 `DebugUi` 类，按窗口拆在 `ui/src/*_window.cpp`，对外头文件 `include/ui/debug_ui.h` 不包含 `<imgui.h>`。不依赖 ImGui 的部分是 `TimeSeries`、`UiImage`、指令补全和 `TerrainMap`。UI 跑在主线程，应用每帧交一份 `DebugSnapshot`；`RenderTo` 在渲染线程把绘制数据画进 backbuffer。Profiler 指标由 gameplay 线程每 6 tick 发布，宏观地形在 `StageS0_Registry` 发布，两者都在 `gameplay_debug_mutex_` 下；帧历史和 GPU 分段由 `RenderThreadContext` 在 `frame_timing_mutex_` 下发布。
+* 窗口：状态栏显示 FPS、帧时间、渲染线程耗时、GPU 时间、区块、上传和网格数，带 tooltip，右端是 Console、Debug、Overlay 三个开关。Console 有级别过滤、换行的日志、用法行、补全列表和输入框。Debug 窗口有 Performance、Streaming、Renderer、Camera、Profiler、Terrain、Commands 七个标签页。
+* 控制台：Tab 补全；有多个候选时再按 Tab 逐个循环；候选唯一且在行尾时补一个空格。Up/Down 翻历史。书签名、标签页名、地形图层名和 on/off 都有补全和参数说明。
+* 开关语义：Debug 开的是菜单里的调试窗口。Overlay 让调试窗口在菜单关闭后留着，不接收输入。Overlay 跟着窗口走：打开 Overlay 会带上窗口，关掉窗口会关掉 Overlay。菜单关闭时执行 `mc ui debug on` 会打开 Overlay。
+* 指令：`mc ui console|debug [on|off|toggle]`、`mc ui tab <tab>`、`mc map view <x> <z> <width_m>`、`mc map layer <layer>`、`mc map sample <x> <z>`（同步回复）、`mc map tp <x> <z> [altitude_m] [pitch_deg]`。
+* 地形页有 13 个图层。滚轮绕光标缩放，跟随玩家时绕玩家；拖动平移；单击选传送目标，双击传送；到达高度、俯仰和是否朝北在地图下方设置。
+* 显示缩放：UI 用逻辑坐标，`--scale 2` 时窗口和字体都是两倍像素。这台机器的显示器是 200% DPI（`GetDpiForWindow` 返回 192），默认 scale 下字体是 13 物理像素。
+* 2026-11-27 验证（RelWithDebInfo，1280×720，appcheck 目录的临时存档，脚本驱动）：
+  * 控制台键盘路径，用 `PostMessage` 投递键盘消息，逐张截图核对：补全列表、Tab 补全与循环、Enter、历史、书签名补全。窗口不在前台时通过了一次。
+  * 地形页鼠标，移动真实光标并在结束后放回：滚轮 500 到 320 到 256 km，缩放前后光标下的世界坐标相同；拖动后按下点的内容跟到松开点；单击选点；双击传送，日志里的 `Teleported to` 与选点读数一致；Zoom in、Zoom out、Player、Whole domain 按钮和图层下拉。
+  * 状态栏的三个开关。Console 显隐；Debug 在 Overlay 开着时能关掉窗口；Overlay 开关。
+  * 从控制台回车执行 `mc ui tab terrain` 后切到 Terrain 页。`mc map view`、`mc map tp`、`mc map sample` 的回复与地图读数一致。
+  * `MACROMC_ENABLE_DEBUG_UI=OFF` 时 `macromc_app` 能编译链接。验证时临时改了 `cmake-build-relwithdebinfo` 的选项，之后改回 ON。
+  * `--scale 2`（2560×1440）：布局与 scale 1 相同，地图悬停读数和按钮点击位置正确。
+* 没有验证：
+  * 窗口有焦点时的鼠标路径。ImGui 的 GLFW 后端在窗口有焦点时每帧喂真实光标的像素位置，`DebugUi::BeginFrame` 里补了一个除以 scale 的事件盖过它。这段只有代码推理，测试会话没有拿到前台焦点。
+  * 一次运行里 `mc map view` 之后 Follow player 复选框显示勾选而视图停在指定的中心；之后三次运行里没有复现，其中一次是同样的连续发送，原因没有找到。
+  * bypass（`MI_BYPASS_RHI_THREAD`）构建没有试。
+  * 各标签页只有截图目检，Console 和 Terrain 之外的控件没有逐个操作。scale 取 1 和 2 以外的值没有试。
+  * 没有写单元测试。
 
 ### 其他
-* Debug UI：Console 文本输入和其余按钮未逐项检查；bypass 和 `MACROMC_ENABLE_DEBUG_UI=OFF` 构建在 renderer 编译阶段失败。
 * 待讨论：VC/TFC 共存、LOD 选择、renderer streaming 和 MacroMC 命令契约。
 * 待做：block place / block destroy（测试 chunk update streaming 全线跑通）；VC 区块光栅迁移到 mesh shader（大规模 GPU-driven culling 的前置）；动态天空盒渲染。
+* 阴影改造配套：主光栅和阴影共用持久 draw slot。subchunk 删除先写 0 index/0 instance 的 tombstone，采用稳定 slot allocator 和延迟回收，空项积累后集中压缩并原子交换；不为每次删除即时压缩。通用 culling 之后单独讨论。
+* 通用 culling 前置计划已写在 [GENERAL_CULLING_PLAN.md](../planning/gigavoxel/GENERAL_CULLING_PLAN.md)：renderer 级 DrawRegistry，DrawItem 可表示 GigaVoxel LOD Node，DrawRange 表示 subchunk/geometry，CullView 跨帧保存 History HiZ 和视图状态。先固定容量稀疏输出，暂不做历史可见列表和 GPU count。

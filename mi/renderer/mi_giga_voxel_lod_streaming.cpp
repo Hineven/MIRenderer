@@ -901,14 +901,23 @@ void GigaVoxel::TickLFCStreaming(RendererView * view, const Transform & instance
         if (reasons.flags == 0) continue;
         send_unregistered(key, 1.0f / (1.0f + distance_of(key)), reasons);
     }
-    // A key of the table that this tick gave no reason cancels its request.
+    // A key of the table that this tick gave no reason cancels its request. A
+    // key that has registered since is the node pass's to request: the request
+    // it wrote for the key earlier in this tick is in the outbox, and a
+    // cancellation under the same key would replace it.
     for (auto it = lfc_unregistered_requests_.begin(); it != lfc_unregistered_requests_.end();) {
         if (it->second.tick == lfc_tick_serial_) {
             ++it;
             continue;
         }
-        lfc_request_outbox_[it->first] = GigaVoxelLFCRequest{it->first, 0, it->second.priority,
-            GigaVoxelLFCRequestReasonFlags {}, false};
+        const auto node = lfc_node_positions_.find(it->first);
+        const bool requested_by_node_pass = node != lfc_node_positions_.end()
+            && lfc_nodes_[node->second].second.request_listed
+            && lfc_nodes_[node->second].second.request_reasons.flags != 0;
+        if (!requested_by_node_pass) {
+            lfc_request_outbox_[it->first] = GigaVoxelLFCRequest{it->first, 0, it->second.priority,
+                GigaVoxelLFCRequestReasonFlags {}, false};
+        }
         it = lfc_unregistered_requests_.erase(it);
     }
     lfc_payload_pending_ = payload_pending + static_cast<uint32_t>(lfc_unregistered_requests_.size());

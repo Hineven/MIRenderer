@@ -92,6 +92,26 @@ struct RenderFrameTiming {
     float gpu = 0.0f;
 };
 
+// One frame of the render loop, with its own times instead of averages, for
+// the frame-time plot of the debug UI. `gpu_ms` stays negative until the GPU
+// time of the frame is resolved, in the tick after it was recorded.
+struct RenderFrameSample {
+    // The render tick that recorded the frame.
+    uint64_t index = 0;
+    float frame_ms = 0.0f;
+    float work_ms = 0.0f;
+    float rhi_wait_ms = 0.0f;
+    float gpu_wait_ms = 0.0f;
+    float gpu_ms = -1.0f;
+};
+
+// GPU time of the passes between two consecutive timestamps of a frame's
+// render graph. `name` is the section path down to the pass.
+struct RenderGpuSection {
+    std::string name;
+    float ms = 0.0f;
+};
+
 class RenderThreadContext {
 public:
     RenderThreadContext() = default;
@@ -152,6 +172,12 @@ public:
     // after the next frame-overlap wait, when the GPU has finished the frame.
     void SetFrameProfiling(mi::TRef<mi::RDGProfilingContext> context);
     RenderFrameTiming GetFrameTiming() const;
+    // The newest rendered frames, oldest first. The newest can still miss its
+    // GPU time and comes back with it on a later call.
+    std::vector<RenderFrameSample> GetFrameHistory() const;
+    // The GPU sections of a recent frame, longest first. Replaced every few
+    // frames; the caller may keep the list.
+    std::shared_ptr<const std::vector<RenderGpuSection>> GetGpuSections() const;
 
     RenderCommandQueue& Queue() { return command_queue_; }
     std::vector<GigaVoxelLFCRequestEnvelope> ConsumeLFCRequests();
@@ -175,6 +201,14 @@ private:
                          bool previous_tick_rendered);
     // Reads the timestamps handed over by SetFrameProfiling.
     void ResolveFrameProfiling();
+    // Fills the GPU time of the sample of a resolved frame. Called with
+    // frame_timing_mutex_ held.
+    void NoteSampleGpuTime(uint64_t tick, float gpu_ms);
+
+    // Length of the frame history, in frames.
+    static constexpr size_t kFrameSampleHistory = 600;
+    // The GPU sections are republished every this many resolved frames.
+    static constexpr uint32_t kGpuSectionPeriod = 15;
 
     mi::RHI* rhi_ = nullptr;
     mi::Scene* scene_ = nullptr;
@@ -210,8 +244,8 @@ private:
     // The sync point stays unsignaled until the first frame is submitted.
     bool first_frame_ = true;
 
-    // Frame timing. The averages are read from the UI thread; the rest is
-    // owned by the render side.
+    // Frame timing. The history and the GPU sections are read from the UI
+    // thread; the rest is owned by the render side.
     mutable std::mutex frame_timing_mutex_;
     RenderFrameTiming frame_timing_;
     FrameClock::time_point last_scene_frame_start_ {};
@@ -222,6 +256,19 @@ private:
     mi::TRef<mi::RDGProfilingContext> previous_profiling_;
     // GPU time between consecutive timestamps of the last resolved graph.
     std::vector<mi::RDGTimePeriod> last_gpu_periods_;
+    // The render tick (see render_tick_) each profiling context belongs to.
+    uint64_t frame_profiling_tick_ = 0;
+    uint64_t previous_profiling_tick_ = 0;
+    // Counts the calls of TickRender. It indexes the frame history.
+    uint64_t render_tick_ = 0;
+    // Ring of the rendered frames. Entry i, oldest first, is at
+    // (frame_sample_begin_ + i) % kFrameSampleHistory.
+    std::vector<RenderFrameSample> frame_samples_;
+    size_t frame_sample_begin_ = 0;
+    size_t frame_sample_count_ = 0;
+    // Guarded by frame_timing_mutex_.
+    std::shared_ptr<const std::vector<RenderGpuSection>> gpu_sections_;
+    uint32_t resolved_frame_count_ = 0;
 
     // Render thread (non-bypass only).
     std::thread render_thread_;

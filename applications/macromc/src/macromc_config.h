@@ -38,6 +38,8 @@ struct MacroMCConfig {
     std::vector<std::string> console_history;
     bool show_console = true;
     bool show_debug = true;
+    // Keeps the debug window up while the menu is closed.
+    bool debug_overlay = false;
 };
 
 enum class MacroMCConfigStatus : uint8_t {

@@ -12,6 +12,7 @@
 #include <memory>
 #include <future>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -45,8 +46,7 @@
 #include "macromc/fixed_step_accumulator.h"
 #include "macromc/stream_work_queue.h"
 #include "macromc/thread_command_queue.h"
-#include "ui/ui_host.h"
-#include "ui/debug_panel.h"
+#include "ui/debug_ui.h"
 #include "macromc_config.h"
 
 struct GLFWwindow;
@@ -95,12 +95,26 @@ public:
     // macromc_app_commands.cpp). The profiler is owned by the app; commands
     // capture the raw pointer, safe because commands live no longer than the app.
     Profiler* GetProfiler() const { return profiler_.Raw(); }
+    // Null when the debug UI is not built or failed to start.
+    ui::DebugUi* GetDebugUi() const { return ui_.get(); }
+    // The macro terrain that was loaded or generated, once there is one. Safe
+    // from any thread; its planes do not change.
+    std::shared_ptr<const macromc::MacroTerrainData> GetMacroTerrain() const;
 
     bool HasUi() const { return ui_ != nullptr; }
     bool IsConsoleVisible() const;
     void SetConsoleVisible(bool visible);
     bool IsDebugVisible() const;
-    void SetDebugVisible(bool visible);
+    // Shows the debug window, or hides it. Showing it with a closed menu takes
+    // the overlay; hiding it turns the overlay off.
+    void ShowDebugWindow(bool visible);
+    // The overlay keeps the debug window up, without taking input, while the
+    // menu is closed. It comes with the window.
+    bool IsDebugOverlay() const;
+    void SetDebugOverlay(bool enabled);
+    // Selects a tab of the debug window and shows the window. False when the
+    // name is not a tab.
+    bool ShowDebugTab(const std::string& name);
 
     bool SaveCameraBookmark(std::string name);
     bool ApplyCameraBookmark(size_t index);
@@ -110,6 +124,12 @@ public:
     bool DeleteCameraBookmark(size_t index);
     bool DeleteCameraBookmark(const std::string& name);
     std::vector<std::string> GetCameraBookmarkNames() const;
+    std::vector<glm::dvec3> GetCameraBookmarkPositions() const;
+
+    // Moves the player on the frame thread and publishes the new view. A
+    // nullopt angle keeps the current one.
+    void TeleportPlayer(const glm::dvec3& position, std::optional<float> yaw_rad,
+                        std::optional<float> pitch_rad);
 
     // --- Fly-camera player (see gameplay/player_entity.h) ---
     gameplay::PlayerEntity* GetPlayer() const { return player_.get(); }
@@ -199,12 +219,18 @@ private:
     void GameplayThreadLoop();  // the gameplay thread body
 
     // --- UI ---
-    ui::UiStatus MakeUiStatus() const;
-    ui::DebugPanelSnapshot MakeDebugPanelSnapshot();
+    ui::DebugSnapshot MakeDebugSnapshot();
     MacroMCCameraBookmark CaptureCameraBookmark(std::string name) const;
     void PersistConfig();
     void TickUi(float frame_dt);
     void ToggleConsole();
+    // Applies the menu state and the saved choices to the debug window.
+    void UpdateDebugVisibility();
+
+    // The GPU sections of the last snapshot, and the render-side list they
+    // were converted from. Frame thread only.
+    std::shared_ptr<const std::vector<RenderGpuSection>> debug_gpu_sections_source_;
+    std::shared_ptr<const std::vector<ui::DebugGpuSection>> debug_gpu_sections_;
 
     // --- Members: window / RHI / renderer (mirrors ViewerApp) ---
     GLFWwindow* window_ = nullptr;
@@ -228,9 +254,9 @@ private:
     // false = real three-thread split. Set once at Initialize.
     bool bypass_render_thread_ = true;
 
-    // Declarative UI host. All panel logic runs on the main/frame thread.
-    std::unique_ptr<ui::UiHost> ui_;
-    ui::DebugPanel* debug_panel_ = nullptr;
+    // The debug UI: console, status bar and the debug window. All of it runs
+    // on the frame thread.
+    std::unique_ptr<ui::DebugUi> ui_;
     MacroMCConfig config_ {};
     std::filesystem::path config_path_ {};
     uint64_t tick_index_ = 0;
@@ -261,6 +287,10 @@ private:
     };
     mutable std::mutex gameplay_debug_mutex_;
     GameplayDebugSnapshot gameplay_debug_snapshot_ {};
+    // Published under gameplay_debug_mutex_ for the debug UI. The metric list
+    // is replaced at intervals: copying the pointer is cheap.
+    std::shared_ptr<const std::vector<ui::DebugMetric>> debug_metrics_;
+    std::shared_ptr<const macromc::MacroTerrainData> debug_macro_terrain_;
 
     // Unified input adapter. The frame thread consumes view deltas and player
     // input; gameplay receives PlayerIntent.

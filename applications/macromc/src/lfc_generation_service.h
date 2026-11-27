@@ -103,6 +103,12 @@ public:
         // needs its whole subtree (8 leaves per level), which neither completes
         // in useful time nor fits the node budget.
         uint8_t max_final_level = 5;
+        // A node that only the raster requests gets final data within this
+        // distance of the camera and archived data and provisional coverage
+        // beyond it, the same as the nodes above max_final_level: the raster
+        // resolves far nodes to coarse leaves, and their subtrees are large.
+        // A request by ray tracing earns final data at any distance.
+        float raster_final_distance = 4000.0f;
         // Units in flight together, tasks and archive loads alike. Together with
         // the registry's in-flight budget this bounds the number of streaming
         // tasks whose priority may go stale.
@@ -225,6 +231,11 @@ private:
         // Set by Plan: the renderer's request is served by a resident exact
         // chunk (see IsShadowedByExact), so nothing is published for it.
         bool shadowed = false;
+        // The request earns final data through its raster reason alone, so the
+        // camera distance decides (RequestsFinal). Held by distance_gated_.
+        bool distance_gated = false;
+        // RequestsFinal at the node's last plan.
+        bool final_earned = false;
         uint64_t required_revision = 0;
         // Steady-clock time of the request that still awaits final data, 0 when
         // none does. Drives the lfc.final_latency timers.
@@ -333,6 +344,9 @@ private:
     Node& Materialize(LodNodeKey key);
     bool IsFinal(const Node& node) const;
     bool WantsMesh(const Node& node) const;
+    // The request of the node earns it final data (Plan lists the other
+    // sources of final data).
+    bool RequestsFinal(const Node& node) const;
     bool IsShadowedByExact(const Node& node) const;
     void MarkDirty(Node& node);
     // The two ways node.data changes. Both keep the retained and per-level
@@ -505,6 +519,9 @@ private:
     // Requested and seeded nodes, the set the debug snapshot reports. Entries
     // can outlive the flag; the snapshot skips those.
     std::vector<LodNodeKey> watched_;
+    // Nodes whose request is distance-gated (see Node::distance_gated), walked
+    // when the camera moves.
+    std::unordered_set<LodNodeKey, LodNodeKeyHash> distance_gated_;
     std::vector<LodNodeKey> seed_keys_;
     // Final nodes this session produced and archived. A node needed again is
     // reloaded instead of regenerated. Bounded; cleared when full.
