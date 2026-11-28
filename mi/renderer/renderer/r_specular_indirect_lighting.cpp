@@ -338,7 +338,7 @@ void Renderer::Render_UpdateSpecularIndirectLighting(RendererView * view, Render
 
     // Resolve layer 1: surface radiance from the screen history
     {
-        auto cmd = Helpers::SpawnDispatchIndirectCommand1D(builder, batch.count.Raw(), wave_size);
+        auto cmd = Helpers::SpawnDispatchIndirectCommand1D(builder, batch.count.Raw(), num_pixels, wave_size);
         auto shader = lib.GetShader<ResolveReflectionHitsFromScreenHistoryShader>();
         Helpers::AddComputeIndirectPass<ResolveReflectionHitsFromScreenHistoryShader>(
             builder, shader, params, cmd.Raw()

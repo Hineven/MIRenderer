@@ -6,6 +6,8 @@
 
 #include <ranges>
 #include <algorithm>
+#include <cstring>
+#include <unordered_set>
 
 #include <renderer/mi_renderer.h>
 #include <renderer/mi_buffer_heap.h>
@@ -126,7 +128,177 @@ void Renderer::Render_PrepareGigaVoxel(RendererView * view, [[maybe_unused]] Ren
     data.draw_indirect_commands.clear();
     data.lod_debug_rows.clear();
     data.d_lod_debug_rows = nullptr;
+    data.visible_opaque_command_count = 0;
+    data.visible_masked_command_count = 0;
+    data.gpu_command_capacity = 0;
     const bool collect_lod_debug = IsGigaVoxelLODDebugViewEnabled();
+    if (CVar_DrawRegistryEnable.Get() && CVar_DrawRegistryGPUCulling.Get()) {
+        std::array<const DrawBatch *, 2> batches {};
+        for (const auto & batch : draw_registry_.GetBatches()) {
+            if (!batch.active || batch.retired || batch.source_type != DrawSourceType::kGigaVoxelExactChunk
+                || batch.pass_family != DrawPassFlags(DrawPassFlagBits::kMainRaster)
+                || batch.pipeline_key >= batches.size()) continue;
+            batches[batch.pipeline_key] = &batch;
+        }
+        const uint32_t opaque_capacity = batches[0]
+            ? static_cast<uint32_t>(batches[0]->ranges_by_binding.size()) : 0;
+        const uint32_t masked_capacity = batches[1]
+            ? static_cast<uint32_t>(batches[1]->ranges_by_binding.size()) : 0;
+        data.opaque_command_count = opaque_capacity;
+        data.gpu_command_capacity = opaque_capacity + masked_capacity;
+        if (batches[0]) data.visible_opaque_command_count = batches[0]->active_range_count;
+        if (batches[1]) data.visible_masked_command_count = batches[1]->active_range_count;
+
+        if (collect_lod_debug) {
+            for (const auto & item : draw_registry_.GetItems()) {
+                if (!item.active || item.retired
+                    || (item.desc.source_type != DrawSourceType::kGigaVoxelExactChunk
+                        && item.desc.source_type != DrawSourceType::kGigaVoxelLFCNode)
+                    || !IsDrawItemAABBVisible(item.desc.world_bounds, view->main_cull_view_.GetCurrentState())) continue;
+                const auto * variant = draw_registry_.GetVariant(item.variants[0]);
+                if (!variant) continue;
+                for (const DrawRangeId range_id : variant->ranges) {
+                    const auto * range = draw_registry_.GetRange(range_id);
+                    if (!range || !range->active || range->retired) continue;
+                    const auto * batch = draw_registry_.GetBatch(range->batch_id);
+                    if (!batch || batch->binding_stride != sizeof(uint32_t) * 4) continue;
+                    uint32_t chunk_header = UINT32_MAX;
+                    std::memcpy(&chunk_header,
+                        batch->binding_table.data() + static_cast<size_t>(range->binding_id) * batch->binding_stride
+                            + sizeof(uint32_t), sizeof(uint32_t));
+                    data.lod_debug_rows.emplace_back(chunk_header,
+                        item.desc.lod_level >= 0 ? static_cast<uint32_t>(item.desc.lod_level) : 0xFu);
+                    break;
+                }
+            }
+            std::sort(data.lod_debug_rows.begin(), data.lod_debug_rows.end(),
+                [](const glm::uvec2 & a, const glm::uvec2 & b) { return a.x < b.x; });
+        }
+        if (data.gpu_command_capacity == 0) {
+            data.d_draw_commands = nullptr;
+            data.d_renderable_chunk_indices = nullptr;
+            return;
+        }
+
+        data.d_draw_commands = RDGBuffer::Create(
+            RHIBufferUsageFlagBits::kStorage | RHIBufferUsageFlagBits::kIndirect,
+            sizeof(RHIDrawIndexedIndirectCommand) * data.gpu_command_capacity);
+        data.d_draw_commands->SetName("GigaVoxelVCDrawCommandsBuffer");
+        data.d_renderable_chunk_indices = RDGBuffer::Create(
+            RHIBufferUsageFlagBits::kStorage, sizeof(uint32_t) * 4 * data.gpu_command_capacity);
+        data.d_renderable_chunk_indices->SetName("GigaVoxelVCRenderableChunkIndexBuffer");
+        // Every sparse slot must contain a command even when its producer is
+        // skipped. Pool contents are not valid indirect commands.
+        Helpers::Clear(builder, data.d_draw_commands.Raw(), 0);
+        Helpers::Clear(builder, data.d_renderable_chunk_indices.Raw(), 0);
+        for (uint32_t pipeline = 0; pipeline < batches.size(); ++pipeline) {
+            const auto * batch = batches[pipeline];
+            if (!batch) continue;
+            const uint32_t first_output = pipeline == 0 ? 0 : opaque_capacity;
+            view->upload_context_.Add(data.d_renderable_chunk_indices.Raw(), batch->binding_table.data(),
+                batch->binding_table.size(), static_cast<size_t>(first_output) * sizeof(uint32_t) * 4);
+            Render_CullDrawBatch(view, builder, *batch, ctx.d_draw_item_cull_data.Raw(),
+                data.d_draw_commands.Raw(), first_output, first_output);
+        }
+        view->upload_context_.AddExtraBarrier(data.d_draw_commands.Raw());
+        view->upload_context_.AddExtraBarrier(data.d_renderable_chunk_indices.Raw());
+        if (collect_lod_debug && !data.lod_debug_rows.empty()) {
+            data.d_lod_debug_rows = RDGBuffer::Create(
+                RHIBufferUsageFlagBits::kStorage, sizeof(glm::uvec2) * data.lod_debug_rows.size());
+            data.d_lod_debug_rows->SetName("GigaVoxelLODDebugRows");
+            view->upload_context_.Add(data.d_lod_debug_rows.Raw(), data.lod_debug_rows.data(),
+                sizeof(glm::uvec2) * data.lod_debug_rows.size());
+            view->upload_context_.AddExtraBarrier(data.d_lod_debug_rows.Raw());
+        }
+        return;
+    }
+    if (CVar_DrawRegistryEnable.Get()) {
+        std::array<const DrawBatch *, 2> batches {};
+        for (const auto & batch : draw_registry_.GetBatches()) {
+            if (!batch.active || batch.retired || batch.source_type != DrawSourceType::kGigaVoxelExactChunk
+                || batch.pass_family != DrawPassFlags(DrawPassFlagBits::kMainRaster)
+                || batch.pipeline_key >= batches.size()) continue;
+            batches[batch.pipeline_key] = &batch;
+        }
+        const uint32_t opaque_capacity = batches[0]
+            ? static_cast<uint32_t>(batches[0]->ranges_by_binding.size()) : 0;
+        const uint32_t masked_capacity = batches[1]
+            ? static_cast<uint32_t>(batches[1]->ranges_by_binding.size()) : 0;
+        data.opaque_command_count = opaque_capacity;
+        const uint32_t command_capacity = opaque_capacity + masked_capacity;
+        if (command_capacity == 0) {
+            data.d_draw_commands = nullptr;
+            data.d_renderable_chunk_indices = nullptr;
+            return;
+        }
+
+        data.draw_invocation_sorting_headers.resize(command_capacity);
+        std::unordered_set<DrawItemId> debug_items;
+        for (uint32_t pipeline = 0; pipeline < batches.size(); ++pipeline) {
+            const auto * batch = batches[pipeline];
+            if (!batch) continue;
+            const uint32_t first_output = pipeline == 0 ? 0 : opaque_capacity;
+            for (uint32_t binding_id = 0; binding_id < batch->ranges_by_binding.size(); ++binding_id) {
+                const uint32_t output_index = first_output + binding_id;
+                auto & header = data.draw_invocation_sorting_headers[output_index];
+                if (batch->binding_stride == sizeof(uint32_t) * 4
+                    && batch->binding_table.size() >= (static_cast<size_t>(binding_id) + 1) * batch->binding_stride) {
+                    std::memcpy(&header.renderable_index,
+                        batch->binding_table.data() + static_cast<size_t>(binding_id) * batch->binding_stride,
+                        sizeof(uint32_t) * 3);
+                }
+                header.indirect_command.first_instance = output_index;
+                const DrawRangeId range_id = batch->ranges_by_binding[binding_id];
+                const auto * range = draw_registry_.GetRange(range_id);
+                if (!range || !range->active || range->retired
+                    || !ctx.main_visible_set.IsItemVisible(range->item_id)) continue;
+                header.indirect_command = draw_registry_.MakeRangeCommand(*range);
+                header.indirect_command.first_instance = output_index;
+                ++(pipeline == 0 ? data.visible_opaque_command_count : data.visible_masked_command_count);
+                if (collect_lod_debug && debug_items.insert(range->item_id).second) {
+                    const auto * item = draw_registry_.GetItem(range->item_id);
+                    data.lod_debug_rows.emplace_back(header.global_chunk_index,
+                        item && item->desc.lod_level >= 0 ? static_cast<uint32_t>(item->desc.lod_level) : 0xFu);
+                }
+            }
+        }
+
+        data.d_draw_commands = RDGBuffer::Create(
+            RHIBufferUsageFlagBits::kIndirect,
+            sizeof(RHIDrawIndexedIndirectCommand) * command_capacity);
+        data.d_draw_commands->SetName("GigaVoxelVCDrawCommandsBuffer");
+        data.d_renderable_chunk_indices = RDGBuffer::Create(
+            RHIBufferUsageFlagBits::kStorage, sizeof(uint32_t) * 4 * command_capacity);
+        data.d_renderable_chunk_indices->SetName("GigaVoxelVCRenderableChunkIndexBuffer");
+        data.draw_indirect_commands.reserve(command_capacity);
+        auto * renderable_chunk = static_cast<uint32_t *>(view->temp_allocator_.Allocate(
+            static_cast<size_t>(command_capacity) * sizeof(uint32_t) * 4));
+        for (auto [i, header] : std::views::enumerate(data.draw_invocation_sorting_headers)) {
+            data.draw_indirect_commands.push_back(header.indirect_command);
+            renderable_chunk[i * 4] = header.renderable_index;
+            renderable_chunk[i * 4 + 1] = header.global_chunk_index;
+            renderable_chunk[i * 4 + 2] = header.subchunk_index;
+            renderable_chunk[i * 4 + 3] = 0;
+        }
+        view->upload_context_.Add(data.d_draw_commands.Raw(), data.draw_indirect_commands.data(),
+            sizeof(RHIDrawIndexedIndirectCommand) * command_capacity);
+        view->upload_context_.Add(data.d_renderable_chunk_indices.Raw(), renderable_chunk,
+            static_cast<size_t>(command_capacity) * sizeof(uint32_t) * 4);
+        view->upload_context_.AddExtraBarrier(data.d_draw_commands.Raw());
+        view->upload_context_.AddExtraBarrier(data.d_renderable_chunk_indices.Raw());
+
+        if (collect_lod_debug && !data.lod_debug_rows.empty()) {
+            std::sort(data.lod_debug_rows.begin(), data.lod_debug_rows.end(),
+                [](const glm::uvec2 & a, const glm::uvec2 & b) { return a.x < b.x; });
+            data.d_lod_debug_rows = RDGBuffer::Create(
+                RHIBufferUsageFlagBits::kStorage, sizeof(glm::uvec2) * data.lod_debug_rows.size());
+            data.d_lod_debug_rows->SetName("GigaVoxelLODDebugRows");
+            view->upload_context_.Add(data.d_lod_debug_rows.Raw(), data.lod_debug_rows.data(),
+                sizeof(glm::uvec2) * data.lod_debug_rows.size());
+            view->upload_context_.AddExtraBarrier(data.d_lod_debug_rows.Raw());
+        }
+        return;
+    }
     // TODO per-subchunk culling for VC.
     // The subchunks that hold a non-opaque triangle are appended after the
     // opaque ones: the raster pass draws the two ranges with its two pipelines.
@@ -174,6 +346,8 @@ void Renderer::Render_PrepareGigaVoxel(RendererView * view, [[maybe_unused]] Ren
     };
     SpawnDraws();
     data.opaque_command_count = static_cast<uint32_t>(data.draw_invocation_sorting_headers.size());
+    data.visible_opaque_command_count = data.opaque_command_count;
+    data.visible_masked_command_count = static_cast<uint32_t>(masked_headers.size());
     data.draw_invocation_sorting_headers.insert(data.draw_invocation_sorting_headers.end(),
                                                  masked_headers.begin(), masked_headers.end());
 
@@ -242,7 +416,11 @@ void Renderer::Render_PrepareGigaVoxel(RendererView * view, [[maybe_unused]] Ren
 // =============================================================================
 void Renderer::Render_DrawGigaVoxelVC(RendererView * view, RenderGraphBuilder & builder) {
     auto & data = ctx.giga_voxel_vc;
-    if (data.draw_indirect_commands.empty()) return;
+    const bool gpu_culling = CVar_DrawRegistryEnable.Get() && CVar_DrawRegistryGPUCulling.Get();
+    if (gpu_culling && !CVar_DrawRegistryGPUDraw.Get()) return;
+    const uint32_t command_capacity = gpu_culling
+        ? data.gpu_command_capacity : static_cast<uint32_t>(data.draw_indirect_commands.size());
+    if (command_capacity == 0) return;
 
     RDGSectionGuard section_guard(builder, "Render_DrawGigaVoxelVC");
     auto * heap = GigaVoxel::GetGlobalGeometryHeap();
@@ -292,8 +470,7 @@ void Renderer::Render_DrawGigaVoxelVC(RendererView * view, RenderGraphBuilder & 
 
     // The subchunks that hold a non-opaque triangle: the rest of the command
     // buffer, drawn two-sided by the pass that tests the atlas texel.
-    const uint32_t masked_count =
-        static_cast<uint32_t>(data.draw_indirect_commands.size()) - data.opaque_command_count;
+    const uint32_t masked_count = command_capacity - data.opaque_command_count;
     if (masked_count == 0) return;
 
     auto masked_params = builder.Allocate<DrawGigaVoxelMaskedShader::Params>();

@@ -33,14 +33,20 @@ public:
 
     static void CopyBuffer(RenderGraphBuilder & builder, RDGBuffer * src, RDGBuffer * dst, size_t size = SIZE_MAX, size_t src_offset = 0, size_t dst_offset = 0);
 
-    static TRef<RDGBuffer> SpawnDrawIndirectCommand (RenderGraphBuilder & builder, BufferPtrOrUint vertex_count, BufferPtrOrUint instance_count = 1, uint32_t first_vertex = 0, uint32_t first_instance = 0) ;
+    // The max counts are mandatory capacities of the lists consumed by the
+    // indirect command. A GPU counter above its capacity produces an empty command.
+    static TRef<RDGBuffer> SpawnDrawIndirectCommand (RenderGraphBuilder & builder, BufferPtrOrUint vertex_count,
+        BufferPtrOrUint instance_count, uint32_t max_vertex_count, uint32_t max_instance_count,
+        uint32_t first_vertex = 0, uint32_t first_instance = 0) ;
 
     // Spawn a pass that creates a dispatch indirect command with the specified number of thread groups (up divided by up_divisor).
-    static TRef<RDGBuffer> SpawnDispatchIndirectCommand1D (RenderGraphBuilder & builder, RDGBuffer * count_buffer, uint32_t up_divisor = 1);
+    static TRef<RDGBuffer> SpawnDispatchIndirectCommand1D (RenderGraphBuilder & builder, RDGBuffer * count_buffer,
+        uint32_t max_count, uint32_t up_divisor = 1);
 
     // Spawn a pass that creates a trace rays indirect command for 1D ray tracing.
     // @param trace_rays_2 Whether to use DispatchRays2 (with a modified dispatch command structure and a newer graphics API)
-    static TRef<RDGBuffer> SpawnTraceRaysIndirectCommand1D (RenderGraphBuilder & builder, RDGShader * ray_tracing_shader, RDGBuffer * count_buffer, bool trace_rays_2 = false) ;
+    static TRef<RDGBuffer> SpawnTraceRaysIndirectCommand1D (RenderGraphBuilder & builder, RDGShader * ray_tracing_shader,
+        RDGBuffer * count_buffer, uint32_t max_count, bool trace_rays_2 = false) ;
 
     template<CShaderType T>
     FORCEINLINE static RDGPass * AddComputePass(RenderGraphBuilder & builder, T * shader, typename T::ShaderParameters * params, uint32_t x = 1, uint32_t y = 1, uint32_t z = 1, RDGPassFlags flags = {}) {

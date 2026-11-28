@@ -16,6 +16,7 @@
 #include <rdg/rdg_fwd.h>
 #include <renderer/mi_renderer_fwd.h>
 #include <renderer/mi_camera.h>
+#include <renderer/mi_cull_view.h>
 #include <renderer/mi_cvar.h>
 
 #include "mi_aabb.h"
@@ -89,6 +90,8 @@ struct RendererView {
     void SetupDebugCommonShaderParameters (RenderGraphBuilder & builder);
 
     Camera camera_ {};
+    // Persistent culling state for the main camera. Other views own independent instances.
+    CullView main_cull_view_ {};
 
     uint32_t film_width_ {};
     uint32_t film_height_ {};
@@ -105,6 +108,8 @@ struct RendererView {
 
     // HiZ buffer
     TRef<RDGTexture> hzb_;
+    // Farthest-depth pyramid used only by conservative history occlusion tests.
+    TRef<RDGTexture> far_hzb_;
     // Mipmapped G_flags_ using bitwise OR, has the same dimensions as hzb_
     TRef<RDGTexture> or_flags_;
 
@@ -217,10 +222,13 @@ struct RendererView {
         TRef<RHIBuffer> traced_ray_origins_rhi_;
         TRef<RHIBuffer> traced_ray_directions_rhi_;
         TRef<RHIBuffer> traced_ray_states_rhi_;
+        uint32_t traced_ray_capacity_ = 0;
+        bool traced_ray_count_needs_clear_ = true;
 
         // Visualizing a series of spatial positions in the scene
         TRef<RDGBuffer> visualize_spatial_positions_count;
         TRef<RDGBuffer> visualize_spatial_positions;
+        uint32_t visualize_spatial_positions_capacity_ = 0;
 
         void CreateTracedRayBuffers (RenderGraphBuilder & builder, uint32_t max_num_rays);
         void CreateVisualizeSpatialPositionsBuffers (RenderGraphBuilder & builder, uint32_t max_num_positions);
@@ -238,7 +246,8 @@ struct RendererView {
     BatchedUploadContext upload_context_;
 
     // Temporaries allocated for the frame
-    TOneTimeLinearAllocator<> temp_allocator_;
+    // Indirect binding tables can exceed the 512 KiB default block.
+    TOneTimeLinearAllocator<2 * 1024 * 1024> temp_allocator_;
 
     // Generated view common parameters (for this frame)
     ViewCommonShaderParameters * view_common_params_;

@@ -21,8 +21,10 @@ public:
         SHADER_RESOURCE_PARAMETER(Texture2D, InDepthBuffer)
         SHADER_RESOURCE_PARAMETER(Texture2D, InFlagsBuffer)
         SHADER_RESOURCE_PARAMETER(RWTexture2D, RWInHiZBuffer)
+        SHADER_RESOURCE_PARAMETER(RWTexture2D, RWInFarHiZBuffer)
         SHADER_RESOURCE_PARAMETER(RWTexture2D, RWInOrFlagsBuffer)
         SHADER_RESOURCE_PARAMETER(RWTexture2D, RWOutHiZBuffer)
+        SHADER_RESOURCE_PARAMETER(RWTexture2D, RWOutFarHiZBuffer)
         SHADER_RESOURCE_PARAMETER(RWTexture2D, RWOutOrFlagsBuffer)
         SHADER_RESOURCE_PARAMETER(SamplerState, PointEdgeSampler)
     END_SHADER_PARAMETERS()
@@ -71,6 +73,14 @@ void Renderer::Render_ComputeHiZBuffer(
         }
     );
     view->hzb_->SetName("HiZBuffer");
+    view->far_hzb_ = RDGTexture::Create(
+        RHITextureDesc {
+            RHITextureType::k2D, RHITextureDimensions {hiz_dimensions, hiz_dimensions, 1u},
+            hiz_levels, 1u, PixelFormatType::kR32_FLOAT,
+            RHITextureUsageFlagBits::kUnorderedAccess | RHITextureUsageFlagBits::kShaderResource
+        }
+    );
+    view->far_hzb_->SetName("FarHiZBuffer");
     view->or_flags_ = RDGTexture::Create(
         RHITextureDesc {
             RHITextureType::k2D, RHITextureDimensions {hiz_dimensions, hiz_dimensions, 1u},
@@ -91,10 +101,14 @@ void Renderer::Render_ComputeHiZBuffer(
         params->InFlagsBuffer = view->g_buffer_->G_flags_.Raw();
         params->RWInHiZBuffer = level == 0 ? nullptr : view->hzb_.Raw();
         params->RWInHiZBuffer.mip_level = level == 0 ? 0 : (level - 1);
+        params->RWInFarHiZBuffer = level == 0 ? nullptr : view->far_hzb_.Raw();
+        params->RWInFarHiZBuffer.mip_level = level == 0 ? 0 : (level - 1);
         params->RWInOrFlagsBuffer = level == 0 ? nullptr : view->or_flags_.Raw();
         params->RWInOrFlagsBuffer.mip_level = level == 0 ? 0 : (level - 1);
         params->RWOutHiZBuffer = view->hzb_.Raw();
         params->RWOutHiZBuffer.mip_level = level;
+        params->RWOutFarHiZBuffer = view->far_hzb_.Raw();
+        params->RWOutFarHiZBuffer.mip_level = level;
         params->RWOutOrFlagsBuffer = view->or_flags_.Raw();
         params->RWOutOrFlagsBuffer.mip_level = level;
         auto groups = glm::uvec2(
@@ -109,6 +123,8 @@ void Renderer::Render_ComputeHiZBuffer(
             }
         )->SetName("ComputeHiZBuffer Level " + std::to_string(level));
     }
+
+    view->main_cull_view_.CaptureHistory(view->hzb_, view->far_hzb_, view->or_flags_);
 
     if (view->film_width_ == 0 || view->film_height_ == 0) return;
     const uint64_t frame_index = RHI::Get().GetFrameIndex();

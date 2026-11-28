@@ -19,6 +19,8 @@
 #include "renderer/mi_renderer_view.h"
 #include "renderer/mi_renderer_export.h"
 #include "renderer/mi_async_streamer.h"
+#include "renderer/mi_draw_registry.h"
+#include "renderer/mi_draw_registry_adapter.h"
 #include "renderer/mi_camera.h"
 #include "renderer/mi_console.h"
 #include "renderer/mi_renderer_fwd.h"
@@ -40,6 +42,11 @@ enum class PostProcessingFlagBits : unsigned {
 MAKE_FLAGS(PostProcessing);
 
 struct AtmosphereUB;
+
+extern CVar<bool> CVar_DrawRegistryEnable;
+extern CVar<bool> CVar_DrawRegistryGPUCulling;
+extern CVar<bool> CVar_DrawRegistryGPUDraw;
+extern CVar<bool> CVar_DrawRegistryHistoryHiZ;
 
 // Integrated with scene resource management... Maybe I'll separate it later
 class Renderer : public NonCopyable, public NonMovable {
@@ -70,6 +77,14 @@ public:
         return async_streamer_;
     }
 
+    FORCEINLINE DrawRegistry & GetDrawRegistry () {
+        return draw_registry_;
+    }
+
+    FORCEINLINE const DrawRegistry & GetDrawRegistry () const {
+        return draw_registry_;
+    }
+
     Console& GetConsole() { return console_; }
 
     FORCEINLINE void DrawTextureToOutput (
@@ -97,8 +112,8 @@ public:
     // Subchunk draws of the GigaVoxel raster pass of this frame: the opaque
     // ones, and the ones that test an alpha mask. Render thread only.
     FORCEINLINE void GetGigaVoxelVCDrawCounts (uint32_t & opaque, uint32_t & masked) const {
-        opaque = ctx.giga_voxel_vc.opaque_command_count;
-        masked = static_cast<uint32_t>(ctx.giga_voxel_vc.draw_indirect_commands.size()) - opaque;
+        opaque = ctx.giga_voxel_vc.visible_opaque_command_count;
+        masked = ctx.giga_voxel_vc.visible_masked_command_count;
     }
 
 protected:
@@ -128,6 +143,11 @@ protected:
 
     void Render_PrepareStaticMeshes (
         RendererView * view, RenderGraphBuilder & builder
+    );
+    void Render_CullDrawBatch(
+        RendererView * view, RenderGraphBuilder & builder, const DrawBatch & batch,
+        RDGBuffer * item_cull_data, RDGBuffer * output_commands,
+        uint32_t output_command_offset, uint32_t output_first_instance
     );
     void Render_DrawDeferredStaticMeshes (
         RendererView * view, RenderGraphBuilder & builder
@@ -359,7 +379,17 @@ protected:
     // TODO: isolate ctx as renderer-implementation internal context struct
     struct FrameContext {
         std::vector<TRef<Renderable>> visible_renderables;
+        VisibleSet main_visible_set;
+        TRef<RDGBuffer> d_draw_item_cull_data;
         struct StaticMeshes {
+            struct GPUDrawBatchSpan {
+                RHIBuffer * vertex_buffer;
+                RHIBuffer * index_buffer;
+                RHICullModeType cull_mode;
+                uint32_t first_command;
+                uint32_t command_count;
+            };
+            std::vector<GPUDrawBatchSpan> gpu_draw_batches;
             std::vector<DrawInvocationSortingHeader> draw_invocation_sorting_headers;
             std::vector<RHIDrawIndexedIndirectCommand> draw_indirect_commands;
             // Indirect draw commands (device side)
@@ -376,6 +406,9 @@ protected:
             // back-face culling, by the pass that tests the atlas texel of
             // each pixel.
             uint32_t opaque_command_count = 0;
+            uint32_t visible_opaque_command_count = 0;
+            uint32_t visible_masked_command_count = 0;
+            uint32_t gpu_command_capacity = 0;
             // Indirect draw commands (device side), bound to a single global index uber buffer.
             TRef<RDGBuffer> d_draw_commands;
             // (RenderableIndex, GlobalChunkIndex) per draw, for the VS.
@@ -402,6 +435,8 @@ protected:
 
     TRef<DeviceBindlessResourceAllocator> device_allocator_;
     TRef<RDGResourcePool> pool_;
+    DrawRegistry draw_registry_;
+    std::unique_ptr<DrawRegistryAdapter> draw_registry_adapter_;
     AsyncStreamer async_streamer_;
 
     // Sampling related resources

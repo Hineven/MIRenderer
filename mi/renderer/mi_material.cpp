@@ -10,6 +10,7 @@
 #include <rdg/rdg_helper.h>
 
 #include <renderer/mi_renderer.h>
+#include <renderer/mi_static_mesh.h>
 #include <renderer/mi_texture.h>
 #include <renderer/mi_resource_allocator.h>
 
@@ -32,24 +33,34 @@ Material::~Material() {
 
 }
 
+void Material::SetDirty(bool dirty) {
+    if (tracker_ && !dirty_ && dirty) {
+        tracker_->OnObjectTurnedDirty(this);
+    }
+    if (dirty) {
+        for (auto * mesh : static_meshes_) mesh->SetDirty(true);
+    }
+    dirty_ = dirty;
+}
+
 void Material::SetAlbedoTexture(Texture * texture) {
     albedo_texture_ = texture;
-    dirty_ = true;
+    SetDirty();
 }
 
 void Material::SetNormalTexture(Texture * texture) {
     normal_texture_ = texture;
-    dirty_ = true;
+    SetDirty();
 }
 
 void Material::SetMetallicRoughnessTexture(Texture * texture) {
     metallic_roughness_texture_ = texture;
-    dirty_ = true;
+    SetDirty();
 }
 
 void Material::SetEmissiveTexture(Texture * texture) {
     emissive_texture_ = texture;
-    dirty_ = true;
+    SetDirty();
 }
 
 MaterialHeader Material::PackMaterialHeader() const {

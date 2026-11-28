@@ -759,7 +759,8 @@ void Renderer::Render_BuildLightStructure (RendererView * view, RenderGraphBuild
 
     {
         auto shader = lib.GetShader<InjectLightsShader>(ini);
-        auto cmd = Helpers::SpawnDispatchIndirectCommand1D(builder, ls->active_grid_count.Raw(), RHI::Get().GetDeviceProperties().wave_size);
+        auto cmd = Helpers::SpawnDispatchIndirectCommand1D(builder, ls->active_grid_count.Raw(),
+            static_cast<uint32_t>(CVar_MaxNumActiveLightGrids.Get()), RHI::Get().GetDeviceProperties().wave_size);
         Helpers::AddComputeIndirectPass(builder, shader, common_params, cmd.Raw());
     }
 }

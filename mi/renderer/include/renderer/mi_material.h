@@ -8,6 +8,7 @@
 #define MI_MATERIAL_H
 
 #include <string>
+#include <unordered_set>
 #include <glm/vec3.hpp>
 
 #include <core/common.h>
@@ -59,6 +60,7 @@ protected:
 class Material : public NonMovable, public RefCounted<> {
 public:
     friend class DeviceMaterial;
+    friend class StaticMesh;
 
     void SetAlbedoTexture(Texture * texture);
     FORCEINLINE Texture * GetAlbedoTexture () const {
@@ -122,12 +124,7 @@ public:
     FORCEINLINE bool IsDirty () const {
         return dirty_;
     }
-    FORCEINLINE void SetDirty (bool dirty = true) {
-        if (tracker_ && !dirty_ && dirty) {
-            tracker_->OnObjectTurnedDirty(this);
-        }
-        dirty_ = dirty;
-    }
+    void SetDirty (bool dirty = true);
 
     FORCEINLINE const std::string & GetName () const {
         return name_;
@@ -196,6 +193,10 @@ protected:
 
 
     DirtyTracker<Material> * tracker_ {};
+
+    // StaticMesh owns the material references. These non-owning back references
+    // propagate raster-affecting material changes to the mesh revision.
+    std::unordered_set<StaticMesh *> static_meshes_;
 
     bool dirty_ {true};
 

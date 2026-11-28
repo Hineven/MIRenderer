@@ -1,7 +1,7 @@
 # 通用 DrawRegistry 与 History HiZ Culling 实现计划
 
 > 本文是太阳阴影贴图改造的前置工作计划，目标是在 renderer 层建立跨 GigaVoxel、StaticMesh 和未来 instance 的通用绘制数据与剔除机制。
-> 当前只确定实现结构、资源契约和验收顺序，尚未开始实现。
+> 2026-11-28：阶段 0 到 4 的主体实现已经落地，部分动态更新和时序回归仍待补。当前状态、实测结果和未解决问题见第 11 节。
 >
 > 本文中的「节点」是可以独立剔除的逻辑绘制单元。GigaVoxel 的一个 Exact Chunk 或一个 LFC LOD Node 都是节点，subchunk 是节点内部的 DrawRange，不强制成为独立节点。
 
@@ -41,7 +41,7 @@
     -> 现有 VS/PS 使用稳定的 binding 数据
 ```
 
-现有 `Render_ComputeHiZBuffer` 在主光栅之后生成 `hzb_` 和 `or_flags_`。通用 History HiZ 直接使用这份数据，不另建深度金字塔。
+现有 `Render_ComputeHiZBuffer` 在主光栅之后生成 `hzb_` 和 `or_flags_`。其中 `hzb_` 保存最近深度，继续供 SSRT 使用；通用 History HiZ 使用同一组 pass 生成的独立 `far_hzb_`，保存最远深度，供保守的完全遮挡判定使用。
 
 现有 LFC resolve 使用的 CPU `RasterDepthBoundsSnapshot` 和 `IsGigaVoxelLFCAABBFullyOccluded` 暂时保留。它是 LOD resolve 的专用路径，不与通用 DrawRegistry culling 合并为另一套并行机制。通用 culling 的 AABB HiZ 测试要和它做结果对照。
 
@@ -219,12 +219,14 @@ CullView
     view_id / view_kind
     current_view_state
     previous_view_state
-    view_revision / frame_index
+    view_revision / raster_serial
     HistoryHiZ 及其视图状态
     history_validity
 ```
 
-主相机的 CullView 由 RendererView 持有。未来每个阴影层级有自己的 CullView，并和对应 SunShadowFrame 的 active/build 状态关联。
+主相机的 CullView 由 RendererView 持有。每个阴影层级有自己的 CullView，并和对应 `SunShadowClipmap` 层级状态关联。
+
+`raster_serial` 是该视图的光栅序号，只在实际执行此视图的一次光栅时递增。主视图通常每个全局帧递增一次，阴影视图仅在本层参与 interleaved 光栅更新时递增。全局 `frame_index` 只用于诊断和跨系统对齐，不参与 History 年龄计算。
 
 一个 CullView 可以服务多个 pass_family。不同 pass 的 DrawVariant 和 DrawBatch 在 culling 之后分别生成。
 
@@ -234,20 +236,22 @@ CullView
 
 ```text
 HistoryHiZ
-    hiz_texture
+    hiz_texture                 最近深度，保留给既有用途
+    far_hiz_texture             最远深度，用于完全遮挡判定
     or_flags_texture
     camera_state / world_to_ndc_reversed_z
     viewport / film_dimensions
-    frame_index / view_revision
+    raster_serial / view_revision
     valid
 ```
 
-- 深度来源沿用当前 `hzb_` 和 `or_flags_`。
+- 深度来源沿用当前 `hzb_`、`far_hzb_` 和 `or_flags_`，遮挡测试读取 `far_hzb_`。
 - 当前帧主光栅完成后，由 `Render_ComputeHiZBuffer` 生成新的 HiZ。
-- 帧末将这份 HiZ 的持久引用和当前相机状态保存到 CullView 的历史槽。
-- 下一帧 culling 读取历史槽，当前帧继续生成新的 HiZ。
+- 该视图一次光栅完成后，将这份 HiZ 的持久引用、拍摄时的视图状态和当前 `raster_serial` 保存到历史槽。
+- 下一次该视图光栅的 culling 读取历史槽，本次光栅继续生成新的 HiZ。主视图的两次光栅通常相邻，阴影视图的两次光栅可以间隔任意数量的全局帧。
+- `max_history_raster_age` 比较当前与历史 `raster_serial` 的差值。视图未光栅时 History 不会因主视图前进而老化。
 - 历史资源使用持久 RDG 引用和 `SetExport` 或等价的 RHI 持久资源路径，不能保存一个已经失效的当帧指针。
-- 历史深度只读，不能在生成它的同一帧同时作为当前帧 culling 的历史输入。
+- 历史深度只读，不能在生成它的同一次光栅中同时作为当前 culling 的历史输入。
 
 ### 6.3 History HiZ 的保守测试
 
@@ -270,11 +274,11 @@ HistoryHiZ
 - 投影、FOV、viewport、near/far 或深度约定改变。
 - 世界原点或坐标参考系改变。
 - 历史纹理尺寸、格式或相机状态不匹配。
-- 历史数据尚未生成或已超过允许的帧龄。
+- 历史数据尚未生成或已超过允许的光栅年龄。
 
 相机静止或满足兼容条件时，优先使用历史测试。相机重投影可以作为后续优化，但必须先通过运动和 disocclusion 场景验证，不能在第一版中用不可靠的历史结果替换保守保留。
 
-DrawItem 的 bounds、transform 或 generation 改变时，该 item 按未知状态处理，不使用旧的 item 级判断。HiZ 纹理本身是否失效由视图状态决定。
+DrawItem 的 bounds、transform 或 generation 改变时，更新当前帧的 culling 输入。几何变化不使整帧 History 失效；History 是否可用只由视图和历史资源状态决定。短暂假剔除可以在后续帧收敛，优先避免流送和 LOD 变化引起整帧退回视锥剔除。HiZ 纹理本身的失效条件不变。
 
 ## 7. 通用 culling 和命令输出
 
@@ -411,7 +415,7 @@ History HiZ 对照必须同时保留：
 - 当前 candidate、可见 item、可见 range、零命令和 overflow 数量。
 - 每个 batch 的 command 数和固定容量扫描数量。
 - active/tombstone slot 数量和压缩次数。
-- History HiZ 有效帧比例、遮挡数、未知数、失效原因和帧龄。
+- History HiZ 有效光栅比例、遮挡数、未知数、失效原因和光栅年龄。
 - 主线程、渲染线程、RHI 线程和 GPU 分段时间。
 
 调试输出至少支持按 item_id、LOD Node、batch 和 CullView 导出，能够定位一个错误剔除来自哪个节点、哪个视图和哪一份历史数据。
@@ -426,3 +430,65 @@ History HiZ 对照必须同时保留：
 4. 按自己的更新相机状态管理 History HiZ。
 
 阴影不会改变 DrawRegistry 的候选集合，也不需要重新遍历 LOD 树。太阳阴影的具体光照、march 和帧交换仍在 `SUN_SHADOW_MAP_PLAN.md` 中实施。
+
+## 11. 实施状态与验收记录（2026-11-28）
+
+### 11.1 当前实现
+
+- 阶段 0 到 4 的主体实现已经落地。GigaVoxel 适配器按 dirty chunk 更新 registry，StaticMesh 按实例和 mesh revision 更新；主光栅支持 CPU 参考输出、GPU compute culling 和真实 GPU indirect draw。`StaticMesh` 在添加和移除 primitive 时登记材质反向引用，材质 dirty 会推进 mesh raster revision，因此 forward/double-sided 变化可以触发 DrawBatch 迁移。
+- History 使用独立的 `far_hzb_`，不改动 SSRT 使用的最近深度 `hzb_`。第 0 层的有效尺寸按 `(film_dimensions + 1) / 2` 计算，不能用 padded HiZ 尺寸反推。
+- `tests/renderer/test_cull_view.cpp` 创建了额外的正交 CullView，覆盖 128×128 m，使用 reversed-Z。两个 CPU-only smoke 分别检查共享 registry 的独立 item/range 输出和独立 History 生命周期，后者也覆盖 viewport 失效与重新捕获。
+- 默认开关保持为：
+
+```text
+r.draw_registry.enable = true
+r.draw_registry.gpu_culling = false
+r.draw_registry.gpu_draw = false
+r.draw_registry.history_hiz = false
+```
+
+### 11.2 异常调查的观察与处理
+
+观察：异常时间接命令里出现过 `[5994, 4713, ...]` 等与当前 range 无关的旧数据，也有异常大的 `instance_count`。cull 执行时读到的 mirror 与整图结束后导出的本帧 range 不一致。把 pool 的尾部当有效命令也曾造成误判，后续探针统一按 `list_rdg_resources()` 在分配前记录的逻辑 `size_bytes` 截断。
+
+解释：pass 建立顺序和修复后的对照支持上传逆序这一原因。`Render_CullDrawBatch` 在 prepare 阶段创建 compute pass，而 item/range 原本等待稍后的 `BatchedUploadBuffers`；实际执行顺序使 cull 读到上一帧或 pool 中的旧数据。
+
+处理：item/range mirror 改为 cull 前显式 `Helpers::UploadWithRDG()`。command 和 binding payload 先清零，CPU 与 GPU 校验索引范围、item id、`instance_count`、`FirstInstance` 和逻辑输出容量。公共 indirect dispatch/trace/draw 发射器增加必填工作量上限，避免坏 counter 放大成无界 GPU 工作量。当前主光栅每命令只接受一个实例，异常命令写零。
+
+`mi/rdg/rdg_builder.cpp` 仍从 moved-from 的 `culled_edges` / `culled_pass_heads` 读取前驱计数。一次全局调度改动已经撤回；该问题需要独立图调度测试和单独修复，本轮没有解决。
+
+### 11.3 正确性观察
+
+以下为 2026-11-28 的 RelWithDebInfo 单次或同会话对照，机位限制在原点和 `(100, 600, 0)`。这些结果只覆盖列出的路径。
+
+- MacroMC compute-only 对照：14,984 条非零 GPU 命令与对应 range 的五个命令字段全部一致，非零命令的 `instance_count` 都为 1。
+- StaticMesh compute-only 对照：deferred 11/11 一致；forward 0/0，当次没有 forward 命令。
+- StaticMesh 与 MacroMC 的真实 GPU indirect draw 对 legacy：本次导出的 visibility/depth 都是零差异。
+- 两者开启 History 后，本次 visibility/depth 也是零差异。MacroMC 额外两帧以及移动到 `(100, 600, 0)` 后的首轮和重新收敛帧仍为零差异。
+- History 第 0 层坐标修正前，一次 MacroMC 对照有 169,636 个不一致像素；修正后上述复测为零差异。一次中间运行仍有 594 个，最终完整复测没有复现。
+- `renderer_cull_view_test` 的 2 个 smoke 通过；`renderer_giga_voxel_streaming_test` 的 12 个 cases 通过。
+- `temp/pq/viewer_culling_dynamic_cmd.py` 在 640×360、suspended、compute-only 条件下完成 7 组小 buffer 对照：baseline、两次 transform、hide、reveal、material 切换和恢复，CPU/GPU 可见性及非零命令字段全部一致，异常 `instance_count` 为 0。hide 时 deferred 从 11 降为 10，reveal 恢复；forward/double-sided 时 deferred 从 11 降为 9、forward 从 0 增为 2，恢复后回到 11/0。slot 容量因 tombstone 增长，不作为必须恢复的指标。
+- suspended 的 StaticMesh 全屏 baseline 也曾得到 visibility/depth 零差异。一组非 suspended 对照在两次导出之间发生视角改变，数据已废弃，不能用于判断 culling。
+- 上述修复后运行没有观测到 device lost。其他场景和更长运行时间未覆盖。
+
+### 11.4 性能观察
+
+`temp/pq/culling_perf.py` 在同一会话里采样，单位为 ms，取稳定窗口 median：
+
+| 模式 | render thread | frame | GPU |
+| --- | ---: | ---: | ---: |
+| legacy | 4.476 | 10.507 | 9.671 |
+| registry CPU | 4.430 | 9.027 | 8.199 |
+| registry GPU | 3.704 | 9.230 | 8.491 |
+| registry GPU + History | 3.668 | 9.277 | 8.475 |
+
+各模式的流送集合不同，GPU draw count 当前只是 active range 上限，不是 History 后的真实可见数。这组读数不能用来宣称总体性能收益，也不足以改变默认开关。
+
+### 11.5 待补验收与后续决策
+
+- StaticMesh geometry 内容变化和实例删除。viewer 的 `RemoveRenderableNodeByIndex` 目前仍是 `Not implemented yet`，不能用这条路径冒充删除验收。
+- GigaVoxel 热子块删除、整个节点删除、ID 复用、冷热迁移和几何堆扩容。
+- 实际窗口 resize、disocclusion 和更多历史失效时序。CPU smoke 已覆盖 viewport 状态失效，动态全屏图像尚未完成。
+- 动态全屏 A/B 受 ZMQ 导出阻塞：多次服务端记录所有 part 已发送，客户端 60 秒内收不到元数据。一次带时间戳的运行里服务端在请求后 26 ms 回复。suspended、隐藏窗口和降低分辨率都没有消除该现象；传输根因未定位，本轮改用小 buffer 验收动态 registry。
+- GPU culling 实际可见计数读回，以及控制流送集合后的性能复测。
+- 阶段 5 的紧凑 command、GPU count、mesh shader 和动态 instancing 仍未开始；太阳阴影 pass 也不在已完成范围内。

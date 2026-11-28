@@ -204,6 +204,19 @@ const std::vector<GigaVoxelSubchunkDrawRange> * GigaVoxel::GetChunkSubchunkDrawR
     return record && record->current ? &record->current->subchunks.draw_ranges : nullptr;
 }
 
+void GigaVoxel::MarkRasterDrawDirty(GigaVoxelChunkId id) {
+    if (raster_draw_dirty_chunk_set_.insert(id).second) {
+        raster_draw_dirty_chunks_.push_back(id);
+    }
+}
+
+std::vector<GigaVoxelChunkId> GigaVoxel::ConsumeRasterDrawDirtyChunks() {
+    auto result = std::move(raster_draw_dirty_chunks_);
+    raster_draw_dirty_chunks_.clear();
+    raster_draw_dirty_chunk_set_.clear();
+    return result;
+}
+
 GigaVoxelChunkDebugInfo GigaVoxel::GetChunkDebugInfo(GigaVoxelChunkId id) const {
     GigaVoxelChunkDebugInfo info {};
     auto * record = FindChunkRecord(id);
@@ -356,6 +369,7 @@ GigaVoxelUpdateResult GigaVoxel::StartChunkUpload(GigaVoxelChunkId, ChunkRecord 
 void GigaVoxel::RetireDevicePayload(GigaVoxelChunkId id, ChunkRecord & record) {
     auto * lfc_node = FindLFCNode(id);
     if (!record.current && (!lfc_node || !lfc_node->current_mesh_valid)) return;
+    MarkRasterDrawDirty(id);
     chunk_blas_dirty_.erase(id);
     // The handle leaving the index is hot only while its chunk is.
     {
@@ -415,6 +429,7 @@ void GigaVoxel::PublishDevicePayload(
     ++streaming_stats_.uploads_published;
     if (!lfc_node) BumpInstancesRevision();
     else if (IsChunkRTVisible(id)) ++lfc_rt_instances_revision_;
+    MarkRasterDrawDirty(id);
     SetDirty();
 }
 

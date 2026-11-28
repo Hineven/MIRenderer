@@ -1013,7 +1013,7 @@ void Renderer::Render_UpdateDiffuseIndirectLighting(RendererView * view, RenderG
     }
     {
         auto command = Helpers::SpawnDispatchIndirectCommand1D(
-            builder, reprojection_fail_tile_count.Raw(), wave_size
+            builder, reprojection_fail_tile_count.Raw(), num_tiles, wave_size
         );
         auto shader = lib.GetShader<SubstituteScreenProbesShader>(ini);
         Helpers::AddComputeIndirectPass<SubstituteScreenProbesShader>(
@@ -1027,7 +1027,7 @@ void Renderer::Render_UpdateDiffuseIndirectLighting(RendererView * view, RenderG
         );
     }
     view->diffuse_indirect_lighting_->spawn_list_command = Helpers::SpawnDispatchIndirectCommand1D(
-        builder, screen_probe_spawn_count.Raw(), 1
+        builder, screen_probe_spawn_count.Raw(), num_tiles, 1
     );
     {
         auto shader = lib.GetShader<ReconstructRadiance_SampleSpawnScreenProbeUpdateRays_LocateCacheEntries_Shader>(ini);
@@ -1060,7 +1060,7 @@ void Renderer::Render_UpdateDiffuseIndirectLighting(RendererView * view, RenderG
     {
         auto shader = lib.GetShader<ResolveHitLightingFromScreenHistoryAndSpecialEmitterShader>(ini);
         auto cmd = Helpers::SpawnDispatchIndirectCommand1D(
-            builder, screen_probe_update_ray_allocator.Raw(), wave_size
+            builder, screen_probe_update_ray_allocator.Raw(), max_num_update_rays, wave_size
         );
         Helpers::AddComputeIndirectPass<ResolveHitLightingFromScreenHistoryAndSpecialEmitterShader>(
             builder, shader, params, cmd.Raw()
@@ -1068,7 +1068,7 @@ void Renderer::Render_UpdateDiffuseIndirectLighting(RendererView * view, RenderG
     }
 
     view->diffuse_indirect_lighting_->shading_point_command = Helpers::SpawnDispatchIndirectCommand1D(
-        builder, screen_probe_update_ray_hit_shading_point_allocator.Raw(), wave_size
+        builder, screen_probe_update_ray_hit_shading_point_allocator.Raw(), max_num_update_rays, wave_size
     );
     {
         auto shader = lib.GetShader<SampleLightRaysForUpdateRayHitsShader>(ini);
@@ -1092,7 +1092,7 @@ void Renderer::Render_UpdateDiffuseIndirectLighting(RendererView * view, RenderG
     {
         auto shader = lib.GetShader<ResolveUpdateRayHitsDirectLightingFromTraceResultShader>(ini);
         auto cmd = Helpers::SpawnDispatchIndirectCommand1D(
-            builder, screen_probe_update_ray_hit_shading_point_allocator.Raw(), wave_size
+            builder, screen_probe_update_ray_hit_shading_point_allocator.Raw(), max_num_update_rays, wave_size
         );
         Helpers::AddComputeIndirectPass<ResolveUpdateRayHitsDirectLightingFromTraceResultShader>(
             builder, shader, params, cmd.Raw()
@@ -1353,11 +1353,13 @@ void Renderer::Render_ShadeSecondaryHitsWithDirectLighting (
         builder.Import(scene_ds->d_renderable_transforms_.Raw()),
         device_allocator_.Raw());
     uint32_t wave_size = RHI::Get().GetDeviceProperties().wave_size;
+    const uint32_t max_num_rays = static_cast<uint32_t>(
+        batch.direction->GetAllocationSize() / sizeof(glm::vec3));
     auto scratch = batch.scratch.Raw();
     Helpers::Clear(builder, scratch->hit_shading_point_allocator.Raw());
     Helpers::Clear(builder, scratch->light_ray_allocator.Raw());
     {
-        auto cmd = Helpers::SpawnDispatchIndirectCommand1D(builder, batch.count.Raw(), wave_size);
+        auto cmd = Helpers::SpawnDispatchIndirectCommand1D(builder, batch.count.Raw(), max_num_rays, wave_size);
         auto shader = lib.GetShader<SampleLightRaysForUpdateRayHitsShader>(ini);
         Helpers::AddComputeIndirectPass<SampleLightRaysForUpdateRayHitsShader>(
             builder, shader, params, cmd.Raw()
@@ -1377,7 +1379,7 @@ void Renderer::Render_ShadeSecondaryHitsWithDirectLighting (
     );
     {
         auto cmd = Helpers::SpawnDispatchIndirectCommand1D(
-            builder, scratch->hit_shading_point_allocator.Raw(), wave_size
+            builder, scratch->hit_shading_point_allocator.Raw(), max_num_rays, wave_size
         );
         auto shader = lib.GetShader<ResolveUpdateRayHitsDirectLightingFromTraceResultShader>(ini);
         Helpers::AddComputeIndirectPass<ResolveUpdateRayHitsDirectLightingFromTraceResultShader>(
@@ -1399,9 +1401,11 @@ void Renderer::Render_ResolveSecondaryHitsFromWorldCache (
         builder.Import(scene_ds->d_renderable_transforms_.Raw()),
         device_allocator_.Raw());
     uint32_t wave_size = RHI::Get().GetDeviceProperties().wave_size;
+    const uint32_t max_num_rays = static_cast<uint32_t>(
+        batch.direction->GetAllocationSize() / sizeof(glm::vec3));
     auto scratch = batch.scratch.Raw();
     auto cmd = Helpers::SpawnDispatchIndirectCommand1D(
-        builder, scratch->hit_shading_point_allocator.Raw(), wave_size
+        builder, scratch->hit_shading_point_allocator.Raw(), max_num_rays, wave_size
     );
     auto shader = lib.GetShader<ResolveProbeUpdateRayRadianceFromCellsShader>(ini);
     Helpers::AddComputeIndirectPass<ResolveProbeUpdateRayRadianceFromCellsShader>(

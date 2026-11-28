@@ -281,7 +281,8 @@ void Renderer::Render_DebugView(RendererView *view, RenderGraphBuilder &builder)
         params->TracedRaysColorBuffer = view->debug_buffers_.traced_ray_colors.Raw();
         params->DebugOutput = view->debug_views_.visualize_traced_rays_output_.Raw();
         params->Depth = view->g_buffer_->G_depth_.Raw();
-        auto cmd = Helpers::SpawnDrawIndirectCommand(builder, 2, view->debug_buffers_.traced_ray_count.Raw());
+        auto cmd = Helpers::SpawnDrawIndirectCommand(builder, 2, view->debug_buffers_.traced_ray_count.Raw(),
+            2, view->debug_buffers_.traced_ray_capacity_);
         builder.AddPass<VisualizeTracedRaysShader>({}, shader, params,
             [shader, params, dcmd = cmd.Raw()](RDGPass * pass, RHICommandQueueGraphics & queue) {
             auto tid = pass->GetParameterTableId();
@@ -363,7 +364,9 @@ void Renderer::Render_DebugView(RendererView *view, RenderGraphBuilder &builder)
         params->RWDebugOutputTexture = view->debug_views_.visualize_spatial_positions_output_.Raw();
         params->PointEdgeSampler = RHI::Get().GetGlobalSamplers().point_edge;
         auto indirect_cmd = Helpers::SpawnDispatchIndirectCommand1D(
-            builder, dbg_persistent->visualize_spatial_positions_count_.Raw(), VisualizeSpatialPositionsShader::kThreadGroupSize);
+            builder, dbg_persistent->visualize_spatial_positions_count_.Raw(),
+            view->debug_buffers_.visualize_spatial_positions_capacity_,
+            VisualizeSpatialPositionsShader::kThreadGroupSize);
         Helpers::AddComputeIndirectPass<VisualizeSpatialPositionsShader>(
             builder, shader, params, indirect_cmd.Raw());
     }

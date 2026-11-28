@@ -5,6 +5,8 @@
  */
 
 #include <ranges>
+#include <algorithm>
+#include <cstring>
 #include <renderer/mi_renderer.h>
 #include <rhi/rhi_buffer.h>
 #include <rdg/rdg_cmd.h>
@@ -75,6 +77,111 @@ public:
 IMPLEMENT_RDG_GRAPHICS_SHADER(DrawDeferredStaticMeshesShader, "mi/renderer/shaders/DrawStaticMeshes.hlsl", "DrawDeferredStaticMeshesVS", "DrawDeferredStaticMeshesPS");
 
 void Renderer::Render_PrepareStaticMeshes (RendererView *view, [[maybe_unused]] RenderGraphBuilder &builder) {
+    auto SpawnGPUDrawData = [&] (FrameContext::StaticMeshes & data, bool forward) {
+        std::vector<const DrawBatch *> batches;
+        for (const auto & batch : draw_registry_.GetBatches()) {
+            if (!batch.active || batch.retired || batch.source_type != DrawSourceType::kStaticMesh
+                || batch.pass_family != DrawPassFlags(DrawPassFlagBits::kMainRaster)
+                || batch.pipeline_key != (forward ? 1u : 0u)) continue;
+            batches.push_back(&batch);
+        }
+        std::sort(batches.begin(), batches.end(), [](const DrawBatch * a, const DrawBatch * b) {
+            if (a->vertex_buffer.Raw() != b->vertex_buffer.Raw()) return a->vertex_buffer.Raw() < b->vertex_buffer.Raw();
+            if (a->index_buffer.Raw() != b->index_buffer.Raw()) return a->index_buffer.Raw() < b->index_buffer.Raw();
+            return a->cull_mode < b->cull_mode;
+        });
+        uint32_t command_capacity = 0;
+        for (const auto * batch : batches) command_capacity += static_cast<uint32_t>(batch->ranges_by_binding.size());
+        data.d_static_draw_commands = RDGBuffer::Create(
+            RHIBufferUsageFlagBits::kStorage | RHIBufferUsageFlagBits::kIndirect,
+            sizeof(RHIDrawIndexedIndirectCommand) * command_capacity);
+        data.d_static_draw_commands->SetName("StaticMeshDrawCommandsBuffer");
+        data.d_static_mesh_draw_command_renderable_descriptor_indices = RDGBuffer::Create(
+            RHIBufferUsageFlagBits::kStorage, sizeof(uint32_t) * 2 * command_capacity);
+        if (command_capacity != 0) {
+            // Missing sparse writes must produce empty draws rather than
+            // exposing reused pool memory to the indirect draw command.
+            Helpers::Clear(builder, data.d_static_draw_commands.Raw(), 0);
+            Helpers::Clear(builder, data.d_static_mesh_draw_command_renderable_descriptor_indices.Raw(), 0);
+        }
+        data.gpu_draw_batches.clear();
+        data.gpu_draw_batches.reserve(batches.size());
+        uint32_t first_command = 0;
+        for (const auto * batch : batches) {
+            const uint32_t count = static_cast<uint32_t>(batch->ranges_by_binding.size());
+            data.gpu_draw_batches.push_back({
+                batch->vertex_buffer.Raw(), batch->index_buffer.Raw(), batch->cull_mode, first_command, count});
+            view->upload_context_.Add(data.d_static_mesh_draw_command_renderable_descriptor_indices.Raw(),
+                batch->binding_table.data(), batch->binding_table.size(),
+                static_cast<size_t>(first_command) * sizeof(uint32_t) * 2);
+            Render_CullDrawBatch(view, builder, *batch, ctx.d_draw_item_cull_data.Raw(),
+                data.d_static_draw_commands.Raw(), first_command, first_command);
+            first_command += count;
+        }
+        view->upload_context_.AddExtraBarrier(data.d_static_draw_commands.Raw());
+        view->upload_context_.AddExtraBarrier(data.d_static_mesh_draw_command_renderable_descriptor_indices.Raw());
+    };
+
+    auto SpawnRegistryDrawData = [&] (FrameContext::StaticMeshes & data, bool forward) {
+        std::vector<const DrawBatch *> batches;
+        for (const auto & batch : draw_registry_.GetBatches()) {
+            if (!batch.active || batch.retired || batch.source_type != DrawSourceType::kStaticMesh
+                || batch.pass_family != DrawPassFlags(DrawPassFlagBits::kMainRaster)
+                || batch.pipeline_key != (forward ? 1u : 0u)) continue;
+            batches.push_back(&batch);
+        }
+        std::sort(batches.begin(), batches.end(), [](const DrawBatch * a, const DrawBatch * b) {
+            if (a->vertex_buffer.Raw() != b->vertex_buffer.Raw()) return a->vertex_buffer.Raw() < b->vertex_buffer.Raw();
+            if (a->index_buffer.Raw() != b->index_buffer.Raw()) return a->index_buffer.Raw() < b->index_buffer.Raw();
+            return a->cull_mode < b->cull_mode;
+        });
+        for (const auto * batch : batches) {
+            for (uint32_t binding_id = 0; binding_id < batch->ranges_by_binding.size(); ++binding_id) {
+                DrawInvocationSortingHeader header {};
+                header.vertex_buffer = batch->vertex_buffer.Raw();
+                header.index_buffer = batch->index_buffer.Raw();
+                header.cull_mode = batch->cull_mode;
+                if (batch->binding_stride == sizeof(uint32_t) * 2
+                    && batch->binding_table.size() >= (static_cast<size_t>(binding_id) + 1) * batch->binding_stride) {
+                    const auto * binding = batch->binding_table.data()
+                        + static_cast<size_t>(binding_id) * batch->binding_stride;
+                    std::memcpy(&header.world_renderable_handle, binding, sizeof(uint32_t));
+                    std::memcpy(&header.descriptor_index, binding + sizeof(uint32_t), sizeof(uint32_t));
+                }
+                const DrawRangeId range_id = batch->ranges_by_binding[binding_id];
+                const auto * range = draw_registry_.GetRange(range_id);
+                if (range && range->active && !range->retired
+                    && ctx.main_visible_set.IsItemVisible(range->item_id)) {
+                    header.indirect_command = draw_registry_.MakeRangeCommand(*range);
+                }
+                data.draw_invocation_sorting_headers.push_back(header);
+            }
+        }
+
+        data.d_static_draw_commands = RDGBuffer::Create(
+            RHIBufferUsageFlagBits::kIndirect,
+            sizeof(RHIDrawIndexedIndirectCommand) * data.draw_invocation_sorting_headers.size());
+        data.d_static_draw_commands->SetName("StaticMeshDrawCommandsBuffer");
+        data.d_static_mesh_draw_command_renderable_descriptor_indices = RDGBuffer::Create(
+            RHIBufferUsageFlagBits::kStorage,
+            sizeof(uint32_t) * 2 * data.draw_invocation_sorting_headers.size());
+        data.draw_indirect_commands.reserve(data.draw_invocation_sorting_headers.size());
+        auto * bindings = static_cast<uint32_t *>(view->temp_allocator_.Allocate(
+            data.draw_invocation_sorting_headers.size() * sizeof(uint32_t) * 2));
+        for (auto [i, header] : std::views::enumerate(data.draw_invocation_sorting_headers)) {
+            header.indirect_command.first_instance = static_cast<uint32_t>(i);
+            data.draw_indirect_commands.push_back(header.indirect_command);
+            bindings[i * 2] = header.world_renderable_handle;
+            bindings[i * 2 + 1] = header.descriptor_index;
+        }
+        view->upload_context_.Add(data.d_static_draw_commands.Raw(), data.draw_indirect_commands.data(),
+            sizeof(RHIDrawIndexedIndirectCommand) * data.draw_indirect_commands.size());
+        view->upload_context_.Add(data.d_static_mesh_draw_command_renderable_descriptor_indices.Raw(),
+            bindings, data.draw_indirect_commands.size() * sizeof(uint32_t) * 2);
+        view->upload_context_.AddExtraBarrier(data.d_static_draw_commands.Raw());
+        view->upload_context_.AddExtraBarrier(data.d_static_mesh_draw_command_renderable_descriptor_indices.Raw());
+    };
+
     // Generate draw commands
     auto SpawnDrawData = [&] (FrameContext::StaticMeshes & data, bool forward) {
         for (auto & e : ctx.visible_renderables) {
@@ -158,8 +265,16 @@ void Renderer::Render_PrepareStaticMeshes (RendererView *view, [[maybe_unused]] 
             }
         }
     };
-    SpawnDrawData(ctx.deferred_static_meshes, false);
-    SpawnDrawData(ctx.forward_static_meshes, true);
+    if (CVar_DrawRegistryEnable.Get() && CVar_DrawRegistryGPUCulling.Get()) {
+        SpawnGPUDrawData(ctx.deferred_static_meshes, false);
+        SpawnGPUDrawData(ctx.forward_static_meshes, true);
+    } else if (CVar_DrawRegistryEnable.Get()) {
+        SpawnRegistryDrawData(ctx.deferred_static_meshes, false);
+        SpawnRegistryDrawData(ctx.forward_static_meshes, true);
+    } else {
+        SpawnDrawData(ctx.deferred_static_meshes, false);
+        SpawnDrawData(ctx.forward_static_meshes, true);
+    }
 }
 
 class DecodeVisibilityShader : public RDGShader {
@@ -251,43 +366,52 @@ void Renderer::Render_DrawDeferredStaticMeshes(RendererView *view, RenderGraphBu
                 RHIBuffer * last_vertex_buffer {};
                 RHIBuffer * last_index_buffer {};
                 RHIBufferSpan cmd_span = rdg_draw_cmd->GetRHI();
-                for (int i = 0; i < (int)data.draw_indirect_commands.size(); i++) {
-                    auto & hdr = data.draw_invocation_sorting_headers[i];
-                    auto curr_cull_mode = hdr.cull_mode;
-                    bool should_flush_draw = false;
-                    if (prev_cull_mode != curr_cull_mode) {
-                        queue.SetCullMode(curr_cull_mode);
-                        prev_cull_mode = curr_cull_mode;
-                        should_flush_draw = true;
+                if (CVar_DrawRegistryEnable.Get() && CVar_DrawRegistryGPUCulling.Get()
+                    && CVar_DrawRegistryGPUDraw.Get()) {
+                    for (const auto & span : data.gpu_draw_batches) {
+                        queue.SetCullMode(span.cull_mode);
+                        queue.BindVertexBuffer(0, span.vertex_buffer->GetSpan());
+                        RHIBufferSpan span_commands = cmd_span;
+                        span_commands.offset += span.first_command * sizeof(RHIDrawIndexedIndirectCommand);
+                        span_commands.size = span.command_count * sizeof(RHIDrawIndexedIndirectCommand);
+                        queue.DrawIndexedIndirect(span.index_buffer->GetSpan(), span_commands, span.command_count);
                     }
-                    bool vertex_or_index_changed = (
-                        last_vertex_buffer != hdr.vertex_buffer
-                        || last_index_buffer != hdr.index_buffer);
-                    should_flush_draw |= vertex_or_index_changed;
-                    if (
-                        should_flush_draw
-                    ) {
-                        if (i > 0) {
-                            auto first_cmd = (uint32_t)(cmd_span.offset / sizeof(RHIDrawIndexedIndirectCommand));
-                            queue.DrawIndexedIndirect(
-                                data.draw_invocation_sorting_headers[i-1].index_buffer->GetSpan(),
-                                cmd_span,  i - first_cmd
-                            );
-                            cmd_span.offset = i * sizeof(RHIDrawIndexedIndirectCommand);
+                } else if (!CVar_DrawRegistryEnable.Get() || !CVar_DrawRegistryGPUCulling.Get()) {
+                    for (int i = 0; i < (int)data.draw_indirect_commands.size(); i++) {
+                        auto & hdr = data.draw_invocation_sorting_headers[i];
+                        auto curr_cull_mode = hdr.cull_mode;
+                        bool should_flush_draw = false;
+                        if (prev_cull_mode != curr_cull_mode) {
+                            queue.SetCullMode(curr_cull_mode);
+                            prev_cull_mode = curr_cull_mode;
+                            should_flush_draw = true;
+                        }
+                        bool vertex_or_index_changed = (
+                            last_vertex_buffer != hdr.vertex_buffer
+                            || last_index_buffer != hdr.index_buffer);
+                        should_flush_draw |= vertex_or_index_changed;
+                        if (should_flush_draw) {
+                            if (i > 0) {
+                                auto first_cmd = (uint32_t)(cmd_span.offset / sizeof(RHIDrawIndexedIndirectCommand));
+                                queue.DrawIndexedIndirect(
+                                    data.draw_invocation_sorting_headers[i-1].index_buffer->GetSpan(),
+                                    cmd_span, i - first_cmd);
+                                cmd_span.offset = i * sizeof(RHIDrawIndexedIndirectCommand);
+                            }
+                        }
+                        if (vertex_or_index_changed) {
+                            last_vertex_buffer = hdr.vertex_buffer;
+                            last_index_buffer = hdr.index_buffer;
+                            queue.BindVertexBuffer(0, hdr.vertex_buffer->GetSpan());
                         }
                     }
-                    if(vertex_or_index_changed) {
-                        last_vertex_buffer = hdr.vertex_buffer;
-                        last_index_buffer = hdr.index_buffer;
-                        queue.BindVertexBuffer(0, hdr.vertex_buffer->GetSpan());
+                    if (!data.draw_indirect_commands.empty()) {
+                        int i = (int)data.draw_indirect_commands.size();
+                        auto first_cmd = (uint32_t)(cmd_span.offset / sizeof(RHIDrawIndexedIndirectCommand));
+                        queue.DrawIndexedIndirect(
+                            data.draw_invocation_sorting_headers[i-1].index_buffer->GetSpan(),
+                            cmd_span, i - first_cmd);
                     }
-                }
-                if (!data.draw_indirect_commands.empty()) {
-                    int i = (int)data.draw_indirect_commands.size();
-                    auto first_cmd = (uint32_t)(cmd_span.offset / sizeof(RHIDrawIndexedIndirectCommand));
-                    queue.DrawIndexedIndirect(
-                        data.draw_invocation_sorting_headers[i-1].index_buffer->GetSpan(),
-                        cmd_span,  i - first_cmd);
                 }
                 RDGCommandHelper::EndGraphicsRender(queue);
             }
@@ -450,28 +574,38 @@ void Renderer::Render_DrawForwardStaticMeshes(RendererView *view, RenderGraphBui
                 RHIBuffer * last_vertex_buffer {};
                 RHIBuffer * last_index_buffer {};
                 RHIBufferSpan cmd_span = rdg_draw_cmd->GetRHI();
-                for (int i = 0; i < (int)data.draw_indirect_commands.size(); i++) {
-                    auto & hdr = data.draw_invocation_sorting_headers[i];
-                    if (last_vertex_buffer != hdr.vertex_buffer || last_index_buffer != hdr.index_buffer) {
-                        if (i > 0) {
-                            auto first_cmd = (uint32_t)(cmd_span.offset / sizeof(RHIDrawIndexedIndirectCommand));
-                            queue.DrawIndexedIndirect(
-                                data.draw_invocation_sorting_headers[i-1].index_buffer->GetSpan(),
-                                cmd_span,  i - first_cmd
-                            );
-                            cmd_span.offset = i * sizeof(RHIDrawIndexedIndirectCommand);
-                        }
-                        last_vertex_buffer = hdr.vertex_buffer;
-                        last_index_buffer = hdr.index_buffer;
-                        queue.BindVertexBuffer(0, hdr.vertex_buffer->GetSpan());
+                if (CVar_DrawRegistryEnable.Get() && CVar_DrawRegistryGPUCulling.Get()
+                    && CVar_DrawRegistryGPUDraw.Get()) {
+                    for (const auto & span : data.gpu_draw_batches) {
+                        queue.BindVertexBuffer(0, span.vertex_buffer->GetSpan());
+                        RHIBufferSpan span_commands = cmd_span;
+                        span_commands.offset += span.first_command * sizeof(RHIDrawIndexedIndirectCommand);
+                        span_commands.size = span.command_count * sizeof(RHIDrawIndexedIndirectCommand);
+                        queue.DrawIndexedIndirect(span.index_buffer->GetSpan(), span_commands, span.command_count);
                     }
-                }
-                if (!data.draw_indirect_commands.empty()) {
-                    int i = (int)data.draw_indirect_commands.size();
-                    auto first_cmd = (uint32_t)(cmd_span.offset / sizeof(RHIDrawIndexedIndirectCommand));
-                    queue.DrawIndexedIndirect(
-                        data.draw_invocation_sorting_headers[i-1].index_buffer->GetSpan(),
-                        cmd_span,  i - first_cmd);
+                } else if (!CVar_DrawRegistryEnable.Get() || !CVar_DrawRegistryGPUCulling.Get()) {
+                    for (int i = 0; i < (int)data.draw_indirect_commands.size(); i++) {
+                        auto & hdr = data.draw_invocation_sorting_headers[i];
+                        if (last_vertex_buffer != hdr.vertex_buffer || last_index_buffer != hdr.index_buffer) {
+                            if (i > 0) {
+                                auto first_cmd = (uint32_t)(cmd_span.offset / sizeof(RHIDrawIndexedIndirectCommand));
+                                queue.DrawIndexedIndirect(
+                                    data.draw_invocation_sorting_headers[i-1].index_buffer->GetSpan(),
+                                    cmd_span, i - first_cmd);
+                                cmd_span.offset = i * sizeof(RHIDrawIndexedIndirectCommand);
+                            }
+                            last_vertex_buffer = hdr.vertex_buffer;
+                            last_index_buffer = hdr.index_buffer;
+                            queue.BindVertexBuffer(0, hdr.vertex_buffer->GetSpan());
+                        }
+                    }
+                    if (!data.draw_indirect_commands.empty()) {
+                        int i = (int)data.draw_indirect_commands.size();
+                        auto first_cmd = (uint32_t)(cmd_span.offset / sizeof(RHIDrawIndexedIndirectCommand));
+                        queue.DrawIndexedIndirect(
+                            data.draw_invocation_sorting_headers[i-1].index_buffer->GetSpan(),
+                            cmd_span, i - first_cmd);
+                    }
                 }
                 RDGCommandHelper::EndGraphicsRender(queue);
             }

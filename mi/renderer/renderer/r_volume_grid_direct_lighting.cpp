@@ -278,7 +278,7 @@ void Renderer::Render_ComputeVolumeGridDirectLighting(RendererView *view, Render
     }
 
     auto wave_size = RHI::Get().GetDeviceProperties().wave_size;
-    auto cmd = Helpers::SpawnDispatchIndirectCommand1D(builder, volume_grid_transmittance_ray_to_trace_count.Raw(), wave_size);
+    auto cmd = Helpers::SpawnDispatchIndirectCommand1D(builder, volume_grid_transmittance_ray_to_trace_count.Raw(), num_screen_pixels, wave_size);
     {
         auto shader = lib.GetShader<RenderVolumeGridDirectLightingShader>(ini);
         Helpers::AddComputeIndirectPass<RenderVolumeGridDirectLightingShader>(

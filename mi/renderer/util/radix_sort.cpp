@@ -160,7 +160,7 @@ void DeviceRadixSort::AddRadixSort32BitsPass(
 
     TRef<RDGBuffer> dispatch_command;
     if (count_buffer) {
-        dispatch_command = Helpers::SpawnDispatchIndirectCommand1D(builder, count_buffer, kElementsPerSegment);
+        dispatch_command = Helpers::SpawnDispatchIndirectCommand1D(builder, count_buffer, num_elements, kElementsPerSegment);
     }
     for (int i = 0; i < 32; i += 8) {
         auto radix_sort_pass_name = name.empty() ? (std::string("RadixSort_Pass_") + std::to_string(i)) : (name + "_Pass_" + std::to_string(i));

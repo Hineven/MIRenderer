@@ -78,6 +78,27 @@ static CVar<bool> CVar_EnableTAA(
     true
 );
 
+CVar<bool> CVar_DrawRegistryEnable(
+    "r.draw_registry.enable",
+    "Use persistent draw records, CPU reference culling and sparse indirect commands for the main raster.",
+    true
+);
+CVar<bool> CVar_DrawRegistryGPUCulling(
+    "r.draw_registry.gpu_culling",
+    "Emit sparse draw commands on the GPU instead of using the CPU reference culling path.",
+    false
+);
+CVar<bool> CVar_DrawRegistryGPUDraw(
+    "r.draw_registry.gpu_draw",
+    "Allow raster passes to consume GPU-generated indirect commands. Used for command-buffer validation.",
+    false
+);
+CVar<bool> CVar_DrawRegistryHistoryHiZ(
+    "r.draw_registry.history_hiz",
+    "Allow the GPU draw emitter to use compatible History HiZ occlusion tests.",
+    false
+);
+
 Renderer::Renderer() {
 
 }
@@ -110,6 +131,8 @@ void Renderer::FrameContext::Init() {
 
 void Renderer::FrameContext::Deinit() {
     visible_renderables.clear();
+    main_visible_set.Clear();
+    d_draw_item_cull_data = nullptr;
     deferred_static_meshes = {};
     forward_static_meshes = {};
     light_structure = {};
@@ -137,6 +160,7 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
     }
 
     view->InitFrame();
+    draw_registry_.AdvanceFrame();
     exports->RegisterResource("radiance", view->radiance_.Raw());
     exports->RegisterResource("overlay", view->overlay_.Raw());
 
@@ -569,6 +593,26 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
         }
     }
 
+    // Sync persistent draw records before the legacy emitters. The emitters are
+    // switched to this registry in a separate step so their outputs can be compared.
+    draw_registry_adapter_->Sync(all_renderables);
+    if (CVar_DrawRegistryEnable.Get()) {
+        if (CVar_DrawRegistryGPUCulling.Get()) {
+            const auto item_data = draw_registry_.GetItemCullData();
+            if (!item_data.empty()) {
+                ctx.d_draw_item_cull_data = RDGBuffer::Create(
+                    RHIBufferUsageFlagBits::kStorage, item_data.size_bytes());
+                ctx.d_draw_item_cull_data->SetName("DrawRegistryItemCullData");
+                // Cull passes are built before the batched upload pass. Their
+                // item mirror therefore needs an earlier, explicitly ordered upload.
+                Helpers::UploadWithRDG(builder, ctx.d_draw_item_cull_data.Raw(),
+                    item_data.data(), item_data.size_bytes());
+            }
+        } else {
+            CullDrawItemsCPU(draw_registry_, view->main_cull_view_, DrawPassFlagBits::kMainRaster,
+                ctx.main_visible_set, false);
+        }
+    }
     // Prepare static mesh draw commands
     Render_PrepareStaticMeshes(view, builder);
     // Prepare GigaVoxel VC per-chunk draw commands

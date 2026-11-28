@@ -425,6 +425,20 @@ public:
     const std::vector<GigaVoxelSubchunkDrawRange> * GetChunkSubchunkDrawRanges(
         GigaVoxelChunkId id) const;
 
+    // Visit the current payload even when it is outside the published raster coverage.
+    template<typename Fn>
+    bool WithDeviceChunk(GigaVoxelChunkId id, Fn && fn) const {
+        const auto * record = FindChunkRecord(id);
+        if (!record || !record->current) return false;
+        fn(id, record->current->handle, record->current->subchunks.draw_ranges,
+           record->current->subchunks.subchunks);
+        return true;
+    }
+
+    // The renderer's draw adapter is the single consumer. Dirty ids coalesce until
+    // the next sync; a lookup at consumption observes the final payload and selection.
+    std::vector<GigaVoxelChunkId> ConsumeRasterDrawDirtyChunks();
+
     // Calls `fn(id, handle, draw_ranges, subchunks)` for every chunk that the
     // raster pass draws: the exact chunks that no LFC ancestor covers and the
     // LFC nodes of the published raster coverage. `subchunks` is in GPU
@@ -686,6 +700,7 @@ protected:
     }
     void PublishDevicePayload(GigaVoxelChunkId id, ChunkRecord & record, TRef<DevicePayload> payload);
     void RetireDevicePayload(GigaVoxelChunkId id, ChunkRecord & record);
+    void MarkRasterDrawDirty(GigaVoxelChunkId id);
     void EvictDevice(GigaVoxelChunkId id, ChunkRecord & record);
     void RecomputeAABB();
     void UpdateStreamingStats();
@@ -715,6 +730,9 @@ protected:
     // chunk id -> currently visible handle. Host records and pending payloads
     // live in chunk_records_ and never enter this index before publication.
     std::unordered_map<GigaVoxelChunkId, GigaVoxelChunkHandle> chunk_handles_;
+    // Coalesced payload and published-visibility changes for the draw adapter.
+    std::vector<GigaVoxelChunkId> raster_draw_dirty_chunks_;
+    std::unordered_set<GigaVoxelChunkId> raster_draw_dirty_chunk_set_;
     // Chunks of chunk_handles_ in the hot region. Zero lets the residency tick
     // skip its scan over the handles.
     size_t hot_chunk_count_ = 0;

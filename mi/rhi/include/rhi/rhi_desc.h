@@ -529,6 +529,7 @@ struct RHIDrawIndexedIndirectCommand {
     uint32_t padding1 {};
     uint32_t padding2 {};
 };
+static_assert(sizeof(RHIDrawIndexedIndirectCommand) == 32);
 
 struct RHIDispatchIndirectCommand {
     uint32_t x;

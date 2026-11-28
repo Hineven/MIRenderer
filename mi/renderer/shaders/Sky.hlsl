@@ -561,9 +561,9 @@ void BakeAerialPerspective(uint3 DispatchThreadID : SV_DispatchThreadID) {
     float CosTheta = dot(RayDir, C.Direction);
     float t_slice = ViewDepth / max(CosTheta, 1e-4f);
 
-    // Sphere intersections from the camera: the planet surface (occlusion) and the atmosphere
-    // top. The march stops there and the values saturate: T -> 0 through the planet (opaque),
-    // L_in / T freeze at the atmosphere exit (no mesh can lie beyond it).
+    // Sphere intersections from the camera: the planet surface and the atmosphere top.
+    // Both integrations stop at the nearest boundary and use transmittance over that
+    // same clamped segment, so a visible mesh at the planet surface is not discarded.
     float b = dot(Origin, RayDir);
     float c = dot(Origin, Origin) - Atmosphere.PlanetRadius * Atmosphere.PlanetRadius;
     bool hits_ground = (b < 0.0f) && (b * b >= c);
@@ -624,9 +624,9 @@ void BakeAerialPerspective(uint3 DispatchThreadID : SV_DispatchThreadID) {
 
     float3 InScattering = InScatteringSingle * Atmosphere.SolarIrradiance + InScatteringMulti;
 
-    // Per-channel transmittance to the slice; 0 when the planet blocks the ray first.
+    // Transmittance over the same clamped march segment as the in-scattering integral.
+    // Ground-hit meshes still receive their direct and indirect surface radiance.
     float3 T_view = exp(-ViewOpticalDepth);
-    if (hits_ground && t_ground < t_slice) T_view = 0.0f;
 
     AerialPerspectiveLUTOutput[DispatchThreadID] = float4(InScattering, w);
     AerialPerspectiveTransmittanceLUTOutput[DispatchThreadID] = float4(T_view, 0.0f);

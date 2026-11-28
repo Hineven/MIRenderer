@@ -18,8 +18,10 @@ void ClearCounters () {
 
 [numthreads(WAVE_SIZE, 1, 1)]
 void ReInsertHashGridTiles (uint DispatchID : SV_DispatchThreadID) {
-	if(DispatchID >= HashGrids_HistoryActiveTileCount[0]) return;
+	uint HistoryTileCount = min(HashGrids_HistoryActiveTileCount[0], HashGrids_UB.MaxNumTiles);
+	if(DispatchID >= HistoryTileCount) return;
 	uint TileIndex = HashGrids_HistoryActiveTileListBuffer[DispatchID];
+	if(TileIndex >= HashGrids_UB.MaxNumTiles) return;
 	uint CurrentTimestamp = HashGrids_UB.FrameIndex + 1;
 	uint TileTimestamp = HashGrids_TileTimestampBuffer[TileIndex];
 	bool bShouldFreeTile = false;
@@ -73,9 +75,11 @@ void PrepareDispatchCommandForClearNewHashGridTileCells () {
 	// Clip counters
 	HashGrids_FreeTileCount[0] = max(HashGrids_FreeTileCount[0], 0);
 	DispatchIndirectCommand Command = (DispatchIndirectCommand) 0;
-	Command.ThreadGroupCountX = 
-		HashGrids_ActiveTileCount[0]
-	- HashGrids_ActiveTileCountBeforeAllocationBuffer[0];
+	uint ActiveTileCount = min(HashGrids_ActiveTileCount[0], HashGrids_UB.MaxNumTiles);
+	uint ActiveTileCountBeforeAllocation = min(
+		HashGrids_ActiveTileCountBeforeAllocationBuffer[0], HashGrids_UB.MaxNumTiles);
+	Command.ThreadGroupCountX = ActiveTileCount > ActiveTileCountBeforeAllocation
+		? ActiveTileCount - ActiveTileCountBeforeAllocation : 0;
 	Command.ThreadGroupCountY = 1;
 	Command.ThreadGroupCountZ = 1;
 	RWClearNewHashGridTileCellsIndirectCommandBuffer[0] = Command;

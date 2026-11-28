@@ -13,7 +13,9 @@
 
 Texture2D<float> InDepthBuffer;
 RWTexture2D<float> RWInHiZBuffer;
+RWTexture2D<float> RWInFarHiZBuffer;
 RWTexture2D<float> RWOutHiZBuffer;
+RWTexture2D<float> RWOutFarHiZBuffer;
 
 Texture2D<uint> InFlagsBuffer;
 [[vk::image_format("r8ui")]]
@@ -34,6 +36,11 @@ void ComputeHiZBuffer(uint2 DispatchID : SV_DispatchThreadID)
     float D1 = RWInHiZBuffer[InTexCoords + uint2(1, 0)];
     float D2 = RWInHiZBuffer[InTexCoords + uint2(0, 1)];
     float D3 = RWInHiZBuffer[InTexCoords + uint2(1, 1)];
+    float Far0 = RWInFarHiZBuffer[InTexCoords + uint2(0, 0)];
+    float Far1 = RWInFarHiZBuffer[InTexCoords + uint2(1, 0)];
+    float Far2 = RWInFarHiZBuffer[InTexCoords + uint2(0, 1)];
+    float Far3 = RWInFarHiZBuffer[InTexCoords + uint2(1, 1)];
+    float MinZDepth = min(min(Far0, Far1), min(Far2, Far3));
     uint F0 = RWInOrFlagsBuffer[InTexCoords + uint2(0, 0)];
     uint F1 = RWInOrFlagsBuffer[InTexCoords + uint2(1, 0)];
     uint F2 = RWInOrFlagsBuffer[InTexCoords + uint2(0, 1)];
@@ -70,12 +77,14 @@ void ComputeHiZBuffer(uint2 DispatchID : SV_DispatchThreadID)
     uint F1 = InFlagsBuffer.Load(uint3(P1u, 0)).r;
     uint F2 = InFlagsBuffer.Load(uint3(P2u, 0)).r;
     uint F3 = InFlagsBuffer.Load(uint3(P3u, 0)).r;
+    float MinZDepth = min(min(D0, D1), min(D2, D3));
 #endif
     // We want the minimum linear depth (closest object).
     // In many depth buffer setups (like reversed-Z), this means the maximum reversed-z depth.
     float MaxZDepth = max(max(D0, D1), max(D2, D3));
 
     RWOutHiZBuffer[TexCoords] = MaxZDepth;
+    RWOutFarHiZBuffer[TexCoords] = MinZDepth;
 
     // We want the bitwise OR of the flags.
     uint OrFlags = F0 | F1 | F2 | F3;

@@ -125,7 +125,7 @@ void DeviceScanSum::AddScanSum32BitsPass(
     temp_block_sums_buffer->SetName("TempBlockSumsBuffer" + name);
     TRef<RDGBuffer> dispatch_command;
     if (count_buffer) {
-        dispatch_command = Helpers::SpawnDispatchIndirectCommand1D(builder, count_buffer, kElementsPerSegment);
+        dispatch_command = Helpers::SpawnDispatchIndirectCommand1D(builder, count_buffer, num_elements, kElementsPerSegment);
     }
     auto UB = builder.Allocate<ScanSumUB>();
     UB->NumElements = num_elements;

@@ -11,6 +11,10 @@ struct SpawnDrawIndirectCommandUB {
     uint FirstInstance;
     uint VertexCount;
     uint InstanceCount;
+    uint MaxVertexCount;
+    uint MaxInstanceCount;
+    uint Padding0;
+    uint Padding1;
 };
 
 ConstantBuffer<SpawnDrawIndirectCommandUB> SpawnDrawIndirectCommand_UB;
@@ -32,6 +36,10 @@ void SpawnDrawIndirectCommand() {
 #endif
     Cmd.FirstVertex = SpawnDrawIndirectCommand_UB.FirstVertex;
     Cmd.FirstInstance = SpawnDrawIndirectCommand_UB.FirstInstance;
+    if (Cmd.VertexCount > SpawnDrawIndirectCommand_UB.MaxVertexCount
+        || Cmd.InstanceCount > SpawnDrawIndirectCommand_UB.MaxInstanceCount) {
+        Cmd = (DrawIndirectCommand)0;
+    }
     SpawnDrawIndirectCommand_Command[0] = Cmd;
 }
 
@@ -46,7 +54,7 @@ struct DispatchIndirecCommand
 
 struct SpawnDispatchIndirectCommand1DUB {
     uint32_t UpDivisor; // The divisor for calculating the number of dispatches
-    uint32_t Padding0;
+    uint32_t MaxCount;
     uint32_t Padding1;
     uint32_t Padding2;
 };
@@ -60,7 +68,10 @@ StructuredBuffer<uint> Count;
 void SpawnDispatchIndirectCommand1D () {
     DispatchIndirecCommand Cmd = (DispatchIndirecCommand)0;
     uint Divisor = max(UB.UpDivisor, 1);
-    Cmd.ThreadGroupCountX = (Count[0] + Divisor - 1) / Divisor;
+    uint ElementCount = Count[0];
+    if (ElementCount <= UB.MaxCount) {
+        Cmd.ThreadGroupCountX = ElementCount / Divisor + (ElementCount % Divisor != 0 ? 1 : 0);
+    }
     Cmd.ThreadGroupCountY = 1;
     Cmd.ThreadGroupCountZ = 1;
     Command[0] = Cmd;
@@ -75,6 +86,10 @@ struct SpawnTraceRaysIndirectCommand1DUB {
     uint64_t HitAddr;
     uint64_t HitSize;
     uint64_t HitStride;
+    uint32_t MaxCount;
+    uint32_t Padding0;
+    uint32_t Padding1;
+    uint32_t Padding2;
 };
 
 #if GRAPHICS_API == 0
@@ -127,7 +142,7 @@ void SpawnTraceRaysIndirectCommand1D() {
     TraceRaysIndirectCommand Cmd = (TraceRaysIndirectCommand)0;
 #endif
     // No callables for now
-    Cmd.Width = Count[0];
+    Cmd.Width = Count[0] <= SpawnTraceRaysIndirectCommand1D_UB.MaxCount ? Count[0] : 0;
     Cmd.Height = 1;
     Cmd.Depth = 1;
     SpawnTraceRaysIndirectCommand1D_Command[0] = Cmd;

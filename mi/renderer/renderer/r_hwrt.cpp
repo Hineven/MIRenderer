@@ -23,6 +23,13 @@
 #include "renderer/mi_texture.h"
 #include "renderer/mi_cvar.h"
 MI_NAMESPACE_BEGIN
+static uint32_t GetRayDirectionCapacity(RDGBuffer * direction) {
+    if (!direction) return 0;
+    // Recording happens before pool allocation, so the descriptor still holds
+    // the exact byte size requested by the ray batch owner.
+    return static_cast<uint32_t>(direction->GetAllocationSize() / sizeof(glm::vec3));
+}
+
     static CVar<float> CVar_VolumeScatteringEventShellHitCullingBias(
     "r.hwrt.volume_scattering_event_shell_hit_culling_bias",
     "Bias to apply when culling volume scattering events for acceleration."
@@ -134,7 +141,8 @@ void Renderer::Render_HardwareShadowRayTracing(
     params->GigaVoxelChunkNonEmptySubchunkMetadataBuffer = builder.Import(device_allocator_->GetGigaVoxelChunkNonEmptySubchunkMetadataBuffer()->GetRHI(0));
     params->GigaVoxelMaterialBuffer = builder.Import(device_allocator_->GetGigaVoxelChunkMaterialBuffer()->GetRHI(0));
 
-    auto cmd = Helpers::SpawnTraceRaysIndirectCommand1D(builder, shader, ray_to_trace_list_length);
+    auto cmd = Helpers::SpawnTraceRaysIndirectCommand1D(builder, shader, ray_to_trace_list_length,
+        GetRayDirectionCapacity(ray_to_trace_direction));
     Helpers::AddTraceRaysIndirectPass(builder, shader, params, cmd.Raw());
 }
 
@@ -258,7 +266,8 @@ void Renderer::Render_HardwareTransmittanceRayTracing(
     params->GigaVoxelChunkNonEmptySubchunkMetadataBuffer = builder.Import(device_allocator_->GetGigaVoxelChunkNonEmptySubchunkMetadataBuffer()->GetRHI(0));
     params->GigaVoxelMaterialBuffer = builder.Import(device_allocator_->GetGigaVoxelChunkMaterialBuffer()->GetRHI(0));
 
-    auto cmd = Helpers::SpawnTraceRaysIndirectCommand1D(builder, shader, ray_to_trace_list_length);
+    auto cmd = Helpers::SpawnTraceRaysIndirectCommand1D(builder, shader, ray_to_trace_list_length,
+        GetRayDirectionCapacity(ray_to_trace_direction));
 
     Helpers::AddTraceRaysIndirectPass(builder, shader, params, cmd.Raw());
 }
@@ -396,7 +405,8 @@ void Renderer::Render_HardwareVisibilityRayTracing(
     params->GigaVoxelChunkNonEmptySubchunkMetadataBuffer = builder.Import(device_allocator_->GetGigaVoxelChunkNonEmptySubchunkMetadataBuffer()->GetRHI(0));
     params->GigaVoxelMaterialBuffer = builder.Import(device_allocator_->GetGigaVoxelChunkMaterialBuffer()->GetRHI(0));
 
-    auto cmd = Helpers::SpawnTraceRaysIndirectCommand1D(builder, shader, ray_to_trace_list_length);
+    auto cmd = Helpers::SpawnTraceRaysIndirectCommand1D(builder, shader, ray_to_trace_list_length,
+        GetRayDirectionCapacity(ray_to_trace_direction));
 
     Helpers::AddTraceRaysIndirectPass(builder, shader, params, cmd.Raw());
 }

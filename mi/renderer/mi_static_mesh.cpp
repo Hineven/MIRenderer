@@ -287,17 +287,27 @@ DeviceStaticMesh::~DeviceStaticMesh() {
     // Slot is freed (delayed) by SlotKeeper.
 }
 
+StaticMesh::~StaticMesh() {
+    for (const auto & material : materials_) {
+        if (material) material->static_meshes_.erase(this);
+    }
+}
+
 void StaticMesh::AddMeshPrimitive(TRef<Geometry> geom, TRef<Material> mat) {
     assert(mat->GetDeviceMaterial() && "Material must have a device material. Call UpdateOnDevice() on the material first.");
     assert(geometries_.size() < kMaxNumGeometries && "Exceeded maximum number of geometries per static mesh.");
     geometries_.push_back(geom);
     materials_.push_back(mat);
+    mat->static_meshes_.insert(this);
     aabb_ = AABB::Merge(aabb_, geom->GetAABB());
     has_double_sided_material_ = has_double_sided_material_ || mat->IsDoubleSided();
     SetDirty(true);
 }
 
 void StaticMesh::ClearMeshPrimitives() {
+    for (const auto & material : materials_) {
+        if (material) material->static_meshes_.erase(this);
+    }
     geometries_.clear();
     materials_.clear();
     device_static_mesh_ = {};
@@ -714,6 +724,7 @@ StaticMeshInstance::~StaticMeshInstance() {}
 
 void StaticMeshInstance::Update([[maybe_unused]] RendererView *view, [[maybe_unused]] RenderGraphBuilder &builder) {
     aabb_ = static_mesh_ ? static_mesh_->GetAABB() : AABB::Empty();
+    ++raster_revision_;
     SetDirty(false);
 }
 

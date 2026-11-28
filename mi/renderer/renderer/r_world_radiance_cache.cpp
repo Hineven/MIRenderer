@@ -182,6 +182,7 @@ namespace WorldRadianceCacheShaders {
     class PrepareDispatchCommandForClearNewHashGridTileCellsShader : public RDGShader {
     public:
         BEGIN_SHADER_PARAMETERS(Params)
+            SHADER_UNIFORM_BUFFER(HashGridWorldCacheUB, HashGrids_UB)
             SHADER_RESOURCE_PARAMETER(RWStructuredBuffer, HashGrids_FreeTileCount)
             SHADER_RESOURCE_PARAMETER(RWStructuredBuffer, HashGrids_ActiveTileCount)
             SHADER_RESOURCE_PARAMETER(RWStructuredBuffer, HashGrids_ActiveTileCountBeforeAllocationBuffer)
@@ -263,7 +264,7 @@ void Renderer::Render_PrepareHashGridCache(RendererView *view, RenderGraphBuilde
     {
         Helpers::Clear(builder, view->world_cache_->bucket_hash_buffer.Raw());
         auto shader = lib.GetShader<ReInsertHashGridTilesShader>();
-        auto cmd = Helpers::SpawnDispatchIndirectCommand1D(builder, persistent->active_tile_count.Raw(), wave_size);
+        auto cmd = Helpers::SpawnDispatchIndirectCommand1D(builder, persistent->active_tile_count.Raw(), max_num_tiles, wave_size);
         Helpers::AddComputeIndirectPass(builder, shader, params, cmd.Raw());
     }
 
@@ -292,6 +293,7 @@ void Renderer::Render_UpdateHashGridCache(RendererView *view, RenderGraphBuilder
         auto shader = lib.GetShader<PrepareDispatchCommandForClearNewHashGridTileCellsShader>();
         auto prepare_params = builder.Allocate<PrepareDispatchCommandForClearNewHashGridTileCellsShader::Params>();
         {
+            prepare_params->HashGrids_UB = params->HashGrids_UB;
             prepare_params->HashGrids_FreeTileCount = persistent->free_tile_count.Raw();
             prepare_params->HashGrids_ActiveTileCount = view->world_cache_->active_tile_count.Raw();
             prepare_params->HashGrids_ActiveTileCountBeforeAllocationBuffer = view->world_cache_->active_tile_count_before_allocation_buffer.Raw();
@@ -306,7 +308,7 @@ void Renderer::Render_UpdateHashGridCache(RendererView *view, RenderGraphBuilder
     auto w = view->world_cache_;
     {
         auto shader = lib.GetShader<FilterHashGridsShader>();
-        auto cmd = Helpers::SpawnDispatchIndirectCommand1D(builder, w->update_tile_count_buffer.Raw());
+        auto cmd = Helpers::SpawnDispatchIndirectCommand1D(builder, w->update_tile_count_buffer.Raw(), kHashGridMaxNumTiles);
         Helpers::AddComputeIndirectPass(builder, shader, params, cmd.Raw());
     }
 }

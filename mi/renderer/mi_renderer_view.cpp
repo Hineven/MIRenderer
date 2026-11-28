@@ -9,6 +9,7 @@
 #include "renderer/mi_renderer_view.h"
 
 #include "rdg/rdg_builder.h"
+#include "rdg/rdg_helper.h"
 #include "rdg/rdg_pool.h"
 #include "rdg/rdg_resource.h"
 #include "renderer/mi_buffer_heap.h"
@@ -92,6 +93,14 @@ void BatchedUploadContext::Add(RDGBuffer *buffer, const void *data, size_t size,
     if (!size) return ;
     if (!buffer || !data) {
         mi_assert(false, "Buffer / data is null.");
+        return;
+    }
+    // Uploads are recorded before pool allocation, when GetAllocationSize()
+    // still returns the exact requested size rather than the rounded block size.
+    const size_t capacity = buffer->GetAllocationSize();
+    if (dst_offset > capacity || size > capacity - dst_offset) {
+        mi_assert(false, "RDG buffer upload exceeds the destination capacity.");
+        return;
     }
     PendingRDGUpload upload = {};
     upload.dst_buffer = buffer;
@@ -618,10 +627,19 @@ void RendererView::InitFrame () {
 
     // Clear hzb, this is later created
     hzb_ = {};
+    far_hzb_ = {};
     or_flags_ = {};
 
-    // clear debug buffers. They are created on demand.
-    debug_buffers_ = {};
+    // Clear frame-local debug views while preserving the persistent RHI
+    // backing used by traced-ray dumps.
+    debug_buffers_.traced_ray_count = {};
+    debug_buffers_.traced_ray_origins = {};
+    debug_buffers_.traced_ray_directions = {};
+    debug_buffers_.traced_ray_states = {};
+    debug_buffers_.traced_ray_colors = {};
+    debug_buffers_.visualize_spatial_positions_count = {};
+    debug_buffers_.visualize_spatial_positions = {};
+    debug_buffers_.traced_ray_count_needs_clear_ = true;
     // Also clear debug views
     debug_views_ = {};
 
@@ -749,6 +767,17 @@ void RendererView::SetupViewCommonShaderParameters(RenderGraphBuilder &builder) 
     camera.PrevJitter = persistent_data_->prev_camera_jitter_;
 
     view_common_params_->FrameIndex = persistent_data_->frame_index_;
+
+    CullViewState cull_state {};
+    cull_state.kind = CullViewKind::kPerspective;
+    cull_state.camera = camera_;
+    cull_state.world_to_view = view_matrix;
+    cull_state.world_to_ndc_reversed_z = camera.WorldToNDC_ReversedZ;
+    cull_state.viewport_dimensions = glm::uvec2(film_width_, film_height_);
+    cull_state.hiz_dimensions = camera.HZBDimensions;
+    cull_state.camera_jitter = camera_jitter_;
+    cull_state.frame_index = RHI::Get().GetFrameIndex();
+    main_cull_view_.BeginFrame(cull_state);
 }
 
 CVar<int> CVar_DebugCursorScreenCoordsX("r.debug.cursor_screen_coords_x", "Debug cursor X in screen coords.", 0);
@@ -766,11 +795,13 @@ void RendererView::DebugBuffers::CreateTracedRayBuffers(RenderGraphBuilder &buil
     // Lazily create the persistent RHI backing once, then import it into this
     // frame's graph. Persistent storage keeps debug dumps readable across
     // frames (the RDG pool recycles transient buffers every frame).
-    if (!traced_ray_count_rhi_) {
+    if (!traced_ray_count_rhi_ || traced_ray_capacity_ < max_num_rays) {
         traced_ray_count_rhi_ = RHI::Get().CreateBuffer(sizeof(uint32_t), RHIBufferUsageFlagBits::kStorage);
         traced_ray_origins_rhi_ = RHI::Get().CreateBuffer(sizeof(glm::vec3) * max_num_rays, RHIBufferUsageFlagBits::kStorage);
         traced_ray_directions_rhi_ = RHI::Get().CreateBuffer(sizeof(glm::vec3) * max_num_rays, RHIBufferUsageFlagBits::kStorage);
         traced_ray_states_rhi_ = RHI::Get().CreateBuffer(sizeof(uint32_t) * max_num_rays, RHIBufferUsageFlagBits::kStorage);
+        traced_ray_capacity_ = max_num_rays;
+        traced_ray_count_needs_clear_ = true;
     }
     traced_ray_count = builder.Import(traced_ray_count_rhi_.Raw());
     traced_ray_count->SetName("Debug_TracedRaysCount");
@@ -780,6 +811,10 @@ void RendererView::DebugBuffers::CreateTracedRayBuffers(RenderGraphBuilder &buil
     traced_ray_directions->SetName("Debug_TracedRayDirections");
     traced_ray_states = builder.Import(traced_ray_states_rhi_.Raw());
     traced_ray_states->SetName("Debug_TracedRayStates");
+    if (traced_ray_count_needs_clear_) {
+        Helpers::Clear(builder, traced_ray_count.Raw(), 0);
+        traced_ray_count_needs_clear_ = false;
+    }
 }
 
 void RendererView::DebugBuffers::CreateVisualizeSpatialPositionsBuffers(RenderGraphBuilder &builder, uint32_t max_num_positions) {
@@ -787,6 +822,7 @@ void RendererView::DebugBuffers::CreateVisualizeSpatialPositionsBuffers(RenderGr
     visualize_spatial_positions_count->SetName("VisualizeSpatialPositionsCount");
     visualize_spatial_positions = builder.CreateBuffer<glm::vec3>(RHIBufferUsageFlagBits::kStorage, max_num_positions);
     visualize_spatial_positions->SetName("VisualizeSpatialPositions");
+    visualize_spatial_positions_capacity_ = max_num_positions;
 }
 
 MI_NAMESPACE_END

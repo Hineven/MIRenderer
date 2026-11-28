@@ -38,6 +38,7 @@ void Renderer::Init(DeviceBindlessResourceAllocator * allocator, RDGResourcePool
     (void)g_builtin_renderable_class_anchors;
     device_allocator_ = allocator;
     pool_ = pool;
+    draw_registry_adapter_ = std::make_unique<DrawRegistryAdapter>(draw_registry_, allocator);
     async_streamer_.Init();
     // Initialize blue noise texture
     {

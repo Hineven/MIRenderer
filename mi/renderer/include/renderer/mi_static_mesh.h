@@ -89,6 +89,7 @@ public:
         if (dirty) {
             light_hierarchy_dirty_ = true;
             light_hierarchy_device_dirty_ = true;
+            ++raster_revision_;
         }
         dirty_ = dirty;
     }
@@ -96,6 +97,8 @@ public:
     FORCEINLINE bool IsDirty () const {
         return dirty_;
     }
+
+    FORCEINLINE uint64_t GetRasterRevision() const { return raster_revision_; }
 
     FORCEINLINE bool IsEmpty () const {
         return geometries_.empty();
@@ -136,6 +139,8 @@ public:
         return device_static_mesh_.Raw();
     }
 
+    ~StaticMesh();
+
     static TRef<StaticMesh> Create (bool is_ray_traced = true, bool dynamic = false);
 
     FORCEINLINE const AABB & GetAABB () const {
@@ -172,6 +177,7 @@ protected:
 
     // Dirty bit. If dirty, the object is updated on the host but not on the device.
     bool dirty_ {true};
+    uint64_t raster_revision_ = 1;
 
     // Marked when geometry/material changed and CPU hierarchy cache must rebuild.
     bool light_hierarchy_dirty_ {true};
@@ -219,6 +225,8 @@ public:
         return static_mesh_.Raw();
     }
 
+    FORCEINLINE uint64_t GetRasterRevision() const { return raster_revision_; }
+
     // (Re)build lights_ according to current static mesh in case of geometry & material changes.
     void UpdateLights_Async (DeviceBindlessResourceAllocator *alloc, RHICommandQueueGraphics & queue);
 
@@ -259,6 +267,7 @@ protected:
     std::vector<TRef<DeviceUberBufferAllocation>> mli_triangle_buffers_;
 
     TRef<StaticMesh> static_mesh_ {}; // The static mesh this instance is linked to
+    uint64_t raster_revision_ = 0;
 
     // Cached global-partition BLAS instance for GetGlobalBLASInstances().
     mutable RenderableBLASInstance cached_global_instance_;

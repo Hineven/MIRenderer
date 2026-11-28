@@ -120,6 +120,10 @@ public:
         uint32_t FirstInstance;
         uint32_t VertexCount;
         uint32_t InstanceCount;
+        uint32_t MaxVertexCount;
+        uint32_t MaxInstanceCount;
+        uint32_t Padding0;
+        uint32_t Padding1;
     };
     BEGIN_SHADER_PARAMETERS(SpawnDrawIndirectCommandShaderParameters)
         SHADER_UNIFORM_BUFFER(SpawnDrawIndirectCommandUB, SpawnDrawIndirectCommand_UB)
@@ -139,7 +143,9 @@ public:
 
 IMPLEMENT_RDG_COMPUTE_SHADER(SpawnDrawIndirectCommandShader, "mi/rdg/shaders/Helpers.hlsl", "SpawnDrawIndirectCommand");
 
-TRef<RDGBuffer> Helpers::SpawnDrawIndirectCommand(RenderGraphBuilder &builder, BufferPtrOrUint vertex_count, BufferPtrOrUint instance_count, uint32_t first_vertex, uint32_t first_instance) {
+TRef<RDGBuffer> Helpers::SpawnDrawIndirectCommand(RenderGraphBuilder &builder, BufferPtrOrUint vertex_count,
+    BufferPtrOrUint instance_count, uint32_t max_vertex_count, uint32_t max_instance_count,
+    uint32_t first_vertex, uint32_t first_instance) {
     auto command = RDGBuffer::Create(
         RHIBufferUsageFlagBits::kIndirect | RHIBufferUsageFlagBits::kStorage,
         sizeof(RHIDrawIndirectCommand)
@@ -151,6 +157,10 @@ TRef<RDGBuffer> Helpers::SpawnDrawIndirectCommand(RenderGraphBuilder &builder, B
     params->SpawnDrawIndirectCommand_UB->FirstInstance = first_instance;
     params->SpawnDrawIndirectCommand_UB->VertexCount = vertex_count.is_buffer ? 0 : vertex_count.value;
     params->SpawnDrawIndirectCommand_UB->InstanceCount = instance_count.is_buffer ? 0 : instance_count.value;
+    params->SpawnDrawIndirectCommand_UB->MaxVertexCount = max_vertex_count;
+    params->SpawnDrawIndirectCommand_UB->MaxInstanceCount = max_instance_count;
+    params->SpawnDrawIndirectCommand_UB->Padding0 = 0;
+    params->SpawnDrawIndirectCommand_UB->Padding1 = 0;
     params->SpawnDrawIndirectCommand_Command = command.Raw();
     params->SpawnDrawIndirectCommand_VertexCount = vertex_count.is_buffer ? vertex_count.buffer : nullptr;
     params->SpawnDrawIndirectCommand_InstanceCount = instance_count.is_buffer ? instance_count.buffer : nullptr;
@@ -174,7 +184,7 @@ class SpawnDispatchIndirectCommand1DShader : public RDGShader {
 public:
     struct SpawnDispatchIndirectCommand1DUB {
         uint32_t UpDivisor; // The divisor for calculating the number of dispatches
-        uint32_t Padding0;
+        uint32_t MaxCount;
         uint32_t Padding1;
         uint32_t Padding2;
     };
@@ -189,7 +199,8 @@ public:
 
 IMPLEMENT_RDG_COMPUTE_SHADER(SpawnDispatchIndirectCommand1DShader, "mi/rdg/shaders/Helpers.hlsl", "SpawnDispatchIndirectCommand1D");
 
-TRef<RDGBuffer> Helpers::SpawnDispatchIndirectCommand1D(RenderGraphBuilder &builder, RDGBuffer *count_buffer, uint32_t up_divisor) {
+TRef<RDGBuffer> Helpers::SpawnDispatchIndirectCommand1D(RenderGraphBuilder &builder, RDGBuffer *count_buffer,
+    uint32_t max_count, uint32_t up_divisor) {
     auto command = RDGBuffer::Create(
         RHIBufferUsageFlagBits::kIndirect | RHIBufferUsageFlagBits::kStorage,
         sizeof(RHIDispatchIndirectCommand)
@@ -198,6 +209,9 @@ TRef<RDGBuffer> Helpers::SpawnDispatchIndirectCommand1D(RenderGraphBuilder &buil
     auto params = builder.Allocate<SpawnDispatchIndirectCommand1DShader::SpawnDispatchIndirectCommand1DShaderParameters>();
     params->UB = builder.Allocate<SpawnDispatchIndirectCommand1DShader::SpawnDispatchIndirectCommand1DUB>();
     params->UB->UpDivisor = up_divisor;
+    params->UB->MaxCount = max_count;
+    params->UB->Padding1 = 0;
+    params->UB->Padding2 = 0;
     params->Command = command.Raw();
     params->Count = count_buffer;
     auto shader = RDGShaderLibrary::Get().GetShader<SpawnDispatchIndirectCommand1DShader>();
@@ -220,7 +234,12 @@ public:
         uint64_t HitAddr;
         uint64_t HitSize;
         uint64_t HitStride;
+        uint32_t MaxCount;
+        uint32_t Padding0;
+        uint32_t Padding1;
+        uint32_t Padding2;
     };
+    static_assert(sizeof(SpawnTraceRaysIndirectCommand1DUB) == 80);
     BEGIN_SHADER_PARAMETERS(SpawnTraceRaysIndirectCommand1DShaderParameters)
         SHADER_UNIFORM_BUFFER(SpawnTraceRaysIndirectCommand1DUB, SpawnTraceRaysIndirectCommand1D_UB)
         SHADER_RESOURCE_PARAMETER(RWStructuredBuffer, SpawnTraceRaysIndirectCommand1D_Command)
@@ -239,7 +258,8 @@ public:
 IMPLEMENT_RDG_COMPUTE_SHADER(SpawnTraceRaysIndirectCommand1DShader, "mi/rdg/shaders/Helpers.hlsl", "SpawnTraceRaysIndirectCommand1D");
 
 
-TRef<RDGBuffer> Helpers::SpawnTraceRaysIndirectCommand1D(RenderGraphBuilder &builder, RDGShader * ray_tracing_shader, RDGBuffer *count_buffer, bool trace_rays_2) {
+TRef<RDGBuffer> Helpers::SpawnTraceRaysIndirectCommand1D(RenderGraphBuilder &builder, RDGShader * ray_tracing_shader,
+    RDGBuffer *count_buffer, uint32_t max_count, bool trace_rays_2) {
     if (!ray_tracing_shader || !ray_tracing_shader->IsValid()) {
         MI_WARN("Can not spawn trace rays indirect command for invalid ray tracing shaders.");
         return nullptr;
@@ -275,6 +295,8 @@ TRef<RDGBuffer> Helpers::SpawnTraceRaysIndirectCommand1D(RenderGraphBuilder &bui
         UB->HitAddr = sbt.hit.buffer->GetDeviceAddress() + sbt.hit.offset;
         UB->HitSize = sbt.hit.size;
         UB->HitStride = sbt.hit_stride;
+        UB->MaxCount = max_count;
+        UB->Padding0 = UB->Padding1 = UB->Padding2 = 0;
         params->SpawnTraceRaysIndirectCommand1D_UB = UB;
     }
     builder.AddPass<SpawnTraceRaysIndirectCommand1DShader>({}, shader, params,

@@ -86,6 +86,12 @@ if(WIN32 AND MI_ENABLE_AFTERMATH AND DEFINED MI_AFTERMATH_DLL)
 endif()
 add_test(NAME renderer_async_streamer COMMAND renderer_async_streamer_test)
 
+# Renderer - persistent cull views (CPU-only smoke)
+add_executable(renderer_cull_view_test renderer/test_cull_view.cpp)
+target_link_libraries(renderer_cull_view_test PRIVATE renderer rdg infra core ${GTEST_LIBRARIES})
+mi_apply_app_manifest(renderer_cull_view_test)
+add_test(NAME renderer_cull_view COMMAND renderer_cull_view_test)
+
 # Renderer - GigaVoxel streaming (headless GPU: cold bring-in, TFC eviction /
 # host restoration, replacement, stale pending, remove-in-flight; dedicated
 # transfer queue and forced fallback variants inside the binary)

@@ -23,6 +23,10 @@ set(SOURCES
         mi_buffer_heap.cpp
         mi_noise.cpp
         mi_dirty_tracker.cpp
+        mi_draw_registry.cpp
+        mi_draw_registry_adapter.cpp
+        mi_cull_view.cpp
+        r_culling.cpp
         mi_cvar.cpp
         # Implementing the renderer
         renderer/r_cloud.cpp

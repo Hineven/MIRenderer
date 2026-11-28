@@ -59,6 +59,23 @@
 * 2026-11-27 阴影贴图讨论中已定的约束：光空间 clipmap，层级每层 2048²，最细层覆盖 128×128 m（1/16 m/texel），逐级覆盖到最远视距；近场 fallback 用单独的 RT 阴影 pass，不走 DI 管线；直接光先切到阴影图并关闭 DI 对太阳的采样，GI 和体积光照以后切；直接光采样采用沿光方向的 march，不用 PCSS，RT hit point 可以单点采样加 bias jitter；云阴影单独做 XZ 透射率图，暂不做；不做远场高度场步进；月亮阴影暂不做，只增加太阳方向变化功能。
 * 阴影贴图实施前的设计验收项：march 的层级接续和深度穿越判定；每帧采样预算与深度加速结构；视锥外 caster 的枚举和未流送区域的语义；活动图/更新图的跨帧生命周期；太阳方向变化时整套阴影帧的切换（若重建期间仍要使用旧帧，单个 pending 层级不够，需要两套完整帧或接受回退）；大世界坐标下的光空间局部坐标。
 
+### 通用 DrawRegistry 与 History HiZ（2026-11-28，未提交）
+
+实现和验收数据见 [GENERAL_CULLING_PLAN.md](../planning/gigavoxel/GENERAL_CULLING_PLAN.md) 第 11 节。
+* 阶段 0 到 4 的主体实现已经落地：GigaVoxel 和 StaticMesh 共用持久 DrawRegistry，主光栅可以走 CPU 或 GPU 通用视锥剔除，History HiZ 使用独立的最远深度金字塔。额外的 128×128 m 正交 CullView smoke 已验证独立输出、History 生命周期和 viewport 失效，没有接入实际阴影 pass。材质的 forward/double-sided 变化现在通过材质反向引用推进 mesh raster revision，adapter 能迁移对应 DrawBatch。
+* 默认仍是 `r.draw_registry.enable=true`，`gpu_culling=false`，`gpu_draw=false`，`history_hiz=false`。同会话性能采样里的流送集合不同，History 后的真实可见数也还没有读回，暂时没有总体收益结论。
+* 本轮 device lost 调查中定位到 cull 在 item/range 上传前执行，compute 因而读到旧 mirror。输入已改为 cull 前显式有序上传，稀疏输出先清零，CPU、GPU 和公共间接发射路径都加了容量及工作量上限。修复后的命令对照和画面回归中没有再出现 device lost，其他触发路径未覆盖。
+* 已跑：MacroMC 14,984 条非零 GPU 命令与 range 五字段一致；StaticMesh 和 MacroMC 的真实 indirect draw、History、100 m 移动及重新收敛对照均为 visibility/depth 零差异；2 个多视图 smoke 和 12 个 GigaVoxel streaming cases 通过。`temp/pq/viewer_culling_dynamic_cmd.py` 的 baseline、两次 transform、hide/reveal、material 切换和恢复共 7 组小 buffer 对照全部一致；forward/double-sided 时 deferred 从 11 降为 9、forward 从 0 增为 2，恢复后回到 11/0。
+* 待补：StaticMesh geometry 内容变化和实例删除；GigaVoxel 热子块与整节点删除、ID 复用、冷热迁移和几何堆扩容；实际窗口 resize/disocclusion 的更多全屏时序。GPU 实际可见计数读回和控制流送集合后的性能复测也未做。
+* 动态全屏 A/B 受既有 ZMQ 导出不稳定阻塞：多次服务端记录所有 part 已发送，客户端 60 秒内收不到元数据。一次带时间戳的运行里服务端在请求后 26 ms 回复，问题仍未定位。suspended、隐藏窗口和降低分辨率都没有消除该现象，因此动态验收改用小 buffer；一组非 suspended 全屏对照还因两次导出之间视角改变而废弃。
+* `mi/rdg/rdg_builder.cpp` 仍从 moved-from 的 `culled_edges` / `culled_pass_heads` 读取前驱计数。一次全局改动已撤回，需要独立图调度测试后单独修复，不能算作本轮已解决。
+
+### StaticMesh 地面黑线（2026-11-28，未提交）
+
+* 已定位到 aerial perspective composition，不是 DrawRegistry 或 diffuse indirect。`BakeAerialPerspective` 在地面截断积分后又把 ground-hit texel 的透射率强制清零，导致地表网格的 direct、indirect 和 specular 都被乘没。现在保留同一截断段的 `exp(-ViewOpticalDepth)`，修复在 `mi/renderer/shaders/Sky.hlsl`。
+* 同一 suspended 64 帧机位下，legacy 和 registry CPU 的矩形黑条都消失。LUT 零值 RGB 分量从 34,260 降为 0，地面区域纯黑像素从 1,845 降为 271，两个原黑线中心的 radiance 恢复到 2.83 和 3.32；两条路径的 color MAE 为 0.050。详细证据见 HISTORICAL_LESSONS.md，通道和脚本在 `temp/pq/viewer_gi_probe.py`、`temp/pq/ui/viewer_gi_probe/`。
+* 本次只验证了 StaticMesh light room 的 legacy 和 registry CPU；ReferencePathTracer 与 MacroMC 尚未针对这项共享 shader 修改重跑。
+
 ### Debug UI（ImGui，未提交）
 
 代码在 `applications/macromc/ui/`。2026-11-27 按决定拆掉了自制的声明式 UI 抽象层，调试 UI 直接调 ImGui。成品游戏 UI 走单独的 3D 绘制流程和自定义 shader，不经过这一层。调试脚本在 `temp/pq/ui_*.py`，会话类是 `temp/pq/ui_session.py`。

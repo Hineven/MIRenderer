@@ -298,6 +298,8 @@ GigaVoxelChunkId GigaVoxel::GetLFCChunkId(GigaVoxelLFCNodeKey key) const {
 }
 
 void GigaVoxel::ClearLFCNodes() {
+    // Exact chunks may reappear when the suppression coverage is cleared.
+    for (const auto & [id, record] : chunk_records_) MarkRasterDrawDirty(id);
     const auto retire = [this](const LFCTable & nodes) {
         for (const auto & [key, node] : nodes) {
             const_cast<LFCNodeRecord &>(node).stream.generation = node.stream.generation + 1;
@@ -717,6 +719,16 @@ void GigaVoxel::TickLFCStreaming(RendererView * view, const Transform & instance
         ++lfc_rt_instances_revision_;
     }
     lfc_rt_selection_.swap(lfc_tick_keys_);
+    if (lfc_raster_suppressed_exact_ != raster_suppressed) {
+        // Exact chunk ids are caller-defined, so translate changed coverage through
+        // their registered coordinates instead of assuming a packed id encoding.
+        for (const auto & [id, record] : chunk_records_) {
+            const GigaVoxelLFCNodeKey key {record.coord, 0};
+            if (lfc_raster_suppressed_exact_.contains(key) != raster_suppressed.contains(key)) {
+                MarkRasterDrawDirty(id);
+            }
+        }
+    }
     lfc_raster_suppressed_exact_ = std::move(raster_suppressed);
     lfc_rt_suppressed_exact_ = std::move(rt_suppressed);
     lfc_raster_unresolved_ = raster.unresolved;
@@ -759,7 +771,9 @@ void GigaVoxel::TickLFCStreaming(RendererView * view, const Transform & instance
         node.required = required[position] != 0;
         // The selections are final from here on: retiring or publishing a
         // mesh below asks whether the node is traced.
-        node.raster_visible = lfc_tick_raster_selected_[position] != 0;
+        const bool next_raster_visible = lfc_tick_raster_selected_[position] != 0;
+        if (node.raster_visible != next_raster_visible) MarkRasterDrawDirty(node.id);
+        node.raster_visible = next_raster_visible;
         node.rt_visible = lfc_tick_rt_selected_[position] != 0;
 
         // Residency. A mesh within the retention distance stays resident.

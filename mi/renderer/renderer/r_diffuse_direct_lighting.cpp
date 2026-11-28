@@ -332,7 +332,7 @@ void Renderer::Render_ComputeDiffuseDirectLighting(RendererView *view, RenderGra
             builder, shader, params, num_groups_x, num_groups_y
         );
     }
-    auto cmd = Helpers::SpawnDispatchIndirectCommand1D(builder, ray_to_trace_count.Raw(), wave_size);
+    auto cmd = Helpers::SpawnDispatchIndirectCommand1D(builder, ray_to_trace_count.Raw(), num_screen_pixels, wave_size);
     {
         auto shader = lib.GetShader<ScreenSpaceTraceForDirectLightingShader>(ini);
         Helpers::AddComputeIndirectPass<ScreenSpaceTraceForDirectLightingShader>(

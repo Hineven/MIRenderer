@@ -880,6 +880,7 @@ GigaVoxelUpdateResult GigaVoxel::RebuildHotChunk(
                         edited->indices, edited->materials);
 
     chunk_blas_dirty_.insert(id);
+    MarkRasterDrawDirty(id);
     BumpInstancesRevision();
     SetDirty();
     return GigaVoxelUpdateResult::kSuccess;
@@ -985,6 +986,7 @@ GigaVoxelUpdateResult GigaVoxel::UpdateSubchunk_Async(
     ReplaceHostSubchunk(record, subchunk_index, opaque, vertices, indices, triangle_materials);
 
     chunk_blas_dirty_.insert(id);
+    MarkRasterDrawDirty(id);
     BumpInstancesRevision();
     SetDirty();
     return GigaVoxelUpdateResult::kSuccess;
@@ -1065,6 +1067,7 @@ bool GigaVoxel::DemoteChunkToCold(GigaVoxelChunkId id) {
     record.current->handle = new_h;
     --hot_chunk_count_;
     chunk_blas_dirty_.insert(id);
+    MarkRasterDrawDirty(id);
     BumpInstancesRevision();
     SetDirty();
     return true;

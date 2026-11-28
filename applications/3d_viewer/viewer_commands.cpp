@@ -404,7 +404,7 @@ void RegisterViewerCommands(ViewerApp& app) {
                 return;
             }
             std::array<float, 10> vals{};
-            if (!TryParseFloats(match.args, 2, 10, vals)) {
+            if (!TryParseFloats(match.args, 2, 9, vals)) {
                 MI_WARN("ViewerApp: set_transform failed to parse float parameters");
                 return;
             }
@@ -427,6 +427,99 @@ void RegisterViewerCommands(ViewerApp& app) {
             Transform local = Transform::FromMatrix(local_m);
             node->SetLocalTransform(local);
             MI_LOG(MIInfraLogType::kInfo, "set_transform applied to renderable {}", idx);
+        }
+    );
+
+    CommandRegistry::Get().MakeAndRegister(
+        "set_renderable_transform",
+        {
+            CommandTokenSpec::KeywordSet({"set_renderable_transform"}),
+            CommandTokenSpec::Free({}, "renderable_index"),
+            CommandTokenSpec::Free({}, "world_pos_x"),
+            CommandTokenSpec::Free({}, "world_pos_y"),
+            CommandTokenSpec::Free({}, "world_pos_z"),
+            CommandTokenSpec::Free({}, "world_rot_x_euler_deg"),
+            CommandTokenSpec::Free({}, "world_rot_y_euler_deg"),
+            CommandTokenSpec::Free({}, "world_rot_z_euler_deg"),
+            CommandTokenSpec::Free({}, "world_scale_x"),
+            CommandTokenSpec::Free({}, "world_scale_y"),
+            CommandTokenSpec::Free({}, "world_scale_z"),
+        },
+        [&app](const CommandMatchResult &match) {
+            constexpr size_t kExpected = 11;
+            if (match.args.size() < kExpected) {
+                MI_WARN("ViewerApp: expected 'set_renderable_transform <idx> <px> <py> <pz> <rx_deg> <ry_deg> <rz_deg> <sx> <sy> <sz>'");
+                return;
+            }
+            uint32_t idx = UINT32_MAX;
+            try { idx = static_cast<uint32_t>(std::stoul(match.args[1])); } catch (...) {}
+            auto * renderable = app.scene_->GetRenderableByIndex(idx);
+            if (!renderable) {
+                MI_WARN("ViewerApp: renderable index {} not found", idx);
+                return;
+            }
+            std::array<float, 10> vals{};
+            if (!TryParseFloats(match.args, 2, 9, vals)) {
+                MI_WARN("ViewerApp: set_renderable_transform failed to parse float parameters");
+                return;
+            }
+            Transform target_world{};
+            target_world.position = {vals[0], vals[1], vals[2]};
+            target_world.rotation = glm::radians(glm::vec3(vals[3], vals[4], vals[5]));
+            target_world.scale = {vals[6], vals[7], vals[8]};
+            renderable->SetTransform(target_world);
+        }
+    );
+
+    CommandRegistry::Get().MakeAndRegister(
+        "set_visible",
+        {
+            CommandTokenSpec::KeywordSet({"set_visible"}),
+            CommandTokenSpec::Free({}, "renderable_index"),
+            CommandTokenSpec::KeywordSet({"true", "false"}),
+        },
+        [&app](const CommandMatchResult &match) {
+            uint32_t idx = UINT32_MAX;
+            try { idx = static_cast<uint32_t>(std::stoul(match.args[1])); } catch (...) {}
+            auto * renderable = app.scene_->GetRenderableByIndex(idx);
+            if (!renderable) {
+                MI_WARN("ViewerApp: renderable index {} not found", idx);
+                return;
+            }
+            renderable->SetVisible(match.args[2] == "true");
+        }
+    );
+
+    CommandRegistry::Get().MakeAndRegister(
+        "set_material_flags",
+        {
+            CommandTokenSpec::KeywordSet({"set_material_flags"}),
+            CommandTokenSpec::Free({}, "renderable_index"),
+            CommandTokenSpec::Free({}, "geometry_index"),
+            CommandTokenSpec::KeywordSet({"true", "false"}),
+            CommandTokenSpec::KeywordSet({"true", "false"}),
+        },
+        [&app](const CommandMatchResult &match) {
+            uint32_t renderable_index = UINT32_MAX;
+            uint32_t geometry_index = UINT32_MAX;
+            try {
+                renderable_index = static_cast<uint32_t>(std::stoul(match.args[1]));
+                geometry_index = static_cast<uint32_t>(std::stoul(match.args[2]));
+            } catch (...) {}
+            auto * renderable = app.scene_->GetRenderableByIndex(renderable_index);
+            auto * instance = renderable ? renderable->As<StaticMeshInstance>() : nullptr;
+            auto * mesh = instance ? instance->GetStaticMesh() : nullptr;
+            if (!mesh) {
+                MI_WARN("ViewerApp: renderable index {} is not a static mesh", renderable_index);
+                return;
+            }
+            const auto & materials = mesh->GetMaterials();
+            if (geometry_index >= materials.size() || !materials[geometry_index]) {
+                MI_WARN("ViewerApp: geometry index {} not found", geometry_index);
+                return;
+            }
+            materials[geometry_index]->SetForward(match.args[3] == "true");
+            materials[geometry_index]->SetDoubleSided(match.args[4] == "true");
         }
     );
 
