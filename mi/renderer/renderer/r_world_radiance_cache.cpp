@@ -14,6 +14,7 @@
 #include "r_debug.h"
 #include "r_denoiser.h"
 #include "r_diffuse_direct_lighting.h"
+#include "r_sun_shadow_lighting.h"
 #include "r_diffuse_indirect_lighting.h"
 #include "r_specular_indirect_lighting.h"
 #include "r_specular_denoiser.h"
@@ -103,6 +104,12 @@ void RendererView::CreateSharedResources(RenderGraphBuilder & builder, bool shou
     world_cache_.Recreate()->Allocate(builder);
     light_structure_.Recreate()->Allocate(builder);
     diffuse_direct_lighting_.Recreate()->Allocate(builder, this);
+    if (CVar_SunShadowEnable.Get() && !CVar_DirectLightingEnableSunSampling.Get()
+        && CVar_DrawRegistryEnable.Get()) {
+        sun_shadow_lighting_.Recreate()->Allocate(builder, this);
+    } else {
+        sun_shadow_lighting_ = nullptr;
+    }
     diffuse_indirect_lighting_.Recreate()->Allocate(builder, this);
     specular_indirect_lighting_.Recreate()->Allocate(builder, this);
     specular_denoiser_.Recreate()->Allocate(builder, this);

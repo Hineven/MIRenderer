@@ -169,7 +169,7 @@ FORCEINLINE void FillUniformBufferForHashGridCache (RendererView * view, HashGri
     UB->FrameIndex = view->persistent_data_->frame_index_;
     UB->TileLifeSpan = 30;
     UB->MaxNumSamples = 128;
-    UB->Center = view->camera_.position;
+    UB->Center = glm::vec3(view->camera_.position);
     UB->InvCascadeRadius = 1.f / cascade_radius;
 
     UB->CellSize = cell_size;

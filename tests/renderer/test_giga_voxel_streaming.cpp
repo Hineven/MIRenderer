@@ -212,7 +212,7 @@ public:
         Renderer::Get().GetAsyncStreamer().Flush();
         RHI::Get().AdvanceFrame().wait();
         Renderer::Get().GetAsyncStreamer().Tick();
-        allocator_->AdvanceFrame();
+        allocator_->AdvanceFrameForDelayedDestruction();
     }
 
     // Step frames until `predicate` holds (checked before each step). Returns

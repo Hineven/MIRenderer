@@ -43,7 +43,11 @@ public:
     friend class MyInfra;
 
 protected:
-    MyBlobResource(MyInfra * infra_, const std::filesystem::path &file_path, MIInfraResourceHintType hint) ;
+    MyBlobResource(MyInfra * infra_, const std::filesystem::path &file_path, MIInfraResourceHintType hint,
+        bool writable);
+
+    // Upgrade a cached read-only resource while excluding in-flight FIO operations.
+    bool MakeWritable(const std::filesystem::path &file_path);
 
     // File operations must run on the dedicated FIO thread only.
     void DoReadBlob(size_t pos, size_t size, void *data);
@@ -53,8 +57,9 @@ protected:
 
     MyInfra * infra_ {nullptr};
 
-    // Real file stream
+    // Real file stream. Read-only resources do not retain write access.
     std::fstream file_;
+    bool writable_ {false};
     // (Cached) file size
     volatile size_t file_size_ {};
     // Visible to all threads, used to indicate that the file size is dirty and needs to be updated

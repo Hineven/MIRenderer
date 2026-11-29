@@ -418,6 +418,7 @@ struct RHIDrawStateDesc {
 
 
     RHITexture * depth_stencil_attachment {};
+    uint32_t depth_stencil_layer {0};
     std::array<float, 4> depth_stencil_clear_value {};
     RHILoadOpType depth_stencil_load_op {};
     RHIStoreOpType depth_stencil_store_op {};
@@ -482,8 +483,10 @@ struct RHIDrawStateDesc {
     FORCEINLINE void SetDepthStencilAttachment (RHITexture * texture,
         RHILoadOpType load_op = RHILoadOpType::kClear,
         RHIStoreOpType store_op = RHIStoreOpType::kStore,
-        std::array<float, 4> clear_value = {0, 0, 0, 1}) {
+        std::array<float, 4> clear_value = {0, 0, 0, 1},
+        uint32_t layer = 0) {
         depth_stencil_attachment = texture;
+        depth_stencil_layer = layer;
         depth_stencil_load_op = load_op;
         depth_stencil_store_op = store_op;
         depth_stencil_clear_value = clear_value;

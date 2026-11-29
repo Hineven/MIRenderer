@@ -8,8 +8,31 @@
 
 #include <algorithm>
 #include <cstring>
+#include <functional>
 
 MI_NAMESPACE_BEGIN
+
+namespace {
+
+bool DrawBatchConfigurationLess(const DrawBatch & a, const DrawBatch & b) {
+    if (a.source_type != b.source_type) return a.source_type < b.source_type;
+    if (a.pass_family != b.pass_family) return a.pass_family.flags < b.pass_family.flags;
+    if (a.pipeline_key != b.pipeline_key) return a.pipeline_key < b.pipeline_key;
+    if (a.graphics_pipeline.Raw() != b.graphics_pipeline.Raw()) {
+        return std::less<RHIGraphicsPipeline *> {}(a.graphics_pipeline.Raw(), b.graphics_pipeline.Raw());
+    }
+    if (a.vertex_buffer.Raw() != b.vertex_buffer.Raw()) {
+        return std::less<RHIBuffer *> {}(a.vertex_buffer.Raw(), b.vertex_buffer.Raw());
+    }
+    if (a.index_buffer.Raw() != b.index_buffer.Raw()) {
+        return std::less<RHIBuffer *> {}(a.index_buffer.Raw(), b.index_buffer.Raw());
+    }
+    if (a.cull_mode != b.cull_mode) return a.cull_mode < b.cull_mode;
+    if (a.binding_stride != b.binding_stride) return a.binding_stride < b.binding_stride;
+    return a.id < b.id;
+}
+
+} // namespace
 
 size_t GetDrawPassFamilyIndex(DrawPassFlags pass_family) {
     switch (pass_family.flags) {
@@ -51,6 +74,20 @@ DrawRegistry::~DrawRegistry() {
 
 bool DrawRegistry::CanAllocate(const ExtendableSlotAllocator & allocator) {
     return !allocator.free_slots_.empty() || allocator.next_slot_index_ != UINT32_MAX;
+}
+
+void DrawRegistry::InsertOrderedBatch(DrawBatchId batch_id) {
+    const auto position = std::lower_bound(ordered_batch_ids_.begin(), ordered_batch_ids_.end(), batch_id,
+        [this](DrawBatchId a, DrawBatchId b) {
+            return DrawBatchConfigurationLess(*GetBatch(a), *GetBatch(b));
+        });
+    ordered_batch_ids_.insert(position, batch_id);
+}
+
+void DrawRegistry::RemoveOrderedBatch(DrawBatchId batch_id) {
+    const auto position = std::find(ordered_batch_ids_.begin(), ordered_batch_ids_.end(), batch_id);
+    mi_assert(position != ordered_batch_ids_.end(), "Ordered draw batch index is missing a live batch.");
+    if (position != ordered_batch_ids_.end()) ordered_batch_ids_.erase(position);
 }
 
 void DrawRegistry::UpdateItemCullData(DrawItemId item_id) {
@@ -171,6 +208,7 @@ DrawBatchId DrawRegistry::AddBatch(const DrawBatchDesc & desc) {
     batch.binding_stride = desc.binding_stride;
     batch.generation = 1;
     batch.active = true;
+    InsertOrderedBatch(id);
     return id;
 }
 
@@ -180,11 +218,17 @@ bool DrawRegistry::UpdateBatchResources(DrawBatchId batch_id, const DrawBatchDes
     if (batch->source_type != desc.source_type
         || batch->pass_family != desc.pass_family || batch->pipeline_key != desc.pipeline_key) return false;
     if (batch->binding_stride != desc.binding_stride && !batch->ranges_by_binding.empty()) return false;
+    const bool order_changed = batch->graphics_pipeline.Raw() != desc.graphics_pipeline.Raw()
+        || batch->vertex_buffer.Raw() != desc.vertex_buffer.Raw()
+        || batch->index_buffer.Raw() != desc.index_buffer.Raw()
+        || batch->cull_mode != desc.cull_mode || batch->binding_stride != desc.binding_stride;
+    if (order_changed) RemoveOrderedBatch(batch_id);
     batch->graphics_pipeline = desc.graphics_pipeline;
     batch->vertex_buffer = desc.vertex_buffer;
     batch->index_buffer = desc.index_buffer;
     batch->cull_mode = desc.cull_mode;
     batch->binding_stride = desc.binding_stride;
+    if (order_changed) InsertOrderedBatch(batch_id);
     ++batch->generation;
     return true;
 }
@@ -196,6 +240,7 @@ bool DrawRegistry::RemoveBatch(DrawBatchId batch_id) {
         batch->ranges_by_binding.begin(), batch->ranges_by_binding.end(),
         [](DrawRangeId id) { return id != kInvalidDrawRangeId; });
     if (has_ranges) return false;
+    RemoveOrderedBatch(batch_id);
     batch->active = false;
     batch->retired = true;
     ++batch->generation;
@@ -410,6 +455,7 @@ void DrawRegistry::Clear() {
     variants_.clear();
     ranges_.clear();
     batches_.clear();
+    ordered_batch_ids_.clear();
     item_allocator_ = {};
     variant_allocator_ = {};
     range_allocator_ = {};

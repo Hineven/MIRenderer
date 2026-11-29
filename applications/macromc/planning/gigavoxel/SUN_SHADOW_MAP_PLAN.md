@@ -1,7 +1,7 @@
 # 太阳阴影贴图与直接光改造计划
 
-> 本文记录 MacroMC 太阳直接光从 RIS（Resampled Importance Sampling）切换到近场 RT Shadow 与光空间 clipmap 的设计。
-> 2026-11-28 已按当前实现和最新约束重新审计。单套 `Texture2DArray`、逐层拍摄矩阵、共享 GPU culling、128 m 近场 RT 和无 RIS 运行回退是实施前提。
+> 本文记录 MacroMC 太阳直接光从 RIS（Resampled Importance Sampling）切换到相机近场 RT Shadow 与光空间 clipmap 的设计。
+> 2026-11-29 已按当前实现和最新约束重新审计。单套 `Texture2DArray`、逐层拍摄矩阵、共享 GPU culling、相机 128 m 范围内的近场混合 RT 和无 RIS 运行回退是实施前提。
 > 通用 DrawRegistry 与 History HiZ 的既有约束和验收记录见 [GENERAL_CULLING_PLAN.md](GENERAL_CULLING_PLAN.md)。
 
 ## 1. 已确定的边界
@@ -17,7 +17,10 @@
 
 ### 1.2 光照路径
 
-- 近场 128 m 以内使用独立的二值 RT Shadow pass，远处使用 clipmap 中的有界光方向 march。
+- 接收点距相机 128 m 以内时使用独立的二值混合 RT Shadow pass。此范围的光栅和光追几何均以 VC 为主，一致性较高；范围外的接收点直接使用 clipmap 中的有界光方向 march。
+- 近场先复用 `ScreenSpaceRayTrace` 检查当前深度和 HiZ。已确认命中的样本直接记为遮挡，只有未解析样本进入 `Render_HardwareShadowRayTracing`。
+- SSRT miss 后的硬件 RT 从原接收点开始。屏幕空间未命中不能证明 cutout 或被其他表面遮住的几何为空，因此不用屏幕遍历距离裁剪世界空间遮挡区间。
+- 128 m 是相机与接收点的距离阈值，不是接收点与遮挡物的距离，也不是每条阴影射线的固定 `TMax`。
 - RT Shadow 拥有自己的光线、状态和输出缓冲，不经过 DI 的 ray allocator 或状态缓冲。
 - 本轮不保留 transmittance 语义，可以假设场景中不存在 VolumeGrid。opaque 和 cutout 按二值遮挡处理。
 - 太阳直接光不使用 PCSS，也不在运行中回退 RIS。太阳变化、层级更新和更新失败都不触发 RIS 路径。
@@ -30,14 +33,14 @@
 ### 1.3 流送和几何覆盖
 
 - 阴影计算不改变 resident 集合、TargetPlan 或 LFC 请求原因。
-- 阴影只消费当前光栅集合能够提供的几何。超出当前 caster 覆盖的山体不产生阴影，这是已接受的质量边界。
-- 不为阴影增加独立的流送请求、LOD 切割或生成任务。
+- 阴影只消费已发布 raster coverage 和独立 RT coverage 中的几何。超出当前 caster 覆盖的山体不产生阴影，这是已接受的质量边界。
+- 不为阴影增加独立的流送请求、LOD 切割、生成任务或 instance mask。
 - RT 使用现有 GPU GigaVoxel 和 PTLAS，map 使用 DrawRegistry 中同一套 raster caster 数据。
 
 ### 1.4 调试范围
 
-- 本轮渲染调试和验收限制在原点 5 km 以内。
-- 原点约 10 km 以外的既有精度和几何接缝问题另案处理。
+- 常规渲染调试和验收限制在原点 5 km 以内；用户指定的 `bug_far_shadow` 和 `bug_near_shadow` 机位作为专项回归例外。
+- 原点约 10 km 以外的其他精度和几何接缝问题另案处理。近场 RT ray origin 的大坐标实验见 5.5 节。
 
 ## 2. 当前代码契约和实施缺口
 
@@ -61,6 +64,10 @@ unified_sun_irradiance / N × Σ saturate(dot(normal, sun_direction_i)) × sun_v
 
 本轮可以假设不存在 VolumeGrid，因此近场直接复用这套二值命中能力。新旧 pass 的 buffer 所有权需要分开，不能复用 DI 的计数器和状态存储。
 
+太阳 pass 按接收点到主相机的距离选择路径。相机近场使用独立 screen-ray list 执行 SSRT，再把未命中样本紧凑写入 HWRT continuation list。远场像素不进入这两个列表，而是从接收点开始执行 clipmap march。该选择不修改 PTLAS 内容、instance mask 或 LOD coverage。
+
+混合追踪复用 `DirectLighting.hlsl` 的 HiZ、history-depth 命中复核和统一控制流 wave compaction。`r.direct_lighting.ssrt_disabled` 可以关闭屏幕遍历，保留近场 HWRT-only 对照；`r.sun_shadow.debug_full_rt` 仍绕过 SSRT 和 map，直接执行全距离 RT。
+
 ### 2.3 旧阴影图不能直接扩展
 
 `r_shadow_map.cpp` 当前只有 StaticMesh、单张 1024² 阴影图和 moments 输出，没有接入 GigaVoxel 的直接光采样。
@@ -69,13 +76,11 @@ unified_sun_irradiance / N × Σ saturate(dot(normal, sun_direction_i)) × sun_v
 
 旧 `DirectionalLightForShadowMap` 的 `lookAt + up=(0,1,0)` 构造也不能直接复用，太阳接近天顶时需要稳定的光空间基向量。
 
-### 2.4 共享 culling 需要先完成视图泛化
+### 2.4 共享 culling 已完成视图泛化
 
-当前适配器已经给 GigaVoxel 和 StaticMesh item 标记 `kShadowDepth` 候选位，但只创建 `kMainRaster` variant、range 和 batch。
+`DrawRegistryAdapter` 已为 GigaVoxel 和 StaticMesh item 创建 main/shadow variant、range 和 batch。`Render_CullDrawBatch` 显式接收持久 `CullView`，从该视图读取正交或透视矩阵和 History 输入，主相机与每个阴影层级执行同一套 GPU culling 与 sparse command emit。
 
-`Render_CullDrawBatch` 仍直接读取 `main_cull_view_` 和主相机 `ViewCommonShaderParameters`。在阴影实施前必须改成显式 `CullView` 输入，使主相机和每个阴影层级执行同一套 GPU culling 与 sparse command emit。
-
-CPU `CullDrawItemsCPU` 继续作为参考实现和验收工具，不作为阴影的运行回退路径。若当前 GPU culling 无法支持独立正交视图，先升级 culling，不在阴影中另写一套遍历和绘制逻辑。
+CPU `CullDrawItemsCPU` 继续作为参考实现和验收工具，不作为阴影的运行回退路径。主光栅和阴影共用 item、range mirror、容量检查与 indirect command 发射，不存在独立的阴影遍历或 slot 机制。
 
 ## 3. 单套 array 和逐层版本
 
@@ -140,9 +145,9 @@ StructuredBuffer<SunShadowLevelShaderParameters> SunShadowLevels
 
 ## 4. 共享 DrawRegistry 和 GPU culling
 
-### 4.1 先泛化当前 CullView 实现
+### 4.1 CullView 泛化契约
 
-阴影接入前完成以下改造，并用主光栅回归验证：
+共享实现保持以下契约，并用主光栅和阴影视图回归验证：
 
 - `Render_CullDrawBatch` 显式接收持久 `CullView`、当前输出和相关资源，不读取 `main_cull_view_`。
 - 当前视锥矩阵来自 `CullViewState.world_to_ndc_reversed_z`，不来自主相机 `View.Camera`。
@@ -178,6 +183,10 @@ D(t) = SunShadowDepthArray[Q.xy, level]
 
 沿光线的 XY 投影遍历 texel，在 texel 进入和离开位置比较光线深度与 `D`，检测光线穿过深度面的过程，必要时在 texel 内做少量 refine。单次深度比较不能替代穿越判断。
 
+NDC 到纹理 UV 的转换必须复用 `NDC2ToUV`，与 RHI 的负 viewport 高度保持一致：XY 缩放为 `(0.5, -0.5)`，不能改用 Y 正向的 `(NDC + 1) / 2`。负方向步进恰好落在整数 texel 坐标时，texel 归属向负侧调整一次，避免重复检查旧 texel。
+
+穿越检测同时覆盖 texel 内部和相邻 texel 的公共边界。同一层且世界距离连续时，保留前一个 texel 的出口深度符号，与当前 texel 的入口符号一起判断；跨层或经过无覆盖区间时清除该状态。这样即使 texel 内部入口和出口采样同号，也不会漏掉发生在两个深度采样点之间的穿越。
+
 层级接续保留世界空间 `t`、位置和方向。由于相邻层可能具有不同太阳版本，每次进入新层都重新通过该层矩阵计算光空间坐标，不复用上一层归一化深度。
 
 ### 5.2 深度约定
@@ -197,23 +206,50 @@ D(t) = SunShadowDepthArray[Q.xy, level]
 - 层级更新失败时继续使用该层旧版本，不改变样本预算，也不回退 RIS。
 - 初版不实现完整深度 HiZ 遍历。是否增加 min/max mip 或其他加速结构由测量决定。
 
-### 5.4 128 m RT 与 map 分段
+### 5.4 相机 128 m 范围内的 RT 与范围外的 map
 
-对同一个太阳圆盘样本：
+对同一个太阳圆盘样本和接收点 `P`：
 
 ```text
-V_i = RT_Visible[0, 128m)
-    × ShadowMap_March[128m, max_shadow_distance]
+NearOccluded = SSRT_Hit || HWRT_Hit[origin, max_shadow_distance]
+V_i = distance(P, camera) < 128m
+    ? !NearOccluded
+    : ShadowMap_March[0, max_shadow_distance]
 ```
 
-- RT 只处理 128 m 以内的精细接触和二值 cutout 遮挡。
-- map 从 128 m 开始处理远处遮蔽。
-- 两段共享未偏移接收点、样本方向、随机种子和公共世界空间 ray origin。
-- 区间边界只由一个阶段负责，避免同一穿越被重复计算。
+- 只有相机 128 m 范围内的接收点使用混合 RT。SSRT 确认命中的样本不再执行 AS traversal，其余近场样本由 HWRT 从头检查完整阴影距离。
+- 范围外的接收点不进入 SSRT 或 AS traversal，map 从 0 开始处理完整阴影距离。
+- 路径选择使用接收点的世界位置，不使用接收点与遮挡物的距离作为 128 m 阈值。
+- 两段不再按固定的光线距离 128 m 拼接，因此也不需要 instance mask 或额外 LOD 合并。
+- 接收点、样本方向、随机种子和公共世界空间 ray origin 的规则保持一致。
 - map 各层可能使用不同太阳版本的拍摄矩阵，这是已接受的逐层更新延迟。
 - RT hit point 等其他着色点以后可以复用单点查询接口。
 
-正确性对照使用同一独立 RT pass 做全距离、高样本、同圆盘方向的二值 tracing，并关闭 map。该对照只用于调试和验收，不是运行回退路径。
+正确性对照使用同一独立 RT pass 做全距离、同圆盘方向的二值 tracing，并关闭 map。该对照只用于调试和验收，不是运行回退路径。
+
+### 5.5 大世界坐标的 snapped render origin 实验
+
+实验开关为 `r.render.snap_origin`，默认关闭；`r.render.snap_origin_cell_size` 默认 256 m。当前实现不加入驻留，相机跨 cell 时下一帧立即重吸附。光栅矩阵、G-buffer、SSRT、clipmap、世界缓存和流送 key 保持绝对世界坐标。PTLAS instance transform、explicit AABB 和硬件 RT ray origin 使用同一个 snap 局部坐标。
+
+太阳阴影保留精确 Visibility decode 和 `OffsetRayOrigin`。三参数重载先在 `position - SnapPosition` 上执行原有 ULP offset，再把局部结果直接交给 HWRT。SSRT 和 clipmap 需要绝对坐标时才加回 `SnapPosition`。原点变化只触发现有 PTLAS update，不改变 BLAS、resident、TargetPlan 或 LOD。非零 snap 下跳过 ReferencePathTracer，避免混用世界空间着色和局部 PTLAS。
+
+2026-11-29 在 `bug_near_shadow` 的 1920×1080 导出中，snap off/on 的 G-buffer 世界位置逐位一致，近场各有 1,857,820 条光线：
+
+- `OffsetRayOrigin` 的最大局部分量偏移从 0.75 m 降为 0.0029296875 m。
+- full-RT reference 有 61,692 个像素从 off 的漏阴影变为 on 的遮挡，反向变化为 1 个像素。
+- TAA 开启并各推进 64 帧后，侧壁形成连续的三角形遮挡边界。连续两帧的墙面 ROI 变化像素从 21,459 降为 17,276，p99 从 5/255 降为 3/255。仍有少量时域噪声，不能把该结果写成全部闪烁已消除。
+
+同一机位的边界测试执行 64 次往返，每组 128 个测量帧。相机在 `x=-1536` 两侧 ±1 m 交替；另一组在 cell 内移动。每次 snap-on 跨 cell 都检测到一次 `PTLASWriteInstances`，128/128 帧齐全。snap-off 边界另有 64 次非 snap PTLAS 更新，cell 内对照有 27 次，说明流送或其他场景更新仍混杂在样本中。
+
+| 组别 | render work p50 (ms) | render work p99 (ms) | render work max (ms) | RHI wait p99/max (ms) | GPU wait p99/max (ms) | GPU time p99/max (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| snap off，跨边界 | 0.591 | 5.878 | 7.705 | 68.871 / 76.913 | 130.864 / 133.794 | 0.840 / 0.884 |
+| snap on，跨边界 | 0.537 | 6.448 | 6.795 | 57.913 / 64.235 | 73.965 / 85.365 | 0.268 / 0.268 |
+| snap on，cell 内 | 0.343 | 6.156 | 9.114 | 45.506 / 65.916 | 66.817 / 73.569 | 0.222 / 0.264 |
+
+本次没有观察到 snap-on 边界组的 p99 和最慢帧同时恶化；其 work p99 比 snap-off 边界组高 0.570 ms，单轮结果不足以判断长期成本。最慢 work 帧出现在 cell 内对照组。测试通过 RPC 逐帧设置并确认相机位置，因此原始 `frame_ms` 包含 RPC 间隔，不用于评价 re-snap；表中分别保留 render work、等待和 GPU timestamp 数据。
+
+原始数据见 `temp/pq/perf/snap_origin_boundary_64/`。infra 9 项、cull/SunShadow 6 项和 GigaVoxel streaming 12 项测试已通过。近原点树、far220、map-near 和 viewer legacy 的 snap 回归未继续执行，因此 snap 仍默认关闭。
 
 ## 6. 直接光切换
 
@@ -221,7 +257,7 @@ V_i = RT_Visible[0, 128m)
 
 1. 基础直接光 RIS 保留环境和其他光源，但排除太阳候选。
 2. 独立太阳 pass 按 unified 当前光照参数生成圆盘样本。
-3. 每个样本组合 128 m 内 RT visibility 和远段 array march visibility。
+3. 每个样本按接收点的相机距离选择近场 SSRT + HWRT visibility 或从 0 开始的 array march visibility。
 4. 太阳贡献累加到现有 diffuse direct lighting 纹理，再进入原有降噪和 composition。
 5. GI 和体积光照继续使用原有方向光采样。
 
@@ -236,7 +272,7 @@ V_i = RT_Visible[0, 128m)
 
 ## 7. 分阶段实施和验收
 
-### 阶段 0：泛化共享 GPU culling
+### 阶段 0：泛化共享 GPU culling（已完成）
 
 - 将 `Render_CullDrawBatch` 改为显式 `CullView` 输入，移除对主相机和 `main_cull_view_` 的隐式依赖。
 - 验证同一 shader 对透视主视图和独立正交视图生成各自命令。
@@ -245,49 +281,46 @@ V_i = RT_Visible[0, 128m)
 
 验收：主光栅既有 compute-only 和真实 indirect draw 回归通过；正交视图与主视图使用同一实现，输出和 History 不互相覆盖。
 
-### 阶段 1：单套 array 和阴影深度生成
+### 阶段 1：L0–L10 interleaved 整层更新（已完成）
 
 - 建立单个 11 层 D32 `Texture2DArray` 和逐层持久参数。
 - 补齐 GigaVoxel/StaticMesh shadow variant、batch 和共享 GPU culling 输出。
-- 为全部层建立有效初始矩阵并清除深度，再实现逐层整层绘制。
-- 验证 reversed-Z、光空间深度范围和视锥外 caster。
+- 使用 double 计算候选光视图，在整层 clear/cull/draw 录制成功后同步发布矩阵、深度范围、texel 尺寸和版本。
+- 首轮依次补齐 L0–L10，之后按 dirty、等待时间和近层优先级逐帧更新一层，并以最大等待约束避免粗层饥饿。
+- 几何内容 revision 保守标脏各层，更新失败保留旧矩阵和旧深度。
 
-验收：任意 array layer 都能独立导出；平面、单体遮挡、悬挑和视锥外 caster 深度正确；不存在第二套深度 array 或独立阴影遍历。
+验收：任意 array layer 都能独立导出且深度有效；每帧最多发布一层，新层完成后立即生效；太阳变化期间各层使用自己的拍摄矩阵；不存在第二套深度 array 或独立阴影遍历。
 
-### 阶段 2：逐层矩阵的有界 march
+### 阶段 2：逐层矩阵的有界 march（已完成）
 
 - 实现 `Texture2DArray` 动态层级采样和单层查询。
-- 实现层级接续、穿越 refine、步数限制和超限计数。
+- 实现层级接续、texel 内和相邻 texel 边界穿越检测、refine、步数限制和超限计数。
 - 让不同层使用不同拍摄矩阵和太阳版本进行查询。
-- 使用全距离高样本 RT 对照，不使用 TAA 掩盖错误。
+- 使用同帧全距离 RT 对照，不使用 TAA 掩盖错误。
 
-验收：遮挡边界、接触区域、掠过深度面的光线和层级接缝没有系统性误判；旧层不会被当前矩阵错误解释。
+验收：遮挡边界、接触区域、掠过深度面的光线和层级接缝没有系统性误判；旧层不会被当前矩阵错误解释；5 km 验收范围内统计漏阴影和额外阴影。
 
-### 阶段 3：128 m 独立 RT Shadow 和分段
+### 阶段 3：相机 128 m 范围内的独立混合 RT Shadow（已完成）
 
 - 建立独立光线、状态和输出 buffer，复用二值 RT Shadow。
-- 实现 `[0,128m)` 与 `[128m,max)` 分段及边界归属。
-- 固定统一样本方向和随机种子。
+- 按接收点到相机的距离选择混合 RT 或 map，远场像素不进入 screen-ray 和 HWRT continuation list。
+- 近场先执行带 history-depth 复核的 SSRT，再以统一控制流 wave compaction 过滤已命中样本；未解析样本从原接收点执行 HWRT。
+- 固定统一样本方向和随机种子，太阳路径启用双面 cutout tracing。
+- 开发对照模式使用独立 reference state 执行全距离 RT，避免混合追踪状态和流送变化污染 A/B。
+- 统计保留原有 counter 布局，并追加 SSRT ray、SSRT hit 和 HWRT continuation ray 数量。
 
-验收：近处细节与 RT 对照一致，128 m 过渡没有重复遮挡或漏光，RT 光线容量和 indirect trace 都有硬上限。
+验收：近处细节与 RT 对照一致，相机距离阈值两侧的路径切换没有重复遮挡或漏光，RT 光线容量和 indirect trace 都有硬上限。
 
-### 阶段 4：interleaved 滚动更新
-
-- 实现逐层脏标记、公平调度和矩阵/深度同版本发布。
-- 验证相机移动、几何变化和太阳方向变化。
-- 记录每层太阳版本、几何版本、更新序号和距上次更新帧数。
-
-验收：新层完成后立即生效，不等待其他层；太阳变化时各层按自己的拍摄矩阵采样，延迟随逐层更新消失，没有整套帧阻塞。
-
-### 阶段 5：正式切换 diffuse direct 太阳路径
+### 阶段 4：正式切换 diffuse direct 太阳路径（已完成）
 
 - 表面直接光 RIS 排除太阳，独立太阳 pass 累加。
 - 接入 unified 当前辐照度和圆盘角半径。
+- 输出独立 near/far visibility 与未乘 albedo 的太阳 radiance 通道。
 - 保持 GI、Volume Grid direct lighting 和其他体积光照原路径。
 
-验收：没有重复或遗漏太阳贡献；太阳变化、逐层更新和更新失败均不进入 RIS；同机位全 RT 对照达到约定的图像误差范围。
+验收：没有重复或遗漏太阳贡献；太阳变化、逐层更新和更新失败均不进入 RIS；正式模式不分配调试专用资源，同机位全 RT 对照达到约定的图像误差范围。
 
-### 阶段 6：按测量优化
+### 阶段 5：按测量优化
 
 - 控制流送集合后比较每层 culling、光栅、march 和 RT 成本。
 - 根据 march 步数和超限数决定深度加速结构。
@@ -308,7 +341,7 @@ V_i = RT_Visible[0, 128m)
 - 流送中的节点出现、替换和删除。
 - 异常 counter、超容量 ray list 和超预算层级，检查旧版本保留及空命令输出。
 
-使用同一独立 RT pass 的全距离高样本结果作为正确性对照，固定随机种子并关闭 TAA。使用 `pymi` 做 shader reload、固定帧推进和 RDG 资源导出。
+使用同一独立 RT pass 的全距离同样本结果作为正确性对照，固定随机种子并关闭 TAA。使用 `pymi` 做 shader reload、固定帧推进和 RDG 资源导出。
 
 性能记录至少包括 GPU 分段、渲染线程耗时、每层重建成本、draw 数、三角形数、march 步数、超限数、RT 光线容量和 overflow。显存报告只包含一套深度 array 及明确的辅助结构。
 

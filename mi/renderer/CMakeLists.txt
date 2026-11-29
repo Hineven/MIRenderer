@@ -26,6 +26,7 @@ set(SOURCES
         mi_draw_registry.cpp
         mi_draw_registry_adapter.cpp
         mi_cull_view.cpp
+        mi_sun_shadow.cpp
         r_culling.cpp
         mi_cvar.cpp
         # Implementing the renderer
@@ -36,6 +37,8 @@ set(SOURCES
         renderer/r_static_meshes.cpp
         renderer/r_giga_voxel.cpp
         renderer/r_shadow_map.cpp
+        renderer/r_sun_shadow.cpp
+        renderer/r_sun_shadow_lighting.cpp
         renderer/r_hzb.cpp
         renderer/r_hwrt.cpp
         renderer/r_direct_lighting.cpp

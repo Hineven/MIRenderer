@@ -86,21 +86,6 @@ public:
         return index_uber_buffer_.Raw();
     }
 
-    // Dedicated GigaVoxel vertex/index uber buffers.
-    // DEPRECATED: GigaVoxel geometry is now managed by GigaVoxelGeometryHeap
-    // (size-class allocator), which owns its own dedicated RHIBuffers. These
-    // uber buffers and their Allocate methods are no longer used by the
-    // GigaVoxel path and will be removed in a follow-up cleanup. Kept for now
-    // to avoid breaking any external references.
-    [[deprecated("GigaVoxel now uses GigaVoxelGeometryHeap; see mi_giga_voxel_heap.h")]]
-    FORCEINLINE DeviceUberBufferInterface * GetGigaVoxelVertexUberBuffer () const {
-        return giga_voxel_vertex_uber_buffer_.Raw();
-    }
-    [[deprecated("GigaVoxel now uses GigaVoxelGeometryHeap; see mi_giga_voxel_heap.h")]]
-    FORCEINLINE DeviceUberBufferInterface * GetGigaVoxelIndexUberBuffer () const {
-        return giga_voxel_index_uber_buffer_.Raw();
-    }
-
     void RegisterCustomBufferHeap (uint32_t index, DeviceBufferHeapInterface * heap) ;
 
     FORCEINLINE DeviceBufferHeapInterface * GetCustomBufferHeap (uint32_t index) const {
@@ -120,12 +105,6 @@ public:
     // Allocate a vertex buffer from the vertex buffer heap.
     std::pair<TRef<DeviceUberBufferAllocation>, bool> AllocateVertexBuffer (uint32_t size, bool allow_reallocation = true) ;
     std::pair<TRef<DeviceUberBufferAllocation>, bool> AllocateIndexBuffer (uint32_t size, bool allow_reallocation = true) ;
-    // Allocate from the dedicated GigaVoxel geometry heaps.
-    // DEPRECATED: GigaVoxel now uses GigaVoxelGeometryHeap. See note above.
-    [[deprecated("GigaVoxel now uses GigaVoxelGeometryHeap")]]
-    std::pair<TRef<DeviceUberBufferAllocation>, bool> AllocateGigaVoxelVertexBuffer (uint32_t size, bool allow_reallocation = true) ;
-    [[deprecated("GigaVoxel now uses GigaVoxelGeometryHeap")]]
-    std::pair<TRef<DeviceUberBufferAllocation>, bool> AllocateGigaVoxelIndexBuffer (uint32_t size, bool allow_reallocation = true) ;
 
     FORCEINLINE uint32_t AllocateMaterialSlot () {
         return material_slots_.AllocateSlot();
@@ -247,13 +226,7 @@ public:
     }
 
     // ---- Global GigaVoxel geometry heap + block atlas ----
-    // These are process-global GigaVoxel resources that previously lived as
-    // class-statics on GigaVoxel (mi_giga_voxel.h). Owning them here guarantees
-    // they are destroyed before the RHI singleton (the allocator is torn down in
-    // the app shutdown sequence before RHI::DestroySingleton), fixing the
-    // static-destruction-order crash on exit. The GigaVoxel::GetGlobalGeometryHeap()
-    // / SetGlobalAtlas() static accessors delegate to these.
-    // Lazy-created on first access.
+    // Global GigaVoxel resources, lazy-created on first access.
     GigaVoxelGeometryHeap * GetGigaVoxelGeometryHeap();
     void SetGigaVoxelAtlas(TRef<Texture> atlas);
     FORCEINLINE uint32_t GetGigaVoxelAtlasBindlessIndex() const {
@@ -276,10 +249,6 @@ public:
     // Some renderer-side resources are not RHIResource (thus not protected by RHI deferred deletion)
     // but still must not be destroyed while the GPU may reference them (e.g. uber-buffer sub-allocations,
     // slot allocations mirrored into persistent device buffers, etc.).
-    //
-    // The owning system should call AdvanceFrame() once per frame at a point where frame N-1 has finished on GPU.
-    void AdvanceFrame();
-
     // Enqueue an arbitrary delayed-destruction object.
     // The queue takes ownership of the pointer and will delete it after a few frames.
     void EnqueueForDelayedDestruction(DelayedDestructionResource * obj) override;
@@ -337,9 +306,6 @@ protected:
     // Uber buffers for consistent geometries
     TRef<DeviceUberBufferInterface> vertex_uber_buffer_;
     TRef<DeviceUberBufferInterface> index_uber_buffer_;
-    // Dedicated GigaVoxel geometry heaps (see GetGigaVoxelVertexUberBuffer comment).
-    TRef<DeviceUberBufferInterface> giga_voxel_vertex_uber_buffer_;
-    TRef<DeviceUberBufferInterface> giga_voxel_index_uber_buffer_;
     // Header for geometries.
     // A geometry header holds DeviceGeometryHeader structs.
     TRef<RHIBuffer> geometry_header_buffer_;
@@ -360,8 +326,7 @@ protected:
     TRef<DeviceUberBufferArrayInterface> giga_voxel_chunk_material_buffer_;
 
     // Global GigaVoxel geometry heap (shared vertex/index/chunk-header GPU buffers
-    // for all GigaVoxel assets) + global block atlas. Owned here so they die before
-    // the RHI singleton (see GetGigaVoxelGeometryHeap() comment above).
+    // for all GigaVoxel assets) + global block atlas.
     TRef<GigaVoxelGeometryHeap> giga_voxel_geometry_heap_;
     TRef<Texture> giga_voxel_atlas_;
     uint32_t giga_voxel_atlas_bindless_index_ = 0xFFFFFFFFu;
@@ -395,7 +360,7 @@ protected:
     // Stores resources whose refcount already reached 0 and are safe to delete after N frames.
     DelayedDestructionQueue delayed_destruction_ {2};
 
-    // GigaVoxel streaming coordination state (render-thread-only).
+    // GigaVoxel streaming coordination state
     // Checkpoints of shared-buffer growth submissions still running on the GPU.
     std::vector<RHIQueueCheckpoint> giga_voxel_growth_checkpoints_;
     // Number of open streaming upload sessions (Begin without matching End).

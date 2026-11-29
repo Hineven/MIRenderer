@@ -46,9 +46,21 @@ int main(int argc, char** argv) {
 
     macromc::MacroMCStartConfig cfg {};
     argparse::ArgumentParser program("MacroMC");
+    program.add_argument("-resolution-x")
+        .help("Window width in pixels")
+        .default_value(static_cast<int>(cfg.window_width))
+        .scan<'i', int>();
+    program.add_argument("-resolution-y")
+        .help("Window height in pixels")
+        .default_value(static_cast<int>(cfg.window_height))
+        .scan<'i', int>();
     program.add_argument("--scale")
-        .help("Window and UI scale; scene rendering keeps the base 1280x720 resolution")
+        .help("Window and UI scale; scene rendering keeps the base resolution")
         .default_value(cfg.window_scale)
+        .scan<'f', float>();
+    program.add_argument("--ui-scale")
+        .help("UI scale; renderer output keeps the base resolution")
+        .default_value(cfg.ui_scale)
         .scan<'f', float>();
     program.add_argument("--view-distance")
         .help("View distance in meters; camera far is clamped to at least 64 km")
@@ -64,7 +76,13 @@ int main(int argc, char** argv) {
         .implicit_value(true);
     try {
         program.parse_args(argc, argv);
+        cfg.window_width = static_cast<uint32_t>(std::clamp(program.get<int>("-resolution-x"), 256, 8192));
+        cfg.window_height = static_cast<uint32_t>(std::clamp(program.get<int>("-resolution-y"), 256, 8192));
+        if (cfg.window_width < 256 || cfg.window_height < 256) {
+            throw std::runtime_error("Window resolution must be at least 256x256");
+        }
         cfg.window_scale = program.get<float>("--scale");
+        cfg.ui_scale = program.get<float>("--ui-scale");
         cfg.view_distance_m = program.get<float>("--view-distance");
         cfg.lfc_root_level = static_cast<uint32_t>(program.get<int>("--lfc-root-level"));
         if (!std::isfinite(cfg.window_scale) || cfg.window_scale <= 0.0f) {

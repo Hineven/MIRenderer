@@ -620,14 +620,21 @@ class RHICommandDrawIndexedIndirect : public TRHICommand<RHICommandDrawIndexedIn
 public:
     RHICommandDrawIndexedIndirect(RHIBufferSpan index_buffer, RHIBufferSpan indirect_buffer, uint32_t draw_count, RHIIndexType index_type):
         index_buffer_(index_buffer), indirect_buffer_(indirect_buffer), draw_count_(draw_count), index_type_(index_type) {}
+    RHICommandDrawIndexedIndirect(RHIBufferSpan index_buffer, RHIBufferSpan indirect_buffer,
+        RHIBufferSpan count_buffer, uint32_t max_draw_count, RHIIndexType index_type):
+        index_buffer_(index_buffer), indirect_buffer_(indirect_buffer), count_buffer_(count_buffer),
+        draw_count_(max_draw_count), index_type_(index_type) {}
     void GetRetainedResources (std::vector<RHIResource *> & resources) override {
         RHIAppendCommandResource(resources, index_buffer_);
         RHIAppendCommandResource(resources, indirect_buffer_);
+        if (count_buffer_.IsValid()) RHIAppendCommandResource(resources, count_buffer_);
     }
     void Execute(RHICommandQueueBase & cmd) override ;
 
     RHIBufferSpan index_buffer_;
     RHIBufferSpan indirect_buffer_;
+    // A valid span selects indirect-count drawing; draw_count_ is then the maximum count.
+    RHIBufferSpan count_buffer_ {};
     uint32_t draw_count_;
     RHIIndexType index_type_;
 };
@@ -1312,6 +1319,10 @@ public:
     }
     FORCEINLINE void DrawIndexedIndirect (RHIBufferSpan index_buffer, RHIBufferSpan commands, uint32_t count = 1, RHIIndexType type = RHIIndexType::kUint32) {
         AddCommand(AllocateCommand<RHICommandDrawIndexedIndirect>(index_buffer, commands, count, type));
+    }
+    FORCEINLINE void DrawIndexedIndirectCount (RHIBufferSpan index_buffer, RHIBufferSpan commands,
+        RHIBufferSpan count_buffer, uint32_t max_count, RHIIndexType type = RHIIndexType::kUint32) {
+        AddCommand(AllocateCommand<RHICommandDrawIndexedIndirect>(index_buffer, commands, count_buffer, max_count, type));
     }
     FORCEINLINE void SetScissor (int x, int y, uint32_t width, uint32_t height) {
         AddCommand(AllocateCommand<RHICommandSetScissor>(x, y, width, height));

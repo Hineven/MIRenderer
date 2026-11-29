@@ -35,15 +35,9 @@ DeviceGigaVoxel::DeviceGigaVoxel(DeviceBindlessResourceAllocator * allocator) {
 }
 
 DeviceGigaVoxel::~DeviceGigaVoxel() {
-    // Slot is freed (delayed) by the SlotKeeper. Geometry lives in the
-    // GigaVoxelGeometryHeap (owned by GigaVoxel); per-chunk BLASes are also on
-    // the GigaVoxel asset — neither lives here.
 }
 
 // ================================ GigaVoxel =================================
-// The global atlas + geometry heap now live on DeviceBindlessResourceAllocator
-// (owned there so they are destroyed before the RHI singleton, fixing the exit
-// crash from static-destruction order). These statics are thin delegates.
 
 GigaVoxelGeometryHeap * GigaVoxel::GetGlobalGeometryHeap() {
     return Renderer::Get().GetDeviceAllocator()->GetGigaVoxelGeometryHeap();
@@ -169,18 +163,9 @@ void GigaVoxel::ReleaseChunkPartition(GigaVoxelChunkId id) {
     NoteChunkPartition(id, GigaVoxelChunkRepresentation::kVC);
 }
 
-// Epsilon for geometry validity guards. Degenerate triangles (area below this)
-// must NOT reach the renderer layer — the producer (greedy mesher) is contracted
-// to skip zero-area quads. A BLAS built over sliver/coincident triangles can
-// yield a malformed BVH that hard-hangs the driver during the partitioned-TLAS
-// build or traversal. This check is DEBUG-ONLY: in release the contract is
-// trusted (filtering in the renderer would be wasted perf on every upload).
+// DEBUG-ONLY check: no degenerate triangles
 constexpr float kGigaVoxelGeometryEps = 1e-6f;
 
-// Debug-only contract check: no degenerate (zero/near-zero-area) triangles,
-// no out-of-range indices, and a per-triangle material table parallel to the
-// index buffer. The producer must guarantee all three; this just catches
-// violations early in debug.
 static void DebugAssertChunkGeometryValid([[maybe_unused]] const std::vector<GigaVoxelVertex> & vertices,
                                           [[maybe_unused]] const std::vector<uint32_t> & indices,
                                           [[maybe_unused]] const std::vector<uint32_t> & triangle_materials) {
@@ -191,8 +176,7 @@ static void DebugAssertChunkGeometryValid([[maybe_unused]] const std::vector<Gig
 #endif
 }
 
-// Subchunk-local indices require validating against that subchunk's own vertex
-// slice, not the whole chunk's vertex array.
+// Subchunk-local indices require validating against that subchunk's own vertex slice
 static void DebugAssertSubchunkGeometryValid(
     std::span<const GigaVoxelVertex> vertices,
     std::span<const uint32_t> indices,
@@ -350,9 +334,7 @@ GigaVoxelUpdateResult GigaVoxel::UploadChunkInternal(GigaVoxelChunkId id,
         vertices.size() > UINT32_MAX || indices.size() > UINT32_MAX) {
         return GigaVoxelUpdateResult::kInvalidArgument;
     }
-    // Debug-only contract check: the producer (greedy mesher) must not hand the
-    // renderer degenerate triangles — a BLAS over them can hard-hang the driver.
-    // Release builds trust the contract (no per-upload filtering cost).
+
     DebugAssertChunkGeometryValid(vertices, indices, triangle_materials);
     if (vertices.empty()) {
         auto [it, inserted] = chunk_records_.try_emplace(id);
@@ -497,9 +479,7 @@ GigaVoxelUpdateResult GigaVoxel::UploadChunkInternal(GigaVoxelChunkId id,
     h.coord = coord;
     auto & upload_queue = RHI::Get().GetGraphicsCommandQueue();
     if (hot) {
-        // Upload each subchunk's actual slice into its reserved slot; the unused
-        // slack is zeroed so reused slots never expose stale geometry (draws and
-        // BLAS builds use the actual counts).
+        // Upload each subchunk's actual slice into its reserved slot.
         uint32_t max_vertex_slack = 0;
         uint32_t max_index_slack = 0;
         for (const auto & meta : subchunk_meta_structs) {
@@ -550,8 +530,7 @@ GigaVoxelUpdateResult GigaVoxel::UploadChunkInternal(GigaVoxelChunkId id,
         .last_update_frame = RHI::Get().GetFrameIndex(),
     };
     // Allocate a per-chunk non-empty subchunk metadata list. An empty chunk has
-    // no metadata; a null allocation then means "nothing to upload", not a
-    // failure.
+    // no metadata; a null allocation then means "nothing to upload".
     using SubchunkMetaDevice = GigaVoxelChunkNonEmptySubchunkMetadata;
     meta_list.subchunks_device = GetChunkNonEmptySubchunkMetadataBuffer()
         ->AllocateRefCounted(static_cast<uint32_t>(meta_list.subchunks.size())).first;
@@ -571,8 +550,7 @@ GigaVoxelUpdateResult GigaVoxel::UploadChunkInternal(GigaVoxelChunkId id,
     }
 
     // Per-triangle material table. Hot chunks pad the table to the reserved
-    // index layout (one entry per index slot / 3), so the existing chunk-local
-    // primitive-index lookup remains valid for the whole-chunk draw.
+    // index layout (one entry per index slot / 3).
     const uint32_t material_entry_count = hot
         ? static_cast<uint32_t>(hot_index_capacity / 3)
         : actual_index_count / 3;
@@ -1106,9 +1084,7 @@ void GigaVoxel::TickChunkResidency() {
     // costs a pass over every chunk of the asset.
     if (hot_chunk_count_ == 0) return;
 
-    // Proactive eviction: retire the oldest hot chunks once the fixed hot region
-    // is close to full, keeping headroom for the next uploads (the freed slots
-    // come back after the delayed-destruction window).
+    // Start retiring the oldest hot chunks once the fixed hot region is close to full.
     const GigaVoxelHeapPressure pressure = GetGlobalGeometryHeap()->GetPressure();
     const bool hot_high_water =
         (pressure.vertex_hot_capacity > 0 &&
@@ -1172,9 +1148,6 @@ void GigaVoxel::ClearAllChunks() {
 
 void GigaVoxel::BuildDirtyChunkBLAS_Async(DeviceBindlessResourceAllocator * alloc, RHICommandQueueGraphics & queue) {
 
-    // Nothing to do if no chunk changed AND the device header is already up to
-    // date. The header write below is gated on `dirty_` (set by any topology
-    // change); the per-chunk BLAS builds are gated on blas_dirty_.
     if (!dirty_ && chunk_blas_dirty_.empty()) return;
 
     // Lazy device-object creation (bindless slot).
@@ -1190,11 +1163,9 @@ void GigaVoxel::BuildDirtyChunkBLAS_Async(DeviceBindlessResourceAllocator * allo
                               sizeof(GigaVoxelHeader) * device_giga_voxel_->GetIndex(), header);
     }
 
-    // ---- Build per-chunk BLAS for every dirty chunk ----
+    // Build per-chunk BLAS for every dirty chunk
     // Each chunk's BLAS references its own vertex/index span (offset+count from
-    // the handle). Indices are subchunk-local. The BLAS RHI object is created
-    // lazily on the CPU (valid immediately); the build commands are recorded
-    // for GPU execution.
+    // the handle). Indices are subchunk-local.
     bool regular_rt_changed = false;
     if (ray_traced_) {
         auto gpu_vbuf = GetGlobalGeometryHeap()->GetGPUVertexBuffer();
@@ -1264,8 +1235,7 @@ void GigaVoxel::BuildDirtyChunkBLAS_Async(DeviceBindlessResourceAllocator * allo
                 RHIPipelineStageFlagBits::kRayTracing | RHIPipelineStageFlagBits::kAccelerationStructureBuild,
                 RHIGPUAccessFlagBits::kAccelerationStructureWrite,
                 RHIGPUAccessFlagBits::kAccelerationStructureRW);
-            // The BLAS makes the node ready for the RT coverage: the next
-            // streaming tick resolves again.
+            // The BLAS makes the node ready for the RT coverage. The next streaming tick resolves again.
             if (FindLFCNode(id)) {
                 ++lfc_streaming_version_;
                 if (IsChunkRTVisible(id)) ++lfc_rt_instances_revision_;
@@ -1285,19 +1255,11 @@ void GigaVoxel::BuildDirtyChunkBLAS_Async(DeviceBindlessResourceAllocator * allo
 GigaVoxelInstance::GigaVoxelInstance(Scene * scene)
     : Renderable(RenderableType::kGigaVoxelInstance, scene) {
     // Acquire a slot in the global GigaVoxelInstanceRTHeaderBuffer side table.
-    // The high 8 bits of every per-chunk RT InstanceCustomIndex carry this slot
-    // index so RT hit shaders can resolve the instance's RenderableIndex +
-    // GigaVoxelIndex. Done in the ctor body (after Renderable base init) so
-    // GetDeviceAllocator is reachable.
     auto * alloc = Renderer::Get().GetDeviceAllocator();
     rt_header_slot_ = alloc->AllocateGigaVoxelInstanceRTHeaderSlot();
 }
 
 GigaVoxelInstance::~GigaVoxelInstance() {
-    // Release the RT header slot. GigaVoxelInstance destruction is routed through
-    // the renderable delayed-free path (the scene keeps a TRef until the GPU has
-    // finished consuming the last frame that referenced this instance), so by the
-    // time we get here the GPU is no longer reading our slot row.
     if (rt_header_slot_ != 0xFFFFFFFFu) {
         Renderer::Get().GetDeviceAllocator()->FreeGigaVoxelInstanceRTHeaderSlot(rt_header_slot_);
         rt_header_slot_ = 0xFFFFFFFFu;
@@ -1405,7 +1367,7 @@ void GigaVoxelInstance::Update([[maybe_unused]] RendererView * view, [[maybe_unu
     // frame the asset changed. HasDirtyBLAS() short-circuits the common case so
     // the per-frame cost is negligible.
     auto * alloc = Renderer::Get().GetDeviceAllocator();
-    if (giga_voxel_) giga_voxel_->TickChunkStreaming(view->camera_.position, GetTransform());
+    if (giga_voxel_) giga_voxel_->TickChunkStreaming(glm::vec3(view->camera_.position), GetTransform());
     if (giga_voxel_) giga_voxel_->TickLFCStreaming(view, GetTransform());
     // Local idle cooling runs before the dirty-BLAS build so a demoted chunk's
     // BLAS rebuild sees the new cold range in the same frame.

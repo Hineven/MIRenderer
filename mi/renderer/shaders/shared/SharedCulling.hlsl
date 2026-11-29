@@ -11,7 +11,8 @@
 
 MI_SHARED_HLSL_BEGIN
 
-struct CullHistoryShaderParameters {
+struct CullViewShaderParameters {
+    float4x4 CurrentWorldToNDCReversedZ;
     float4x4 HistoryWorldToNDCReversedZ;
     uint2 HistoryHZBDimensions;
     uint2 HistoryFilmDimensions;
@@ -23,15 +24,17 @@ struct CullHistoryShaderParameters {
 struct DrawBatchCullShaderParameters {
     uint RangeCount;
     uint OutputCommandOffset;
+    uint OutputCommandCountOffset;
     uint OutputFirstInstance;
     uint OutputCapacity;
     uint ItemCount;
     uint MaxIndexCount;
     uint MaxInstanceCount;
     uint PassMask;
+    uint3 Padding;
 };
 
-SHADERONLY(ConstantBuffer<CullHistoryShaderParameters> History;)
+SHADERONLY(ConstantBuffer<CullViewShaderParameters> CullView;)
 SHADERONLY(ConstantBuffer<DrawBatchCullShaderParameters> Batch;)
 
 MI_SHARED_HLSL_END

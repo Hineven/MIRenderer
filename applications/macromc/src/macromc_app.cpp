@@ -214,6 +214,8 @@ void MacroMCApp::InitTaskSystem() {
 }
 
 void MacroMCApp::InitRenderer() {
+    CVar_DirectLightingEnableSunSampling.Set(false);
+    CVar_SunShadowEnable.Set(true);
     pool_ = RDGResourcePool::Create();
     resource_allocator_ = Create<DeviceBindlessResourceAllocator>();
     scene_ = std::make_unique<Scene>();
@@ -493,6 +495,7 @@ void MacroMCApp::Initialize(std::unique_ptr<MIInfraInterface> infra, const Macro
     ui_ = std::make_unique<ui::DebugUi>();
     ui::DebugUi::Config ui_config;
     ui_config.display_scale = cfg.window_scale;
+    ui_config.ui_scale = cfg.ui_scale;
     if (ui_->Initialize(window_, ui_config)) {
         ui_->SetHistory(config_.console_history);
         // The menu is open: the windows follow its state and the saved choices.
@@ -1496,9 +1499,9 @@ void MacroMCApp::PublishPlayerView() {
 
     const float alpha = static_cast<float>(client_tick_accumulator_.GetAlpha());
     RenderCameraSnapshot view;
-    view.position = glm::vec3(player_->GetInterpolatedPosition(alpha));
-    view.forward = player_->GetForward();
-    view.up = glm::vec3(0.0f, 1.0f, 0.0f);
+    view.position = player_->GetInterpolatedPosition(alpha);
+    view.forward = glm::dvec3(player_->GetForward());
+    view.up = glm::dvec3(0.0, 1.0, 0.0);
     view.fov_y_rad = view_fov_y_rad_;
     view.near_plane = view_near_plane_;
     view.far_plane = view_far_plane_;

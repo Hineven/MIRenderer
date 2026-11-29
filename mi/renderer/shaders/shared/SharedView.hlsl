@@ -71,7 +71,7 @@ struct ViewCommonShaderParameters {
     CameraParameters PreviousCamera;
 
     uint FrameIndex;
-    float3 Padding0; // keep 16-byte alignment
+    float3 SnapPosition; // World-space origin of the current RT render space.
 };
 
 struct DirectionalLightForShadowMap

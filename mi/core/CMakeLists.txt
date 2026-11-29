@@ -36,12 +36,19 @@ if(WIN32)
 endif()
 target_include_directories(core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
-# Provide a helper function for executables that need the application manifest.
+# Provide a helper function for executable manifests and compiler runtimes.
 # On Windows, this embeds the comctl32 v6 manifest (required by TaskDialogIndirect).
 set(_MI_CORE_MANIFEST_PATH "${CMAKE_CURRENT_SOURCE_DIR}/app.manifest" CACHE INTERNAL "")
 function(mi_apply_app_manifest target)
     if(WIN32)
         target_sources(${target} PRIVATE ${_MI_CORE_MANIFEST_PATH})
+        if(MI_DXC_RUNTIME_LIBRARY)
+            add_custom_command(TARGET ${target} POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${MI_DXC_RUNTIME_LIBRARY}" "$<TARGET_FILE_DIR:${target}>/dxcompiler.dll"
+                COMMENT "Copying Vulkan SDK DXC runtime"
+            )
+        endif()
     endif()
 endfunction()
 

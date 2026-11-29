@@ -475,19 +475,22 @@ if (dxc IN_LIST Vulkan_FIND_COMPONENTS)
     find_library(Vulkan_dxc_LIBRARY
             NAMES dxcompiler
             HINTS
-            ${_Vulkan_hint_library_search_paths})
+            ${_Vulkan_hint_library_search_paths}
+            NO_DEFAULT_PATH)
     mark_as_advanced(Vulkan_dxc_LIBRARY)
 
     find_library(Vulkan_dxc_DEBUG_LIBRARY
             NAMES dxcompilerd
             HINTS
-            ${_Vulkan_hint_library_search_paths})
+            ${_Vulkan_hint_library_search_paths}
+            NO_DEFAULT_PATH)
     mark_as_advanced(Vulkan_dxc_DEBUG_LIBRARY)
 
     find_program(Vulkan_dxc_EXECUTABLE
             NAMES dxc
             HINTS
-            ${_Vulkan_hint_executable_search_paths})
+            ${_Vulkan_hint_executable_search_paths}
+            NO_DEFAULT_PATH)
     mark_as_advanced(Vulkan_dxc_EXECUTABLE)
 endif()
 

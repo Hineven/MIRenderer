@@ -10,6 +10,7 @@
 #include <bit>
 #include <cmath>
 #include <functional>
+#include <limits>
 #include <unordered_set>
 
 MI_NAMESPACE_BEGIN
@@ -155,36 +156,36 @@ bool IsGigaVoxelLFCAABBFullyOccluded(
     const size_t base_texel_count = static_cast<size_t>(depth.dimensions.x) * depth.dimensions.y;
     if (depth.pyramid[0].size() != base_texel_count) return false;
 
-    glm::vec2 ndc_min {INFINITY};
-    glm::vec2 ndc_max {-INFINITY};
-    float nearest_z = -INFINITY;
+    glm::dvec2 ndc_min {std::numeric_limits<double>::infinity()};
+    glm::dvec2 ndc_max {-std::numeric_limits<double>::infinity()};
+    double nearest_z = -std::numeric_limits<double>::infinity();
     for (uint32_t corner = 0; corner < 8; ++corner) {
-        const glm::vec3 point {
-            (corner & 1u) ? world_aabb.max.x : world_aabb.min.x,
-            (corner & 2u) ? world_aabb.max.y : world_aabb.min.y,
-            (corner & 4u) ? world_aabb.max.z : world_aabb.min.z
+        const glm::dvec3 point {
+            (corner & 1u) ? static_cast<double>(world_aabb.max.x) : static_cast<double>(world_aabb.min.x),
+            (corner & 2u) ? static_cast<double>(world_aabb.max.y) : static_cast<double>(world_aabb.min.y),
+            (corner & 4u) ? static_cast<double>(world_aabb.max.z) : static_cast<double>(world_aabb.min.z)
         };
-        const glm::vec4 clip = depth.world_to_ndc_reversed_z * glm::vec4(point, 1.0f);
+        const glm::dvec4 clip = depth.world_to_ndc_reversed_z * glm::dvec4(point, 1.0);
         if (!std::isfinite(clip.x) || !std::isfinite(clip.y) || !std::isfinite(clip.z)
-            || !std::isfinite(clip.w) || clip.w <= 0.0f) return false;
-        const glm::vec3 ndc = glm::vec3(clip) / clip.w;
+            || !std::isfinite(clip.w) || clip.w <= 0.0) return false;
+        const glm::dvec3 ndc = glm::dvec3(clip) / clip.w;
         if (!std::isfinite(ndc.x) || !std::isfinite(ndc.y) || !std::isfinite(ndc.z)
-            || ndc.x < -1.0f || ndc.x > 1.0f || ndc.y < -1.0f || ndc.y > 1.0f
-            || ndc.z < 0.0f || ndc.z > 1.0f) return false;
-        ndc_min = glm::min(ndc_min, glm::vec2(ndc));
-        ndc_max = glm::max(ndc_max, glm::vec2(ndc));
+            || ndc.x < -1.0 || ndc.x > 1.0 || ndc.y < -1.0 || ndc.y > 1.0
+            || ndc.z < 0.0 || ndc.z > 1.0) return false;
+        ndc_min = glm::min(ndc_min, glm::dvec2(ndc));
+        ndc_max = glm::max(ndc_max, glm::dvec2(ndc));
         nearest_z = std::max(nearest_z, ndc.z);
     }
 
-    const glm::vec2 pixel_min {
-        (ndc_min.x * 0.5f + 0.5f) * float(depth.dimensions.x),
-        (0.5f - ndc_max.y * 0.5f) * float(depth.dimensions.y)
+    const glm::dvec2 pixel_min {
+        (ndc_min.x * 0.5 + 0.5) * static_cast<double>(depth.dimensions.x),
+        (0.5 - ndc_max.y * 0.5) * static_cast<double>(depth.dimensions.y)
     };
-    const glm::vec2 pixel_max {
-        (ndc_max.x * 0.5f + 0.5f) * float(depth.dimensions.x),
-        (0.5f - ndc_min.y * 0.5f) * float(depth.dimensions.y)
+    const glm::dvec2 pixel_max {
+        (ndc_max.x * 0.5 + 0.5) * static_cast<double>(depth.dimensions.x),
+        (0.5 - ndc_min.y * 0.5) * static_cast<double>(depth.dimensions.y)
     };
-    if (pixel_max.x - pixel_min.x < 2.0f || pixel_max.y - pixel_min.y < 2.0f) return false;
+    if (pixel_max.x - pixel_min.x < 2.0 || pixel_max.y - pixel_min.y < 2.0) return false;
 
     int32_t x_begin = std::max(0, static_cast<int32_t>(std::floor(pixel_min.x)) - 1);
     int32_t y_begin = std::max(0, static_cast<int32_t>(std::floor(pixel_min.y)) - 1);

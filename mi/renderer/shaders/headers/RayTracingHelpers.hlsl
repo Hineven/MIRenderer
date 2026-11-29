@@ -30,4 +30,11 @@ float3 OffsetRayOrigin(float3 pos, float3 normal)
     return select(abs(pos) < origin, pos + fOff, iPos);
 }
 
+// Evaluate the offset in a snapped render space and keep the result in that
+// space. Adding render_origin here would round away a small local offset.
+float3 OffsetRayOrigin(float3 pos, float3 normal, float3 render_origin)
+{
+    return OffsetRayOrigin(pos - render_origin, normal);
+}
+
 #endif // RAY_TRACING_HELPERS_H

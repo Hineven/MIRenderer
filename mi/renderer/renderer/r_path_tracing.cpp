@@ -188,6 +188,15 @@ void Renderer::FillPathTracerCommonParams(
 
 void Renderer::Render_PathTracing (RendererView *view, RenderGraphBuilder &builder) {
     view->did_render_path_tracing_this_frame_ = true;
+    if (CVar_RenderOriginSnap.Get() && view->view_common_params_->SnapPosition != glm::vec3(0.0f)) {
+        static bool warned = false;
+        if (!warned) {
+            MI_LOG(MIInfraLogType::kWarning,
+                "ReferencePathTracer is disabled while the snapped render-origin experiment is active.");
+            warned = true;
+        }
+        return;
+    }
 
     bool use_dlss = CVar_EnableDLSSRR.Get() && ngx_context_ && ngx_context_->IsInitialized();
 
@@ -317,7 +326,7 @@ void Renderer::Render_PathTracingDLSS (RendererView *view, RenderGraphBuilder &b
     auto * specular_albedo = dlss_rr->GetSpecularAlbedoBuffer();
     auto * roughness = dlss_rr->GetRoughnessBuffer();
     auto * alpha = dlss_rr->GetAlphaBuffer();
-    auto jitter = view->camera_jitter_;
+    const glm::vec2 jitter = glm::vec2(view->camera_jitter_);
 
     // Copy view matrices into the RHI-thread lambda instead of retaining
     // pointers into the view's transient parameter allocation.

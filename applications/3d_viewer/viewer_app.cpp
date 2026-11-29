@@ -89,6 +89,10 @@ const std::vector<ViewerFrameExportBinding>& GetViewerFrameExportBindings() {
         {"geometry_normal", "geometry_normal", nullptr, PixelFormatType::kUnknown, false},
         {"albedo", "albedo", nullptr, PixelFormatType::kUnknown, false},
         {"diffuse_direct", "diffuse_direct", nullptr, PixelFormatType::kUnknown, false},
+        {"sun_shadow_visibility", "sun_shadow_visibility", nullptr, PixelFormatType::kUnknown, false},
+        {"sun_direct", "sun_direct", nullptr, PixelFormatType::kUnknown, false},
+        {"sun_shadow_reference_visibility", "sun_shadow_reference_visibility", nullptr, PixelFormatType::kUnknown, false},
+        {"sun_direct_reference", "sun_direct_reference", nullptr, PixelFormatType::kUnknown, false},
         {"diffuse_indirect", "diffuse_indirect", nullptr, PixelFormatType::kUnknown, false},
         {"denoised_diffuse_direct", "denoised_diffuse_direct", nullptr, PixelFormatType::kUnknown, false},
         {"denoised_diffuse_indirect", "denoised_diffuse_indirect", nullptr, PixelFormatType::kUnknown, false},
@@ -344,26 +348,26 @@ static bool CameraFromJson(const nlohmann::json& j, Camera& out) {
     const auto& dir_j = j["direction"];
     if (!pos_j.is_array() || pos_j.size() != 3) return false;
     if (!dir_j.is_array() || dir_j.size() != 3) return false;
-    c.position  = glm::vec3(pos_j[0].get<float>(), pos_j[1].get<float>(), pos_j[2].get<float>());
-    c.direction = glm::vec3(dir_j[0].get<float>(), dir_j[1].get<float>(), dir_j[2].get<float>());
+    c.position  = glm::dvec3(pos_j[0].get<double>(), pos_j[1].get<double>(), pos_j[2].get<double>());
+    c.direction = glm::dvec3(dir_j[0].get<double>(), dir_j[1].get<double>(), dir_j[2].get<double>());
 
     if (j.contains("up") && j["up"].is_array() && j["up"].size() == 3) {
-        c.up = glm::vec3(j["up"][0].get<float>(), j["up"][1].get<float>(), j["up"][2].get<float>());
+        c.up = glm::dvec3(j["up"][0].get<double>(), j["up"][1].get<double>(), j["up"][2].get<double>());
     }
     if (j.contains("fov_y") && j["fov_y"].is_number()) {
-        c.fov_Y = j["fov_y"].get<float>();
+        c.fov_Y = j["fov_y"].get<double>();
     }
     if (j.contains("near_plane") && j["near_plane"].is_number()) {
-        c.near_plane = j["near_plane"].get<float>();
+        c.near_plane = j["near_plane"].get<double>();
     }
     if (j.contains("far_plane") && j["far_plane"].is_number()) {
-        c.far_plane = j["far_plane"].get<float>();
+        c.far_plane = j["far_plane"].get<double>();
     }
 
-    const float dir_len = glm::length(c.direction);
-    if (dir_len > 1e-6f) c.direction /= dir_len;
-    const float up_len = glm::length(c.up);
-    if (up_len > 1e-6f) c.up /= up_len;
+    const double dir_len = glm::length(c.direction);
+    if (dir_len > 1e-6) c.direction /= dir_len;
+    const double up_len = glm::length(c.up);
+    if (up_len > 1e-6) c.up /= up_len;
     out = c;
     return true;
 }
@@ -765,11 +769,12 @@ void ViewerApp::Destroy() {
 }
 
 void ViewerApp::HandleNavigationInput(float delta_time) {
-    const float move_speed = 50.f;
-    const float mouse_sensitivity = 0.002f;
-    float dt = delta_time;
-    float move_interval = move_speed * dt;
-    glm::vec3 camera_right = glm::normalize(glm::cross(view_->camera_.direction, glm::vec3(0.0f, 1.0f, 0.0f)));
+    const double move_speed = 50.0;
+    const double mouse_sensitivity = 0.002;
+    const double dt = static_cast<double>(delta_time);
+    const double move_interval = move_speed * dt;
+    const glm::dvec3 camera_right = glm::normalize(
+        glm::cross(view_->camera_.direction, glm::dvec3(0.0, 1.0, 0.0)));
     if (!ImGui::GetIO().WantCaptureKeyboard) {
         if (ImGui::IsKeyDown(ImGuiKey_W))
             view_->camera_.position += view_->camera_.direction * move_interval;
@@ -798,14 +803,14 @@ void ViewerApp::HandleNavigationInput(float delta_time) {
     }
 
     if (ImGui::IsMouseDown(ImGuiMouseButton_Left) && !input_state_.dragging_ && !ImGui::GetIO().WantCaptureMouse) {
-        float delta_x = static_cast<float>(mouse_x - last_mouse_x) * mouse_sensitivity;
-        float delta_y = static_cast<float>(mouse_y - last_mouse_y) * mouse_sensitivity;
+        const double delta_x = (mouse_x - last_mouse_x) * mouse_sensitivity;
+        const double delta_y = (mouse_y - last_mouse_y) * mouse_sensitivity;
 
-        glm::mat4 rotate_y = glm::rotate(glm::mat4(1.0f), -delta_x, glm::vec3(0, 1, 0));
-        view_->camera_.direction = glm::vec3(rotate_y * glm::vec4(view_->camera_.direction, 0.0f));
+        const glm::dmat4 rotate_y = glm::rotate(glm::dmat4(1.0), -delta_x, glm::dvec3(0.0, 1.0, 0.0));
+        view_->camera_.direction = glm::dvec3(rotate_y * glm::dvec4(view_->camera_.direction, 0.0));
 
-        glm::mat4 rotate_x = glm::rotate(glm::mat4(1.0f), -delta_y, camera_right);
-        view_->camera_.direction = glm::vec3(rotate_x * glm::vec4(view_->camera_.direction, 0.0f));
+        const glm::dmat4 rotate_x = glm::rotate(glm::dmat4(1.0), -delta_y, camera_right);
+        view_->camera_.direction = glm::dvec3(rotate_x * glm::dvec4(view_->camera_.direction, 0.0));
 
         view_->camera_.direction = glm::normalize(view_->camera_.direction);
     }
@@ -1097,22 +1102,22 @@ void ViewerApp::ProcessAxisDragging() {
             if (input_state_.dragging_) {
                 glm::vec3 end_world_pos {};
                 auto& camera = view_->camera_;
-                glm::vec2 ndc2 = {
-                    (input_state_.drag_mouse_start_pos_.x / (float)view_->film_width_) * 2.0f - 1.0f,
-                    1.0f - (input_state_.drag_mouse_start_pos_.y / (float)view_->film_height_) * 2.0f
+                glm::dvec2 ndc2 = {
+                    (input_state_.drag_mouse_start_pos_.x / (float)view_->film_width_) * 2.0 - 1.0,
+                    1.0 - (input_state_.drag_mouse_start_pos_.y / (float)view_->film_height_) * 2.0
                 };
-                float linear_depth = camera.ReversedZDepthToLinearDepth(input_state_.last_click_forward_depth_);
-                float aspect = float(view_->film_width_) / float(view_->film_height_);
-                glm::vec3 start_world_pos = camera.RecoverWorldPositionNDC2(ndc2, linear_depth, aspect);
-                glm::vec2 curr_ndc2 = {
-                    (mouse.x / (float)view_->film_width_) * 2.0f - 1.0f,
-                    1.0f - (mouse.y / (float)view_->film_height_) * 2.0f
+                const double linear_depth = camera.ReversedZDepthToLinearDepth(input_state_.last_click_forward_depth_);
+                const double aspect = double(view_->film_width_) / double(view_->film_height_);
+                const glm::dvec3 start_world_pos = camera.RecoverWorldPositionNDC2(ndc2, linear_depth, aspect);
+                glm::dvec2 curr_ndc2 = {
+                    (mouse.x / (float)view_->film_width_) * 2.0 - 1.0,
+                    1.0 - (mouse.y / (float)view_->film_height_) * 2.0
                 };
-                glm::vec3 cursor_end_world_pos = camera.RecoverWorldPositionNDC2(curr_ndc2, linear_depth, aspect);
-                glm::vec3 delta = cursor_end_world_pos - start_world_pos;
-                glm::vec3 delta_projected = {};
+                const glm::dvec3 cursor_end_world_pos = camera.RecoverWorldPositionNDC2(curr_ndc2, linear_depth, aspect);
+                const glm::dvec3 delta = cursor_end_world_pos - start_world_pos;
+                glm::dvec3 delta_projected = {};
                 delta_projected[axis] = delta[axis];
-                end_world_pos = input_state_.drag_start_obj_pos_ + delta_projected;
+                end_world_pos = input_state_.drag_start_obj_pos_ + glm::vec3(delta_projected);
                 if (selection_state_.selected_deferred_renderable_index != UINT32_MAX) {
                     auto renderable = scene_->GetRenderableByIndex(selection_state_.selected_deferred_renderable_index);
                     renderable->EditTransform().position = end_world_pos;

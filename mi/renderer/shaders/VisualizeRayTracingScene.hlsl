@@ -43,7 +43,7 @@ void VisualizeRayTracingSceneRaygen() {
     RayDesc Ray = (RayDesc)0;
     {
         CameraParameters C = GetActiveCamera();
-        Ray.Origin = C.Position;
+        Ray.Origin = C.Position - View.SnapPosition;
         float2 UV = ((float2)RayIndex + 0.5f.xx) / (float2)DispatchSize;
         float2 NDC2 = UVToNDC2(UV);
         Ray.Direction = NDC2ToCameraDirectionUnnormalized(C, NDC2);

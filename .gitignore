@@ -41,6 +41,7 @@ nul
 # Scratch / local-only working material
 # =============================================================================
 tmp/
+temp/
 local_scripts/
 exp/
 applications/raster_display/
@@ -71,3 +72,6 @@ AGENTS.md
 
 # any conda environment
 *.conda
+
+# AI reports
+reports/

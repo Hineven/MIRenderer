@@ -154,7 +154,7 @@ void FillUniformBufferForLightStructure(RendererView *view, LightStructureUB *UB
     auto max_num_lights = Renderer::Get().GetDeviceAllocator()->GetAreaLightsUberBuffer()
         ->GetAllocationLimitByteOffset() / sizeof(RawLight);
     auto scene_aabb = view->scene_->GetAABB();
-    auto camera_pos = view->camera_.position;
+    const glm::vec3 camera_pos = glm::vec3(view->camera_.position);
     auto dist_to_min = scene_aabb.min - camera_pos;
     auto dist_to_max = scene_aabb.max - camera_pos;
     auto maxv = glm::max(glm::abs(dist_to_min), glm::abs(dist_to_max));

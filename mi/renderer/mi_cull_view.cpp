@@ -15,11 +15,11 @@ MI_NAMESPACE_BEGIN
 
 namespace {
 
-glm::vec4 GetMatrixRow(const glm::mat4 & matrix, uint32_t row) {
+glm::dvec4 GetMatrixRow(const glm::dmat4 & matrix, uint32_t row) {
     return {matrix[0][row], matrix[1][row], matrix[2][row], matrix[3][row]};
 }
 
-bool IsFinite(const glm::vec4 & value) {
+bool IsFinite(const glm::dvec4 & value) {
     return std::isfinite(value.x) && std::isfinite(value.y)
         && std::isfinite(value.z) && std::isfinite(value.w);
 }
@@ -31,7 +31,7 @@ const char * ToCString(CullHistoryInvalidationReason reason) {
         case CullHistoryInvalidationReason::kNone: return "none";
         case CullHistoryInvalidationReason::kNotCaptured: return "not_captured";
         case CullHistoryInvalidationReason::kResourceMissing: return "resource_missing";
-        case CullHistoryInvalidationReason::kCurrentOrFutureFrame: return "current_or_future_frame";
+        case CullHistoryInvalidationReason::kCurrentOrFutureRaster: return "current_or_future_raster";
         case CullHistoryInvalidationReason::kTooOld: return "too_old";
         case CullHistoryInvalidationReason::kViewKindChanged: return "view_kind_changed";
         case CullHistoryInvalidationReason::kViewportChanged: return "viewport_changed";
@@ -48,9 +48,10 @@ CullView::CullView(CullViewKind kind) {
     history_.view_state.kind = kind;
 }
 
-void CullView::BeginFrame(const CullViewState & state) {
+void CullView::BeginRaster(const CullViewState & state) {
     previous_state_ = current_state_;
     current_state_ = state;
+    current_state_.raster_serial = next_raster_serial_++;
     current_state_.view_revision = ++view_revision_;
 }
 
@@ -105,12 +106,12 @@ CullHistoryInvalidationReason CullView::CheckHistory(const CullViewState & curre
     if (!history_.hiz_texture || !history_.far_hiz_texture || !history_.or_flags_texture) {
         return CullHistoryInvalidationReason::kResourceMissing;
     }
-    const auto history_frame = history_.view_state.frame_index;
-    if (current_state.frame_index == UINT64_MAX || history_frame == UINT64_MAX
-        || current_state.frame_index <= history_frame) {
-        return CullHistoryInvalidationReason::kCurrentOrFutureFrame;
+    const auto history_raster = history_.view_state.raster_serial;
+    if (current_state.raster_serial == 0 || history_raster == 0
+        || current_state.raster_serial <= history_raster) {
+        return CullHistoryInvalidationReason::kCurrentOrFutureRaster;
     }
-    if (current_state.frame_index - history_frame > max_history_frame_age_) {
+    if (current_state.raster_serial - history_raster > max_history_raster_age_) {
         return CullHistoryInvalidationReason::kTooOld;
     }
     if (current_state.kind != history_.view_state.kind) {
@@ -141,26 +142,26 @@ void VisibleSet::Clear() {
 bool IsDrawItemAABBVisible(const AABB & world_bounds, const CullViewState & view_state) {
     // Unknown bounds stay visible until an adapter supplies a conservative volume.
     if (!world_bounds.IsValid()) return true;
-    const glm::mat4 & matrix = view_state.world_to_ndc_reversed_z;
-    const glm::vec4 row0 = GetMatrixRow(matrix, 0);
-    const glm::vec4 row1 = GetMatrixRow(matrix, 1);
-    const glm::vec4 row2 = GetMatrixRow(matrix, 2);
-    const glm::vec4 row3 = GetMatrixRow(matrix, 3);
+    const glm::dmat4 & matrix = view_state.world_to_ndc_reversed_z;
+    const glm::dvec4 row0 = GetMatrixRow(matrix, 0);
+    const glm::dvec4 row1 = GetMatrixRow(matrix, 1);
+    const glm::dvec4 row2 = GetMatrixRow(matrix, 2);
+    const glm::dvec4 row3 = GetMatrixRow(matrix, 3);
     // RH_ZO and its reversed-Z variant both use a zero-to-one clip depth range.
-    const std::array<glm::vec4, 6> planes = {
+    const std::array<glm::dvec4, 6> planes = {
         row3 + row0, row3 - row0,
         row3 + row1, row3 - row1,
         row2, row3 - row2,
     };
 
-    const glm::vec3 center = world_bounds.GetCenter();
-    const glm::vec3 extent = (world_bounds.max - world_bounds.min) * 0.5f;
+    const glm::dvec3 center = glm::dvec3(world_bounds.GetCenter());
+    const glm::dvec3 extent = glm::dvec3(world_bounds.max - world_bounds.min) * 0.5;
     for (const auto & plane : planes) {
         if (!IsFinite(plane)) return true;
-        const glm::vec3 normal {plane};
-        const float distance = glm::dot(normal, center) + plane.w;
-        const float radius = glm::dot(glm::abs(normal), extent);
-        if (distance + radius < 0.0f) return false;
+        const glm::dvec3 normal {plane};
+        const double distance = glm::dot(normal, center) + plane.w;
+        const double radius = glm::dot(glm::abs(normal), extent);
+        if (distance + radius < 0.0) return false;
     }
     return true;
 }

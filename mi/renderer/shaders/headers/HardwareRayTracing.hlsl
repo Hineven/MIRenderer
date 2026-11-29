@@ -34,6 +34,7 @@
 //
 // Defines used:
 //   - USE_SCREEN_COORDS: If defined, ray origin is recovered from screen coordinates
+//   - ORIGIN_IN_RENDER_SPACE: The input world-origin buffer is already snap-relative
 //   - USE_RAY_TMAX_BUFFER: If defined, use custom ray TMax from buffer, otherwise use camera far plane
 //
 
@@ -50,6 +51,9 @@ void SetupRayDesc(uint RayIndex, out RayDesc OutRay)
 #ifndef USE_SCREEN_COORDS
     // Ray origin in world space from buffer
     OutRay.Origin = RayToTraceOriginBuffer[RayIndex];
+#ifndef ORIGIN_IN_RENDER_SPACE
+    OutRay.Origin -= View.SnapPosition;
+#endif
 #else
     // Ray origin recovered from screen coordinates and depth buffer.
     // RecoverOffsetedWorldPositionFromScreenPixel is preferred here over OffsetRayOrigin (RTG Ch.6)
@@ -61,7 +65,7 @@ void SetupRayDesc(uint RayIndex, out RayDesc OutRay)
     float LinearDepth = ReversedZDepthToLinearDepth(C, ReversedZDepth);
     float3 GeometryNormal = UnpackGeometryNormal(G_GeometryNormal.SampleLevel(PointEdgeSampler, UV, 0).x);
     float3 WorldPosition = RecoverOffsetedWorldPositionFromScreenPixel(C, PixelIndex, LinearDepth, GeometryNormal, 0.45f);
-    OutRay.Origin = WorldPosition;
+    OutRay.Origin = WorldPosition - View.SnapPosition;
 #endif
     
     // Set ray direction

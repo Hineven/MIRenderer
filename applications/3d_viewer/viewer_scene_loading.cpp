@@ -46,6 +46,18 @@ static bool TryGetVec3(const json& j, const char* key, glm::vec3& out_value) {
     return ParseVec3(j.at(key), out_value);
 }
 
+static bool TryGetDVec3(const json& j, const char* key, glm::dvec3& out_value) {
+    if (!j.is_object() || !j.contains(key) || !j.at(key).is_array() || j.at(key).size() != 3) {
+        return false;
+    }
+    const auto& values = j.at(key);
+    if (!values[0].is_number() || !values[1].is_number() || !values[2].is_number()) {
+        return false;
+    }
+    out_value = glm::dvec3(values[0].get<double>(), values[1].get<double>(), values[2].get<double>());
+    return true;
+}
+
 static Transform ParseTransformOrDefault(const json& j) {
     Transform t = Transform::Identity();
     if (!j.is_object()) {
@@ -630,26 +642,26 @@ bool ViewerApp::ApplySceneConfig(const nlohmann::json& scene_config, bool clear_
 
     if (scene_config.contains("camera") && scene_config["camera"].is_object()) {
         const auto& camera_j = scene_config["camera"];
-        TryGetVec3(camera_j, "position", view_->camera_.position);
-        TryGetVec3(camera_j, "direction", view_->camera_.direction);
-        TryGetVec3(camera_j, "up", view_->camera_.up);
+        TryGetDVec3(camera_j, "position", view_->camera_.position);
+        TryGetDVec3(camera_j, "direction", view_->camera_.direction);
+        TryGetDVec3(camera_j, "up", view_->camera_.up);
 
         if (camera_j.contains("fov_y") && camera_j["fov_y"].is_number()) {
-            view_->camera_.fov_Y = camera_j["fov_y"].get<float>();
+            view_->camera_.fov_Y = camera_j["fov_y"].get<double>();
         } else if (camera_j.contains("fov_y_deg") && camera_j["fov_y_deg"].is_number()) {
-            view_->camera_.fov_Y = glm::radians(camera_j["fov_y_deg"].get<float>());
+            view_->camera_.fov_Y = glm::radians(camera_j["fov_y_deg"].get<double>());
         }
         if (camera_j.contains("near_plane") && camera_j["near_plane"].is_number()) {
-            view_->camera_.near_plane = camera_j["near_plane"].get<float>();
+            view_->camera_.near_plane = camera_j["near_plane"].get<double>();
         }
         if (camera_j.contains("far_plane") && camera_j["far_plane"].is_number()) {
-            view_->camera_.far_plane = camera_j["far_plane"].get<float>();
+            view_->camera_.far_plane = camera_j["far_plane"].get<double>();
         }
 
-        if (glm::length(view_->camera_.direction) > 0.0f) {
+        if (glm::length(view_->camera_.direction) > 0.0) {
             view_->camera_.direction = glm::normalize(view_->camera_.direction);
         }
-        if (glm::length(view_->camera_.up) > 0.0f) {
+        if (glm::length(view_->camera_.up) > 0.0) {
             view_->camera_.up = glm::normalize(view_->camera_.up);
         }
     }

@@ -4,7 +4,6 @@
  * See LICENSE for licensing.
  */
 
-#include "headers/Camera.hlsl"
 #include "headers/GeometryBuffers.hlsl"
 #include "shared/SharedCulling.hlsl"
 
@@ -46,6 +45,7 @@ struct DrawIndexedIndirectCommand {
 StructuredBuffer<DrawItemCullData> InItems;
 StructuredBuffer<DrawRangeCullData> InRanges;
 RWStructuredBuffer<DrawIndexedIndirectCommand> RWOutCommands;
+RWStructuredBuffer<uint> RWOutCommandCounts;
 Texture2D<float> InHistoryHiZ;
 Texture2D<uint> InHistoryOrFlags;
 
@@ -79,7 +79,7 @@ bool IsAABBVisible(float3 BoundsMin, float3 BoundsMax, float4x4 WorldToNDC) {
 }
 
 bool IsFullyOccludedByHistory(float3 BoundsMin, float3 BoundsMax) {
-    if (!History.HistoryValid || any(BoundsMin > BoundsMax)) return false;
+    if (!CullView.HistoryValid || any(BoundsMin > BoundsMax)) return false;
     float2 NDCMin = float2(1.0f, 1.0f);
     float2 NDCMax = float2(-1.0f, -1.0f);
     float NearestZ = 0.0f;
@@ -88,7 +88,7 @@ bool IsFullyOccludedByHistory(float3 BoundsMin, float3 BoundsMax) {
             (Corner & 1) ? BoundsMax.x : BoundsMin.x,
             (Corner & 2) ? BoundsMax.y : BoundsMin.y,
             (Corner & 4) ? BoundsMax.z : BoundsMin.z);
-        float4 Clip = mul(History.HistoryWorldToNDCReversedZ, float4(Point, 1.0f));
+        float4 Clip = mul(CullView.HistoryWorldToNDCReversedZ, float4(Point, 1.0f));
         if (!IsFinite4(Clip) || Clip.w <= 0.0f) return false;
         float3 NDC = Clip.xyz / Clip.w;
         if (any(isnan(NDC)) || any(isinf(NDC))
@@ -101,7 +101,7 @@ bool IsFullyOccludedByHistory(float3 BoundsMin, float3 BoundsMax) {
 
     float2 UVMIn = float2(NDCMin.x * 0.5f + 0.5f, 0.5f - NDCMax.y * 0.5f);
     float2 UVMax = float2(NDCMax.x * 0.5f + 0.5f, 0.5f - NDCMin.y * 0.5f);
-    uint2 BaseDimensions = max((History.HistoryFilmDimensions + 1) / 2, uint2(1, 1));
+    uint2 BaseDimensions = max((CullView.HistoryFilmDimensions + 1) / 2, uint2(1, 1));
     float2 PixelMin = UVMIn * BaseDimensions;
     float2 PixelMax = UVMax * BaseDimensions;
     if (PixelMax.x - PixelMin.x < 2.0f || PixelMax.y - PixelMin.y < 2.0f) return false;
@@ -110,13 +110,13 @@ bool IsFullyOccludedByHistory(float3 BoundsMin, float3 BoundsMax) {
     int2 End = min(int2(ceil(PixelMax)) + 1, int2(BaseDimensions));
     uint Level = 0;
     uint2 ActiveDimensions = BaseDimensions;
-    while (Level + 1 < History.HistoryMipLevels && (End.x - Begin.x > 2 || End.y - Begin.y > 2)) {
+    while (Level + 1 < CullView.HistoryMipLevels && (End.x - Begin.x > 2 || End.y - Begin.y > 2)) {
         Begin /= 2;
         End = (End + 1) / 2;
         ActiveDimensions = (ActiveDimensions + 1) / 2;
         ++Level;
     }
-    uint2 TextureDimensions = max(History.HistoryHZBDimensions >> Level, uint2(1, 1));
+    uint2 TextureDimensions = max(CullView.HistoryHZBDimensions >> Level, uint2(1, 1));
     uint2 ValidDimensions = min(ActiveDimensions, TextureDimensions);
     End = min(End, int2(ValidDimensions));
     if (any(Begin >= End)) return false;
@@ -140,7 +140,6 @@ bool IsFullyOccludedByHistory(float3 BoundsMin, float3 BoundsMax) {
 void CullDrawBatch(uint DispatchID : SV_DispatchThreadID) {
     if (DispatchID >= Batch.RangeCount || Batch.OutputCommandOffset > Batch.OutputCapacity
         || DispatchID >= Batch.OutputCapacity - Batch.OutputCommandOffset) return;
-    const uint OutputSlot = Batch.OutputCommandOffset + DispatchID;
     DrawRangeCullData Range = InRanges[DispatchID];
     DrawIndexedIndirectCommand Command = (DrawIndexedIndirectCommand)0;
 
@@ -155,8 +154,8 @@ void CullDrawBatch(uint DispatchID : SV_DispatchThreadID) {
         DrawItemCullData Item = InItems[Range.ItemId];
         Valid = Item.Active != 0 && (Item.CandidatePassMask & Batch.PassMask) != 0
             && IsAABBVisible(Item.WorldBoundsMin.xyz, Item.WorldBoundsMax.xyz,
-                View.Camera.WorldToNDC_ReversedZ);
-        if (Valid && History.HistoryValid) {
+                CullView.CurrentWorldToNDCReversedZ);
+        if (Valid && CullView.HistoryValid) {
             Valid = !IsFullyOccludedByHistory(Item.WorldBoundsMin.xyz, Item.WorldBoundsMax.xyz);
         }
     }
@@ -175,5 +174,17 @@ void CullDrawBatch(uint DispatchID : SV_DispatchThreadID) {
         Command.VertexOffset = Range.VertexOffset;
         Command.FirstInstance = FirstInstance;
     }
-    RWOutCommands[OutputSlot] = Command;
+
+    // Every active lane reaches the wave operations. Valid only supplies the predicate.
+    const uint WaveCommandCount = WaveActiveCountBits(Valid);
+    const uint WaveCommandPrefix = WavePrefixCountBits(Valid);
+    uint WaveCommandBase = 0;
+    if (WaveIsFirstLane()) {
+        InterlockedAdd(RWOutCommandCounts[Batch.OutputCommandCountOffset], WaveCommandCount, WaveCommandBase);
+    }
+    WaveCommandBase = WaveReadLaneFirst(WaveCommandBase);
+    if (Valid) {
+        const uint OutputSlot = Batch.OutputCommandOffset + WaveCommandBase + WaveCommandPrefix;
+        RWOutCommands[OutputSlot] = Command;
+    }
 }

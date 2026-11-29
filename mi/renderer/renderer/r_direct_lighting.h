@@ -14,6 +14,8 @@ struct DirectLightingUB {
     float ShadowRayTMax;
     float ShadowRayLengthMultiplier;
     uint32_t UseVisibilityWorldPosition;
+    uint32_t EnableSunSampling;
+    uint32_t Padding[3];
 };
 
 struct HybridTracingUB {

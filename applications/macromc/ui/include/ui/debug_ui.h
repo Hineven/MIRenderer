@@ -250,7 +250,10 @@ public:
 
     struct Config {
         size_t log_capacity = 4096;
+        // Scale for renderer output to suit hi-DPI displays.
         float display_scale = 1.0f;
+        // Scale for the UI elements, independent of the renderer output.
+        float ui_scale = 1.5f;
         // ImGui layout file (window sizes, positions, open sections), relative
         // to the working directory. Empty disables persistence.
         std::string layout_path = "cache/macromc_imgui.ini";
@@ -534,6 +537,7 @@ private:
     bool debug_visible_ = false;
     bool debug_overlay_ = false;
     float display_scale_ = 1.0f;
+    float ui_scale_ = 1.5f;
     GLFWwindow* window_ = nullptr;
     ImGuiContext* imgui_ = nullptr;
 #if MACROMC_ENABLE_DEBUG_UI

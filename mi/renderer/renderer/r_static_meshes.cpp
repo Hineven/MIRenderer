@@ -79,29 +79,28 @@ IMPLEMENT_RDG_GRAPHICS_SHADER(DrawDeferredStaticMeshesShader, "mi/renderer/shade
 void Renderer::Render_PrepareStaticMeshes (RendererView *view, [[maybe_unused]] RenderGraphBuilder &builder) {
     auto SpawnGPUDrawData = [&] (FrameContext::StaticMeshes & data, bool forward) {
         std::vector<const DrawBatch *> batches;
-        for (const auto & batch : draw_registry_.GetBatches()) {
+        for (const DrawBatchId batch_id : draw_registry_.GetOrderedBatchIds()) {
+            const auto & batch = *draw_registry_.GetBatch(batch_id);
             if (!batch.active || batch.retired || batch.source_type != DrawSourceType::kStaticMesh
                 || batch.pass_family != DrawPassFlags(DrawPassFlagBits::kMainRaster)
                 || batch.pipeline_key != (forward ? 1u : 0u)) continue;
             batches.push_back(&batch);
         }
-        std::sort(batches.begin(), batches.end(), [](const DrawBatch * a, const DrawBatch * b) {
-            if (a->vertex_buffer.Raw() != b->vertex_buffer.Raw()) return a->vertex_buffer.Raw() < b->vertex_buffer.Raw();
-            if (a->index_buffer.Raw() != b->index_buffer.Raw()) return a->index_buffer.Raw() < b->index_buffer.Raw();
-            return a->cull_mode < b->cull_mode;
-        });
         uint32_t command_capacity = 0;
         for (const auto * batch : batches) command_capacity += static_cast<uint32_t>(batch->ranges_by_binding.size());
         data.d_static_draw_commands = RDGBuffer::Create(
             RHIBufferUsageFlagBits::kStorage | RHIBufferUsageFlagBits::kIndirect,
             sizeof(RHIDrawIndexedIndirectCommand) * command_capacity);
-        data.d_static_draw_commands->SetName("StaticMeshDrawCommandsBuffer");
+        data.d_static_draw_commands->SetName(
+            forward ? "StaticMeshForwardDrawCommandsBuffer" : "StaticMeshDeferredDrawCommandsBuffer");
+        data.d_static_draw_command_counts = RDGBuffer::Create(
+            RHIBufferUsageFlagBits::kStorage | RHIBufferUsageFlagBits::kIndirect,
+            sizeof(uint32_t) * batches.size());
+        data.d_static_draw_command_counts->SetName(
+            forward ? "StaticMeshForwardDrawCommandCountsBuffer" : "StaticMeshDeferredDrawCommandCountsBuffer");
         data.d_static_mesh_draw_command_renderable_descriptor_indices = RDGBuffer::Create(
             RHIBufferUsageFlagBits::kStorage, sizeof(uint32_t) * 2 * command_capacity);
         if (command_capacity != 0) {
-            // Missing sparse writes must produce empty draws rather than
-            // exposing reused pool memory to the indirect draw command.
-            Helpers::Clear(builder, data.d_static_draw_commands.Raw(), 0);
             Helpers::Clear(builder, data.d_static_mesh_draw_command_renderable_descriptor_indices.Raw(), 0);
         }
         data.gpu_draw_batches.clear();
@@ -109,13 +108,17 @@ void Renderer::Render_PrepareStaticMeshes (RendererView *view, [[maybe_unused]] 
         uint32_t first_command = 0;
         for (const auto * batch : batches) {
             const uint32_t count = static_cast<uint32_t>(batch->ranges_by_binding.size());
+            if (count == 0) continue;
+            const uint32_t count_offset = static_cast<uint32_t>(data.gpu_draw_batches.size());
             data.gpu_draw_batches.push_back({
-                batch->vertex_buffer.Raw(), batch->index_buffer.Raw(), batch->cull_mode, first_command, count});
+                batch->vertex_buffer.Raw(), batch->index_buffer.Raw(), batch->cull_mode,
+                first_command, count, count_offset});
             view->upload_context_.Add(data.d_static_mesh_draw_command_renderable_descriptor_indices.Raw(),
                 batch->binding_table.data(), batch->binding_table.size(),
                 static_cast<size_t>(first_command) * sizeof(uint32_t) * 2);
-            Render_CullDrawBatch(view, builder, *batch, ctx.d_draw_item_cull_data.Raw(),
-                data.d_static_draw_commands.Raw(), first_command, first_command);
+            Render_CullDrawBatch(builder, view->main_cull_view_, *batch, ctx.d_draw_item_cull_data.Raw(),
+                data.d_static_draw_commands.Raw(), data.d_static_draw_command_counts.Raw(),
+                first_command, count_offset, first_command);
             first_command += count;
         }
         view->upload_context_.AddExtraBarrier(data.d_static_draw_commands.Raw());
@@ -124,17 +127,13 @@ void Renderer::Render_PrepareStaticMeshes (RendererView *view, [[maybe_unused]] 
 
     auto SpawnRegistryDrawData = [&] (FrameContext::StaticMeshes & data, bool forward) {
         std::vector<const DrawBatch *> batches;
-        for (const auto & batch : draw_registry_.GetBatches()) {
+        for (const DrawBatchId batch_id : draw_registry_.GetOrderedBatchIds()) {
+            const auto & batch = *draw_registry_.GetBatch(batch_id);
             if (!batch.active || batch.retired || batch.source_type != DrawSourceType::kStaticMesh
                 || batch.pass_family != DrawPassFlags(DrawPassFlagBits::kMainRaster)
                 || batch.pipeline_key != (forward ? 1u : 0u)) continue;
             batches.push_back(&batch);
         }
-        std::sort(batches.begin(), batches.end(), [](const DrawBatch * a, const DrawBatch * b) {
-            if (a->vertex_buffer.Raw() != b->vertex_buffer.Raw()) return a->vertex_buffer.Raw() < b->vertex_buffer.Raw();
-            if (a->index_buffer.Raw() != b->index_buffer.Raw()) return a->index_buffer.Raw() < b->index_buffer.Raw();
-            return a->cull_mode < b->cull_mode;
-        });
         for (const auto * batch : batches) {
             for (uint32_t binding_id = 0; binding_id < batch->ranges_by_binding.size(); ++binding_id) {
                 DrawInvocationSortingHeader header {};
@@ -230,6 +229,7 @@ void Renderer::Render_PrepareStaticMeshes (RendererView *view, [[maybe_unused]] 
             sizeof(uint32_t) * 2 * data.draw_invocation_sorting_headers.size()
         );
 
+        // TODO support more static meshes (remove O(NlogN) and O(N) scans, use incremental methods)
         {
             // Sort the headers, batch draw calls with the same vertex & index buffer
             std::sort(data.draw_invocation_sorting_headers.begin(), data.draw_invocation_sorting_headers.end(),
@@ -373,8 +373,12 @@ void Renderer::Render_DrawDeferredStaticMeshes(RendererView *view, RenderGraphBu
                         queue.BindVertexBuffer(0, span.vertex_buffer->GetSpan());
                         RHIBufferSpan span_commands = cmd_span;
                         span_commands.offset += span.first_command * sizeof(RHIDrawIndexedIndirectCommand);
-                        span_commands.size = span.command_count * sizeof(RHIDrawIndexedIndirectCommand);
-                        queue.DrawIndexedIndirect(span.index_buffer->GetSpan(), span_commands, span.command_count);
+                        span_commands.size = span.command_capacity * sizeof(RHIDrawIndexedIndirectCommand);
+                        RHIBufferSpan count_span = data.d_static_draw_command_counts->GetRHI();
+                        count_span.offset += span.command_count_offset * sizeof(uint32_t);
+                        count_span.size = sizeof(uint32_t);
+                        queue.DrawIndexedIndirectCount(
+                            span.index_buffer->GetSpan(), span_commands, count_span, span.command_capacity);
                     }
                 } else if (!CVar_DrawRegistryEnable.Get() || !CVar_DrawRegistryGPUCulling.Get()) {
                     for (int i = 0; i < (int)data.draw_indirect_commands.size(); i++) {
@@ -443,6 +447,7 @@ void Renderer::Render_DrawDeferredStaticMeshes(RendererView *view, RenderGraphBu
 
             // Indirect command
             raster_pass->AddBufferH(ctx.deferred_static_meshes.d_static_draw_commands.Raw(), RHIGPUAccessFlagBits::kIndirectCommandRead);
+            raster_pass->AddBufferH(ctx.deferred_static_meshes.d_static_draw_command_counts.Raw(), RHIGPUAccessFlagBits::kIndirectCommandRead);
         }
     }
     // NOTE: visibility decode is now a separate pass (Render_DecodeVisibility),
@@ -577,11 +582,16 @@ void Renderer::Render_DrawForwardStaticMeshes(RendererView *view, RenderGraphBui
                 if (CVar_DrawRegistryEnable.Get() && CVar_DrawRegistryGPUCulling.Get()
                     && CVar_DrawRegistryGPUDraw.Get()) {
                     for (const auto & span : data.gpu_draw_batches) {
+                        queue.SetCullMode(span.cull_mode);
                         queue.BindVertexBuffer(0, span.vertex_buffer->GetSpan());
                         RHIBufferSpan span_commands = cmd_span;
                         span_commands.offset += span.first_command * sizeof(RHIDrawIndexedIndirectCommand);
-                        span_commands.size = span.command_count * sizeof(RHIDrawIndexedIndirectCommand);
-                        queue.DrawIndexedIndirect(span.index_buffer->GetSpan(), span_commands, span.command_count);
+                        span_commands.size = span.command_capacity * sizeof(RHIDrawIndexedIndirectCommand);
+                        RHIBufferSpan count_span = data.d_static_draw_command_counts->GetRHI();
+                        count_span.offset += span.command_count_offset * sizeof(uint32_t);
+                        count_span.size = sizeof(uint32_t);
+                        queue.DrawIndexedIndirectCount(
+                            span.index_buffer->GetSpan(), span_commands, count_span, span.command_capacity);
                     }
                 } else if (!CVar_DrawRegistryEnable.Get() || !CVar_DrawRegistryGPUCulling.Get()) {
                     for (int i = 0; i < (int)data.draw_indirect_commands.size(); i++) {
@@ -636,6 +646,7 @@ void Renderer::Render_DrawForwardStaticMeshes(RendererView *view, RenderGraphBui
 
             // Indirect command
             raster_pass->AddBufferH(ctx.forward_static_meshes.d_static_draw_commands.Raw(), RHIGPUAccessFlagBits::kIndirectCommandRead);
+            raster_pass->AddBufferH(ctx.forward_static_meshes.d_static_draw_command_counts.Raw(), RHIGPUAccessFlagBits::kIndirectCommandRead);
         }
     }
 }

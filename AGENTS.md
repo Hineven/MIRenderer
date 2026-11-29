@@ -19,7 +19,7 @@ The project uses Chinese & English as primary documentation languages. All comme
 - **Language**: C++26 (requires GCC 14+ or MSVC)
 - **Build System**: CMake 3.27+
 - **External Dependency**: vcpkg(major) + submodules(assist) 
-- **Graphics API**: Vulkan 1.4.300+
+- **Graphics API**: Vulkan 1.4.350+
 - **Shader Language**: HLSL (compiled to SPIR-V via DXC)
 - **GPU Requirements**: NVIDIA RTX cards only
 - **License**: The Unlicense (public domain)
@@ -141,7 +141,7 @@ Platform abstraction implementation:
 
 ### Prerequisites
 
-1. Install Vulkan SDK 1.4.300+ (https://vulkan.lunarg.com/)
+1. Install Vulkan SDK 1.4.350+ (https://vulkan.lunarg.com/)
 2. Install vcpkg and integrate with CMake
 3. Install dependencies via vcpkg:
 ```bash
@@ -382,3 +382,10 @@ These notes are intentionally brief and supplementary. They should not override 
 - Under Git Bash, pass forward-slash paths to CMake and keep `.bat` files CRLF. Generate batch files from files rather than heredocs.
 - Kill a running program before linking. Shader-only changes hot-reload and do not need a rebuild.
 - Launch each program from its output directory (for example, `cmake-build-relwithdebinfo/applications/3d_viewer/`); resource paths are relative to it.
+
+## Performance and Visual Experience Preferences
+
+- 性能评估必须覆盖帧时间分布，至少关注 1% low、p99 和最慢帧。平均值、总吞吐量和摊薄成本不能用来掩盖周期性慢帧；涉及调度、流送和 acceleration-structure 更新时，需要单独测量集中更新造成的卡顿。
+- 优先稳定且有界的每帧工作量，以及完成即可生效的增量发布。能够独立更新的资源和阴影层级应在完成后立即使用，不等待整批内容全部就绪；避免周期性 O(N) 更新和为摊薄平均成本而制造慢帧。
+- 理论一致性与实际体验冲突时，优先用户看到的视觉连续性和响应速度。经过验收的局部延迟、混合版本和近似可以用于避免帧率抖动与光照停顿；持续或明显的视觉伪影仍需处理，内存和 GPU 安全不属于这类取舍。
+- 推荐优化方案时，同时说明它对最慢帧和视觉表现的影响，不只报告平均性能。

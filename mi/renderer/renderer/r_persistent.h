@@ -8,6 +8,7 @@
 #define MI_R_PERSISTENT_H
 
 #include <renderer/mi_renderer.h>
+#include <renderer/mi_sun_shadow.h>
 #include "dlss/dlss_rr_context.h"
 #include "r_view_common.h"
 
@@ -146,13 +147,18 @@ struct RendererViewPersistentData {
 
     TRef<RDGTexture> path_tracing_film_;
 
+    // Single 11-layer sun shadow depth array and independently versioned light views.
+    TRef<SunShadowClipmap> sun_shadow_clipmap_;
 
-    // Keep track of camera parameters from the previous frame
+    // CPU camera and matrix history stays double precision. The GPU copy is
+    // uploaded as PreviousCamera and is never used to rebuild CPU history.
     Camera prev_camera {};
+    glm::dmat4 prev_unjittered_world_to_ndc_ {1.0};
+    bool prev_unjittered_world_to_ndc_valid_ = false;
     CameraParameters prev_camera_parameters_ {};
 
     // Jitter used in previous frame (in NDC space per-axis)
-    glm::vec2 prev_camera_jitter_ {};
+    glm::dvec2 prev_camera_jitter_ {};
 
     // History renderable transforms for motion vectors
     std::vector<glm::mat4x3> prev_renderable_transforms_;

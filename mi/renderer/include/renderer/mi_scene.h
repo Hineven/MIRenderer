@@ -102,6 +102,9 @@ protected:
     // geometry. Equal counts keep the cheap in-place update.
     uint32_t ptlas_partition_count_ {0};
     uint32_t ptlas_instance_count_ {0};
+    // Origin represented by the last recorded instance transforms and AABBs.
+    glm::vec3 ptlas_render_origin_ {};
+    bool ptlas_render_origin_valid_ {false};
 
     // Track last built TLAS instance count to decide Build vs Update.
     // Vulkan requires the number of primitives (instances) to remain the same for Update mode.

@@ -23,6 +23,10 @@ nlohmann::json Vec3ToJson(const glm::vec3& value) {
     return {value.x, value.y, value.z};
 }
 
+nlohmann::json DVec3ToJson(const glm::dvec3& value) {
+    return {value.x, value.y, value.z};
+}
+
 nlohmann::json DirectionalLightToJson(const mi::DirectionalLight& light) {
     return {
         {"enabled", light.enabled},
@@ -52,6 +56,16 @@ bool ParseVec3(const nlohmann::json& value, glm::vec3& out) {
     return true;
 }
 
+bool ParseDVec3(const nlohmann::json& value, glm::dvec3& out) {
+    if (!value.is_array() || value.size() != 3) return false;
+    try {
+        out = glm::dvec3(value[0].get<double>(), value[1].get<double>(), value[2].get<double>());
+    } catch (...) {
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 MacroMCZmqServer::MacroMCZmqServer(MacroMCApp* app, const Config& cfg)
@@ -73,9 +87,9 @@ nlohmann::json MacroMCZmqServer::GetStatusJson() {
         // GPU time from the first to the last timestamp of the frame's graph.
         {"gpu_ms", timing.gpu * 1000.0},
         {"camera", {
-            {"position", Vec3ToJson(snapshot.position)},
-            {"direction", Vec3ToJson(snapshot.forward)},
-            {"up", Vec3ToJson(snapshot.up)},
+            {"position", DVec3ToJson(snapshot.position)},
+            {"direction", DVec3ToJson(snapshot.forward)},
+            {"up", DVec3ToJson(snapshot.up)},
             {"fov_y", snapshot.fov_y_rad},
             {"near_plane", snapshot.near_plane},
             {"far_plane", snapshot.far_plane}
@@ -112,6 +126,10 @@ const std::vector<mi::AppZmqExportBinding>& GetMacroMCFrameExportBindings() {
         {"geometry_normal", "geometry_normal", nullptr, PixelFormatType::kUnknown, false},
         {"albedo", "albedo", nullptr, PixelFormatType::kUnknown, false},
         {"diffuse_direct", "diffuse_direct", nullptr, PixelFormatType::kUnknown, false},
+        {"sun_shadow_visibility", "sun_shadow_visibility", nullptr, PixelFormatType::kUnknown, false},
+        {"sun_direct", "sun_direct", nullptr, PixelFormatType::kUnknown, false},
+        {"sun_shadow_reference_visibility", "sun_shadow_reference_visibility", nullptr, PixelFormatType::kUnknown, false},
+        {"sun_direct_reference", "sun_direct_reference", nullptr, PixelFormatType::kUnknown, false},
         {"diffuse_indirect", "diffuse_indirect", nullptr, PixelFormatType::kUnknown, false},
         {"denoised_diffuse_direct", "denoised_diffuse_direct", nullptr, PixelFormatType::kUnknown, false},
         {"denoised_diffuse_indirect", "denoised_diffuse_indirect", nullptr, PixelFormatType::kUnknown, false},
@@ -150,6 +168,19 @@ mi::CommandExecuteResult MacroMCZmqServer::ExecuteConsoleCommand(const mi::Comma
 void MacroMCZmqServer::AppendApplicationRpcHandlers(std::vector<RpcHandler>& table) {
     using nlohmann::json;
 
+    table.push_back({
+        "get_frame_history", "Get raw per-frame timing samples, without exponential averaging.", "no params",
+        [this](const json&) -> RpcOutcome {
+            if (!app_->render_ctx_) return RpcOutcome::Err("renderer_not_ready", "renderer_not_ready");
+            json samples = json::array();
+            for (const auto& sample : app_->render_ctx_->GetFrameHistory()) {
+                samples.push_back({{"index", sample.index}, {"frame_ms", sample.frame_ms},
+                    {"work_ms", sample.work_ms}, {"rhi_wait_ms", sample.rhi_wait_ms},
+                    {"gpu_wait_ms", sample.gpu_wait_ms}, {"gpu_ms", sample.gpu_ms}});
+            }
+            return RpcOutcome::Ok({{"samples", std::move(samples)}});
+        }
+    });
     table.push_back({
         "get_directional_light", "Get the MacroMC scene directional light.", "no params",
         [this](const json&) -> RpcOutcome {
@@ -376,21 +407,21 @@ void MacroMCZmqServer::AppendApplicationRpcHandlers(std::vector<RpcHandler>& tab
             std::optional<float> fov_y;
             std::optional<float> near_plane;
             std::optional<float> far_plane;
-            glm::vec3 value;
+            glm::dvec3 value;
             if (auto it = args.find("position"); it != args.end()) {
-                if (!ParseVec3(*it, value)) return RpcOutcome::Err("invalid_param", "position must be [x,y,z]");
-                position = glm::dvec3(value);
+                if (!ParseDVec3(*it, value)) return RpcOutcome::Err("invalid_param", "position must be [x,y,z]");
+                position = value;
             }
             if (auto it = args.find("direction"); it != args.end()) {
-                if (!ParseVec3(*it, value)) return RpcOutcome::Err("invalid_param", "direction must be [x,y,z]");
-                const float length = glm::length(value);
-                if (length <= 1e-6f) return RpcOutcome::Err("invalid_param", "direction length is too small");
+                if (!ParseDVec3(*it, value)) return RpcOutcome::Err("invalid_param", "direction must be [x,y,z]");
+                const double length = glm::length(value);
+                if (length <= 1e-6) return RpcOutcome::Err("invalid_param", "direction length is too small");
                 value /= length;
-                yaw = std::atan2(value.x, -value.z);
-                pitch = std::asin(std::clamp(value.y, -1.0f, 1.0f));
+                yaw = static_cast<float>(std::atan2(value.x, -value.z));
+                pitch = static_cast<float>(std::asin(std::clamp(value.y, -1.0, 1.0)));
             }
             if (auto it = args.find("up"); it != args.end()) {
-                if (!ParseVec3(*it, value) || glm::length(value - glm::vec3(0, 1, 0)) > 1e-4f) {
+                if (!ParseDVec3(*it, value) || glm::length(value - glm::dvec3(0.0, 1.0, 0.0)) > 1e-4) {
                     return RpcOutcome::Err("invalid_param", "MacroMC currently requires up=[0,1,0]");
                 }
             }

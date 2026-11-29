@@ -25,8 +25,6 @@ static bool RecordRHIBufferGrowth(TRef<RHIBuffer> & buffer, size_t new_size,
     const size_t old_size = buffer->GetBufferSize();
     if (new_size <= old_size) return true;
 
-    // Preserve the old buffer's queue sharing: growth must not silently drop
-    // concurrent access needed by cross-queue writers.
     RHIBufferDesc desc {new_size, usage, buffer->GetDesc().queue_sharing};
     auto new_buffer = RHI::Get().CreateBuffer(desc);
     if (!new_buffer) return false;

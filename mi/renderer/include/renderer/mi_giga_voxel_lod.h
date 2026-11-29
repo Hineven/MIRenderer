@@ -199,7 +199,7 @@ struct GigaVoxelLFCResolverNode {
 struct GigaVoxelLFCDepthBoundsView {
     std::span<const std::vector<glm::vec2>> pyramid;
     glm::uvec2 dimensions {};
-    glm::mat4 world_to_ndc_reversed_z {1.0f};
+    glm::dmat4 world_to_ndc_reversed_z {1.0};
 };
 
 bool IsGigaVoxelLFCAABBFullyOccluded(

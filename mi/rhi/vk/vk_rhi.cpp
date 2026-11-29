@@ -260,6 +260,8 @@ VulkanRHI::VulkanRHI(const VulkanRHICreateInfo * extra) {
             VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME,
             // Swapchain
             VK_KHR_SWAPCHAIN_EXTENSION_NAME,
+            // GPU-driven compact draw lists
+            VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME,
             // Null descriptor
             VK_EXT_ROBUSTNESS_2_EXTENSION_NAME,
             // Warp ops

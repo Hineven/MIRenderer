@@ -2,6 +2,7 @@
 
 > 本文是太阳阴影贴图改造的前置工作计划，目标是在 renderer 层建立跨 GigaVoxel、StaticMesh 和未来 instance 的通用绘制数据与剔除机制。
 > 2026-11-28：阶段 0 到 4 的主体实现已经落地，部分动态更新和时序回归仍待补。当前状态、实测结果和未解决问题见第 11 节。
+> 2026-11-29：DrawBatch 前道分类、逐类紧凑 command 和 GPU count 已接入主光栅与太阳阴影；culling 前 draw/range 生产仍保留 O(N) 扫描。
 >
 > 本文中的「节点」是可以独立剔除的逻辑绘制单元。GigaVoxel 的一个 Exact Chunk 或一个 LFC LOD Node 都是节点，subchunk 是节点内部的 DrawRange，不强制成为独立节点。
 
@@ -20,7 +21,7 @@
 
 - 不做历史可见列表、可见性缓存或只根据上一帧可见集生成候选。
 - 不做 mesh shader、Nanite 式 cluster 系统或完整 GPUScene 替换。
-- 不做 GPU count indirect draw，先使用固定容量的稀疏命令输出。
+- 不做 culling 前 draw/range 生产的 incremental 维护；当前保留现有 O(N) 扫描。
 - 不实现太阳阴影贴图本身，但要用一个额外的正交 CullView 验证接口可以支撑它。
 - 不改变 LOD 选择、流送请求、resident 集合或 TargetPlan。
 - 不把 StaticMesh 和 GigaVoxel 的顶点格式、材质表或 shader header 强行统一。
@@ -282,43 +283,40 @@ DrawItem 的 bounds、transform 或 generation 改变时，更新当前帧的 cu
 
 ## 7. 通用 culling 和命令输出
 
-### 7.1 第一阶段：固定容量稀疏输出
+### 7.1 前道分类与紧凑输出
 
-每个 DrawBatch 有自己的 command buffer，容量为本 batch 的最大 range 数：
+`DrawBatch` 是完整绘制配置的类别边界，包含 source/pass family、pipeline key、graphics pipeline、vertex/index buffer、cull mode 和 binding stride。`DrawRegistry` 在 batch 创建、资源更新和删除时维护 `ordered_batch_ids_`，prepare 只线性消费，不再按这些字段执行每帧 `std::sort`。uber-buffer 指针变化只调整类别索引，不迁移 ranges 或 binding table。
 
-```text
-for each active DrawItem:
-    if not current_frustum_visible(item):
-        continue
-    if history_hiz_available and fully_occluded(item):
-        continue
-    mark item visible
-
-for each visible DrawRange:
-    command = range.base_command
-    command.first_instance = range.binding_id
-    command.instance_count = 1
-    write command to its batch
-```
-
-不可见或 tombstone range 写 `index_count=0`、`instance_count=0`。每个 batch 使用固定 draw count，现有 `drawIndexedIndirect` 即可工作。
-
-`RHIDrawIndexedIndirectCommand` 当前在 RHI 中按 32 字节 stride 使用，GPU 写入结构必须保留对应字段和 padding，不能只按 Vulkan 的 20 字节基础结构写入。
-
-### 7.2 后续阶段：紧凑列表和 GPU count
-
-如果固定容量扫描成为瓶颈，再拆成：
+每个 batch 的 command 容量仍取本 batch 的 sparse range 数。culling 在同一个 compute dispatch 内完成可见性判定和 wave compaction：
 
 ```text
-CullSlots
-    输出可见 item/range id 和 count
+for each batch in ordered_batch_ids:
+    clear batch.visible_count
 
-EmitDrawCommands
-    根据 id 读取 range.base_command
-    将 first_instance=binding_id 的命令追加到对应 batch
+    for each range in batch:
+        valid = range_active
+             && item_active
+             && current_frustum_visible(item)
+             && !fully_occluded_by_history(item)
+
+    for each wave:
+        wave_base = atomic_add(batch.visible_count, wave_visible_count)
+        visible lane writes command to wave_base + wave_prefix
+        command.first_instance = output_first_instance + range.binding_id
+
+    drawIndexedIndirectCount(batch.commands, batch.visible_count,
+                             max_count = batch.range_capacity)
 ```
 
-届时再增加 `DrawIndexedIndirectCount` 的 RHI command、feature 检查、count buffer usage 和容量溢出处理。溢出必须设置标志并可回退，不能静默丢失绘制项。
+类别之间保持 `ordered_batch_ids_` 的顺序，类别内部不保证原顺序。无效或 tombstone range 不写入紧凑列表，command buffer 未消费的槽位也不需要清零。
+
+### 7.2 容量、binding 和 RHI 契约
+
+可见命令数不会超过输入 range 数，而输入 range 数就是输出容量上界，因此这条路径不需要扩容、GPU 读回或溢出回退。count buffer 在每次 culling 前通过 tracked RDG clear 清零，cull dispatch 写 count，graphics pass 同时将 commands 和 count 标记为 indirect read。
+
+紧凑化只改变 command 的存放位置。`first_instance` 仍指向原 binding id，StaticMesh、GigaVoxel 和太阳阴影的 binding table 不随 command 搬移。GigaVoxel masked 的输出区段仍以 opaque 容量为起点，不能使用紧凑后的 opaque 数量。
+
+RHI 复用 `RHICommandDrawIndexedIndirect` 的可选 count buffer，并由 Vulkan `drawIndexedIndirectCountKHR` 消费。`RHIDrawIndexedIndirectCommand` 继续按 32 字节 stride 使用，GPU 写入结构保留对应字段和 padding，不能只按 Vulkan 的 20 字节基础结构写入。
 
 ### 7.3 分层 culling 的位置
 
@@ -354,7 +352,7 @@ DrawItem / chunk 级粗筛
 
 验收：稳态不再每帧遍历全部 LOD node 和 StaticMesh geometry 来生成命令；删除和替换不产生旧几何；CPU 参考数据与 registry 一致。
 
-### 阶段 2：主光栅通用视锥 culling 和稀疏命令
+### 阶段 2：主光栅通用视锥 culling 和紧凑命令
 
 - 用通用 GPU/CPU culling 生成主光栅各 batch 的 command。
 - 保持现有主光栅 shader 和 visibility decode。
@@ -382,8 +380,9 @@ DrawItem / chunk 级粗筛
 
 ### 阶段 5：按测量结果优化
 
-- 评估紧凑 command、GPU count、chunk 级粗筛、subchunk 级细筛和动态 instancing。
+- 评估 chunk 级粗筛、subchunk 级细筛和动态 instancing。
 - 评估 History HiZ 的相机重投影和更积极的复用策略。
+- 将 culling 前 draw/range 生产改为 incremental 维护，移除剩余 O(N) 扫描。
 - 再决定是否进入 mesh shader 和更大规模 GPU-driven culling。
 
 ## 9. 验证场景和指标
@@ -412,8 +411,8 @@ History HiZ 对照必须同时保留：
 - `Render_PrepareGigaVoxel` 和 StaticMesh 原路径的 CPU 时间。
 - DrawRegistry 增量更新时间和上传字节数。
 - culling/emit GPU 时间。
-- 当前 candidate、可见 item、可见 range、零命令和 overflow 数量。
-- 每个 batch 的 command 数和固定容量扫描数量。
+- 当前 candidate、可见 item、可见 range 和各类别的 GPU count。
+- 每个 batch 的 sparse slot 容量、紧凑命令数和容量利用率。
 - active/tombstone slot 数量和压缩次数。
 - History HiZ 有效光栅比例、遮挡数、未知数、失效原因和光栅年龄。
 - 主线程、渲染线程、RHI 线程和 GPU 分段时间。
@@ -431,11 +430,12 @@ History HiZ 对照必须同时保留：
 
 阴影不会改变 DrawRegistry 的候选集合，也不需要重新遍历 LOD 树。太阳阴影的具体光照、march 和帧交换仍在 `SUN_SHADOW_MAP_PLAN.md` 中实施。
 
-## 11. 实施状态与验收记录（2026-11-28）
+## 11. 实施状态与验收记录（2026-11-28 至 2026-11-29）
 
 ### 11.1 当前实现
 
 - 阶段 0 到 4 的主体实现已经落地。GigaVoxel 适配器按 dirty chunk 更新 registry，StaticMesh 按实例和 mesh revision 更新；主光栅支持 CPU 参考输出、GPU compute culling 和真实 GPU indirect draw。`StaticMesh` 在添加和移除 primitive 时登记材质反向引用，材质 dirty 会推进 mesh raster revision，因此 forward/double-sided 变化可以触发 DrawBatch 迁移。
+- 2026-11-29：`DrawRegistry` 在 batch 创建和资源变更时维护完整绘制配置顺序，StaticMesh prepare 的 registry batch 排序已删除。`CullDrawBatch` 使用 wave compaction 输出逐类紧凑命令，StaticMesh、GigaVoxel 和 SunShadow 均通过 `DrawIndexedIndirectCount` 消费；类别内部不保证顺序，binding table 保持原位。
 - History 使用独立的 `far_hzb_`，不改动 SSRT 使用的最近深度 `hzb_`。第 0 层的有效尺寸按 `(film_dimensions + 1) / 2` 计算，不能用 padded HiZ 尺寸反推。
 - `tests/renderer/test_cull_view.cpp` 创建了额外的正交 CullView，覆盖 128×128 m，使用 reversed-Z。两个 CPU-only smoke 分别检查共享 registry 的独立 item/range 输出和独立 History 生命周期，后者也覆盖 viewport 失效与重新捕获。
 - 默认开关保持为：
@@ -453,7 +453,7 @@ r.draw_registry.history_hiz = false
 
 解释：pass 建立顺序和修复后的对照支持上传逆序这一原因。`Render_CullDrawBatch` 在 prepare 阶段创建 compute pass，而 item/range 原本等待稍后的 `BatchedUploadBuffers`；实际执行顺序使 cull 读到上一帧或 pool 中的旧数据。
 
-处理：item/range mirror 改为 cull 前显式 `Helpers::UploadWithRDG()`。command 和 binding payload 先清零，CPU 与 GPU 校验索引范围、item id、`instance_count`、`FirstInstance` 和逻辑输出容量。公共 indirect dispatch/trace/draw 发射器增加必填工作量上限，避免坏 counter 放大成无界 GPU 工作量。当前主光栅每命令只接受一个实例，异常命令写零。
+处理：item/range mirror 改为 cull 前显式 `Helpers::UploadWithRDG()`。binding payload 先清零；无效 range 不进入紧凑前缀，未消费 command 槽位不再清零。CPU 与 GPU 校验索引范围、item id、`instance_count`、`FirstInstance` 和逻辑输出容量。公共 indirect dispatch/trace/draw 发射器增加必填工作量上限，避免坏 counter 放大成无界 GPU 工作量。当前主光栅每命令只接受一个实例。
 
 `mi/rdg/rdg_builder.cpp` 仍从 moved-from 的 `culled_edges` / `culled_pass_heads` 读取前驱计数。一次全局调度改动已经撤回；该问题需要独立图调度测试和单独修复，本轮没有解决。
 
@@ -469,6 +469,9 @@ r.draw_registry.history_hiz = false
 - `renderer_cull_view_test` 的 2 个 smoke 通过；`renderer_giga_voxel_streaming_test` 的 12 个 cases 通过。
 - `temp/pq/viewer_culling_dynamic_cmd.py` 在 640×360、suspended、compute-only 条件下完成 7 组小 buffer 对照：baseline、两次 transform、hide、reveal、material 切换和恢复，CPU/GPU 可见性及非零命令字段全部一致，异常 `instance_count` 为 0。hide 时 deferred 从 11 降为 10，reveal 恢复；forward/double-sided 时 deferred 从 11 降为 9、forward 从 0 增为 2，恢复后回到 11/0。slot 容量因 tombstone 增长，不作为必须恢复的指标。
 - suspended 的 StaticMesh 全屏 baseline 也曾得到 visibility/depth 零差异。一组非 suspended 对照在两次导出之间发生视角改变，数据已废弃，不能用于判断 culling。
+- 2026-11-29 紧凑输出 focused smoke：`renderer_cull_view_test` 的 7 个测试通过，其中新增用例覆盖 batch 类别顺序、配置更新和删除。light_room 的 L0 两个 batch 分别得到 0/0 和 11/11，紧凑前缀与 CPU 视锥参考按 multiset 完全一致；主 deferred 为 11 条、forward 为 0 条，深度导出没有非有限值。
+- MacroMC 树冠机位导出中，opaque 为 2,131 / 21,003（count / capacity），masked 为 12,808 / 37,951。两个前缀合计 14,939 条命令，前缀内零命令、越界 binding 和错误类别基址均为 0。未消费槽位的旧数据不计入当帧命令数。
+- 一次主视图 CPU 对照产生了不同命令集。现有 GPU AABB 测试遇到 `clip.w <= 0` 会保守保留，CPU 平面测试会剔除其中一部分，因此这组数据不能用于判定紧凑化是否丢命令。跨进程按 device chunk header 或几何堆 offset 做身份比较也不稳定，相关对照未用于结论。
 - 上述修复后运行没有观测到 device lost。其他场景和更长运行时间未覆盖。
 
 ### 11.4 性能观察
@@ -484,11 +487,25 @@ r.draw_registry.history_hiz = false
 
 各模式的流送集合不同，GPU draw count 当前只是 active range 上限，不是 History 后的真实可见数。这组读数不能用来宣称总体性能收益，也不足以改变默认开关。
 
+#### 紧凑化 A/B（2026-11-29）
+
+同一 suspended 脚本在近原点树冠机位连续推进 120 帧，History HiZ 和 TAA 关闭。下表单位为 ms，每格为 p50 / p99 / max；`frame_ms` 没有逐帧 RPC 间隔。
+
+| 指标 | 固定容量输出 | 紧凑输出 + GPU count |
+| --- | ---: | ---: |
+| frame | 51.670 / 82.689 / 85.812 | 50.065 / 61.137 / 64.575 |
+| render work | 5.487 / 13.865 / 14.037 | 4.767 / 11.041 / 11.344 |
+| RHI wait | 0.0005 / 0.371 / 1.332 | 0.0004 / 0.477 / 3.485 |
+| GPU wait | 45.908 / 74.393 / 77.291 | 44.743 / 54.170 / 60.380 |
+| GPU timestamp | 51.355 / 78.698 / 79.213 | 49.496 / 53.494 / 53.664 |
+
+固定容量版本有 58,434 个逻辑命令槽和 14,939 条非零命令；紧凑版本有 58,954 个槽，GPU count 同样为 14,939。两次独立运行的 LFC resident 节点数分别为 13,116 和 13,158，场景规模并不完全一致。上述数据只描述本次采样，不能把全部帧时间变化归因于紧凑化；compact 组的 RHI wait 最大值也高于基线。本轮没有逐帧记录 PTLAS write，慢帧的流送和 PTLAS 归因未展开。原始数据见 `temp/pq/perf/compact_baseline/report.json` 与 `temp/pq/perf/compact_current/report.json`。
+
 ### 11.5 待补验收与后续决策
 
 - StaticMesh geometry 内容变化和实例删除。viewer 的 `RemoveRenderableNodeByIndex` 目前仍是 `Not implemented yet`，不能用这条路径冒充删除验收。
 - GigaVoxel 热子块删除、整个节点删除、ID 复用、冷热迁移和几何堆扩容。
 - 实际窗口 resize、disocclusion 和更多历史失效时序。CPU smoke 已覆盖 viewport 状态失效，动态全屏图像尚未完成。
 - 动态全屏 A/B 受 ZMQ 导出阻塞：多次服务端记录所有 part 已发送，客户端 60 秒内收不到元数据。一次带时间戳的运行里服务端在请求后 26 ms 回复。suspended、隐藏窗口和降低分辨率都没有消除该现象；传输根因未定位，本轮改用小 buffer 验收动态 registry。
-- GPU culling 实际可见计数读回，以及控制流送集合后的性能复测。
-- 阶段 5 的紧凑 command、GPU count、mesh shader 和动态 instancing 仍未开始；太阳阴影 pass 也不在已完成范围内。
+- 更多流送和 History 场景的 GPU count 验收，以及控制流送集合后的性能复测。
+- culling 前 draw/range 生产仍有 O(N) 扫描，incremental 维护留待后续；mesh shader 和动态 instancing 不在本轮范围内。

@@ -113,6 +113,11 @@ endif()
 message(STATUS "Found Vulkan Memory Allocator version: ${VulkanMemoryAllocator_VERSION}")
 find_package(glm REQUIRED GLOBAL)
 
+# DXC paths may have been cached from vcpkg by older configurations. Resolve
+# the SDK components afresh so import libraries and runtime DLLs stay aligned.
+unset(Vulkan_dxc_LIBRARY CACHE)
+unset(Vulkan_dxc_DEBUG_LIBRARY CACHE)
+unset(Vulkan_dxc_EXECUTABLE CACHE)
 find_package(Vulkan REQUIRED GLOBAL COMPONENTS dxc SPIRV-Tools GLOBAL)
 
 # Emit found Vulkan SDK version
@@ -122,9 +127,17 @@ message(STATUS "Found Vulkan SDK version: ${Vulkan_VERSION}")
 find_package(glfw3 CONFIG REQUIRED GLOBAL)
 
 # Prefer integrated DXC from Vulkan SDK, then Windows Dev Kit DXC, finally standalone DXC
-if(Vulkan_dxc_lib_FOUND AND Vulkan_dxc_DEBUG_LIBRARY)
+if(Vulkan_dxc_FOUND AND Vulkan_dxc_LIBRARY AND Vulkan_dxc_DEBUG_LIBRARY)
     message(STATUS "Using integrated dxc within Vulkan SDK")
     set(dxc_library_target Vulkan::dxc_lib)
+    find_file(MI_DXC_RUNTIME_LIBRARY
+        NAMES dxcompiler.dll
+        HINTS "$ENV{VULKAN_SDK}/bin"
+        NO_DEFAULT_PATH
+        REQUIRED
+    )
+    message(STATUS "DXC import library: ${Vulkan_dxc_LIBRARY}")
+    message(STATUS "DXC runtime library: ${MI_DXC_RUNTIME_LIBRARY}")
 else()
     find_package(DirectXShaderCompiler CONFIG QUIET)
     if(DirectXShaderCompiler_FOUND)

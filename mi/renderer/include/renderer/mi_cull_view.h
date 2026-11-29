@@ -26,13 +26,16 @@ enum class CullViewKind : uint8_t {
 struct CullViewState {
     CullViewKind kind = CullViewKind::kPerspective;
     Camera camera {};
-    glm::mat4 world_to_view {1.0f};
-    glm::mat4 world_to_ndc_reversed_z {1.0f};
+    glm::dmat4 world_to_view {1.0};
+    glm::dmat4 world_to_ndc_reversed_z {1.0};
     glm::uvec2 viewport_dimensions {};
     glm::uvec2 hiz_dimensions {};
-    glm::vec2 camera_jitter {};
-    glm::vec3 world_origin {};
+    glm::dvec2 camera_jitter {};
+    glm::dvec3 world_origin {};
+    // Global frame index is diagnostic only. Raster serial advances once per
+    // actual rasterization of this view and drives history age checks.
     uint64_t frame_index = UINT64_MAX;
+    uint64_t raster_serial = 0;
     uint64_t view_revision = 0;
 };
 
@@ -40,7 +43,7 @@ enum class CullHistoryInvalidationReason : uint8_t {
     kNone,
     kNotCaptured,
     kResourceMissing,
-    kCurrentOrFutureFrame,
+    kCurrentOrFutureRaster,
     kTooOld,
     kViewKindChanged,
     kViewportChanged,
@@ -66,11 +69,14 @@ class CullView : public NonCopyable, public NonMovable {
 public:
     explicit CullView(CullViewKind kind = CullViewKind::kPerspective);
 
-    void BeginFrame(const CullViewState & state);
+    // Begin one actual rasterization of this view. Call only when this view
+    // will rasterize; sparse views do not advance with the main camera frame.
+    void BeginRaster(const CullViewState & state);
     bool CaptureHistory(const TRef<RDGTexture> & hiz, const TRef<RDGTexture> & far_hiz,
         const TRef<RDGTexture> & or_flags);
     void InvalidateHistory(CullHistoryInvalidationReason reason = CullHistoryInvalidationReason::kExplicit);
     void ClearHistory();
+
 
     CullHistoryInvalidationReason CheckHistory(const CullViewState & current_state) const;
     bool CanUseHistory() const { return CheckHistory(current_state_) == CullHistoryInvalidationReason::kNone; }
@@ -80,15 +86,16 @@ public:
     const CullHistoryHiZ & GetHistory() const { return history_; }
     uint64_t GetViewRevision() const { return view_revision_; }
 
-    void SetMaxHistoryFrameAge(uint32_t frames) { max_history_frame_age_ = frames; }
-    uint32_t GetMaxHistoryFrameAge() const { return max_history_frame_age_; }
+    void SetMaxHistoryRasterAge(uint32_t rasters) { max_history_raster_age_ = rasters; }
+    uint32_t GetMaxHistoryRasterAge() const { return max_history_raster_age_; }
 
 private:
     CullViewState current_state_ {};
     CullViewState previous_state_ {};
     CullHistoryHiZ history_ {};
     uint64_t view_revision_ = 0;
-    uint32_t max_history_frame_age_ = 2;
+    uint32_t max_history_raster_age_ = 2;
+    uint64_t next_raster_serial_ = 1;
 };
 
 struct VisibleSet {

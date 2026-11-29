@@ -21,6 +21,7 @@
 #include "renderer/mi_async_streamer.h"
 #include "renderer/mi_draw_registry.h"
 #include "renderer/mi_draw_registry_adapter.h"
+#include "renderer/mi_sun_shadow.h"
 #include "renderer/mi_camera.h"
 #include "renderer/mi_console.h"
 #include "renderer/mi_renderer_fwd.h"
@@ -47,6 +48,12 @@ extern CVar<bool> CVar_DrawRegistryEnable;
 extern CVar<bool> CVar_DrawRegistryGPUCulling;
 extern CVar<bool> CVar_DrawRegistryGPUDraw;
 extern CVar<bool> CVar_DrawRegistryHistoryHiZ;
+extern CVar<bool> CVar_DirectLightingEnableSunSampling;
+extern CVar<bool> CVar_SunShadowEnable;
+extern CVar<bool> CVar_SunShadowDebugCulling;
+extern CVar<bool> CVar_SunShadowDebugDepth;
+extern CVar<bool> CVar_RenderOriginSnap;
+extern CVar<float> CVar_RenderOriginSnapCellSize;
 
 // Integrated with scene resource management... Maybe I'll separate it later
 class Renderer : public NonCopyable, public NonMovable {
@@ -145,9 +152,9 @@ protected:
         RendererView * view, RenderGraphBuilder & builder
     );
     void Render_CullDrawBatch(
-        RendererView * view, RenderGraphBuilder & builder, const DrawBatch & batch,
-        RDGBuffer * item_cull_data, RDGBuffer * output_commands,
-        uint32_t output_command_offset, uint32_t output_first_instance
+        RenderGraphBuilder & builder, const CullView & cull_view, const DrawBatch & batch,
+        RDGBuffer * item_cull_data, RDGBuffer * output_commands, RDGBuffer * output_command_counts,
+        uint32_t output_command_offset, uint32_t output_command_count_offset, uint32_t output_first_instance
     );
     void Render_DrawDeferredStaticMeshes (
         RendererView * view, RenderGraphBuilder & builder
@@ -164,6 +171,21 @@ protected:
 
     void Render_DrawShadowMap (
         RendererView* view, RenderGraphBuilder& builder
+    );
+
+    // Build one light-space clipmap level with the shared GPU culling path.
+    // Debug switches can isolate command generation or retain a depth copy.
+    void Render_PrepareSunShadow (
+        RendererView * view, RenderGraphBuilder & builder
+    );
+    void Render_DrawSunShadow (
+        RendererView * view, RenderGraphBuilder & builder
+    );
+    void Render_UploadSunShadowParameters (
+        RendererView * view, RenderGraphBuilder & builder
+    );
+    void Render_SunShadowLighting (
+        RendererView * view, RenderGraphBuilder & builder
     );
 
     void Render_ComputeHiZBuffer (
@@ -326,7 +348,9 @@ protected:
         // other one should be nullptr.
         RDGBuffer * ray_to_trace_origin_screen_coords,
         RDGBuffer * ray_to_trace_origin,
-        RDGBuffer * ray_to_trace_tmax
+        RDGBuffer * ray_to_trace_tmax,
+        bool two_sided = false,
+        bool origin_in_render_space = false
     );
 
     void Render_HardwareTransmittanceRayTracing (
@@ -387,13 +411,15 @@ protected:
                 RHIBuffer * index_buffer;
                 RHICullModeType cull_mode;
                 uint32_t first_command;
-                uint32_t command_count;
+                uint32_t command_capacity;
+                uint32_t command_count_offset;
             };
             std::vector<GPUDrawBatchSpan> gpu_draw_batches;
             std::vector<DrawInvocationSortingHeader> draw_invocation_sorting_headers;
             std::vector<RHIDrawIndexedIndirectCommand> draw_indirect_commands;
             // Indirect draw commands (device side)
             TRef<RDGBuffer> d_static_draw_commands;
+            TRef<RDGBuffer> d_static_draw_command_counts;
             // Used to index the renderable & material for draw commands, used for viewport rasterization
             TRef<RDGBuffer> d_static_mesh_draw_command_renderable_descriptor_indices;
         } deferred_static_meshes, forward_static_meshes;
@@ -411,12 +437,30 @@ protected:
             uint32_t gpu_command_capacity = 0;
             // Indirect draw commands (device side), bound to a single global index uber buffer.
             TRef<RDGBuffer> d_draw_commands;
+            TRef<RDGBuffer> d_draw_command_counts;
             // (RenderableIndex, GlobalChunkIndex) per draw, for the VS.
             TRef<RDGBuffer> d_renderable_chunk_indices;
             // Sorted (chunk_header_index, level) rows derived from actual raster draws.
             std::vector<glm::uvec2> lod_debug_rows;
             TRef<RDGBuffer> d_lod_debug_rows;
         } giga_voxel_vc;
+
+        struct SunShadow {
+            struct BatchOutput {
+                DrawBatchId batch_id = kInvalidDrawBatchId;
+                TRef<RDGBuffer> commands;
+                TRef<RDGBuffer> command_count;
+                TRef<RDGBuffer> bindings;
+            };
+            std::vector<BatchOutput> batches;
+            uint32_t active_level = kInvalidSunShadowLevel;
+            SunShadowRasterState raster_state {};
+            uint64_t sun_direction_revision = 0;
+            uint64_t geometry_revision = 0;
+            TRef<RDGBuffer> d_level_view_matrix;
+            TRef<RDGBuffer> d_level_parameters;
+            TRef<RDGTexture> d_debug_depth_copy;
+        } sun_shadow;
 
         struct LightStructure {
             std::vector<uint32_t> active_mesh_light_instance_indices;
@@ -436,7 +480,7 @@ protected:
     TRef<DeviceBindlessResourceAllocator> device_allocator_;
     TRef<RDGResourcePool> pool_;
     DrawRegistry draw_registry_;
-    std::unique_ptr<DrawRegistryAdapter> draw_registry_adapter_;
+    TRef<DrawRegistryAdapter> draw_registry_adapter_;
     AsyncStreamer async_streamer_;
 
     // Sampling related resources

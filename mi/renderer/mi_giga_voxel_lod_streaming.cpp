@@ -513,13 +513,13 @@ void GigaVoxel::TickLFCStreaming(RendererView * view, const Transform & instance
 
     const glm::mat4x3 to_local = instance_transform.GetToLocalTransformMatrix();
     GigaVoxelLFCView local_view {};
-    local_view.position = to_local * glm::vec4(view->camera_.position, 1.0f);
-    local_view.forward = glm::normalize(to_local * glm::vec4(view->camera_.direction, 0.0f));
-    local_view.up = glm::normalize(to_local * glm::vec4(view->camera_.up, 0.0f));
-    local_view.tan_half_fov_y = std::tan(view->camera_.fov_Y * 0.5f);
+    local_view.position = to_local * glm::vec4(glm::vec3(view->camera_.position), 1.0f);
+    local_view.forward = glm::normalize(to_local * glm::vec4(glm::vec3(view->camera_.direction), 0.0f));
+    local_view.up = glm::normalize(to_local * glm::vec4(glm::vec3(view->camera_.up), 0.0f));
+    local_view.tan_half_fov_y = static_cast<float>(std::tan(view->camera_.fov_Y * 0.5));
     local_view.aspect_ratio = view->film_height_ ? float(view->film_width_) / float(view->film_height_) : 1.0f;
-    local_view.near_plane = view->camera_.near_plane;
-    local_view.far_plane = view->camera_.far_plane;
+    local_view.near_plane = static_cast<float>(view->camera_.near_plane);
+    local_view.far_plane = static_cast<float>(view->camera_.far_plane);
     local_view.enable_frustum = true;
     lfc_last_occlusion_transform_ = instance_transform;
     lfc_last_occlusion_transform_valid_ = true;

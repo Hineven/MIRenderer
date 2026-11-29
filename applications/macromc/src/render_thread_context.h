@@ -59,12 +59,12 @@ MACROMC_NAMESPACE_BEGIN
 inline constexpr float kDefaultViewFovYDegrees = 60.0f;
 
 struct RenderCameraSnapshot {
-    glm::vec3 position {0, 0, 0};
-    glm::vec3 forward  {0, 0, -1};
-    glm::vec3 up       {0, 1, 0};
-    float fov_y_rad = glm::radians(kDefaultViewFovYDegrees);
-    float near_plane = 0.1f;
-    float far_plane = 1000.0f;
+    glm::dvec3 position {0.0};
+    glm::dvec3 forward  {0.0, 0.0, -1.0};
+    glm::dvec3 up       {0.0, 1.0, 0.0};
+    double fov_y_rad = glm::radians(static_cast<double>(kDefaultViewFovYDegrees));
+    double near_plane = 0.1;
+    double far_plane = 1000.0;
 };
 
 struct RenderDebugSnapshot {

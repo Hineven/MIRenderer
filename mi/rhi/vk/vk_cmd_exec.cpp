@@ -306,7 +306,8 @@ void VulkanCommandExecutor::RHIBeginRendering(RHICommandQueueBase *cmd, [[maybe_
     if (auto ptr = state.draw_state_.depth_stencil_attachment) {
         auto vk_ptr = (VulkanTexture*)ptr;
         if (vk_ptr) {
-            depth_stencil_info.imageView = vk_ptr->GetImageView();
+            assert(state.draw_state_.depth_stencil_layer < vk_ptr->GetArrayLayers());
+            depth_stencil_info.imageView = vk_ptr->GetImageViewForLayer(state.draw_state_.depth_stencil_layer);
             depth_stencil_info.imageLayout = vk_ptr->GetImageLayout();
             depth_stencil_info.loadOp = GetVulkanLoadOp(state.draw_state_.depth_stencil_load_op);
             depth_stencil_info.storeOp = GetVulkanStoreOp(state.draw_state_.depth_stencil_store_op);
@@ -414,11 +415,24 @@ void VulkanCommandExecutor::RHIDrawIndexedIndirect(RHICommandQueueBase *cmd,
 
     state.BindIndexBuffer(draw_indexed_indirect->index_buffer_, draw_indexed_indirect->index_type_);
     auto vk_buffer = static_cast<VulkanBuffer*>(draw_indexed_indirect->indirect_buffer_.buffer); // NOLINT its safe
-    state.cmd.drawIndexedIndirect(
-        vk_buffer->GetBuffer(),
-        draw_indexed_indirect->indirect_buffer_.offset,
-        draw_indexed_indirect->draw_count_, sizeof(RHIDrawIndexedIndirectCommand)
-    );
+    if (draw_indexed_indirect->count_buffer_.IsValid()) {
+        const auto & count_span = draw_indexed_indirect->count_buffer_;
+        mi_assert(count_span.offset % sizeof(uint32_t) == 0 && count_span.size >= sizeof(uint32_t),
+            "Indirect draw count must address one aligned uint32.");
+        mi_assert(draw_indexed_indirect->indirect_buffer_.size
+            >= static_cast<size_t>(draw_indexed_indirect->draw_count_) * sizeof(RHIDrawIndexedIndirectCommand),
+            "Indirect draw count exceeds the command buffer span.");
+        auto vk_count_buffer = static_cast<VulkanBuffer*>(count_span.buffer);
+        state.cmd.drawIndexedIndirectCountKHR(
+            vk_buffer->GetBuffer(), draw_indexed_indirect->indirect_buffer_.offset,
+            vk_count_buffer->GetBuffer(), count_span.offset,
+            draw_indexed_indirect->draw_count_, sizeof(RHIDrawIndexedIndirectCommand));
+    } else {
+        state.cmd.drawIndexedIndirect(
+            vk_buffer->GetBuffer(),
+            draw_indexed_indirect->indirect_buffer_.offset,
+            draw_indexed_indirect->draw_count_, sizeof(RHIDrawIndexedIndirectCommand));
+    }
 }
 
 void VulkanCommandExecutor::RHIDispatch(RHICommandQueueBase *cmd, RHICommandDispatch *dispatch) {
@@ -923,6 +937,9 @@ vk::Rect2D VulkanCommandExecutor::CommandQueueState::GetScissorRect() {
         if(draw_state_.attachments[0]) {
             rect.extent.width = draw_state_.attachments[0]->GetWidth();
             rect.extent.height = draw_state_.attachments[0]->GetHeight();
+        } else if (draw_state_.depth_stencil_attachment) {
+            rect.extent.width = draw_state_.depth_stencil_attachment->GetWidth();
+            rect.extent.height = draw_state_.depth_stencil_attachment->GetHeight();
         } else {
             auto pipeline = points[(uint32_t)RHIBindPointType::kGraphics].bound_pipeline;
             if (pipeline) {
@@ -956,6 +973,9 @@ vk::Viewport VulkanCommandExecutor::CommandQueueState::GetViewport() {
         if(draw_state_.attachments[0]) {
             viewport.width = (float)draw_state_.attachments[0]->GetWidth();
             viewport.height = (float)draw_state_.attachments[0]->GetHeight();
+        } else if (draw_state_.depth_stencil_attachment) {
+            viewport.width = (float)draw_state_.depth_stencil_attachment->GetWidth();
+            viewport.height = (float)draw_state_.depth_stencil_attachment->GetHeight();
         } else {
             auto pipeline = points[(uint32_t)RHIBindPointType::kGraphics].bound_pipeline;
             if (pipeline) {

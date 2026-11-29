@@ -218,6 +218,9 @@ public:
     std::span<const DrawVariant> GetVariants() const { return variants_; }
     std::span<const DrawRange> GetRanges() const { return ranges_; }
     std::span<const DrawBatch> GetBatches() const { return batches_; }
+    // Batch ids ordered by their complete raster configuration. The order is
+    // maintained when batches are created or their resources change.
+    std::span<const DrawBatchId> GetOrderedBatchIds() const { return ordered_batch_ids_; }
 
     // Produce the sparse command for one range without changing its persistent binding id.
     RHIDrawIndexedIndirectCommand MakeRangeCommand(const DrawRange & range) const;
@@ -249,6 +252,8 @@ private:
 
     static bool CanAllocate(const ExtendableSlotAllocator & allocator);
     void UpdateItemCullData(DrawItemId item_id);
+    void InsertOrderedBatch(DrawBatchId batch_id);
+    void RemoveOrderedBatch(DrawBatchId batch_id);
     void RetireSlot(SlotType type, uint32_t slot, DrawBatchId batch_id = kInvalidDrawBatchId);
     void ReleaseSlot(const SlotRelease & release);
 
@@ -257,6 +262,7 @@ private:
     std::vector<DrawVariant> variants_;
     std::vector<DrawRange> ranges_;
     std::vector<DrawBatch> batches_;
+    std::vector<DrawBatchId> ordered_batch_ids_;
 
     ExtendableSlotAllocator item_allocator_;
     ExtendableSlotAllocator variant_allocator_;

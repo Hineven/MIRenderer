@@ -7,7 +7,6 @@
 #ifndef MI_DRAW_REGISTRY_ADAPTER_H
 #define MI_DRAW_REGISTRY_ADAPTER_H
 
-#include <memory>
 #include <vector>
 
 #include <core/base.h>
@@ -21,7 +20,7 @@ class DeviceBindlessResourceAllocator;
 
 // Translates scene and GigaVoxel content changes into persistent draw records.
 // Sync runs on the render thread after renderable updates and before draw emission.
-class DrawRegistryAdapter : public NonCopyable, public NonMovable {
+class DrawRegistryAdapter : public RefCounted<>, public NonCopyable, public NonMovable {
 public:
     struct Stats {
         uint64_t sync_count = 0;
@@ -29,6 +28,7 @@ public:
         uint64_t giga_voxel_initial_nodes = 0;
         uint64_t static_mesh_refreshes = 0;
         uint64_t removed_items = 0;
+        uint64_t content_revision = 0;
     };
 
     explicit DrawRegistryAdapter(DrawRegistry & registry, DeviceBindlessResourceAllocator * device_allocator);
@@ -39,7 +39,7 @@ public:
 
 private:
     struct Impl;
-    std::unique_ptr<Impl> impl_;
+    TRef<Impl> impl_;
 };
 
 MI_NAMESPACE_END

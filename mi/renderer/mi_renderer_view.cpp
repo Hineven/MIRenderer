@@ -3,6 +3,7 @@
  * Author:  hineven
  * See LICENSE for licensing.
  */
+#include <algorithm>
 #include <ranges>
 #include <cstring>
 
@@ -28,6 +29,7 @@
 #include "renderer/r_debug.h"
 #include "renderer/r_cloud.h"
 #include "renderer/r_diffuse_direct_lighting.h"
+#include "renderer/r_sun_shadow_lighting.h"
 #include "renderer/r_diffuse_indirect_lighting.h"
 #include "renderer/r_specular_indirect_lighting.h"
 #include "renderer/r_specular_denoiser.h"
@@ -35,6 +37,18 @@
 #include "renderer/mi_noise.h"
 
 MI_NAMESPACE_BEGIN
+
+CVar<bool> CVar_RenderOriginSnap(
+    "r.render.snap_origin",
+    "Use a cell-snapped render origin for PTLAS and hardware ray-tracing inputs.",
+    true
+);
+CVar<float> CVar_RenderOriginSnapCellSize(
+    "r.render.snap_origin_cell_size",
+    "Cell size in meters used by the snapped render-origin experiment.",
+    256.0f
+);
+
 RHIBufferSpan BatchedUploadContext::AllocateManualStagingBuffer(size_t size) {
     mi_assert(!fired_, "Allocating more staging buffer after upload.");
     bool dedicated = false;
@@ -305,6 +319,9 @@ RendererView::~RendererView() {
 void RendererViewPersistentData::Init() {
     *this = {};
 
+    sun_shadow_clipmap_ = TRef<SunShadowClipmap>(new SunShadowClipmap());
+    sun_shadow_clipmap_->CreateResources();
+
     // Create the persistent sky / atmosphere LUTs exactly once. See the member comments in
     // r_persistent.h: recreating them per frame (as InitFrame does for the per-frame
     // textures) churns them through the pool's free list at nondeterministic times and
@@ -427,8 +444,10 @@ void RendererViewPersistentData::Init() {
 
 void RendererViewPersistentData::FinalUpdate(RendererView *view) {
     prev_camera = view->camera_;
+    prev_unjittered_world_to_ndc_ = view->unjittered_world_to_ndc_;
+    prev_unjittered_world_to_ndc_valid_ = true;
     prev_camera_parameters_ = view->view_common_params_->Camera;
-    prev_camera_jitter_ = glm::vec2(view->view_common_params_->Camera.Jitter.x, view->view_common_params_->Camera.Jitter.y);
+    prev_camera_jitter_ = view->camera_jitter_;
 
     prev_radiance_ = view->radiance_;
     prev_taa_radiance_ = view->taa_radiance_;
@@ -517,7 +536,7 @@ RendererView::RasterDepthBoundsReadbackSlot & RendererView::PrepareRasterDepthBo
     auto & slot = raster_depth_bounds_readback_slots_[frame_index % 3];
     slot.dimensions = glm::uvec2((film_width_ + 3) / 4, (film_height_ + 3) / 4);
     slot.camera = camera_;
-    slot.world_to_ndc_reversed_z = view_common_params_->Camera.WorldToNDC_ReversedZ;
+    slot.world_to_ndc_reversed_z = world_to_ndc_reversed_z_;
     slot.frame_index = frame_index;
     const size_t byte_size = static_cast<size_t>(slot.dimensions.x) * slot.dimensions.y * sizeof(glm::vec2);
     if (!slot.buffer || slot.buffer->GetBufferSize() != byte_size) {
@@ -656,34 +675,42 @@ void RendererView::SetupViewCommonShaderParameters(RenderGraphBuilder &builder) 
 
     view_common_params_ = builder.Allocate<ViewCommonShaderParameters>();
     view_common_params_->PreviousCamera = persistent_data_->prev_camera_parameters_;
+    view_common_params_->SnapPosition = {};
+    if (CVar_RenderOriginSnap.Get()) {
+        const double cell_size = std::max(1.0, static_cast<double>(CVar_RenderOriginSnapCellSize.Get()));
+        // Deliberately use no hysteresis so boundary crossings exercise every update.
+        const glm::dvec3 snapped = glm::floor(glm::dvec3(camera_.position) / cell_size) * cell_size;
+        view_common_params_->SnapPosition = glm::vec3(snapped);
+    }
 
     auto & camera = view_common_params_->Camera;
 
-    camera.Position = camera_.position;
-    float aspect_ratio = float(film_width_) / float(film_height_);
+    camera.Position = glm::vec3(camera_.position);
+    const double aspect_ratio = static_cast<double>(film_width_) / static_cast<double>(film_height_);
     {
-        glm::vec3 camera_right = camera_.GetRight();
-        glm::vec3 camera_up = glm::normalize(glm::cross(camera_right, camera_.direction));
+        const glm::dvec3 camera_right = camera_.GetRight();
+        const glm::dvec3 camera_up = glm::normalize(glm::cross(camera_right, camera_.direction));
 
-        camera.Direction = glm::normalize(camera_.direction);
-        camera.Right = camera_.GetScaledRight(aspect_ratio);
-        camera.Up = camera_.GetScaledUp();
+        camera.Direction = glm::vec3(glm::normalize(camera_.direction));
+        camera.Right = glm::vec3(camera_.GetScaledRight(aspect_ratio));
+        camera.Up = glm::vec3(camera_.GetScaledUp());
 
-        camera.NormalizedRight = glm::normalize(camera_right);
-        camera.NormalizedUp = glm::normalize(camera_up);
+        camera.NormalizedRight = glm::vec3(glm::normalize(camera_right));
+        camera.NormalizedUp = glm::vec3(glm::normalize(camera_up));
     }
 
-    camera.NearPlane = camera_.near_plane;
-    camera.FarPlane = camera_.far_plane;
-    camera.FoVY = camera_.fov_Y;
-    camera.TanFoVY_2 = tan(camera_.fov_Y / 2.0f);
+    camera.NearPlane = static_cast<float>(camera_.near_plane);
+    camera.FarPlane = static_cast<float>(camera_.far_plane);
+    camera.FoVY = static_cast<float>(camera_.fov_Y);
+    camera.TanFoVY_2 = static_cast<float>(glm::tan(camera_.fov_Y * 0.5));
     camera.TanFoVY = camera.TanFoVY_2 * 2.f;
 
     camera.Type = 0;
 
     camera.FilmDimensions = {film_width_, film_height_};
 
-    camera.FilmAspectRatioAndInvAspectRatio = {aspect_ratio, 1.0f / aspect_ratio};
+    camera.FilmAspectRatioAndInvAspectRatio = {
+        static_cast<float>(aspect_ratio), static_cast<float>(1.0 / aspect_ratio)};
 
     uint32_t hzb_size = 1;
     while (hzb_size < film_width_ || hzb_size < film_height_) {
@@ -692,7 +719,7 @@ void RendererView::SetupViewCommonShaderParameters(RenderGraphBuilder &builder) 
     hzb_size /= 2;
     camera.HZBDimensions = glm::uvec2(hzb_size);
     float FilmViewportWorldHeight = 1;
-    float FilmViewportWorldWidth = FilmViewportWorldHeight * aspect_ratio;
+    float FilmViewportWorldWidth = FilmViewportWorldHeight * static_cast<float>(aspect_ratio);
     camera.FilmPixelWorldSize = {FilmViewportWorldWidth / float(film_width_),
         FilmViewportWorldHeight / float(film_height_)};
 
@@ -713,37 +740,33 @@ void RendererView::SetupViewCommonShaderParameters(RenderGraphBuilder &builder) 
     if (taa_enabled){
         // Halton bases 2,3 with frame index offset to avoid 0.
         auto halton = NoiseHelpers::GenerateHaltonSequence2D(8, 2, 3)[persistent_data_->frame_index_ % 8];
-        float jitter_x = 2 * (halton.x - 0.5f) / float(film_width_);
-        float jitter_y = 2 * (halton.y - 0.5f) / float(film_height_);
-        camera_jitter_ = glm::vec2{jitter_x, jitter_y};
+        const double jitter_x = 2.0 * (static_cast<double>(halton.x) - 0.5) / static_cast<double>(film_width_);
+        const double jitter_y = 2.0 * (static_cast<double>(halton.y) - 0.5) / static_cast<double>(film_height_);
+        camera_jitter_ = glm::dvec2{jitter_x, jitter_y};
     } else {
         camera_jitter_ = {};
     }
 
-    glm::mat4 view_matrix = glm::lookAt(
+    const glm::dmat4 view_matrix = glm::lookAt(
         camera_.position, camera_.position + camera_.direction, camera_.up
     );
-    glm::mat4 proj_matrix = glm::perspectiveRH_ZO(
-        camera_.fov_Y, float(film_width_) / float(film_height_), camera_.near_plane, camera_.far_plane
+    glm::dmat4 proj_matrix = glm::perspectiveRH_ZO(
+        camera_.fov_Y, aspect_ratio, camera_.near_plane, camera_.far_plane
     );
-    // Keep an un-jittered copy for building the temporal reprojection matrix below.
-    glm::dmat4 unjittered_world_to_ndc = glm::dmat4(proj_matrix) * glm::dmat4(view_matrix);
+    // Retain the double-precision CPU matrix before converting any GPU parameter.
+    unjittered_world_to_ndc_ = proj_matrix * view_matrix;
     // Apply jitter to projection (shift the projection center).
-    proj_matrix[2][0] += - camera_jitter_.x;
-    proj_matrix[2][1] += - camera_jitter_.y;
-    camera.WorldToNDC = proj_matrix * view_matrix;
-    camera.WorldToView = view_matrix;
-    camera.ViewToNDC = proj_matrix;
+    proj_matrix[2][0] += -camera_jitter_.x;
+    proj_matrix[2][1] += -camera_jitter_.y;
+    camera.WorldToNDC = glm::mat4(proj_matrix * view_matrix);
+    camera.WorldToView = glm::mat4(view_matrix);
+    camera.ViewToNDC = glm::mat4(proj_matrix);
 
     {
-        glm::dmat4 prev_camera_view_matrix = glm::lookAt(
-            persistent_data_->prev_camera.position, persistent_data_->prev_camera.position + persistent_data_->prev_camera.direction,
-            persistent_data_->prev_camera.up
-        );
-        glm::dmat4 prev_camera_proj_matrix = glm::perspectiveRH_ZO(
-            persistent_data_->prev_camera.fov_Y, float(film_width_) / float(film_height_),
-            persistent_data_->prev_camera.near_plane, persistent_data_->prev_camera.far_plane
-        );
+        // Reprojection consumes the saved double-precision CPU history rather
+        // than matrices read back from the previous GPU parameter block.
+        const glm::dmat4 & previous = persistent_data_->prev_unjittered_world_to_ndc_valid_
+            ? persistent_data_->prev_unjittered_world_to_ndc_ : unjittered_world_to_ndc_;
         // Build the reprojection matrix from UN-JITTERED matrices on both ends. Temporal
         // reprojection (lighting/denoiser history fetch) must be jitter-free, matching the
         // motion vector convention (see DrawStaticMeshes.hlsl: velocity subtracts both
@@ -751,20 +774,21 @@ void RendererView::SetupViewCommonShaderParameters(RenderGraphBuilder &builder) 
         // walk of (prevJitter - currJitter); every history bilinear resample then re-filters
         // the image with a moving tent kernel and the feedback loop accumulates it into an
         // unbounded blur of the lighting buffers.
-        auto PrevWorldToNDC = prev_camera_proj_matrix * prev_camera_view_matrix;
-        camera.Reprojection = glm::mat4(PrevWorldToNDC * glm::inverse(unjittered_world_to_ndc));
+        camera.Reprojection = glm::mat4(previous * glm::inverse(unjittered_world_to_ndc_));
     }
     // Reverse the Z axis ([0, 1] -> [1, 0]) in the projection matrix
     auto proj_matrix_reversed_z = proj_matrix;
     proj_matrix_reversed_z[2][2] = camera_.near_plane / (camera_.far_plane - camera_.near_plane);
-    proj_matrix_reversed_z[3][2] = camera_.far_plane * camera_.near_plane / (camera_.far_plane - camera_.near_plane);
+    proj_matrix_reversed_z[3][2] = camera_.far_plane * camera_.near_plane
+        / (camera_.far_plane - camera_.near_plane);
 
-    camera.WorldToNDC_ReversedZ = proj_matrix_reversed_z * view_matrix;
-    camera.ViewToNDC_ReversedZ = proj_matrix_reversed_z;
+    world_to_ndc_reversed_z_ = proj_matrix_reversed_z * view_matrix;
+    camera.WorldToNDC_ReversedZ = glm::mat4(world_to_ndc_reversed_z_);
+    camera.ViewToNDC_ReversedZ = glm::mat4(proj_matrix_reversed_z);
 
     // Store jitter values in camera params for shaders.
-    camera.Jitter = camera_jitter_;
-    camera.PrevJitter = persistent_data_->prev_camera_jitter_;
+    camera.Jitter = glm::vec2(camera_jitter_);
+    camera.PrevJitter = glm::vec2(persistent_data_->prev_camera_jitter_);
 
     view_common_params_->FrameIndex = persistent_data_->frame_index_;
 
@@ -772,12 +796,12 @@ void RendererView::SetupViewCommonShaderParameters(RenderGraphBuilder &builder) 
     cull_state.kind = CullViewKind::kPerspective;
     cull_state.camera = camera_;
     cull_state.world_to_view = view_matrix;
-    cull_state.world_to_ndc_reversed_z = camera.WorldToNDC_ReversedZ;
+    cull_state.world_to_ndc_reversed_z = world_to_ndc_reversed_z_;
     cull_state.viewport_dimensions = glm::uvec2(film_width_, film_height_);
     cull_state.hiz_dimensions = camera.HZBDimensions;
     cull_state.camera_jitter = camera_jitter_;
     cull_state.frame_index = RHI::Get().GetFrameIndex();
-    main_cull_view_.BeginFrame(cull_state);
+    main_cull_view_.BeginRaster(cull_state);
 }
 
 CVar<int> CVar_DebugCursorScreenCoordsX("r.debug.cursor_screen_coords_x", "Debug cursor X in screen coords.", 0);

@@ -247,7 +247,8 @@ void RDGCommandHelper::BeginGraphicsRender(RHICommandQueueGraphics & queue, RDGS
                 mi_warning(param.texture->GetDesc().usage & RHITextureUsageFlagBits::kDepthStencil,
                     "Shader {}: Assigned depth stencil target texture for {} is not created with kDepthStencil usage.",
                     graphics_shader->class_registry_->name, e.info->name);
-                ds.SetDepthStencilAttachment(to_bound, param.load_op, param.store_op, param.clear_value);
+                ds.SetDepthStencilAttachment(to_bound, param.load_op, param.store_op, param.clear_value,
+                    param.array_layer == UINT64_MAX ? 0 : param.array_layer);
             }
         }
     }

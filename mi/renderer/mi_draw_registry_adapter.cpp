@@ -32,6 +32,7 @@ struct BatchKey {
     DrawSourceType source_type = DrawSourceType::kGeneric;
     uint32_t pipeline_key = 0;
     RHICullModeType cull_mode = RHICullModeType::kNone;
+    DrawPassFlags pass_family = DrawPassFlagBits::kMainRaster;
     bool operator == (const BatchKey &) const = default;
 };
 
@@ -40,6 +41,7 @@ struct BatchKeyHash {
         size_t hash = static_cast<size_t>(key.source_type);
         hash ^= static_cast<size_t>(key.pipeline_key) + 0x9E3779B9u + (hash << 6) + (hash >> 2);
         hash ^= static_cast<size_t>(key.cull_mode) + 0x9E3779B9u + (hash << 6) + (hash >> 2);
+        hash ^= static_cast<size_t>(key.pass_family.flags) + 0x9E3779B9u + (hash << 6) + (hash >> 2);
         return hash;
     }
 };
@@ -51,12 +53,14 @@ std::span<const std::byte> AsBytes(const std::array<uint32_t, N> & values) {
 
 } // namespace
 
-struct DrawRegistryAdapter::Impl {
+struct DrawRegistryAdapter::Impl : public RefCounted<> {
     struct GigaVoxelNode {
         DrawItemId item_id = kInvalidDrawItemId;
         DrawVariantId variant_id = kInvalidDrawVariantId;
+        DrawVariantId shadow_variant_id = kInvalidDrawVariantId;
         GigaVoxelLFCNodeKey logical_key {};
         std::unordered_map<uint32_t, DrawRangeId> ranges;
+        std::unordered_map<uint32_t, DrawRangeId> shadow_ranges;
     };
 
     struct GigaVoxelInstanceState {
@@ -74,7 +78,9 @@ struct DrawRegistryAdapter::Impl {
         StaticMesh * mesh = nullptr;
         DrawItemId item_id = kInvalidDrawItemId;
         DrawVariantId variant_id = kInvalidDrawVariantId;
+        DrawVariantId shadow_variant_id = kInvalidDrawVariantId;
         std::vector<DrawRangeId> ranges;
+        std::vector<DrawRangeId> shadow_ranges;
         glm::mat4x3 to_world {1.0f};
         uint64_t instance_revision = UINT64_MAX;
         uint64_t mesh_revision = UINT64_MAX;
@@ -88,7 +94,7 @@ struct DrawRegistryAdapter::Impl {
     DrawBatchDesc MakeBatchDesc(const BatchKey & key) const {
         DrawBatchDesc desc {};
         desc.source_type = key.source_type;
-        desc.pass_family = DrawPassFlagBits::kMainRaster;
+        desc.pass_family = key.pass_family;
         desc.pipeline_key = key.pipeline_key;
         desc.cull_mode = key.cull_mode;
         if (key.source_type == DrawSourceType::kStaticMesh) {
@@ -117,17 +123,24 @@ struct DrawRegistryAdapter::Impl {
         }
     }
 
-    void RemoveItem(DrawItemId & item_id, DrawVariantId & variant_id) {
+    void RemoveItem(DrawItemId & item_id, DrawVariantId & variant_id, DrawVariantId & shadow_variant_id) {
+        if (shadow_variant_id != kInvalidDrawVariantId) registry.RemoveVariant(shadow_variant_id);
         if (variant_id != kInvalidDrawVariantId) registry.RemoveVariant(variant_id);
         if (item_id != kInvalidDrawItemId) registry.RemoveItem(item_id);
-        if (item_id != kInvalidDrawItemId || variant_id != kInvalidDrawVariantId) ++stats.removed_items;
+        if (item_id != kInvalidDrawItemId || variant_id != kInvalidDrawVariantId
+            || shadow_variant_id != kInvalidDrawVariantId) {
+            ++stats.removed_items;
+            ++stats.content_revision;
+        }
+        shadow_variant_id = kInvalidDrawVariantId;
         variant_id = kInvalidDrawVariantId;
         item_id = kInvalidDrawItemId;
     }
 
     void ClearGigaVoxelNode(GigaVoxelNode & node) {
-        RemoveItem(node.item_id, node.variant_id);
+        RemoveItem(node.item_id, node.variant_id, node.shadow_variant_id);
         node.ranges.clear();
+        node.shadow_ranges.clear();
     }
 
     bool SyncGigaVoxelNode(GigaVoxelInstanceState & state, GigaVoxelChunkId id) {
@@ -165,6 +178,7 @@ struct DrawRegistryAdapter::Impl {
                     node.item_id = registry.AddItem(desc);
                     if (node.item_id == kInvalidDrawItemId) return;
                     node.variant_id = registry.AddVariant(node.item_id, DrawPassFlagBits::kMainRaster);
+                    node.shadow_variant_id = registry.AddVariant(node.item_id, DrawPassFlagBits::kShadowDepth);
                     node.logical_key = logical_key;
                     ++stats.giga_voxel_initial_nodes;
                 } else {
@@ -183,12 +197,15 @@ struct DrawRegistryAdapter::Impl {
                     seen_ranges.insert(logical_subchunk);
                     const uint32_t pipeline = subchunk.opaque
                         ? kGigaVoxelOpaquePipeline : kGigaVoxelMaskedPipeline;
+                    const auto cull_mode = subchunk.opaque ? RHICullModeType::kBack : RHICullModeType::kNone;
                     const BatchKey batch_key {
-                        DrawSourceType::kGigaVoxelExactChunk,
-                        pipeline,
-                        subchunk.opaque ? RHICullModeType::kBack : RHICullModeType::kNone};
+                        DrawSourceType::kGigaVoxelExactChunk, pipeline, cull_mode};
+                    const BatchKey shadow_batch_key {
+                        DrawSourceType::kGigaVoxelExactChunk, pipeline, cull_mode,
+                        DrawPassFlags(DrawPassFlagBits::kShadowDepth)};
                     const DrawBatchId batch_id = GetOrCreateBatch(batch_key);
-                    if (batch_id == kInvalidDrawBatchId) continue;
+                    const DrawBatchId shadow_batch_id = GetOrCreateBatch(shadow_batch_key);
+                    if (batch_id == kInvalidDrawBatchId || shadow_batch_id == kInvalidDrawBatchId) continue;
 
                     RHIDrawIndexedIndirectCommand command {};
                     command.index_count = source_range.index_count;
@@ -216,6 +233,25 @@ struct DrawRegistryAdapter::Impl {
                     if (range_id != kInvalidDrawRangeId) {
                         registry.UpdateBindingData(batch_id, registry.GetRange(range_id)->binding_id, AsBytes(binding));
                     }
+
+                    auto shadow_found = node.shadow_ranges.find(logical_subchunk);
+                    DrawRangeId shadow_range_id = shadow_found == node.shadow_ranges.end()
+                        ? kInvalidDrawRangeId : shadow_found->second;
+                    existing = registry.GetRange(shadow_range_id);
+                    if (existing && !existing->retired && existing->batch_id != shadow_batch_id) {
+                        registry.RemoveRange(shadow_range_id);
+                        shadow_range_id = kInvalidDrawRangeId;
+                    }
+                    if (shadow_range_id == kInvalidDrawRangeId) {
+                        shadow_range_id = registry.AddRange(node.shadow_variant_id, shadow_batch_id, command);
+                        node.shadow_ranges[logical_subchunk] = shadow_range_id;
+                    } else {
+                        registry.UpdateRangeGeometry(shadow_range_id, command);
+                    }
+                    if (shadow_range_id != kInvalidDrawRangeId) {
+                        registry.UpdateBindingData(shadow_batch_id,
+                            registry.GetRange(shadow_range_id)->binding_id, AsBytes(binding));
+                    }
                 }
                 for (auto it = node.ranges.begin(); it != node.ranges.end();) {
                     if (seen_ranges.contains(it->first)) {
@@ -225,8 +261,17 @@ struct DrawRegistryAdapter::Impl {
                     registry.RemoveRange(it->second);
                     it = node.ranges.erase(it);
                 }
+                for (auto it = node.shadow_ranges.begin(); it != node.shadow_ranges.end();) {
+                    if (seen_ranges.contains(it->first)) {
+                        ++it;
+                        continue;
+                    }
+                    registry.RemoveRange(it->second);
+                    it = node.shadow_ranges.erase(it);
+                }
             });
         if (!has_payload) ClearGigaVoxelNode(node);
+        if (has_payload) ++stats.content_revision;
         return has_payload;
     }
 
@@ -265,8 +310,9 @@ struct DrawRegistryAdapter::Impl {
     }
 
     void ClearStaticMeshInstance(StaticMeshInstanceState & state) {
-        RemoveItem(state.item_id, state.variant_id);
+        RemoveItem(state.item_id, state.variant_id, state.shadow_variant_id);
         state.ranges.clear();
+        state.shadow_ranges.clear();
         state.mesh = nullptr;
     }
 
@@ -278,12 +324,15 @@ struct DrawRegistryAdapter::Impl {
             || (mesh && state.mesh_revision != mesh->GetRasterRevision())
             || state.to_world != to_world;
         state.instance = &instance;
+        const bool visibility_changed = state.visible != instance.IsVisible();
         state.to_world = to_world;
         state.visible = instance.IsVisible();
         if (!content_changed) {
+            if (visibility_changed) ++stats.content_revision;
             if (state.item_id != kInvalidDrawItemId) registry.SetItemActive(state.item_id, state.visible);
             return;
         }
+        ++stats.content_revision;
 
         state.mesh = mesh;
         state.instance_revision = instance.GetRasterRevision();
@@ -306,6 +355,7 @@ struct DrawRegistryAdapter::Impl {
             state.item_id = registry.AddItem(desc);
             if (state.item_id == kInvalidDrawItemId) return;
             state.variant_id = registry.AddVariant(state.item_id, DrawPassFlagBits::kMainRaster);
+            state.shadow_variant_id = registry.AddVariant(state.item_id, DrawPassFlagBits::kShadowDepth);
         } else {
             registry.UpdateItem(state.item_id, desc);
         }
@@ -314,23 +364,32 @@ struct DrawRegistryAdapter::Impl {
         const auto & geometries = mesh->GetGeometries();
         const auto & materials = mesh->GetMaterials();
         if (state.ranges.size() < geometries.size()) state.ranges.resize(geometries.size(), kInvalidDrawRangeId);
+        if (state.shadow_ranges.size() < geometries.size()) {
+            state.shadow_ranges.resize(geometries.size(), kInvalidDrawRangeId);
+        }
         for (size_t i = 0; i < geometries.size(); ++i) {
             const auto & geometry = geometries[i];
             const auto & material = materials[i];
             auto * device_geometry = geometry->GetDeviceGeometry();
             DrawRangeId & range_id = state.ranges[i];
+            DrawRangeId & shadow_range_id = state.shadow_ranges[i];
             if (!device_geometry) {
                 if (range_id != kInvalidDrawRangeId) registry.RemoveRange(range_id);
+                if (shadow_range_id != kInvalidDrawRangeId) registry.RemoveRange(shadow_range_id);
                 range_id = kInvalidDrawRangeId;
+                shadow_range_id = kInvalidDrawRangeId;
                 continue;
             }
             const uint32_t pipeline = material->IsForward()
                 ? kStaticMeshForwardPipeline : kStaticMeshDeferredPipeline;
-            const BatchKey batch_key {
-                DrawSourceType::kStaticMesh, pipeline,
-                material->IsDoubleSided() ? RHICullModeType::kNone : RHICullModeType::kBack};
+            const auto cull_mode = material->IsDoubleSided() ? RHICullModeType::kNone : RHICullModeType::kBack;
+            const BatchKey batch_key {DrawSourceType::kStaticMesh, pipeline, cull_mode};
+            const BatchKey shadow_batch_key {
+                DrawSourceType::kStaticMesh, kStaticMeshDeferredPipeline, cull_mode,
+                DrawPassFlags(DrawPassFlagBits::kShadowDepth)};
             const DrawBatchId batch_id = GetOrCreateBatch(batch_key);
-            if (batch_id == kInvalidDrawBatchId) continue;
+            const DrawBatchId shadow_batch_id = GetOrCreateBatch(shadow_batch_key);
+            if (batch_id == kInvalidDrawBatchId || shadow_batch_id == kInvalidDrawBatchId) continue;
 
             RHIDrawIndexedIndirectCommand command {};
             command.index_count = geometry->GetIndexCount();
@@ -355,11 +414,32 @@ struct DrawRegistryAdapter::Impl {
             if (range_id != kInvalidDrawRangeId) {
                 registry.UpdateBindingData(batch_id, registry.GetRange(range_id)->binding_id, AsBytes(binding));
             }
+
+            existing = registry.GetRange(shadow_range_id);
+            if (existing && !existing->retired && existing->batch_id != shadow_batch_id) {
+                registry.RemoveRange(shadow_range_id);
+                shadow_range_id = kInvalidDrawRangeId;
+            }
+            if (shadow_range_id == kInvalidDrawRangeId) {
+                shadow_range_id = registry.AddRange(
+                    state.shadow_variant_id, shadow_batch_id, command, geometry->GetAABB());
+            } else {
+                registry.UpdateRangeGeometry(shadow_range_id, command);
+                registry.UpdateRangeBounds(shadow_range_id, geometry->GetAABB());
+            }
+            if (shadow_range_id != kInvalidDrawRangeId) {
+                registry.UpdateBindingData(shadow_batch_id,
+                    registry.GetRange(shadow_range_id)->binding_id, AsBytes(binding));
+            }
         }
         for (size_t i = geometries.size(); i < state.ranges.size(); ++i) {
             if (state.ranges[i] != kInvalidDrawRangeId) registry.RemoveRange(state.ranges[i]);
         }
+        for (size_t i = geometries.size(); i < state.shadow_ranges.size(); ++i) {
+            if (state.shadow_ranges[i] != kInvalidDrawRangeId) registry.RemoveRange(state.shadow_ranges[i]);
+        }
         state.ranges.resize(geometries.size());
+        state.shadow_ranges.resize(geometries.size());
         ++stats.static_mesh_refreshes;
     }
 

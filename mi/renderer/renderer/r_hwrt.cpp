@@ -78,7 +78,9 @@ public:
         return {
             "USE_SCREEN_COORDS", // This shader can be compiled with or without origins as screen coordinates
             "USE_RAY_TMAX_BUFFER", // Sometimes the shader allows extra input to specify the TMax values for rays
-            "USE_RAY_LIST" // Sometimes the rays are not compact, ray indices are stored in a list to be traced
+            "USE_RAY_LIST", // Sometimes the rays are not compact, ray indices are stored in a list to be traced
+            "TWO_SIDED_SHADOW", // Sun shadows include two-sided GigaVoxel cutouts
+            "ORIGIN_IN_RENDER_SPACE" // Input origins already use the snapped PTLAS space
         };
     }
 };
@@ -92,7 +94,7 @@ void Renderer::Render_HardwareShadowRayTracing(
     RDGBuffer *ray_to_trace_list_length, RDGBuffer *ray_to_trace_list,
     RDGBuffer *ray_to_trace_direction, RDGBuffer *ray_to_trace_state,
     RDGBuffer *ray_to_trace_origin_screen_coords, RDGBuffer *ray_to_trace_origin,
-    RDGBuffer *ray_to_trace_tmax
+    RDGBuffer *ray_to_trace_tmax, bool two_sided, bool origin_in_render_space
 ) {
     if (ray_to_trace_origin && ray_to_trace_origin_screen_coords) {
         mi_assert(false, "Only one of ray_to_trace_origin or ray_to_trace_origin_screen_coords should be provided.");
@@ -106,6 +108,8 @@ void Renderer::Render_HardwareShadowRayTracing(
     if (ray_to_trace_origin_screen_coords) ini.optional_macros.push_back("USE_SCREEN_COORDS");
     if (ray_to_trace_tmax) ini.optional_macros.push_back("USE_RAY_TMAX_BUFFER");
     if (ray_to_trace_list) ini.optional_macros.push_back("USE_RAY_LIST");
+    if (two_sided) ini.optional_macros.push_back("TWO_SIDED_SHADOW");
+    if (origin_in_render_space) ini.optional_macros.push_back("ORIGIN_IN_RENDER_SPACE");
     auto shader = lib.GetShader<TraceShadowRaysShader>(ini);
     auto params = builder.Allocate<TraceShadowRaysShader::Params>();
     params->View = view->view_common_params_;

@@ -140,7 +140,7 @@ void SpawnLightSamples(uint2 GroupID: SV_GroupID, uint2 LocalID : SV_GroupThread
     float3 RadianceEstimation = 0;
     LightSample ReservedSample = SampleOneLightSample_RIS(
         WorldPosition, WorldNormal, ViewDirection,
-        true, true, false, true,
+        true, true, false, DirectLighting_UB.EnableSunSampling != 0,
         R,
         RadianceEstimation,
         SumResampleWeights, NumValidSamples,

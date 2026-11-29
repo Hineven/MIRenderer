@@ -30,6 +30,7 @@
 #include "rdg/rdg_ray_tracing_registry.h"
 #include "renderer/r_denoiser.h"
 #include "renderer/r_diffuse_direct_lighting.h"
+#include "renderer/r_sun_shadow_lighting.h"
 #include "renderer/r_diffuse_indirect_lighting.h"
 #include "renderer/r_specular_indirect_lighting.h"
 #include "renderer/r_specular_denoiser.h"
@@ -46,19 +47,8 @@
 
 // =============================================================================
 // Debug toggle: PTLAS explicit AABB for partitioned instances.
-//
-// NV's own nvpro_ptlas_sample NEVER sets explicit AABBs on partitioned
-// instances -- it lets the driver derive bounds from the BLAS. We historically
-// set kEnableExplicitAABB with a world-space AABB computed from the chunk's
-// local AABB + world origin. Suspected cause of intermittent PTLAS-build
-// corruption / driver hangs: a mismatch between the explicit AABB and the
-// BLAS-derived bounds (degenerate AABB, NaN, or a driver quirk handling the NV
-// private partitioned-TLAS traversal with explicit bounds) can leave the PTLAS
-// in a corrupted state, and any subsequent ray dispatch hangs the GPU.
-//
 // Define MI_PTLAS_DISABLE_EXPLICIT_AABB to drop the explicit AABB and let the
-// driver derive bounds (matches the NVIDIA sample). Default: defined (disabled)
-// while we diagnose. Comment out to restore the explicit-AABB path.
+// driver derive bounds.
 // =============================================================================
 #define MI_PTLAS_DISABLE_EXPLICIT_AABB
 
@@ -96,6 +86,21 @@ CVar<bool> CVar_DrawRegistryGPUDraw(
 CVar<bool> CVar_DrawRegistryHistoryHiZ(
     "r.draw_registry.history_hiz",
     "Allow the GPU draw emitter to use compatible History HiZ occlusion tests.",
+    false
+);
+CVar<bool> CVar_SunShadowEnable(
+    "r.sun_shadow.enable",
+    "Generate sun-shadow clipmap depth through the shared GPU culling path.",
+    false
+);
+CVar<bool> CVar_SunShadowDebugCulling(
+    "r.sun_shadow.debug_culling",
+    "Build and export L0 sun-shadow culling without consuming the commands in a depth draw.",
+    false
+);
+CVar<bool> CVar_SunShadowDebugDepth(
+    "r.sun_shadow.debug_depth",
+    "Consume L0 sun-shadow commands in a depth-only array-layer raster pass.",
     false
 );
 
@@ -383,6 +388,10 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
     // Prepare PTLAS build
     {
         auto scene_ds = view->scene_->GetDeviceScene();
+        const glm::vec3 render_origin = view->view_common_params_->SnapPosition;
+        const glm::dvec3 render_origin_d(render_origin);
+        should_update_tlas |= !scene_ds->ptlas_render_origin_valid_
+            || scene_ds->ptlas_render_origin_ != render_origin;
         uint32_t instance_count = (uint32_t)gathered_instances.size();
         if (instance_count == 0) {
             // Empty instance set: the last visible ray-traced renderable went
@@ -402,6 +411,8 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
                 scene_ds->ptlas_allocated_ = false;
                 scene_ds->ptlas_partition_count_ = 0;
                 scene_ds->ptlas_instance_count_ = 0;
+                scene_ds->ptlas_render_origin_ = {};
+                scene_ds->ptlas_render_origin_valid_ = false;
             }
             if (!scene_ds->ptlas_blas_references_.empty()) {
                 std::vector<TRef<RHIAccelerationStructure>> retired_references;
@@ -535,24 +546,22 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
                     // Transform (row-major 3x4).
                     auto to_world = d.transform.GetToWorldTransformMatrix();
                     for (int x = 0; x < 4; x++)
-                        for (int y = 0; y < 3; y++)
-                            wi.transform[y * 4 + x] = to_world[x][y];
-                    // Explicit AABB for partitioned instances. NV's nvpro sample
-                    // never sets this (it derives bounds from the BLAS); a mismatch
-                    // here is the prime suspect for PTLAS-build corruption. Gated by
-                    // MI_PTLAS_DISABLE_EXPLICIT_AABB for quick A/B testing.
+                        for (int y = 0; y < 3; y++) {
+                            const double value = static_cast<double>(to_world[x][y])
+                                - (x == 3 ? render_origin_d[y] : 0.0);
+                            wi.transform[y * 4 + x] = static_cast<float>(value);
+                        }
+
 #ifdef MI_PTLAS_DISABLE_EXPLICIT_AABB
-                    // explicit_aabb stays zero (value-init above); the driver
-                    // ignores it because kEnableExplicitAABB is not set.
                     wi.instance_flags = culling_flags;
 #else
                     if (d.partition_index != kPTLASPartitionIndexGlobal && d.explicit_aabb.IsValid()) {
-                        wi.explicit_aabb[0] = d.explicit_aabb.min.x;
-                        wi.explicit_aabb[1] = d.explicit_aabb.min.y;
-                        wi.explicit_aabb[2] = d.explicit_aabb.min.z;
-                        wi.explicit_aabb[3] = d.explicit_aabb.max.x;
-                        wi.explicit_aabb[4] = d.explicit_aabb.max.y;
-                        wi.explicit_aabb[5] = d.explicit_aabb.max.z;
+                        wi.explicit_aabb[0] = static_cast<float>(static_cast<double>(d.explicit_aabb.min.x) - render_origin_d.x);
+                        wi.explicit_aabb[1] = static_cast<float>(static_cast<double>(d.explicit_aabb.min.y) - render_origin_d.y);
+                        wi.explicit_aabb[2] = static_cast<float>(static_cast<double>(d.explicit_aabb.min.z) - render_origin_d.z);
+                        wi.explicit_aabb[3] = static_cast<float>(static_cast<double>(d.explicit_aabb.max.x) - render_origin_d.x);
+                        wi.explicit_aabb[4] = static_cast<float>(static_cast<double>(d.explicit_aabb.max.y) - render_origin_d.y);
+                        wi.explicit_aabb[5] = static_cast<float>(static_cast<double>(d.explicit_aabb.max.z) - render_origin_d.z);
                         wi.instance_flags = RHIPTLASInstanceFlagBits::kEnableExplicitAABB | culling_flags;
                     } else {
                         // explicit_aabb stays zero (value-init above).
@@ -570,18 +579,20 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
                     wi.acceleration_structure = renderable->GetBLAS()->GetDeviceAddress();
                     auto to_world = renderable->GetTransform().GetToWorldTransformMatrix();
                     for (int x = 0; x < 4; x++)
-                        for (int y = 0; y < 3; y++)
-                            wi.transform[y * 4 + x] = to_world[x][y];
+                        for (int y = 0; y < 3; y++) {
+                            const double value = static_cast<double>(to_world[x][y])
+                                - (x == 3 ? render_origin_d[y] : 0.0);
+                            wi.transform[y * 4 + x] = static_cast<float>(value);
+                        }
                     wi.instance_flags = culling_flags;
                 }
             }
             // Upload write_instances to a device buffer.
-            // Translate RHI records into the backend's opaque layout before upload —
-            // the two layouts happen to coincide today, but crossing the abstraction
-            // boundary here keeps the RHI struct free to diverge.
+            // Translate RHI records into the backend's opaque layout before upload.
             auto write_instance_stride = RHI::Get().GetPartitionedTLASWriteInstanceStride();
             size_t write_data_size = instance_count * write_instance_stride;
             ptlas_write_data_buffer = builder.CreateBuffer(RHIBufferUsageFlagBits::kAccelerationStructureBuildInput, write_data_size);
+            ptlas_write_data_buffer->SetName("PTLASWriteInstances");
             // Not the builder's allocator: it caps one allocation at the size
             // of its block, 512 KB, about five thousand records. The element
             // type keeps the 64-bit device addresses of the records aligned.
@@ -590,6 +601,8 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
                 ptlas_write_data.data());
             view->upload_context_.Add(ptlas_write_data_buffer.Raw(), ptlas_write_data.data(),
                 write_data_size);
+            scene_ds->ptlas_render_origin_ = render_origin;
+            scene_ds->ptlas_render_origin_valid_ = true;
         }
     }
 
@@ -597,7 +610,8 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
     // switched to this registry in a separate step so their outputs can be compared.
     draw_registry_adapter_->Sync(all_renderables);
     if (CVar_DrawRegistryEnable.Get()) {
-        if (CVar_DrawRegistryGPUCulling.Get()) {
+        if (CVar_DrawRegistryGPUCulling.Get() || CVar_SunShadowEnable.Get()
+            || CVar_SunShadowDebugCulling.Get() || CVar_SunShadowDebugDepth.Get()) {
             const auto item_data = draw_registry_.GetItemCullData();
             if (!item_data.empty()) {
                 ctx.d_draw_item_cull_data = RDGBuffer::Create(
@@ -608,7 +622,8 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
                 Helpers::UploadWithRDG(builder, ctx.d_draw_item_cull_data.Raw(),
                     item_data.data(), item_data.size_bytes());
             }
-        } else {
+        }
+        if (!CVar_DrawRegistryGPUCulling.Get()) {
             CullDrawItemsCPU(draw_registry_, view->main_cull_view_, DrawPassFlagBits::kMainRaster,
                 ctx.main_visible_set, false);
         }
@@ -617,12 +632,12 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
     Render_PrepareStaticMeshes(view, builder);
     // Prepare GigaVoxel VC per-chunk draw commands
     Render_PrepareGigaVoxel(view, builder);
-    // Prepare gaussian radiance fields (instance offsets/counts, renderable list, filter draw commands)
 
     // Pre-allocate RDG resources that may be used among multiple lighting stages
     view->CreateSharedResources(builder, should_render_volume_lighting);
     // Pre-allocate shared view persistent data among multiple lighting stages
     view->MakeSurePersistentDataExists(builder);
+    Render_PrepareSunShadow(view, builder);
 
     // Prepare light structure upload data (per-frame buffers for mesh light instances)
     Render_PrepareLightStructure(view, builder);
@@ -635,15 +650,11 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
         view->scene_->GetDeviceScene()->TLAS_vrt_hash_ = vrt_hash;
     }
 
-    // ---- Partitioned TLAS build (ALL ray-traced instances) ----
+    // Partitioned TLAS build
     // The renderer uses PTLAS exclusively for ray tracing. All gathered instances
     // (global, partitioned, legacy) are written into the PTLAS. Partitioned
     // instances (e.g. GigaVoxel per-chunk) use their assigned partition_index;
     // non-partitioned instances (StaticMesh etc.) use the GLOBAL partition.
-    // Built via direct RHI queue access (bypassing RDG). Single-buffered:
-    // updates are applied in-place (src == dst is permitted by the NV spec).
-    // instance_count == 0 never reaches a build here: the empty set is torn
-    // down in the prepare block above (zero-instance builds are illegal).
     {
         auto scene_ds = view->scene_->GetDeviceScene();
         uint32_t instance_count = (uint32_t)gathered_instances.size();
@@ -657,7 +668,7 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
             auto scratch_buffer = builder.CreateBuffer(RHIBufferUsageFlagBits::kAccelerationStructureScratch, scratch_sizes.build_scratch_size);
 
             builder.AddPass("BuildPartitionedTLAS", RDGPassType::kGeneric,
-                // This pass will be culled because PTLAS is not tracked by RDG unless we specify "no culling".
+            // PTLAS is not tracked by RDG. We have to specify no culling here.
             RDGPassFlagBits::kNeverCull,
                 {}, {}, {},
                 [ptlas_write_data_buffer_raw = ptlas_write_data_buffer.Raw(),
@@ -676,10 +687,6 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
                     op->arg_data = ptlas_write_data_buffer_rhi.buffer->GetDeviceAddress() + ptlas_write_data_buffer_rhi.offset;
                     op->arg_stride = RHI::Get().GetPartitionedTLASWriteInstanceStride();
 
-                    // Source PTLAS for the build. NULL for an initial build (spec:
-                    // srcAccelerationStructureData "is NULL or an address of a previously
-                    // built PTLAS"); the same PTLAS for an update build (the NV spec
-                    // explicitly permits src == dst, i.e. in-place update).
                     RHIPartitionedTLAS * src_ptlas = ptlas_need_rebuild ? nullptr : scene_ds->PTLAS_.Raw();
 
                     // Barrier previous frame PTLAS RW - RW
@@ -699,11 +706,7 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
                         indirect_count_buffer_raw->GetRHI(),
                         ptlas_instances_input);
 
-                    // Barrier the PTLAS backing buffer: the build wrote it (AS-build
-                    // stage, AS-write access); the RT passes below read it (ray-tracing
-                    // stage, AS-read access). Replaces a full WaitForIdle — the build
-                    // and the trace are recorded into the same queue in order, so this
-                    // layout/access barrier is sufficient to make the build visible.
+                    // Barrier the PTLAS backing buffer RW - RW, so that the current/next frames can safely use it.
                     queue.PartitionedTLASBarrier(
                         scene_ds->PTLAS_.Raw(),
                         RHIPipelineStageFlagBits::kAccelerationStructureBuild,
@@ -737,9 +740,6 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
     Render_UpdateAerialPerspectiveLUT(view, builder);
     Render_UpdateDynamicSky(view, builder);
 
-    // Note: the sky is not drawn here. It is evaluated per-pixel in LightingComposition
-    // via EvaluateEnvironmentMap (using the dynamic-sky cubemap or the scene sky texture),
-    // so a full-screen sky draw pass is unnecessary.
     // Clear G buffers
     builder.AddPass("ClearBuffers", {},
         [view]([[maybe_unused]] RDGPass * pass, RHICommandQueueGraphics & queue) {
@@ -748,13 +748,7 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
         queue.ClearTexture(view->g_buffer_->G_metallic_roughness_->GetRHI(), {});
         queue.ClearTexture(view->g_buffer_->G_emission_->GetRHI(), {});
         queue.ClearTexture(view->g_buffer_->G_flags_->GetRHI(), {});
-        // G_transmittance uses multiplicative semantics: 1.0 = no extinction (light passes through),
-        // 0.0 = fully blocked. The identity/default for any pixel without volume is 1.0.
-        // transmittance, never accumulates), and that pass is skipped when the scene has no volume
-        // data. Clearing to 0 (the previous default) left every pixel at transmittance 0 in that
-        // case, so LightingComposition computed Radiance = SurfaceRadiance * 0 = 0 -> black screen.
-        // Clearing to 1.0 is correct in both modes: overwritten per-pixel when volume is on,
-        // and supplies the correct identity transmittance when volume is off.
+        // G_transmittance uses multiplicative semantics. 1: no volumetric blocker.
         queue.ClearTexture(view->g_buffer_->G_transmittance_->GetRHI(), {1.f, 1.f, 1.f, 1.f});
         queue.ClearTexture(view->shadow_map_moments_->GetRHI(), {});
     })
@@ -771,9 +765,10 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
 
     // Static meshes
     Render_DrawDeferredStaticMeshes(view, builder);
-    // GigaVoxel VC chunks (layers on top of static-mesh visibility/depth, kLoad).
+    // GigaVoxel VC chunks (layers on top of static-mesh visibility/depth).
     Render_DrawGigaVoxelVC(view, builder);
-    // Unified visibility decode -> G-buffer (resolves static mesh + GigaVoxel).
+    Render_DrawSunShadow(view, builder);
+    // Unified visibility decode -> G-buffer.
     Render_DecodeVisibility(view, builder);
 
     // Volume primitives
@@ -785,6 +780,7 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
 
     // Diffuse direct
     Render_ComputeDiffuseDirectLighting(view, builder);
+    Render_SunShadowLighting(view, builder);
 
     // Volume grid direct
     if (should_render_volume_lighting)
@@ -817,6 +813,18 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
     Render_DenoiseLighting(view, builder);
     if (view->diffuse_direct_lighting_) {
         exports->RegisterResource("diffuse_direct", view->diffuse_direct_lighting_->radiance.Raw());
+    }
+    if (view->sun_shadow_lighting_) {
+        exports->RegisterResource("sun_shadow_visibility", view->sun_shadow_lighting_->visibility.Raw());
+        exports->RegisterResource("sun_direct", view->sun_shadow_lighting_->radiance.Raw());
+        if (view->sun_shadow_lighting_->reference_visibility) {
+            exports->RegisterResource("sun_shadow_reference_visibility",
+                view->sun_shadow_lighting_->reference_visibility.Raw());
+        }
+        if (view->sun_shadow_lighting_->reference_radiance) {
+            exports->RegisterResource("sun_direct_reference",
+                view->sun_shadow_lighting_->reference_radiance.Raw());
+        }
     }
     if (view->diffuse_indirect_lighting_) {
         exports->RegisterResource("diffuse_indirect", view->diffuse_indirect_lighting_->radiance.Raw());

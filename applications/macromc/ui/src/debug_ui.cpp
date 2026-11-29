@@ -43,13 +43,13 @@ UiLogLevel ToUiLogLevel(mi::MIInfraLogType type) {
 
 #if MACROMC_ENABLE_DEBUG_UI
 
-float g_imgui_display_scale = 1.0f;
+float g_imgui_all_scale = 1.0f;
 
 // UI uses logical coordinates; captured gameplay keeps raw mouse deltas.
 void ScaleAwareCursorPosCallback(GLFWwindow* window, double x, double y) {
     if (glfwGetInputMode(window, GLFW_CURSOR) != GLFW_CURSOR_DISABLED) {
-        x /= g_imgui_display_scale;
-        y /= g_imgui_display_scale;
+        x /= g_imgui_all_scale;
+        y /= g_imgui_all_scale;
     }
     ImGui_ImplGlfw_CursorPosCallback(window, x, y);
 }
@@ -170,6 +170,7 @@ bool DebugUi::Initialize(GLFWwindow* window, const Config& config) {
     config_ = config;
     window_ = window;
     display_scale_ = std::max(config.display_scale, 0.01f);
+    ui_scale_ = std::max(config.ui_scale, 0.01f);
     logs_.SetCapacity(std::max<size_t>(config.log_capacity, 16));
 
     IMGUI_CHECKVERSION();
@@ -189,9 +190,9 @@ bool DebugUi::Initialize(GLFWwindow* window, const Config& config) {
     // The renderer splits draw lists that outgrow the 16-bit index range.
     io.BackendFlags |= ImGuiBackendFlags_RendererHasVtxOffset;
     ImFontConfig font_config;
-    font_config.SizePixels = 13.0f * display_scale_;
+    font_config.SizePixels = 13.0f * display_scale_ * ui_scale_;
     io.Fonts->AddFontDefault(&font_config);
-    io.FontGlobalScale = 1.0f / display_scale_;
+    io.FontGlobalScale = 1.0f / (display_scale_ * ui_scale_);
     ApplyTheme();
 
     if (!ImGui_ImplGlfw_InitForVulkan(window, true)) {
@@ -199,8 +200,8 @@ bool DebugUi::Initialize(GLFWwindow* window, const Config& config) {
         imgui_ = nullptr;
         return false;
     }
-    g_imgui_display_scale = display_scale_;
-    if (display_scale_ != 1.0f) {
+    g_imgui_all_scale = display_scale_ * ui_scale_;
+    if (g_imgui_all_scale != 1.0f) {
         glfwSetCursorPosCallback(window, ScaleAwareCursorPosCallback);
     }
 
@@ -242,21 +243,21 @@ void DebugUi::BeginFrame(float delta_seconds) {
     ui_time_ += std::max(delta_seconds, 0.0f);
     ImGui_ImplGlfw_NewFrame();
     ImGuiIO& io = ImGui::GetIO();
-    if (display_scale_ != 1.0f && glfwGetWindowAttrib(window_, GLFW_FOCUSED)) {
+    if (glfwGetWindowAttrib(window_, GLFW_FOCUSED)) {
         // The backend also feeds the real cursor of a focused window, in
         // pixels. The same position in logical units comes after it, and the
         // later event is the one drawn.
         double x = 0.0;
         double y = 0.0;
         glfwGetCursorPos(window_, &x, &y);
-        io.AddMousePosEvent(static_cast<float>(x) / display_scale_,
-                            static_cast<float>(y) / display_scale_);
+        io.AddMousePosEvent(static_cast<float>(x) / (display_scale_ * ui_scale_),
+                            static_cast<float>(y) / (display_scale_ * ui_scale_));
     }
-    // The window is `display_scale_` times the logical size of the UI.
-    io.DisplaySize.x /= display_scale_;
-    io.DisplaySize.y /= display_scale_;
-    io.DisplayFramebufferScale.x *= display_scale_;
-    io.DisplayFramebufferScale.y *= display_scale_;
+    // The window is `display_scale_*ui_scale_` times the logical size of the UI.
+    io.DisplaySize.x /= display_scale_ * ui_scale_;
+    io.DisplaySize.y /= display_scale_ * ui_scale_;
+    io.DisplayFramebufferScale.x *= display_scale_ * ui_scale_;
+    io.DisplayFramebufferScale.y *= display_scale_ * ui_scale_;
     ImGui::NewFrame();
     if (provider_) snapshot_ = provider_();
     UpdateHistories(snapshot_);

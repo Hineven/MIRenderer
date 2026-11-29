@@ -18,9 +18,12 @@ MyBlobResource::~MyBlobResource() noexcept {
     DoClose();
 }
 
-MyBlobResource::MyBlobResource(MyInfra * infra, const std::filesystem::path & file_path, [[maybe_unused]] MIInfraResourceHintType hint) {
+MyBlobResource::MyBlobResource(MyInfra * infra, const std::filesystem::path & file_path,
+    [[maybe_unused]] MIInfraResourceHintType hint, bool writable) : writable_(writable) {
     infra_ = infra;
-    file_.open(file_path, std::ios::in | std::ios::out | std::ios::binary);
+    auto mode = std::ios::in | std::ios::binary;
+    if (writable_) mode |= std::ios::out;
+    file_.open(file_path, mode);
     if(!file_.good()) {
         char buffer[128];
         strerror_s(buffer, 128, errno);
@@ -31,6 +34,25 @@ MyBlobResource::MyBlobResource(MyInfra * infra, const std::filesystem::path & fi
         file_size_ = file_.tellg();
         file_.seekg(0);
     }
+}
+
+bool MyBlobResource::MakeWritable(const std::filesystem::path & file_path) {
+    std::lock_guard lock(rw_mutex_);
+    if (writable_) return true;
+    if (file_closing_) return false;
+    file_.close();
+    file_.clear();
+    file_.open(file_path, std::ios::in | std::ios::out | std::ios::binary);
+    if (!file_.good()) {
+        char buffer[128];
+        strerror_s(buffer, 128, errno);
+        infra_->LogMessage(MIInfraLogType::kInfo, "Failed to upgrade file to read/write: "
+            + file_path.string() + ", err: " + buffer);
+        return false;
+    }
+    writable_ = true;
+    file_size_dirty_ = true;
+    return true;
 }
 
 const void *MyBlobResource::ReadBlobZeroCopy([[maybe_unused]] size_t pos, [[maybe_unused]] size_t size) {
@@ -206,16 +228,23 @@ TRef<BlobResourceInterface>
 MyInfra::RIO_Open(const MIResourcePath &res_path, MIInfraResourceHintType hint, BlobResourceAccessFlags access) {
     auto file_path = TranslateResPathToFilePath(res_path);
 
+    const bool writable = static_cast<bool>(access & BlobResourceAccessFlagBits::kWrite);
+
     // Ensure single instance per resource path.
     std::lock_guard<std::mutex> lock(resource_cache_mutex_);
     {
         auto it = resource_cache_.find(res_path);
         if (it != resource_cache_.end()) {
+            auto resource = static_cast<MyBlobResource *>(it->second.Raw());
+            if (writable && !resource->MakeWritable(file_path)) {
+                resource_cache_.erase(it);
+                return nullptr;
+            }
             return it->second;
         }
     }
 
-    if(access & BlobResourceAccessFlagBits::kWrite) {
+    if(writable) {
         if(!std::filesystem::exists(file_path)) {
             // Create directory if not exists
             std::filesystem::create_directories(file_path.parent_path());
@@ -229,7 +258,7 @@ MyInfra::RIO_Open(const MIResourcePath &res_path, MIInfraResourceHintType hint, 
             }
         }
     }
-    auto * res = new MyBlobResource(this, file_path, hint);
+    auto * res = new MyBlobResource(this, file_path, hint, writable);
     if (!res->file_.good()) {
         delete res;
         return nullptr;

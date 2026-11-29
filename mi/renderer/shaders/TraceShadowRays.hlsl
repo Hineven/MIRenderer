@@ -57,12 +57,20 @@ void TraceShadowRaysRaygen() {
 #endif
     RayDesc Ray;
     SetupRayDesc(RayIndex, Ray);
+    if (Ray.TMax <= Ray.TMin) {
+        RWRayToTraceStateBuffer[RayIndex] = PackRayToTraceState(Ray.TMax, false);
+        return;
+    }
 
     RayPayload Payload = (RayPayload)0;
     Payload.HitDistance = Ray.TMax; // Default to TMax, will be updated in closest hit
+    uint RayFlags = RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH;
+#ifndef TWO_SIDED_SHADOW
+    RayFlags |= RAY_FLAG_CULL_BACK_FACING_TRIANGLES;
+#endif
     TraceRay(
         PTLAS,
-        RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH,
+        RayFlags,
         0xFF, // Ray mask
         0,    // SBT offset
         0,    // SBT stride (per-instance offset only)

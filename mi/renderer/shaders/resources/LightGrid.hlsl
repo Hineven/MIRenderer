@@ -49,6 +49,8 @@ struct DirectLightingUB {
     float ShadowRayTMax;
     float ShadowRayLengthMultiplier;
     uint UseVisibilityWorldPosition;
+    uint EnableSunSampling;
+    uint3 Padding;
 };
 
 // returns the wold grid min

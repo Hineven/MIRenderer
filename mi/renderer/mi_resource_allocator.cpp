@@ -49,23 +49,6 @@ volume_grid_slots_(kMaxNumVolumeGrids){
     );
     index_uber_buffer_->SetName("IndexUberBuffer");
 
-    // Dedicated GigaVoxel geometry heaps. Same usage flags as the StaticMesh
-    // vertex/index heaps (vertex/index + storage + AS build input + device
-    // address) but a separate allocator backing, sized smaller initially since
-    // chunk geometry streams in progressively rather than loading all at once.
-    giga_voxel_vertex_uber_buffer_ = DefaultDeviceUberBuffer::Create(
-        RHIBufferUsageFlagBits::kVertex | RHIBufferUsageFlagBits::kStorage
-        | RHIBufferUsageFlagBits::kAccelerationStructureBuildInput | RHIBufferUsageFlagBits::kShaderDeviceAddress,
-        128, 64 * 1024 * 1024, this
-    );
-    giga_voxel_vertex_uber_buffer_->SetName("GigaVoxelVertexUberBuffer");
-
-    giga_voxel_index_uber_buffer_ = DefaultDeviceUberBuffer::Create(
-        RHIBufferUsageFlagBits::kIndex | RHIBufferUsageFlagBits::kStorage
-        | RHIBufferUsageFlagBits::kAccelerationStructureBuildInput | RHIBufferUsageFlagBits::kShaderDeviceAddress,
-        128, 64 * 1024 * 1024, this
-    );
-    giga_voxel_index_uber_buffer_->SetName("GigaVoxelIndexUberBuffer");
 
     material_header_buffer_ = RHI::Get().CreateBuffer(
         {sizeof(MaterialHeader) * kMaxNumMaterials, RHIBufferUsageFlagBits::kStorage}
@@ -270,10 +253,6 @@ void DeviceBindlessResourceAllocator::FreeGigaVoxelInstanceRTHeaderSlot(uint32_t
     giga_voxel_instance_rt_header_slots_.FreeSlot(idx);
 }
 
-void DeviceBindlessResourceAllocator::AdvanceFrame() {
-    delayed_destruction_.Tick();
-}
-
 void DeviceBindlessResourceAllocator::EnqueueForDelayedDestruction(DelayedDestructionResource * obj) {
     delayed_destruction_.Enqueue(obj);
 }
@@ -340,8 +319,6 @@ size_t DeviceBindlessResourceAllocator::GetTotalAllocatedDeviceSize() const {
     size_t sum = 0;
     sum += vertex_uber_buffer_->GetRHI()->GetBufferSize();
     sum += index_uber_buffer_->GetRHI()->GetBufferSize();
-    sum += giga_voxel_vertex_uber_buffer_->GetRHI()->GetBufferSize();
-    sum += giga_voxel_index_uber_buffer_->GetRHI()->GetBufferSize();
     sum += static_mesh_description_uber_buffer_->GetRHI()->GetBufferSize();
     sum += area_lights_uber_buffer_->GetRHI()->GetBufferSize();
     for (uint32_t i = 0; i < mesh_light_triangle_uber_buffer_array_->GetNumStreams(); ++i) {
@@ -417,12 +394,6 @@ std::pair<TRef<DeviceUberBufferAllocation>, bool> DeviceBindlessResourceAllocato
 }
 std::pair<TRef<DeviceUberBufferAllocation>, bool> DeviceBindlessResourceAllocator::AllocateIndexBuffer (uint32_t size, bool allow_reallocation) {
     return index_uber_buffer_->AllocateRefCounted(size, allow_reallocation);
-}
-std::pair<TRef<DeviceUberBufferAllocation>, bool> DeviceBindlessResourceAllocator::AllocateGigaVoxelVertexBuffer (uint32_t size, bool allow_reallocation) {
-    return giga_voxel_vertex_uber_buffer_->AllocateRefCounted(size, allow_reallocation);
-}
-std::pair<TRef<DeviceUberBufferAllocation>, bool> DeviceBindlessResourceAllocator::AllocateGigaVoxelIndexBuffer (uint32_t size, bool allow_reallocation) {
-    return giga_voxel_index_uber_buffer_->AllocateRefCounted(size, allow_reallocation);
 }
 
 void DeviceBindlessResourceAllocator::FreeSlot(SlotKind kind, uint32_t idx) {

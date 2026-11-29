@@ -90,6 +90,10 @@ struct RendererView {
     void SetupDebugCommonShaderParameters (RenderGraphBuilder & builder);
 
     Camera camera_ {};
+    // Double-precision CPU matrices retained for history. GPU parameters are
+    // converted from these values during SetupViewCommonShaderParameters.
+    glm::dmat4 unjittered_world_to_ndc_ {1.0};
+    glm::dmat4 world_to_ndc_reversed_z_ {1.0};
     // Persistent culling state for the main camera. Other views own independent instances.
     CullView main_cull_view_ {};
 
@@ -117,14 +121,14 @@ struct RendererView {
         TRef<RHIBuffer> buffer;
         glm::uvec2 dimensions {};
         Camera camera {};
-        glm::mat4 world_to_ndc_reversed_z {1.0f};
+        glm::dmat4 world_to_ndc_reversed_z {1.0};
         uint64_t frame_index = UINT64_MAX;
     };
     struct RasterDepthBoundsSnapshot {
         std::vector<std::vector<glm::vec2>> pyramid;
         glm::uvec2 dimensions {};
         Camera camera {};
-        glm::mat4 world_to_ndc_reversed_z {1.0f};
+        glm::dmat4 world_to_ndc_reversed_z {1.0};
         uint64_t frame_index = UINT64_MAX;
         bool valid = false;
     };
@@ -139,6 +143,8 @@ struct RendererView {
     TRef<LightStructureData> light_structure_;
     // Shared data from diffuse direct lighting (mesh)
     TRef<DiffuseDirectLightingData> diffuse_direct_lighting_;
+    // Independent near/far sun visibility and unshaded solar contribution.
+    TRef<SunShadowLightingData> sun_shadow_lighting_;
     // Shared data from volume grid direct lighting
     TRef<VolumeGridDirectLightingData> volume_grid_direct_lighting_;
     // Shared data from the procedural cloud ray march (independent channel so a
@@ -261,7 +267,7 @@ struct RendererView {
     void MakeSurePersistentDataExists (RenderGraphBuilder & builder);
 
     // Current frame jitter (NDC space per-axis)
-    glm::vec2 camera_jitter_ {};
+    glm::dvec2 camera_jitter_ {};
 
     // Whether path tracing has already been scheduled for this frame.
     bool did_render_path_tracing_this_frame_ {false};
