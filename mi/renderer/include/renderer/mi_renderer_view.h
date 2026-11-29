@@ -8,6 +8,7 @@
 #define MI_RENDERER_VIEW_H
 
 #include <array>
+#include <chrono>
 #include <vector>
 
 #include <core/util/alloc.h>
@@ -73,6 +74,49 @@ public:
     void Fire (RenderGraphBuilder & builder);
     void Init ();
 
+};
+
+// Per-frame CPU timings recorded on the render thread. Applications can copy
+// this POD into their frame-history telemetry without querying averaged stats.
+struct RendererViewCpuProfile {
+    float renderer_total_ms = 0.0f;
+    float renderable_update_ms = 0.0f;
+    float giga_voxel_chunk_streaming_ms = 0.0f;
+    float giga_voxel_lfc_streaming_ms = 0.0f;
+    float giga_voxel_lfc_prepare_ms = 0.0f;
+    float giga_voxel_lfc_resolve_ms = 0.0f;
+    float giga_voxel_lfc_node_pass_ms = 0.0f;
+    float giga_voxel_lfc_upload_ms = 0.0f;
+    float giga_voxel_blas_build_ms = 0.0f;
+    float giga_voxel_blas_size_query_ms = 0.0f;
+    float giga_voxel_blas_resource_create_ms = 0.0f;
+    float giga_voxel_blas_as_create_ms = 0.0f;
+    float giga_voxel_blas_scratch_create_ms = 0.0f;
+    float giga_voxel_blas_command_record_ms = 0.0f;
+    uint32_t giga_voxel_blas_build_count = 0;
+    float giga_voxel_cached_instances_ms = 0.0f;
+    float draw_registry_sync_ms = 0.0f;
+    float draw_transform_upload_ms = 0.0f;
+    float graph_compile_ms = 0.0f;
+    float graph_execute_ms = 0.0f;
+
+    void Reset() { *this = {}; }
+};
+
+// Adds one synchronous region to a view's CPU profile. Nested regions are
+// intentional: parent totals and their detailed breakdown share one timeline.
+class RendererViewCpuScope {
+public:
+    explicit RendererViewCpuScope(float & destination)
+        : destination_(destination), begin_(Clock::now()) {}
+    ~RendererViewCpuScope() {
+        destination_ += std::chrono::duration<float, std::milli>(Clock::now() - begin_).count();
+    }
+
+private:
+    using Clock = std::chrono::steady_clock;
+    float & destination_;
+    Clock::time_point begin_;
 };
 
 // Holds all the states that a renderer uses to render a view of a frame.
@@ -259,6 +303,8 @@ struct RendererView {
     // Temporaries allocated for the frame
     // Indirect binding tables can exceed the 512 KiB default block.
     TOneTimeLinearAllocator<2 * 1024 * 1024> temp_allocator_;
+    // Render-thread CPU timings for the current frame.
+    RendererViewCpuProfile cpu_profile_ {};
 
     // Generated view common parameters (for this frame)
     ViewCommonShaderParameters * view_common_params_;

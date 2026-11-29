@@ -257,13 +257,17 @@ void RenderThreadContext::TickRender() {
     mi::Renderer::Get().GetAsyncStreamer().Tick();
     // 1. Apply queued gameplay commands (chunk uploads, shell lifecycle).
     //    Bypass mode drains the same queue on the main thread.
+    const auto command_start = FrameClock::now();
     DrainCommands();
+    const float command_drain_ms = Seconds(command_start, FrameClock::now()) * 1000.0f;
     if (debug_dump_requested_.exchange(false, std::memory_order_acq_rel)) {
         DumpDebugInfo();
     }
 
     // 2. Paint. The callback is bound by the app to its RendererView/Renderer.
+    const auto callback_start = FrameClock::now();
     const bool scene_rendered = render_frame_fn_ ? render_frame_fn_() : false;
+    const float render_callback_ms = Seconds(callback_start, FrameClock::now()) * 1000.0f;
     {
         RenderDebugSnapshot snapshot;
         snapshot.deferred_chunk_uploads = static_cast<uint32_t>(deferred_chunk_uploads_.size());
@@ -293,7 +297,7 @@ void RenderThreadContext::TickRender() {
         }
         ResolveFrameProfiling();
         NoteFrameTiming(frame_start, wait_start, submitted, FrameClock::now(),
-                        previous_tick_rendered_);
+                        previous_tick_rendered_, command_drain_ms, render_callback_ms);
         timed = true;
     }
     previous_tick_rendered_ = scene_rendered && timed;
@@ -360,7 +364,7 @@ std::shared_ptr<const std::vector<RenderGpuSection>> RenderThreadContext::GetGpu
 void RenderThreadContext::NoteFrameTiming(
     std::chrono::steady_clock::time_point frame_start, std::chrono::steady_clock::time_point wait_start,
     std::chrono::steady_clock::time_point submitted, std::chrono::steady_clock::time_point finished,
-    bool previous_tick_rendered) {
+    bool previous_tick_rendered, float command_drain_ms, float render_callback_ms) {
     const float interval = previous_tick_rendered
         ? std::chrono::duration<float>(frame_start - last_scene_frame_start_).count() : 0.0f;
     last_scene_frame_start_ = frame_start;
@@ -391,6 +395,9 @@ void RenderThreadContext::NoteFrameTiming(
     ++frame_sample_count_;
     sample = RenderFrameSample{tick, interval * 1000.0f, work * 1000.0f, rhi_wait * 1000.0f,
                                gpu_wait * 1000.0f, -1.0f};
+    sample.command_drain_ms = command_drain_ms;
+    sample.render_callback_ms = render_callback_ms;
+    sample.renderer_cpu = frame_renderer_cpu_;
 }
 
 void RenderThreadContext::NoteSampleGpuTime(uint64_t tick, float gpu_ms) {

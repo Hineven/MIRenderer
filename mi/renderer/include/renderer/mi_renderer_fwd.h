@@ -50,6 +50,7 @@ struct SpecularDenoiserPersistentData;
 
 struct RendererViewPersistentData;
 struct RendererView;
+struct RendererViewCpuProfile;
 
 class DeviceBindlessResourceAllocator;
 class DeviceBindlessResourceSlotKeeper;

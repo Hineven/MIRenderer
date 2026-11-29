@@ -25,6 +25,7 @@
 #include "rhi/rhi.h"
 #include "render_command.h"
 #include "gigavoxel_shell_registry.h"
+#include "renderer/mi_renderer_view.h"
 
 namespace mi {
 class RDGProfilingContext;
@@ -103,6 +104,9 @@ struct RenderFrameSample {
     float rhi_wait_ms = 0.0f;
     float gpu_wait_ms = 0.0f;
     float gpu_ms = -1.0f;
+    float command_drain_ms = 0.0f;
+    float render_callback_ms = 0.0f;
+    mi::RendererViewCpuProfile renderer_cpu {};
 };
 
 // GPU time of the passes between two consecutive timestamps of a frame's
@@ -171,6 +175,7 @@ public:
     // The timestamps of the frame that was just recorded. Its GPU time is read
     // after the next frame-overlap wait, when the GPU has finished the frame.
     void SetFrameProfiling(mi::TRef<mi::RDGProfilingContext> context);
+    void SetFrameCpuProfile(const mi::RendererViewCpuProfile & profile) { frame_renderer_cpu_ = profile; }
     RenderFrameTiming GetFrameTiming() const;
     // The newest rendered frames, oldest first. The newest can still miss its
     // GPU time and comes back with it on a later call.
@@ -198,7 +203,7 @@ private:
     // no spike.
     void NoteFrameTiming(FrameClock::time_point frame_start, FrameClock::time_point wait_start,
                          FrameClock::time_point submitted, FrameClock::time_point finished,
-                         bool previous_tick_rendered);
+                         bool previous_tick_rendered, float command_drain_ms, float render_callback_ms);
     // Reads the timestamps handed over by SetFrameProfiling.
     void ResolveFrameProfiling();
     // Fills the GPU time of the sample of a resolved frame. Called with
@@ -259,6 +264,7 @@ private:
     // The render tick (see render_tick_) each profiling context belongs to.
     uint64_t frame_profiling_tick_ = 0;
     uint64_t previous_profiling_tick_ = 0;
+    mi::RendererViewCpuProfile frame_renderer_cpu_ {};
     // Counts the calls of TickRender. It indexes the frame history.
     uint64_t render_tick_ = 0;
     // Ring of the rendered frames. Entry i, oldest first, is at

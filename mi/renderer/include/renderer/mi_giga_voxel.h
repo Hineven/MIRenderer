@@ -470,7 +470,8 @@ public:
     // so GetBLAS-style handles are valid immediately after) and the build
     // commands are recorded for GPU execution. Also refreshes the
     // GigaVoxelHeader. No-op if nothing is dirty.
-    void BuildDirtyChunkBLAS_Async(DeviceBindlessResourceAllocator * alloc, RHICommandQueueGraphics & queue);
+    void BuildDirtyChunkBLAS_Async(DeviceBindlessResourceAllocator * alloc, RHICommandQueueGraphics & queue,
+        RendererViewCpuProfile * cpu_profile = nullptr);
     // Convenience sync wrapper that waits idle.
     void UpdateOnDevice(DeviceBindlessResourceAllocator * alloc);
 
@@ -814,30 +815,28 @@ protected:
     // the resolver arrays: the LFC nodes in the order of lfc_nodes_, then one
     // exact leaf per resident exact chunk whose L0 node is not registered.
     GigaVoxelLFCResolverWorkspace lfc_resolver_;
-    std::vector<GigaVoxelLFCResolverNode> lfc_raster_nodes_;
-    std::vector<GigaVoxelLFCResolverNode> lfc_rt_nodes_;
-    // Exact coverage of a position's L0 node: bit 0 raster, bit 1 RT.
-    std::vector<uint8_t> lfc_tick_coverage_;
-    std::vector<uint8_t> lfc_tick_required_;
-    std::vector<uint8_t> lfc_tick_raster_target_;
-    std::vector<uint8_t> lfc_tick_rt_target_;
-    // In the published raster / RT coverage.
-    std::vector<uint8_t> lfc_tick_raster_selected_;
-    std::vector<uint8_t> lfc_tick_rt_selected_;
-    // The ideal cut descends into the raster / RT node's children.
-    std::vector<uint8_t> lfc_tick_raster_refined_;
-    std::vector<uint8_t> lfc_tick_rt_refined_;
-    // In the published coverage, or unresolved or retained below an
-    // unpublished split.
-    std::vector<uint8_t> lfc_tick_raster_fallback_;
-    std::vector<uint8_t> lfc_tick_rt_fallback_;
-    // An ancestor of an unresolved node of either coverage.
-    std::vector<uint8_t> lfc_tick_unresolved_below_;
-    // Positions of the exact leaves after the LFC nodes.
+    std::vector<GigaVoxelLFCResolverNode> lfc_resolver_nodes_;
+    enum LFCTickFlagBits : uint32_t {
+        kLFCTickRequired = 1u << 6,
+        kLFCTickRasterTarget = 1u << 7,
+        kLFCTickRTTarget = 1u << 8,
+        kLFCTickRasterSelected = 1u << 9,
+        kLFCTickRTSelected = 1u << 10,
+        kLFCTickRasterRefined = 1u << 11,
+        kLFCTickRTRefined = 1u << 12,
+        kLFCTickRasterFallback = 1u << 13,
+        kLFCTickRTFallback = 1u << 14,
+        kLFCTickUnresolvedBelow = 1u << 15,
+        kLFCTickOutputMask = ~((1u << 6) - 1),
+    };
+    // Low bits are the shared resolver inputs; high bits are this tick's labels.
+    std::vector<uint32_t> lfc_tick_node_flags_;
+    // Exact coverage positions: registered L0 nodes and appended exact leaves.
     std::vector<uint32_t> lfc_tick_exact_leaves_;
     GigaVoxelLFCResolveOutput lfc_raster_resolve_;
     GigaVoxelLFCResolveOutput lfc_rt_resolve_;
     std::vector<GigaVoxelLFCNodeKey> lfc_tick_keys_;
+    std::vector<std::pair<GigaVoxelLFCNodeKey, uint32_t>> lfc_tick_unknown_;
     std::vector<LFCNodeRecord *> lfc_tick_candidates_;
     std::vector<LFCNodeRecord *> lfc_tick_victims_;
     std::vector<GigaVoxelLFCNodeKey> lfc_tick_stale_;

@@ -172,6 +172,17 @@ struct GigaVoxelLFCStreamingStats {
     std::array<uint32_t, kGigaVoxelLFCMaxLevel + 1> rt_unresolved_by_level {};
 };
 
+// Per-position state for a shared Raster/RT resolver array. The low three bit
+// pairs are inputs; a workspace reads one column selected by SetDomainState.
+enum GigaVoxelLFCNodeStateFlagBits : uint32_t {
+    kGigaVoxelLFCNodeRasterExact = 1u << 0,
+    kGigaVoxelLFCNodeRTExact = 1u << 1,
+    kGigaVoxelLFCNodeRasterReady = 1u << 2,
+    kGigaVoxelLFCNodeRTReady = 1u << 3,
+    kGigaVoxelLFCNodeRasterHasExact = 1u << 4,
+    kGigaVoxelLFCNodeRTHasExact = 1u << 5,
+};
+
 // Pure resolver input. The renderer converts its node records to this compact
 // view; logic tests can exercise coverage and hysteresis without a GPU.
 struct GigaVoxelLFCResolverNode {
@@ -194,6 +205,9 @@ struct GigaVoxelLFCResolverNode {
     // its results do not list them. A node of the array with non_empty false
     // counts as a known empty child of its parent as well.
     uint32_t empty_child_mask = 0;
+    // Camera distance prepared by the streaming tick. Negative values ask the
+    // resolver to compute it from local_aabb, which keeps standalone users simple.
+    float distance_to_view = -1.0f;
 };
 
 struct GigaVoxelLFCDepthBoundsView {
@@ -221,6 +235,11 @@ struct GigaVoxelLFCView {
     float far_plane = 1000.0f;
     bool enable_frustum = false;
     const GigaVoxelLFCOcclusionQuery * occlusion_query = nullptr;
+    // Prepared once per resolve instead of being rebuilt for every node.
+    glm::vec3 frustum_forward {0.0f, 0.0f, -1.0f};
+    glm::vec3 frustum_right {1.0f, 0.0f, 0.0f};
+    glm::vec3 frustum_up {0.0f, 1.0f, 0.0f};
+    bool frustum_basis_valid = false;
 };
 
 struct GigaVoxelLFCTargetPlan {
@@ -296,9 +315,16 @@ public:
     // Indexes the keys of the array and links every node to the position of
     // its parent. The array is read through the span until the next call.
     void SetNodes(std::span<const GigaVoxelLFCResolverNode> nodes);
+    // Selects Raster or RT bits in a shared per-position state array. An empty
+    // span restores the bool fields of GigaVoxelLFCResolverNode.
+    void SetDomainState(std::span<const uint32_t> states, bool rt,
+        std::span<const uint32_t> exact_positions = {});
     // Marks the positions of the previous target. A key that the array lacks
     // is ignored.
     void MarkPreviousTarget(std::span<const GigaVoxelLFCNodeKey> previous_target);
+    // Position form used when SetNodes found the same topology as the last tick.
+    void MarkPreviousTargetPositions(std::span<const uint32_t> previous_target);
+    bool TopologyChanged() const { return topology_changed_; }
     // Marks by position, one byte per node. ResolveTarget reads them; a caller
     // that keeps the marks itself writes them here.
     std::span<uint8_t> GetPreviousTargetMarks() { return in_previous_target_; }
@@ -317,6 +343,11 @@ public:
     // ideal cut.
     void ResolvePublished(std::span<const uint32_t> target,
         std::span<const GigaVoxelLFCResolverNode> nodes, const GigaVoxelLFCView & view);
+    // Runs the same Target/Published logic in one tree walk. The output vectors
+    // have the same contents and visit order as the two separate calls.
+    void ResolveTargetAndPublished(std::span<const GigaVoxelLFCResolverNode> nodes,
+        const std::array<float, kGigaVoxelLFCMaxLevel + 1> & split_distances,
+        float hysteresis, const GigaVoxelLFCView & view, bool published_with_frustum = true);
     // Appends to `positions` every node of the array that is known empty and
     // whose parent the last resolves refined (`by_refinement` true) or
     // expanded in the target (`by_refinement` false). The resolves skip these
@@ -329,17 +360,32 @@ public:
 
 private:
     void ResolveTargetNode(uint32_t position, GigaVoxelLFCNodeKey key, bool required_by_parent);
+    bool ResolveTargetAndPublishedNode(uint32_t position, GigaVoxelLFCNodeKey key, bool required_by_parent);
     bool PublishNode(uint32_t position, GigaVoxelLFCNodeKey key, bool required_by_parent);
+    uint32_t FindChild(uint32_t position, uint32_t child);
+    GigaVoxelLFCView PrepareResolveView(const GigaVoxelLFCView & view);
+    bool IsVisible(uint32_t position, GigaVoxelLFCNodeKey key);
+    bool IsReady(uint32_t position) const;
+    bool IsExternallyCovered(uint32_t position) const;
+    bool HasExternalCoverage(uint32_t position) const;
+    void AppendSuppressedExternal();
 
+    std::vector<GigaVoxelLFCNodeKey> indexed_keys_;
     std::vector<GigaVoxelLFCNodeKey> table_keys_;
     std::vector<uint32_t> table_positions_;
     // The high byte of a slot's hash plus one; zero marks an empty slot.
     std::vector<uint8_t> table_control_;
     size_t table_mask_ = 0;
+    bool topology_changed_ = true;
     // Position of the direct parent, when the array has it: a node without
     // one is a root of the resolve.
     std::vector<uint32_t> parents_;
     std::vector<uint32_t> ancestors_;
+    std::vector<uint32_t> roots_;
+    // Child lookups are shared by Target/Published and Raster/RT resolves over
+    // the same key array. Cache hits and misses; SetNodes invalidates all of them.
+    std::vector<uint32_t> child_positions_;
+    std::vector<uint32_t> child_cache_mask_;
     // Known empty children of a node, by geometric child index bit.
     std::vector<uint32_t> empty_children_;
     std::vector<uint8_t> in_previous_target_;
@@ -347,11 +393,28 @@ private:
     std::vector<uint8_t> target_expanded_;
     std::vector<uint8_t> selected_;
     std::vector<uint8_t> refined_;
+    // Positions marked by the current domain. Clearing these lists avoids four
+    // full-array fills per combined resolve.
+    std::vector<uint32_t> expanded_before_marks_;
+    std::vector<uint32_t> target_expanded_marks_;
+    std::vector<uint32_t> selected_marks_;
+    std::vector<uint32_t> refined_marks_;
+    // Frustum results are shared by Target/Published and Raster/RT resolves.
+    std::vector<uint8_t> visibility_;
+    std::vector<uint8_t> visibility_cached_;
+    GigaVoxelLFCView visibility_view_ {};
+    bool visibility_view_valid_ = false;
+    std::span<const uint32_t> domain_states_;
+    std::span<const uint32_t> domain_exact_positions_;
+    uint32_t domain_exact_mask_ = 0;
+    uint32_t domain_ready_mask_ = 0;
+    uint32_t domain_has_exact_mask_ = 0;
     // Inputs of the resolve in progress.
     std::span<const GigaVoxelLFCResolverNode> nodes_;
     const std::array<float, kGigaVoxelLFCMaxLevel + 1> * split_distances_ = nullptr;
     float hysteresis_ = 0.0f;
     const GigaVoxelLFCView * view_ = nullptr;
+    bool published_without_frustum_ = false;
 };
 
 MI_NAMESPACE_END

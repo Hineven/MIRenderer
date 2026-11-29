@@ -174,9 +174,34 @@ void MacroMCZmqServer::AppendApplicationRpcHandlers(std::vector<RpcHandler>& tab
             if (!app_->render_ctx_) return RpcOutcome::Err("renderer_not_ready", "renderer_not_ready");
             json samples = json::array();
             for (const auto& sample : app_->render_ctx_->GetFrameHistory()) {
+                const auto& cpu = sample.renderer_cpu;
                 samples.push_back({{"index", sample.index}, {"frame_ms", sample.frame_ms},
                     {"work_ms", sample.work_ms}, {"rhi_wait_ms", sample.rhi_wait_ms},
-                    {"gpu_wait_ms", sample.gpu_wait_ms}, {"gpu_ms", sample.gpu_ms}});
+                    {"gpu_wait_ms", sample.gpu_wait_ms}, {"gpu_ms", sample.gpu_ms},
+                    {"command_drain_ms", sample.command_drain_ms},
+                    {"render_callback_ms", sample.render_callback_ms},
+                    {"renderer_cpu", {
+                        {"renderer_total_ms", cpu.renderer_total_ms},
+                        {"renderable_update_ms", cpu.renderable_update_ms},
+                        {"giga_voxel_chunk_streaming_ms", cpu.giga_voxel_chunk_streaming_ms},
+                        {"giga_voxel_lfc_streaming_ms", cpu.giga_voxel_lfc_streaming_ms},
+                        {"giga_voxel_lfc_prepare_ms", cpu.giga_voxel_lfc_prepare_ms},
+                        {"giga_voxel_lfc_resolve_ms", cpu.giga_voxel_lfc_resolve_ms},
+                        {"giga_voxel_lfc_node_pass_ms", cpu.giga_voxel_lfc_node_pass_ms},
+                        {"giga_voxel_lfc_upload_ms", cpu.giga_voxel_lfc_upload_ms},
+                        {"giga_voxel_blas_build_ms", cpu.giga_voxel_blas_build_ms},
+                        {"giga_voxel_blas_size_query_ms", cpu.giga_voxel_blas_size_query_ms},
+                        {"giga_voxel_blas_resource_create_ms", cpu.giga_voxel_blas_resource_create_ms},
+                        {"giga_voxel_blas_as_create_ms", cpu.giga_voxel_blas_as_create_ms},
+                        {"giga_voxel_blas_scratch_create_ms", cpu.giga_voxel_blas_scratch_create_ms},
+                        {"giga_voxel_blas_command_record_ms", cpu.giga_voxel_blas_command_record_ms},
+                        {"giga_voxel_blas_build_count", cpu.giga_voxel_blas_build_count},
+                        {"giga_voxel_cached_instances_ms", cpu.giga_voxel_cached_instances_ms},
+                        {"draw_registry_sync_ms", cpu.draw_registry_sync_ms},
+                        {"draw_transform_upload_ms", cpu.draw_transform_upload_ms},
+                        {"graph_compile_ms", cpu.graph_compile_ms},
+                        {"graph_execute_ms", cpu.graph_execute_ms}
+                    }}});
             }
             return RpcOutcome::Ok({{"samples", std::move(samples)}});
         }

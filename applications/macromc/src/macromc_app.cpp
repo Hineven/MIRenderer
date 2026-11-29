@@ -1205,8 +1205,16 @@ bool MacroMCApp::RenderFrame() {
     }
 
     if (ui_) ui_->RenderTo(builder, backbuffer);
-    auto graph = builder.Compile("MacroMCFrame");
-    graph->Execute(pool_.Raw());
+    mi::TRef<mi::RenderGraph> graph;
+    {
+        mi::RendererViewCpuScope scope(view_->cpu_profile_.graph_compile_ms);
+        graph = builder.Compile("MacroMCFrame");
+    }
+    {
+        mi::RendererViewCpuScope scope(view_->cpu_profile_.graph_execute_ms);
+        graph->Execute(pool_.Raw());
+    }
+    render_ctx_->SetFrameCpuProfile(view_->cpu_profile_);
     // The timestamps of the graph exist after its execution.
     render_ctx_->SetFrameProfiling(graph->GetProfilingContext());
 

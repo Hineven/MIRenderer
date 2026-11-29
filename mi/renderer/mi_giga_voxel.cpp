@@ -1148,7 +1148,8 @@ void GigaVoxel::ClearAllChunks() {
     SetDirty();
 }
 
-void GigaVoxel::BuildDirtyChunkBLAS_Async(DeviceBindlessResourceAllocator * alloc, RHICommandQueueGraphics & queue) {
+void GigaVoxel::BuildDirtyChunkBLAS_Async(DeviceBindlessResourceAllocator * alloc, RHICommandQueueGraphics & queue,
+                                          RendererViewCpuProfile * cpu_profile) {
 
     if (!dirty_ && chunk_blas_dirty_.empty()) return;
 
@@ -1204,15 +1205,35 @@ void GigaVoxel::BuildDirtyChunkBLAS_Async(DeviceBindlessResourceAllocator * allo
                     }
                 };
             }
-            auto sizes = RHI::Get().GetAccelerationStructureBuildSizes({
-                RHIAccelerationStructureType::kBottomLevel,
-                RHIAccelerationStructureBuildFlagBits::kPreferFastTrace,
-                std::span<const RHIASGeometry>(as_geom, num_subchunks),
-                0
-            });
-            if (!blas_slot || blas_slot->GetSize() < sizes.acceleration_structure_size) {
-                blas_slot = RHI::Get().CreateAccelerationStructure(
-                    RHIAccelerationStructureType::kBottomLevel, sizes.acceleration_structure_size);
+            float size_query_ms = 0.0f;
+            RHIAccelerationStructureBuildSizesInfo sizes;
+            {
+                RendererViewCpuScope scope(size_query_ms);
+                sizes = RHI::Get().GetAccelerationStructureBuildSizes({
+                    RHIAccelerationStructureType::kBottomLevel,
+                    RHIAccelerationStructureBuildFlagBits::kPreferFastTrace,
+                    std::span<const RHIASGeometry>(as_geom, num_subchunks),
+                    0
+                });
+            }
+            float resource_create_ms = 0.0f;
+            float as_create_ms = 0.0f;
+            float scratch_create_ms = 0.0f;
+            TRef<RHIBuffer> scratch;
+            {
+                RendererViewCpuScope scope(resource_create_ms);
+                {
+                    RendererViewCpuScope as_scope(as_create_ms);
+                    if (!blas_slot || blas_slot->GetSize() < sizes.acceleration_structure_size) {
+                        blas_slot = RHI::Get().CreateAccelerationStructure(
+                            RHIAccelerationStructureType::kBottomLevel, sizes.acceleration_structure_size);
+                    }
+                }
+                {
+                    RendererViewCpuScope scratch_scope(scratch_create_ms);
+                    scratch = RHI::Get().CreateBuffer(sizes.build_scratch_size,
+                        RHIBufferUsageFlagBits::kAccelerationStructureScratch);
+                }
             }
             auto build_info = RHIAccelerationStructureBuildGeometryInfo{
                 RHIAccelerationStructureType::kBottomLevel,
@@ -1222,21 +1243,31 @@ void GigaVoxel::BuildDirtyChunkBLAS_Async(DeviceBindlessResourceAllocator * allo
                 blas_slot.Raw(),
                 {as_geom, num_subchunks}, {}, {}
             };
-            auto scratch = RHI::Get().CreateBuffer(sizes.build_scratch_size,
-                                                   RHIBufferUsageFlagBits::kAccelerationStructureScratch);
-            queue.AccelerationStructureBarrier(
-                blas_slot.Raw(),
-                RHIPipelineStageFlagBits::kRayTracing | RHIPipelineStageFlagBits::kAccelerationStructureBuild,
-                RHIPipelineStageFlagBits::kAccelerationStructureBuild,
-                RHIGPUAccessFlagBits::kAccelerationStructureRW,
-                RHIGPUAccessFlagBits::kAccelerationStructureRW);
-            queue.BuildAccelerationStructure(build_info, scratch->GetSpan());
-            queue.AccelerationStructureBarrier(
-                blas_slot.Raw(),
-                RHIPipelineStageFlagBits::kAccelerationStructureBuild,
-                RHIPipelineStageFlagBits::kRayTracing | RHIPipelineStageFlagBits::kAccelerationStructureBuild,
-                RHIGPUAccessFlagBits::kAccelerationStructureWrite,
-                RHIGPUAccessFlagBits::kAccelerationStructureRW);
+            float command_record_ms = 0.0f;
+            {
+                RendererViewCpuScope scope(command_record_ms);
+                queue.AccelerationStructureBarrier(
+                    blas_slot.Raw(),
+                    RHIPipelineStageFlagBits::kRayTracing | RHIPipelineStageFlagBits::kAccelerationStructureBuild,
+                    RHIPipelineStageFlagBits::kAccelerationStructureBuild,
+                    RHIGPUAccessFlagBits::kAccelerationStructureRW,
+                    RHIGPUAccessFlagBits::kAccelerationStructureRW);
+                queue.BuildAccelerationStructure(build_info, scratch->GetSpan());
+                queue.AccelerationStructureBarrier(
+                    blas_slot.Raw(),
+                    RHIPipelineStageFlagBits::kAccelerationStructureBuild,
+                    RHIPipelineStageFlagBits::kRayTracing | RHIPipelineStageFlagBits::kAccelerationStructureBuild,
+                    RHIGPUAccessFlagBits::kAccelerationStructureWrite,
+                    RHIGPUAccessFlagBits::kAccelerationStructureRW);
+            }
+            if (cpu_profile) {
+                ++cpu_profile->giga_voxel_blas_build_count;
+                cpu_profile->giga_voxel_blas_size_query_ms += size_query_ms;
+                cpu_profile->giga_voxel_blas_resource_create_ms += resource_create_ms;
+                cpu_profile->giga_voxel_blas_as_create_ms += as_create_ms;
+                cpu_profile->giga_voxel_blas_scratch_create_ms += scratch_create_ms;
+                cpu_profile->giga_voxel_blas_command_record_ms += command_record_ms;
+            }
             // The BLAS makes the node ready for the RT coverage. The next streaming tick resolves again.
             if (FindLFCNode(id)) {
                 ++lfc_streaming_version_;
@@ -1362,14 +1393,21 @@ void GigaVoxelInstance::Update([[maybe_unused]] RendererView * view, [[maybe_unu
     // frame the asset changed. HasDirtyBLAS() short-circuits the common case so
     // the per-frame cost is negligible.
     auto * alloc = Renderer::Get().GetDeviceAllocator();
-    if (giga_voxel_) giga_voxel_->TickChunkStreaming(glm::vec3(view->camera_.position), GetTransform());
-    if (giga_voxel_) giga_voxel_->TickLFCStreaming(view, GetTransform());
+    if (giga_voxel_) {
+        RendererViewCpuScope scope(view->cpu_profile_.giga_voxel_chunk_streaming_ms);
+        giga_voxel_->TickChunkStreaming(glm::vec3(view->camera_.position), GetTransform());
+    }
+    if (giga_voxel_) {
+        RendererViewCpuScope scope(view->cpu_profile_.giga_voxel_lfc_streaming_ms);
+        giga_voxel_->TickLFCStreaming(view, GetTransform());
+    }
     // Local idle cooling runs before the dirty-BLAS build so a demoted chunk's
     // BLAS rebuild sees the new cold range in the same frame.
     if (giga_voxel_) giga_voxel_->TickChunkResidency();
     if (giga_voxel_ && giga_voxel_->HasDirtyBLAS()) {
+        RendererViewCpuScope scope(view->cpu_profile_.giga_voxel_blas_build_ms);
         auto & queue = RHI::Get().GetGraphicsCommandQueue();
-        giga_voxel_->BuildDirtyChunkBLAS_Async(alloc, queue);
+        giga_voxel_->BuildDirtyChunkBLAS_Async(alloc, queue, &view->cpu_profile_);
         SetBLASUpdated(true);
     }
 
@@ -1383,6 +1421,7 @@ void GigaVoxelInstance::Update([[maybe_unused]] RendererView * view, [[maybe_unu
                         || lfc_rt_instances_revision_seen_ != giga_voxel_->lfc_rt_instances_revision_
                         || raster_draw_revision_seen_ != giga_voxel_->raster_draw_revision_
                         || IsTransformDirty())) {
+        RendererViewCpuScope scope(view->cpu_profile_.giga_voxel_cached_instances_ms);
         RebuildCachedInstances();
     }
 

@@ -165,6 +165,8 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
     }
 
     view->InitFrame();
+    view->cpu_profile_.Reset();
+    RendererViewCpuScope total_scope(view->cpu_profile_.renderer_total_ms);
     draw_registry_.AdvanceFrame();
     exports->RegisterResource("radiance", view->radiance_.Raw());
     exports->RegisterResource("overlay", view->overlay_.Raw());
@@ -235,9 +237,12 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
     // (e.g. GigaVoxelInstance rebuilds its cached per-chunk instances with the new
     // transform here). This runs before the TLAS gather below, so IsTransformDirty()
     // is still true here (ClearTransformDirty happens in the gather loop).
-    for (auto & e : all_renderables) {
-        if (e && (e->IsDirty() || e->IsTransformDirty())) {
-            e->Update(view, builder);
+    {
+        RendererViewCpuScope scope(view->cpu_profile_.renderable_update_ms);
+        for (auto & e : all_renderables) {
+            if (e && (e->IsDirty() || e->IsTransformDirty())) {
+                e->Update(view, builder);
+            }
         }
     }
 
@@ -631,8 +636,14 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
 
     // Sync persistent draw records before the legacy emitters. The emitters are
     // switched to this registry in a separate step so their outputs can be compared.
-    draw_registry_adapter_->Sync(all_renderables);
-    Render_UploadGigaVoxelTransforms(view, builder);
+    {
+        RendererViewCpuScope scope(view->cpu_profile_.draw_registry_sync_ms);
+        draw_registry_adapter_->Sync(all_renderables);
+    }
+    {
+        RendererViewCpuScope scope(view->cpu_profile_.draw_transform_upload_ms);
+        Render_UploadGigaVoxelTransforms(view, builder);
+    }
     if (CVar_DrawRegistryEnable.Get()) {
         if (CVar_DrawRegistryGPUCulling.Get() || CVar_SunShadowEnable.Get()
             || CVar_SunShadowDebugCulling.Get() || CVar_SunShadowDebugDepth.Get()) {
