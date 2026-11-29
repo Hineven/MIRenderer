@@ -180,28 +180,44 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
         auto prev_transform = builder.Import(
             device_allocator_->GetPrevRenderableTransformBuffer(),
             RHIGPUAccessFlagBits::kTransferWrite | RHIGPUAccessFlagBits::kShaderRead,
-        RHIPipelineStageFlagBits::kAllGraphics | RHIPipelineStageFlagBits::kRayTracing
+            RHIPipelineStageFlagBits::kAllGraphics | RHIPipelineStageFlagBits::kRayTracing
+            | RHIPipelineStageFlagBits::kCompute | RHIPipelineStageFlagBits::kTransfer
+        );
+        auto curr_world_base = builder.Import(
+            view->scene_->GetDeviceScene()->d_renderable_world_bases_.Raw(),
+            RHIGPUAccessFlagBits::kTransferWrite | RHIGPUAccessFlagBits::kShaderRead,
+            RHIPipelineStageFlagBits::kAllGraphics | RHIPipelineStageFlagBits::kRayTracing
+            | RHIPipelineStageFlagBits::kCompute | RHIPipelineStageFlagBits::kTransfer
+        );
+        auto prev_world_base = builder.Import(
+            device_allocator_->GetPrevRenderableWorldBaseBuffer(),
+            RHIGPUAccessFlagBits::kTransferWrite | RHIGPUAccessFlagBits::kShaderRead,
+            RHIPipelineStageFlagBits::kAllGraphics | RHIPipelineStageFlagBits::kRayTracing
             | RHIPipelineStageFlagBits::kCompute | RHIPipelineStageFlagBits::kTransfer
         );
         auto curr_hash = builder.Import(
             device_allocator_->GetRenderableHashBuffer(),
             RHIGPUAccessFlagBits::kTransferWrite | RHIGPUAccessFlagBits::kShaderRead,
-        RHIPipelineStageFlagBits::kAllGraphics | RHIPipelineStageFlagBits::kRayTracing
+            RHIPipelineStageFlagBits::kAllGraphics | RHIPipelineStageFlagBits::kRayTracing
             | RHIPipelineStageFlagBits::kCompute | RHIPipelineStageFlagBits::kTransfer
         );
         auto prev_hash = builder.Import(
-        device_allocator_->GetPrevRenderableHashBuffer(),
+            device_allocator_->GetPrevRenderableHashBuffer(),
             RHIGPUAccessFlagBits::kTransferWrite | RHIGPUAccessFlagBits::kShaderRead,
             RHIPipelineStageFlagBits::kAllGraphics | RHIPipelineStageFlagBits::kRayTracing
             | RHIPipelineStageFlagBits::kCompute | RHIPipelineStageFlagBits::kTransfer
         );
         builder.AddPass("StageRenderableHistory", RDGPassFlagBits::kNeverCull,
-            [curr_transform, prev_transform, curr_hash, prev_hash]([[maybe_unused]] RDGPass * pass, RHICommandQueueGraphics & queue) {
+            [curr_transform, prev_transform, curr_world_base, prev_world_base, curr_hash, prev_hash](
+                [[maybe_unused]] RDGPass * pass, RHICommandQueueGraphics & queue) {
                 queue.CopyBuffer(curr_transform->GetRHI(), prev_transform->GetRHI());
+                queue.CopyBuffer(curr_world_base->GetRHI(), prev_world_base->GetRHI());
                 queue.CopyBuffer(curr_hash->GetRHI(), prev_hash->GetRHI());
             })
             ->AddBufferH(prev_transform, RHIGPUAccessFlagBits::kTransferWrite)
             ->AddBufferH(curr_transform, RHIGPUAccessFlagBits::kTransferRead)
+            ->AddBufferH(prev_world_base, RHIGPUAccessFlagBits::kTransferWrite)
+            ->AddBufferH(curr_world_base, RHIGPUAccessFlagBits::kTransferRead)
             ->AddBufferH(prev_hash, RHIGPUAccessFlagBits::kTransferWrite)
             ->AddBufferH(curr_hash, RHIGPUAccessFlagBits::kTransferRead);
     }
@@ -236,6 +252,7 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
 
     // Gather renderable common data for upload
     std::vector<glm::mat4x3> renderable_transforms;
+    std::vector<glm::ivec4> renderable_world_bases;
     std::vector<glm::mat4x3> renderable_inverse_transforms;
     std::vector<glm::mat3x3> renderable_normal_transforms;
     std::vector<RenderableHeader> renderable_headers;
@@ -243,19 +260,22 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
     std::vector<uint32_t> renderable_hashes;
     {
         renderable_transforms.reserve(all_renderables.size());
+        renderable_world_bases.reserve(all_renderables.size());
         renderable_inverse_transforms.reserve(all_renderables.size());
         renderable_headers.reserve(all_renderables.size());
         renderable_hashes.reserve(all_renderables.size());
         for (const auto& [i, e] : all_renderables | std::views::enumerate) {
-            glm::mat4x3 to_world {};
+            glm::mat4x3 to_base {};
+            glm::ivec4 world_base {};
             glm::mat4x3 to_local {};
             glm::mat3x3 normal_transform {};
             RenderableHeader renderable_header {};
             uint32_t renderable_hash = 0;
             if (e) {
-                to_world = e->GetTransform().GetToWorldTransformMatrix();
-                to_local = e->GetTransform().GetToLocalTransformMatrix();
-                normal_transform = glm::transpose(glm::inverse(glm::mat3(to_world)));
+                to_base = e->GetBaseTransform().to_base_transform;
+                world_base = glm::ivec4(e->GetBaseTransform().world_base, 0);
+                to_local = glm::mat4x3(e->GetTransform().GetToLocalTransformMatrix());
+                normal_transform = glm::transpose(glm::inverse(glm::mat3(to_base)));
                 renderable_header = e->GetDeviceRenderableHeader();
                 renderable_hash = e->GetHash();
                 if (e->IsVisible()) {
@@ -265,7 +285,8 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
                     }
                 }
             }
-            renderable_transforms.push_back(to_world);
+            renderable_transforms.push_back(to_base);
+            renderable_world_bases.push_back(world_base);
             renderable_inverse_transforms.push_back(to_local);
             renderable_normal_transforms.push_back(normal_transform);
             renderable_headers.push_back(renderable_header);
@@ -278,6 +299,11 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
             RHIGPUAccessFlagBits::kAll, RHIPipelineStageFlagBits::kAll),
         renderable_transforms.data(),
         renderable_transforms.size() * sizeof(glm::mat4x3));
+    view->upload_context_.Add(
+        builder.Import(view->scene_->GetDeviceScene()->d_renderable_world_bases_.Raw(),
+            RHIGPUAccessFlagBits::kAll, RHIPipelineStageFlagBits::kAll),
+        renderable_world_bases.data(),
+        renderable_world_bases.size() * sizeof(glm::ivec4));
     view->upload_context_.Add(
         builder.Import(view->scene_->GetDeviceScene()->d_renderable_inverse_transforms_.Raw(),
             RHIGPUAccessFlagBits::kAll, RHIPipelineStageFlagBits::kAll),
@@ -388,8 +414,7 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
     // Prepare PTLAS build
     {
         auto scene_ds = view->scene_->GetDeviceScene();
-        const glm::vec3 render_origin = view->view_common_params_->SnapPosition;
-        const glm::dvec3 render_origin_d(render_origin);
+        const glm::ivec3 render_origin = view->render_base_;
         should_update_tlas |= !scene_ds->ptlas_render_origin_valid_
             || scene_ds->ptlas_render_origin_ != render_origin;
         uint32_t instance_count = (uint32_t)gathered_instances.size();
@@ -543,25 +568,25 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
                         d.instance_contribution_to_hit_group_index;
                     wi.partition_index = d.partition_index;
                     wi.acceleration_structure = gi.blas->GetDeviceAddress();
-                    // Transform (row-major 3x4).
-                    auto to_world = d.transform.GetToWorldTransformMatrix();
+                    // Transform (row-major 3x4). Integer base subtraction happens
+                    // before the float conversion, including on every re-snap.
+                    const auto to_render = d.transform.GetToRenderTransformMatrix(render_origin);
                     for (int x = 0; x < 4; x++)
                         for (int y = 0; y < 3; y++) {
-                            const double value = static_cast<double>(to_world[x][y])
-                                - (x == 3 ? render_origin_d[y] : 0.0);
-                            wi.transform[y * 4 + x] = static_cast<float>(value);
+                            wi.transform[y * 4 + x] = to_render[x][y];
                         }
 
 #ifdef MI_PTLAS_DISABLE_EXPLICIT_AABB
                     wi.instance_flags = culling_flags;
 #else
                     if (d.partition_index != kPTLASPartitionIndexGlobal && d.explicit_aabb.IsValid()) {
-                        wi.explicit_aabb[0] = static_cast<float>(static_cast<double>(d.explicit_aabb.min.x) - render_origin_d.x);
-                        wi.explicit_aabb[1] = static_cast<float>(static_cast<double>(d.explicit_aabb.min.y) - render_origin_d.y);
-                        wi.explicit_aabb[2] = static_cast<float>(static_cast<double>(d.explicit_aabb.min.z) - render_origin_d.z);
-                        wi.explicit_aabb[3] = static_cast<float>(static_cast<double>(d.explicit_aabb.max.x) - render_origin_d.x);
-                        wi.explicit_aabb[4] = static_cast<float>(static_cast<double>(d.explicit_aabb.max.y) - render_origin_d.y);
-                        wi.explicit_aabb[5] = static_cast<float>(static_cast<double>(d.explicit_aabb.max.z) - render_origin_d.z);
+                        const AABB render_aabb = d.explicit_aabb.ToRender(render_origin);
+                        wi.explicit_aabb[0] = render_aabb.min.x;
+                        wi.explicit_aabb[1] = render_aabb.min.y;
+                        wi.explicit_aabb[2] = render_aabb.min.z;
+                        wi.explicit_aabb[3] = render_aabb.max.x;
+                        wi.explicit_aabb[4] = render_aabb.max.y;
+                        wi.explicit_aabb[5] = render_aabb.max.z;
                         wi.instance_flags = RHIPTLASInstanceFlagBits::kEnableExplicitAABB | culling_flags;
                     } else {
                         // explicit_aabb stays zero (value-init above).
@@ -577,12 +602,10 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
                     wi.instance_contribution_to_hit_group_index = class_index;
                     wi.partition_index = kPTLASPartitionIndexGlobal;
                     wi.acceleration_structure = renderable->GetBLAS()->GetDeviceAddress();
-                    auto to_world = renderable->GetTransform().GetToWorldTransformMatrix();
+                    const auto to_render = renderable->GetBaseTransform().GetToRenderTransformMatrix(render_origin);
                     for (int x = 0; x < 4; x++)
                         for (int y = 0; y < 3; y++) {
-                            const double value = static_cast<double>(to_world[x][y])
-                                - (x == 3 ? render_origin_d[y] : 0.0);
-                            wi.transform[y * 4 + x] = static_cast<float>(value);
+                            wi.transform[y * 4 + x] = to_render[x][y];
                         }
                     wi.instance_flags = culling_flags;
                 }
@@ -609,18 +632,21 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
     // Sync persistent draw records before the legacy emitters. The emitters are
     // switched to this registry in a separate step so their outputs can be compared.
     draw_registry_adapter_->Sync(all_renderables);
+    Render_UploadGigaVoxelTransforms(view, builder);
     if (CVar_DrawRegistryEnable.Get()) {
         if (CVar_DrawRegistryGPUCulling.Get() || CVar_SunShadowEnable.Get()
             || CVar_SunShadowDebugCulling.Get() || CVar_SunShadowDebugDepth.Get()) {
-            const auto item_data = draw_registry_.GetItemCullData();
+            std::vector<DrawItemCullData> item_data;
+            draw_registry_.BuildItemCullData(view->render_base_, item_data);
             if (!item_data.empty()) {
+                const size_t item_data_bytes = item_data.size() * sizeof(DrawItemCullData);
                 ctx.d_draw_item_cull_data = RDGBuffer::Create(
-                    RHIBufferUsageFlagBits::kStorage, item_data.size_bytes());
+                    RHIBufferUsageFlagBits::kStorage, item_data_bytes);
                 ctx.d_draw_item_cull_data->SetName("DrawRegistryItemCullData");
                 // Cull passes are built before the batched upload pass. Their
                 // item mirror therefore needs an earlier, explicitly ordered upload.
                 Helpers::UploadWithRDG(builder, ctx.d_draw_item_cull_data.Raw(),
-                    item_data.data(), item_data.size_bytes());
+                    item_data.data(), item_data_bytes);
             }
         }
         if (!CVar_DrawRegistryGPUCulling.Get()) {

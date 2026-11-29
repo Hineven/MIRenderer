@@ -30,9 +30,10 @@ bool KeyLess(const GigaVoxelLFCNodeKey & a, const GigaVoxelLFCNodeKey & b) {
     return a.base_leaf_coord.x < b.base_leaf_coord.x;
 }
 
-float DistanceToAABB(const AABB & box, const glm::vec3 & point) {
-    const glm::vec3 delta = glm::max(glm::max(box.min - point, point - box.max), glm::vec3(0.0f));
-    return glm::length(delta);
+float DistanceToAABB(const AABB & box, const glm::dvec3 & point) {
+    const glm::dvec3 delta = glm::max(glm::max(glm::dvec3(box.min) - point,
+        point - glm::dvec3(box.max)), glm::dvec3(0.0));
+    return static_cast<float>(glm::length(delta));
 }
 
 bool IsAABBVisible(const AABB & box, const GigaVoxelLFCView & view) {
@@ -45,7 +46,8 @@ bool IsAABBVisible(const AABB & box, const GigaVoxelLFCView & view) {
     right = glm::normalize(right);
     const glm::vec3 up = glm::normalize(glm::cross(right, forward));
 
-    const glm::vec3 center = (box.min + box.max) * 0.5f - view.position;
+    const glm::vec3 center = glm::vec3(
+        (glm::dvec3(box.min) + glm::dvec3(box.max)) * 0.5 - view.position);
     const glm::vec3 extent = (box.max - box.min) * 0.5f;
     const auto projected_radius = [&](const glm::vec3 & axis) {
         return extent.x * glm::abs(axis.x) + extent.y * glm::abs(axis.y) + extent.z * glm::abs(axis.z);
@@ -150,7 +152,7 @@ uint32_t GetGigaVoxelLFCFullChildMask(uint8_t level) {
 }
 
 bool IsGigaVoxelLFCAABBFullyOccluded(
-    const AABB & world_aabb, const GigaVoxelLFCDepthBoundsView & depth) {
+    const WorldAABB & world_aabb, const GigaVoxelLFCDepthBoundsView & depth) {
     if (!world_aabb.IsValid() || depth.dimensions.x == 0 || depth.dimensions.y == 0
         || depth.pyramid.empty()) return false;
     const size_t base_texel_count = static_cast<size_t>(depth.dimensions.x) * depth.dimensions.y;

@@ -28,7 +28,7 @@ Shadow_VS_Out Shadow_VS_Main(
     uint2 RenderableIndex_DescriptorIndex = RenderableIndexAndDescriptorIndexBuffer[InstanceIndex];
     uint RenderableIndex = RenderableIndex_DescriptorIndex.x;
     uint DescriptorIndex = RenderableIndex_DescriptorIndex.y;
-    float3x4 ToWorldTransform = RenderableTransformBuffer[RenderableIndex];
+    float3x4 ToWorldTransform = GetRenderableToWorldTransform(RenderableIndex);
     float3 WorldPosition = mul(ToWorldTransform, float4(Vertex.Position, 1));
     float4 PositionL = mul(LightView.LightWorldToNDC, float4(WorldPosition, 1));
     

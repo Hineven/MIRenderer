@@ -8,8 +8,8 @@
 #include "shared/SharedCulling.hlsl"
 
 struct DrawItemCullData {
-    float4 WorldBoundsMin;
-    float4 WorldBoundsMax;
+    float4 RenderBoundsMin;
+    float4 RenderBoundsMax;
     uint CandidatePassMask;
     uint Active;
     uint Generation;
@@ -88,7 +88,7 @@ bool IsFullyOccludedByHistory(float3 BoundsMin, float3 BoundsMax) {
             (Corner & 1) ? BoundsMax.x : BoundsMin.x,
             (Corner & 2) ? BoundsMax.y : BoundsMin.y,
             (Corner & 4) ? BoundsMax.z : BoundsMin.z);
-        float4 Clip = mul(CullView.HistoryWorldToNDCReversedZ, float4(Point, 1.0f));
+        float4 Clip = mul(CullView.HistoryRenderToNDCReversedZ, float4(Point, 1.0f));
         if (!IsFinite4(Clip) || Clip.w <= 0.0f) return false;
         float3 NDC = Clip.xyz / Clip.w;
         if (any(isnan(NDC)) || any(isinf(NDC))
@@ -153,10 +153,10 @@ void CullDrawBatch(uint DispatchID : SV_DispatchThreadID) {
     if (Valid) {
         DrawItemCullData Item = InItems[Range.ItemId];
         Valid = Item.Active != 0 && (Item.CandidatePassMask & Batch.PassMask) != 0
-            && IsAABBVisible(Item.WorldBoundsMin.xyz, Item.WorldBoundsMax.xyz,
-                CullView.CurrentWorldToNDCReversedZ);
+            && IsAABBVisible(Item.RenderBoundsMin.xyz, Item.RenderBoundsMax.xyz,
+                CullView.CurrentRenderToNDCReversedZ);
         if (Valid && CullView.HistoryValid) {
-            Valid = !IsFullyOccludedByHistory(Item.WorldBoundsMin.xyz, Item.WorldBoundsMax.xyz);
+            Valid = !IsFullyOccludedByHistory(Item.RenderBoundsMin.xyz, Item.RenderBoundsMax.xyz);
         }
     }
     uint FirstInstance = 0;

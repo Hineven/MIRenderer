@@ -98,7 +98,7 @@ void LightPrecomputation_Triangle (uint VertexID : SV_VertexID, uint InstanceID 
     
     MeshLightInstance MLI = LCH_MeshLightInstanceBuffer[MeshLightInstanceIndex];
     MeshLight ML = LCH_MeshLightBuffer[MLI.MeshLightIndex];
-    float3x4 RenderableToWorld = RenderableTransformBuffer[MLI.RenderableIndex];
+    float3x4 RenderableToWorld = GetRenderableToWorldTransform(MLI.RenderableIndex);
 
     uint MeshLightInstanceTriangleIndex = MLI.MeshLightInstanceTriangleOffset + MeshLightLocalTriangleIndex;
     uint MeshLightTriangleIndex = ML.TriangleOffset + MeshLightLocalTriangleIndex;
@@ -240,7 +240,7 @@ void LightPrecomputation_Level (uint VertexID : SV_VertexID, uint InstanceID : S
     // Get the MLI cluster index we want to write to.
     uint MLIRootClusterIndex = MLI.MeshLightInstanceClusterOffset.Offset() + MLLocalRootClusterIndex;
 
-    float3x4 RenderableToWorld = RenderableTransformBuffer[MLI.RenderableIndex];
+    float3x4 RenderableToWorld = GetRenderableToWorldTransform(MLI.RenderableIndex);
     
     StaticMeshHeader MeshHeader = StaticMeshHeaderBuffer[ML.StaticMeshIndex];
     uint DescriptionIndex = MeshHeader.DescriptionOffset + ML.StaticMeshDescriptionIndex;

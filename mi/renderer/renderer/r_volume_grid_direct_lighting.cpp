@@ -59,6 +59,7 @@ BEGIN_SHADER_PARAMETERS(VolumeGridDirectLightingShaderParameters)
     // Renderable Instance
     SHADER_RESOURCE_PARAMETER(StructuredBuffer, RenderableHeaderBuffer)
     SHADER_RESOURCE_PARAMETER(StructuredBuffer, RenderableTransformBuffer)
+    SHADER_RESOURCE_PARAMETER(StructuredBuffer, RenderableWorldBaseBuffer)
     SHADER_RESOURCE_PARAMETER(StructuredBuffer, MaterialHeaderBuffer)
     SHADER_RESOURCE_PARAMETER(StructuredBuffer, StaticMeshHeaderBuffer)
     SHADER_RESOURCE_PARAMETER(StructuredBuffer, GeometryHeaderBuffer)
@@ -187,6 +188,7 @@ void Renderer::Render_ComputeVolumeGridDirectLighting(RendererView *view, Render
     // Renderable Instance
     volume_grid_params->RenderableHeaderBuffer = builder.Import(view->scene_->GetDeviceScene()->d_renderable_headers_.Raw());
     volume_grid_params->RenderableTransformBuffer = builder.Import(view->scene_->GetDeviceScene()->d_renderable_transforms_.Raw());
+    volume_grid_params->RenderableWorldBaseBuffer = builder.Import(view->scene_->GetDeviceScene()->d_renderable_world_bases_.Raw());
     volume_grid_params->MaterialHeaderBuffer = builder.Import(device_allocator_->GetMaterialHeaderBuffer());
     volume_grid_params->StaticMeshHeaderBuffer = builder.Import(device_allocator_->GetStaticMeshHeaderBuffer());
     volume_grid_params->GeometryHeaderBuffer = builder.Import(device_allocator_->GetGeometryHeaderBuffer());

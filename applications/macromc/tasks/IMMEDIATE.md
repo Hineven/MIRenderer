@@ -100,6 +100,16 @@
   * 各标签页只有截图目检，Console 和 Terrain 之外的控件没有逐个操作。scale 取 1 和 2 以外的值没有试。
   * 没有写单元测试。
 
+### RenderSpace 与大世界精度（2026-11-29，实施中）
+
+基线提交为 `421e8b5`。本轮采用 snapped RenderSpace：CPU 保留权威世界状态，GPU 光栅、运动矢量、TAA 和 PTLAS 使用相对当前 render base 的 float 坐标。
+* CPU 表示：`Transform` 的世界位置改为 double，新增 double `WorldAABB`，DrawRegistry 和 CPU culling 使用高精度世界 AABB。局部几何和局部 AABB 继续使用 float。
+* 变换分解：每个 Renderable 维护 `WorldBaseTransform`，包含 int32 世界 base 和 local-to-base 的 float 矩阵。base 取世界平移的整数部分，矩阵保留线性部分和小数平移。光栅与 PTLAS 通过整数 `base - render_base` 消除大坐标，再转换为 float；不能从 float 世界矩阵反推高精度 base。
+* GigaVoxel：区块和 LOD 节点同样保存 `WorldBaseTransform`。持久 DrawItem 记录实例侧变换和实际 `chunk_header_index`，Renderer 以 `DrawItemId` 为行号维护普通 RDG current/previous buffer；光栅 binding 和 visibility payload 携带 DrawItemId，RT 编码保持不变。稳态只上传脏行，历史按行推进，re-snap 不产生变换上传，也不使用 bindless storage buffer。
+* RenderSpace：默认 256 m snap，主视图、阴影和 PTLAS 共用当前 render base。新增 RenderToNDC 等矩阵，GI 原有的 WorldToNDC 入口暂时保留。当前和上一帧的 Renderable 变换都用当前 render base 求 motion vector，re-snap 不重置 TAA；需要跨 origin 保存的位置按 origin delta 重定位。
+* PTLAS：re-snap 时全量重写 instance transform 和显式 AABB，使用既有 inplace update。集中更新需要单独记录 p99 和最慢帧，不能用平均帧时间掩盖。
+* GI 延后：HashGrid、WorldRadianceCache、屏幕/体积 probe 和其他持久 GI 世界坐标索引的迁移、重定位与精度增强不在本轮。GI 暂时保留绝对 WorldPosition 和原 WorldToNDC 路径；光栅 decode 额外保存精确 RenderPosition 供 RenderSpace 路径使用。后续需要单独审计跨 re-snap 的缓存身份和混合版本行为。
+
 ### 其他
 * 待讨论：VC/TFC 共存、LOD 选择、renderer streaming 和 MacroMC 命令契约。
 * 待做：block place / block destroy（测试 chunk update streaming 全线跑通）；VC 区块光栅迁移到 mesh shader（大规模 GPU-driven culling 的前置）；动态天空盒渲染。

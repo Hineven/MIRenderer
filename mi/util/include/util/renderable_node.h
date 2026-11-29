@@ -70,7 +70,7 @@ public:
 private:
     explicit RenderableNode(RenderableNodeRegistry * registry, const std::string& name, uint32_t id);
     static Transform Compose(const Transform& parent, const Transform& local);
-    static glm::mat4 ToMat4(const Transform& t);
+    static glm::dmat4 ToMat4(const Transform& t);
 
     std::string name_;
     RenderableNodeRegistry * registry_ {nullptr};

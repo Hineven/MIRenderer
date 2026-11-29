@@ -14,11 +14,11 @@
 MI_NAMESPACE_BEGIN
 namespace {
 
-inline glm::mat4 ToMat4(const Transform& t) {
-    glm::mat4 scale_m = glm::scale(glm::mat4(1.0f), t.scale);
+inline glm::dmat4 ToMat4(const Transform& t) {
+    glm::dmat4 scale_m = glm::scale(glm::dmat4(1.0), glm::dvec3(t.scale));
     glm::quat q(t.rotation);
-    glm::mat4 rot_m = glm::mat4_cast(q);
-    glm::mat4 trans_m = glm::translate(glm::mat4(1.0f), t.position);
+    glm::dmat4 rot_m = glm::dmat4(glm::mat4_cast(q));
+    glm::dmat4 trans_m = glm::translate(glm::dmat4(1.0), t.position);
     return trans_m * rot_m * scale_m;
 }
 
@@ -413,7 +413,7 @@ void RegisterViewerCommands(ViewerApp& app) {
                 return;
             }
             auto node = app.renderable_node_registry_->GetByIndex(idx);
-            glm::mat4 parent_world = glm::mat4(1.0f);
+            glm::dmat4 parent_world = glm::dmat4(1.0);
             if (node->GetParent()) {
                 parent_world = ToMat4(node->GetParent()->GetWorldTransform());
             }
@@ -422,8 +422,8 @@ void RegisterViewerCommands(ViewerApp& app) {
             target_world.rotation = glm::radians(glm::vec3(vals[3], vals[4], vals[5]));
             target_world.scale    = {vals[6], vals[7], vals[8]};
 
-            glm::mat4 world_m = ToMat4(target_world);
-            glm::mat4 local_m = glm::inverse(parent_world) * world_m;
+            glm::dmat4 world_m = ToMat4(target_world);
+            glm::dmat4 local_m = glm::inverse(parent_world) * world_m;
             Transform local = Transform::FromMatrix(local_m);
             node->SetLocalTransform(local);
             MI_LOG(MIInfraLogType::kInfo, "set_transform applied to renderable {}", idx);

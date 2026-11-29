@@ -203,7 +203,7 @@ struct GigaVoxelLFCDepthBoundsView {
 };
 
 bool IsGigaVoxelLFCAABBFullyOccluded(
-    const AABB & world_aabb, const GigaVoxelLFCDepthBoundsView & depth);
+    const WorldAABB & world_aabb, const GigaVoxelLFCDepthBoundsView & depth);
 
 class GigaVoxelLFCOcclusionQuery {
 public:
@@ -212,7 +212,7 @@ public:
 };
 
 struct GigaVoxelLFCView {
-    glm::vec3 position {};
+    glm::dvec3 position {};
     glm::vec3 forward {0.0f, 0.0f, -1.0f};
     glm::vec3 up {0.0f, 1.0f, 0.0f};
     float tan_half_fov_y = 0.5f;

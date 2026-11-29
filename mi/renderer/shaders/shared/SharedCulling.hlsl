@@ -12,8 +12,8 @@
 MI_SHARED_HLSL_BEGIN
 
 struct CullViewShaderParameters {
-    float4x4 CurrentWorldToNDCReversedZ;
-    float4x4 HistoryWorldToNDCReversedZ;
+    float4x4 CurrentRenderToNDCReversedZ;
+    float4x4 HistoryRenderToNDCReversedZ;
     uint2 HistoryHZBDimensions;
     uint2 HistoryFilmDimensions;
     uint HistoryValid;

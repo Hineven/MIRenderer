@@ -7,6 +7,7 @@
 #include <ranges>
 #include <algorithm>
 #include <cstring>
+#include <unordered_map>
 #include <unordered_set>
 
 #include <renderer/mi_renderer.h>
@@ -34,8 +35,9 @@ public:
         SHADER_RESOURCE_PARAMETER(StructuredBuffer, RenderableIndexAndChunkIndexBuffer)
         // Per-chunk header (the VS reads ChunkOrigin to place chunk-local verts).
         SHADER_RESOURCE_PARAMETER(StructuredBuffer, GigaVoxelChunkHeaderBuffer)
-        // Per-GigaVoxelInstance transform (renderable-local -> world).
-        SHADER_RESOURCE_PARAMETER(StructuredBuffer, RenderableTransformBuffer)
+        // Renderable asset metadata, used by the masked material path.
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, RenderableHeaderBuffer)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, GigaVoxelChunkTransformBuffer)
 
         // GigaVoxelVertex position attribute.
         SHADER_VERTEX_BUFFER(sizeof(GigaVoxelVertex), VertexBuffer)
@@ -66,10 +68,10 @@ public:
         SHADER_UNIFORM_BUFFER(ViewCommonShaderParameters, View)
         SHADER_RESOURCE_PARAMETER(StructuredBuffer, RenderableIndexAndChunkIndexBuffer)
         SHADER_RESOURCE_PARAMETER(StructuredBuffer, GigaVoxelChunkHeaderBuffer)
-        SHADER_RESOURCE_PARAMETER(StructuredBuffer, RenderableTransformBuffer)
         // Read by the PS only: the renderable's asset leads to the atlas, the
         // subchunk metadata and the material table to the triangle and its tile.
         SHADER_RESOURCE_PARAMETER(StructuredBuffer, RenderableHeaderBuffer)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, GigaVoxelChunkTransformBuffer)
         SHADER_RESOURCE_PARAMETER(StructuredBuffer, GigaVoxelHeaderBuffer)
         SHADER_RESOURCE_PARAMETER(StructuredBuffer, GigaVoxelVertexBuffer)
         SHADER_RESOURCE_PARAMETER(StructuredBuffer, GigaVoxelIndexBuffer)
@@ -96,6 +98,89 @@ public:
 
 IMPLEMENT_RDG_GRAPHICS_SHADER(DrawGigaVoxelMaskedShader,
     "mi/renderer/shaders/DrawGigaVoxel.hlsl", "DrawGigaVoxelVCVS", "DrawGigaVoxelMaskedPS");
+
+// =============================================================================
+// Publish DrawItemId-indexed transforms through ordinary RDG resources.
+// =============================================================================
+void Renderer::Render_UploadGigaVoxelTransforms(RendererView * view, RenderGraphBuilder & builder) {
+    const size_t row_count = draw_registry_.GetGigaVoxelTransformRowCount();
+    if (row_count == 0) return;
+    const auto current_dirty = draw_registry_.GetDirtyGigaVoxelTransformRows();
+    const auto previous_dirty = draw_registry_.GetDirtyPrevGigaVoxelTransformRows();
+    const bool grow = row_count > giga_voxel_draw_transform_capacity_;
+    if (!grow && current_dirty.empty() && previous_dirty.empty()) return;
+
+    if (grow) {
+        const size_t new_capacity = std::max(row_count,
+            giga_voxel_draw_transform_capacity_ ? giga_voxel_draw_transform_capacity_ * 2 : size_t{1024});
+        giga_voxel_draw_transform_capacity_ = new_capacity;
+        giga_voxel_draw_transforms_buffer_ = RHI::Get().CreateBuffer(
+            new_capacity * sizeof(GigaVoxelChunkBaseTransform), RHIBufferUsageFlagBits::kStorage);
+        giga_voxel_draw_transforms_buffer_->SetName("GigaVoxelDrawItemTransforms");
+        prev_giga_voxel_draw_transforms_buffer_ = RHI::Get().CreateBuffer(
+            new_capacity * sizeof(GigaVoxelChunkBaseTransform), RHIBufferUsageFlagBits::kStorage);
+        prev_giga_voxel_draw_transforms_buffer_->SetName("PrevGigaVoxelDrawItemTransforms");
+    }
+
+    auto current_buffer = builder.Import(giga_voxel_draw_transforms_buffer_.Raw());
+    auto previous_buffer = builder.Import(prev_giga_voxel_draw_transforms_buffer_.Raw());
+    const auto & items = draw_registry_.GetItems();
+    const auto & transforms = draw_registry_.GetGigaVoxelTransforms();
+    const auto & previous_transforms = draw_registry_.GetPrevGigaVoxelTransforms();
+    const auto make_row = [&](DrawItemId row, const WorldBaseTransform & transform) {
+        return GigaVoxelChunkBaseTransform {
+            transform.to_base_transform, transform.world_base, items[row].desc.source_header_id};
+    };
+
+    // BatchedUploadContext reads its source spans in Fire(), after this function
+    // returns. Frame allocations keep every staged row alive until that copy.
+    constexpr size_t kStagingRowsPerBlock = 4096;
+    if (grow) {
+        const auto upload_full = [&](RDGBuffer * buffer, std::span<const WorldBaseTransform> source) {
+            for (size_t begin = 0; begin < row_count; begin += kStagingRowsPerBlock) {
+                const size_t count = std::min(kStagingRowsPerBlock, row_count - begin);
+                auto * staged = static_cast<GigaVoxelChunkBaseTransform *>(view->temp_allocator_.Allocate(
+                    count * sizeof(GigaVoxelChunkBaseTransform)));
+                for (size_t i = 0; i < count; ++i) {
+                    const DrawItemId row = static_cast<DrawItemId>(begin + i);
+                    const auto source_type = items[row].desc.source_type;
+                    if (source_type == DrawSourceType::kGigaVoxelExactChunk
+                        || source_type == DrawSourceType::kGigaVoxelLFCNode) {
+                        staged[i] = make_row(row, source[row]);
+                    } else {
+                        staged[i] = {};
+                    }
+                }
+                view->upload_context_.Add(buffer, staged,
+                    count * sizeof(GigaVoxelChunkBaseTransform),
+                    begin * sizeof(GigaVoxelChunkBaseTransform));
+            }
+        };
+        upload_full(current_buffer, transforms);
+        upload_full(previous_buffer, previous_transforms);
+    } else {
+        const auto upload_dirty = [&](RDGBuffer * buffer, std::span<const WorldBaseTransform> source,
+                                      std::span<const DrawItemId> rows) {
+            for (size_t begin = 0; begin < rows.size(); begin += kStagingRowsPerBlock) {
+                const size_t count = std::min(kStagingRowsPerBlock, rows.size() - begin);
+                auto * staged = static_cast<GigaVoxelChunkBaseTransform *>(view->temp_allocator_.Allocate(
+                    count * sizeof(GigaVoxelChunkBaseTransform)));
+                for (size_t i = 0; i < count; ++i) {
+                    const DrawItemId row = rows[begin + i];
+                    staged[i] = make_row(row, source[row]);
+                }
+                for (size_t i = 0; i < count; ++i) {
+                    const DrawItemId row = rows[begin + i];
+                    view->upload_context_.Add(buffer, &staged[i], sizeof(staged[i]),
+                        static_cast<size_t>(row) * sizeof(staged[i]));
+                }
+            }
+        };
+        upload_dirty(current_buffer, transforms, current_dirty);
+        upload_dirty(previous_buffer, previous_transforms, previous_dirty);
+    }
+    draw_registry_.ConsumeGigaVoxelTransformUploads();
+}
 
 // =============================================================================
 // build per-subchunk indirect draw commands.
@@ -146,7 +231,7 @@ void Renderer::Render_PrepareGigaVoxel(RendererView * view, [[maybe_unused]] Ren
                     uint32_t chunk_header = UINT32_MAX;
                     std::memcpy(&chunk_header,
                         batch->binding_table.data() + static_cast<size_t>(range->binding_id) * batch->binding_stride
-                            + sizeof(uint32_t), sizeof(uint32_t));
+                            + 3 * sizeof(uint32_t), sizeof(uint32_t));
                     data.lod_debug_rows.emplace_back(chunk_header,
                         item.desc.lod_level >= 0 ? static_cast<uint32_t>(item.desc.lod_level) : 0xFu);
                     break;
@@ -179,7 +264,7 @@ void Renderer::Render_PrepareGigaVoxel(RendererView * view, [[maybe_unused]] Ren
             const uint32_t first_output = pipeline == 0 ? 0 : opaque_capacity;
             view->upload_context_.Add(data.d_renderable_chunk_indices.Raw(), batch->binding_table.data(),
                 batch->binding_table.size(), static_cast<size_t>(first_output) * sizeof(uint32_t) * 4);
-            Render_CullDrawBatch(builder, view->main_cull_view_, *batch, ctx.d_draw_item_cull_data.Raw(),
+            Render_CullDrawBatch(builder, view->main_cull_view_, view->render_base_, *batch, ctx.d_draw_item_cull_data.Raw(),
                 data.d_draw_commands.Raw(), data.d_draw_command_counts.Raw(),
                 first_output, pipeline, first_output);
         }
@@ -228,9 +313,12 @@ void Renderer::Render_PrepareGigaVoxel(RendererView * view, [[maybe_unused]] Ren
                 auto & header = data.draw_invocation_sorting_headers[output_index];
                 if (batch->binding_stride == sizeof(uint32_t) * 4
                     && batch->binding_table.size() >= (static_cast<size_t>(binding_id) + 1) * batch->binding_stride) {
-                    std::memcpy(&header.renderable_index,
-                        batch->binding_table.data() + static_cast<size_t>(binding_id) * batch->binding_stride,
-                        sizeof(uint32_t) * 3);
+                    const auto * binding = reinterpret_cast<const uint32_t *>(
+                        batch->binding_table.data() + static_cast<size_t>(binding_id) * batch->binding_stride);
+                    header.renderable_index = binding[0];
+                    header.draw_item_id = binding[1];
+                    header.subchunk_index = binding[2];
+                    header.global_chunk_index = binding[3];
                 }
                 header.indirect_command.first_instance = output_index;
                 const DrawRangeId range_id = batch->ranges_by_binding[binding_id];
@@ -261,9 +349,9 @@ void Renderer::Render_PrepareGigaVoxel(RendererView * view, [[maybe_unused]] Ren
         for (auto [i, header] : std::views::enumerate(data.draw_invocation_sorting_headers)) {
             data.draw_indirect_commands.push_back(header.indirect_command);
             renderable_chunk[i * 4] = header.renderable_index;
-            renderable_chunk[i * 4 + 1] = header.global_chunk_index;
+            renderable_chunk[i * 4 + 1] = header.draw_item_id;
             renderable_chunk[i * 4 + 2] = header.subchunk_index;
-            renderable_chunk[i * 4 + 3] = 0;
+            renderable_chunk[i * 4 + 3] = header.global_chunk_index;
         }
         view->upload_context_.Add(data.d_draw_commands.Raw(), data.draw_indirect_commands.data(),
             sizeof(RHIDrawIndexedIndirectCommand) * command_capacity);
@@ -285,6 +373,17 @@ void Renderer::Render_PrepareGigaVoxel(RendererView * view, [[maybe_unused]] Ren
         return;
     }
     // TODO per-subchunk culling for VC.
+    // The legacy emitter still consumes the persistent items, but builds its
+    // instance/chunk lookup once instead of scanning items per subchunk.
+    std::unordered_map<uint64_t, DrawItemId> draw_items_by_source;
+    for (const auto & item : draw_registry_.GetItems()) {
+        if (item.retired || item.desc.source_header_id == UINT32_MAX
+            || (item.desc.source_type != DrawSourceType::kGigaVoxelExactChunk
+                && item.desc.source_type != DrawSourceType::kGigaVoxelLFCNode)) continue;
+        const uint64_t key = (static_cast<uint64_t>(item.desc.instance_id) << 32)
+            | item.desc.source_header_id;
+        draw_items_by_source[key] = item.id;
+    }
     // The subchunks that hold a non-opaque triangle are appended after the opaque ones.
     std::vector<GigaVoxelDrawHeader> masked_headers;
     auto SpawnDraws = [&] {
@@ -315,8 +414,16 @@ void Renderer::Render_PrepareGigaVoxel(RendererView * view, [[maybe_unused]] Ren
                     cmd.index_count = subchunk.index_count;
 
                     GigaVoxelDrawHeader hdr {};
+                    const uint64_t source_key = (static_cast<uint64_t>(renderable_index) << 32)
+                        | h.chunk_header_index;
+                    const auto draw_item = draw_items_by_source.find(source_key);
+                    if (draw_item == draw_items_by_source.end()) {
+                        mi_assert(false, "GigaVoxel draw source has no persistent DrawItem.");
+                        return;
+                    }
                     hdr.renderable_index = renderable_index;
                     hdr.global_chunk_index = h.chunk_header_index;
+                    hdr.draw_item_id = draw_item->second;
                     hdr.subchunk_index = subchunk.subchunk_index;
                     hdr.indirect_command = cmd;
                     if (subchunks[subchunk.subchunk_index].opaque) {
@@ -359,9 +466,9 @@ void Renderer::Render_PrepareGigaVoxel(RendererView * view, [[maybe_unused]] Ren
             h.indirect_command.first_instance = (uint32_t)i;
             data.draw_indirect_commands.push_back(h.indirect_command);
             renderable_chunk[i * 4] = h.renderable_index;
-            renderable_chunk[i * 4 + 1] = h.global_chunk_index;
+            renderable_chunk[i * 4 + 1] = h.draw_item_id;
             renderable_chunk[i * 4 + 2] = h.subchunk_index;
-            renderable_chunk[i * 4 + 3] = 0;
+            renderable_chunk[i * 4 + 3] = h.global_chunk_index;
         }
         auto size = sizeof(RHIDrawIndexedIndirectCommand) * data.draw_indirect_commands.size();
         view->upload_context_.Add(data.d_draw_commands.Raw(), data.draw_indirect_commands.data(), size);
@@ -407,10 +514,12 @@ void Renderer::Render_DrawGigaVoxelVC(RendererView * view, RenderGraphBuilder & 
         auto params = builder.Allocate<DrawGigaVoxelVCShader::Params>();
         params->View = view->view_common_params_;
         params->RenderableIndexAndChunkIndexBuffer = data.d_renderable_chunk_indices.Raw();
-        // Per-chunk header + per-GigaVoxelInstance transform
+        // Geometry headers and DrawItemId-indexed transform rows.
         params->GigaVoxelChunkHeaderBuffer = builder.Import(heap->GetGPUChunkHeaderBuffer());
-        params->RenderableTransformBuffer = builder.Import(
-            view->scene_->GetDeviceScene()->d_renderable_transforms_.Raw());
+        params->RenderableHeaderBuffer = builder.Import(
+            view->scene_->GetDeviceScene()->d_renderable_headers_.Raw());
+        params->GigaVoxelChunkTransformBuffer = giga_voxel_draw_transforms_buffer_
+            ? builder.Import(giga_voxel_draw_transforms_buffer_.Raw()) : nullptr;
 
         params->Visibility = view->g_buffer_->G_visibility_.Raw();
         params->Visibility.load_op = RHILoadOpType::kLoad;
@@ -454,10 +563,10 @@ void Renderer::Render_DrawGigaVoxelVC(RendererView * view, RenderGraphBuilder & 
     masked_params->View = view->view_common_params_;
     masked_params->RenderableIndexAndChunkIndexBuffer = data.d_renderable_chunk_indices.Raw();
     masked_params->GigaVoxelChunkHeaderBuffer = builder.Import(heap->GetGPUChunkHeaderBuffer());
-    masked_params->RenderableTransformBuffer = builder.Import(
-        view->scene_->GetDeviceScene()->d_renderable_transforms_.Raw());
     masked_params->RenderableHeaderBuffer = builder.Import(
         view->scene_->GetDeviceScene()->d_renderable_headers_.Raw());
+    masked_params->GigaVoxelChunkTransformBuffer = giga_voxel_draw_transforms_buffer_
+        ? builder.Import(giga_voxel_draw_transforms_buffer_.Raw()) : nullptr;
     masked_params->GigaVoxelHeaderBuffer = builder.Import(device_allocator_->GetGigaVoxelHeaderBuffer());
     masked_params->GigaVoxelVertexBuffer = builder.Import(gpu_vbuf);
     masked_params->GigaVoxelIndexBuffer = builder.Import(gpu_ibuf);

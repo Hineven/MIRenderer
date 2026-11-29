@@ -27,7 +27,7 @@ EvaluatedAreaLight EvaluateLight(AreaLight Light, out bool bActive) {
     uint2 GeometryMaterial = StaticMeshDescriptionBuffer[DescriptionIndex];
     uint PrimitiveIndex = Light.PrimitiveIndex;
     // TODO monitor light changes
-    float3x4 ToWorldTransform = RenderableTransformBuffer[RenderableIndex];
+    float3x4 ToWorldTransform = GetRenderableToWorldTransform(RenderableIndex);
     GeometryHeader Geometry = GeometryHeaderBuffer[GeometryMaterial.x];
     uint VertexOffset = Geometry.VertexOffset;
     uint IndexOffset = Geometry.IndexOffset + PrimitiveIndex * 3;

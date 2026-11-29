@@ -31,7 +31,7 @@ uint4 Visibility (128bit):
 - `RenderableIndex` 占 20bit（decode 掩码 `x & 0xFFFFFu`），`Scene::kMaxNumRenderables` 上限受此约束。
 - `RenderableType` 直接进 x 高 12bit（值来自 `MI_RENDERABLE_TYPE_*` 宏，RDGShader 按光追类注册序注入），decode 无需先查 `RenderableHeaderBuffer`。
 - `StaticMesh` payload：`y[7:0] = DescriptorIndex`（≤ `kMaxNumGeometries = 256`）、`y[31:8] = PrimitiveIndex`（24bit）、`z/w = Bary.y/.z`（f32）。
-- `GigaVoxel` payload：`y = GlobalChunkIndex`（`GigaVoxelChunkHeaderBuffer` 行号）、`z[15:0] = chunk-local PrimitiveIndex`、`z[31:16] = f16(Bary.y)`、`w[15:0] = f16(Bary.z)`、`w[31:16] = 0`。
+- `GigaVoxel` payload：`y = DrawItemId`（普通 transform buffer 行号，行内保存 `chunk_header_index`）、`z[15:0] = subchunk-local PrimitiveIndex`、`z[31:16] = f16(Bary.y)`、`w[15:0] = f16(Bary.z)`、`w[31:16] = SubchunkIndex`。
 - 注意 RT 的 `InstanceCustomIndex` 是独立的 **24bit** 字段，与 visibility 的 20bit **不对齐**：StaticMesh/VolumeGrid 用满 24bit 存 plain RenderableIndex，GigaVoxel 编码 `[RTHeaderIndex:8][chunk_header_index:16]`（见 `SharedGigaVoxel.hlsl`）。
 
 ### 1.2 目标
@@ -330,6 +330,6 @@ DecodeVisibility(pixel):
 | `mi/renderer/include/renderer/mi_scene.h` | `kMaxNumRenderablesMax = 1 << 20`（visibility x[19:0] 容量上限，实际限 `kMaxNumRenderables = 4096`） |
 | `mi/renderer/shaders/DrawStaticMeshes.hlsl` DrawDeferredStaticMeshesVS/PS | 打包 `x = (RenderableIndex & 0xFFFFFu) \| (MI_RENDERABLE_TYPE_* << 20)`；PS 写 `y = DescriptorIndex(8) \| PrimitiveIndex(24)<<8`，`z/w = Bary.y/.z` |
 | `mi/renderer/shaders/DrawStaticMeshes.hlsl` DecodeVisibility | `RenderableIndex = x & 0xFFFFFu; Type = (x >> 20) & 0xFFFu`；按 Type switch，StaticMesh / GigaVoxel 各自解码 payload |
-| `mi/renderer/shaders/DrawGigaVoxel.hlsl` DrawGigaVoxelVCPS | GigaVoxel payload：`y = GlobalChunkIndex`，`z = (ChunkPrimitiveIndex \| f16(Bary.y)<<16)`，`w = f16(Bary.z)`（w 高 16 位保持 0） |
+| `mi/renderer/shaders/DrawGigaVoxel.hlsl` DrawGigaVoxelVCPS | GigaVoxel payload：`y = DrawItemId`，`z = (ChunkPrimitiveIndex \| f16(Bary.y)<<16)`，`w = f16(Bary.z) \| (SubchunkIndex<<16)`；transform 行保存实际 `chunk_header_index` |
 | `mi/renderer/include/renderer/mi_renderable.h` | RT `InstanceCustomIndex`（24bit）契约按类型定义：StaticMesh/VolumeGrid = plain RenderableIndex；GigaVoxel = `[RTHeaderIndex:8][chunk_header_index:16]`（编码见 `mi_giga_voxel.cpp` `GigaVoxelInstance::RebuildCachedInstances`，解码见 `SharedGigaVoxel.hlsl`） |
 | `mi/renderer/include/renderer/mi_static_mesh.h` | `kMaxNumGeometries = 256`（8bit DescriptorIndex，位于 payload y[7:0]） |

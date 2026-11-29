@@ -6,7 +6,7 @@
 // gigavoxel_visibility_buffer.md §3.2) for the DecodeVisibility pass.
 //
 // Payload encoding (96bit, y/z/w):
-//   y      = GlobalChunkIndex
+//   y      = DrawItemIndex (transform row; the row stores GlobalChunkIndex)
 //   z[15:0]= PrimitiveIndex (subchunk-local), z[31:16] = f16(Bary.y)
 //   w[15:0]= f16(Bary.z), w[31:16] = SubchunkIndex
 //
@@ -43,17 +43,17 @@ StructuredBuffer<uint4> RenderableIndexAndChunkIndexBuffer;
 // Per-chunk geometry header (one row per chunk). The VS reads ChunkOrigin from
 // it to place chunk-local vertices into renderable-local space.
 StructuredBuffer<GigaVoxelChunkHeader> GigaVoxelChunkHeaderBuffer;
-// Per-GigaVoxelInstance transform (renderable-local -> world). The decode path
-// applies this same row, and the per-chunk TLAS instance transform includes it
-// for RT; the raster VS must match both or depth/visibility diverge from the
-// decoded surface.
-StructuredBuffer<float3x4> RenderableTransformBuffer;
+// Renderable asset metadata, used by the masked material path.
+StructuredBuffer<RenderableHeader> RenderableHeaderBuffer;
+// Ordinary RDG-tracked transform rows indexed by the persistent DrawItemId.
+StructuredBuffer<GigaVoxelChunkBaseTransform> GigaVoxelChunkTransformBuffer;
 
 struct DrawGigaVoxelVCVSOut {
     float4 Position : SV_POSITION;
     uint   RenderableIndexType : TEXCOORD0; // RenderableIndex(20) | RenderableType(12)<<20
     uint   GlobalChunkIndex : TEXCOORD1;
     uint   SubchunkIndex : TEXCOORD2;
+    uint   DrawItemIndex : TEXCOORD3;
 };
 
 DrawGigaVoxelVCVSOut DrawGigaVoxelVCVS (
@@ -67,21 +67,24 @@ DrawGigaVoxelVCVSOut DrawGigaVoxelVCVS (
     uint InstanceIndex = VS_INSTANCE_INDEX;
     uint4 RenderableChunk = RenderableIndexAndChunkIndexBuffer[InstanceIndex];
     uint RenderableIndex = RenderableChunk.x;
-    uint GlobalChunkIndex = RenderableChunk.y;
+    uint DrawItemIndex = RenderableChunk.y;
     uint SubchunkIndex = RenderableChunk.z;
+    uint GlobalChunkIndex = RenderableChunk.w;
 
-    // world = instance transform * (chunk-local position + ChunkOrigin); the
-    // decode and RT paths compose the same transform (see the buffers above).
-    float3 ChunkOrigin = GigaVoxelChunkHeaderBuffer[GlobalChunkIndex].ChunkOrigin;
-    float3x4 ShellToWorld = RenderableTransformBuffer[RenderableIndex];
-    float3 WorldPosition = TransformPoint(ShellToWorld, Position + ChunkOrigin);
-    float4 PositionW = mul(View.Camera.WorldToNDC_ReversedZ, float4(WorldPosition, 1));
+    // The DrawItem row preserves integer world bases for every chunk and LOD
+    // node. Subtract bases before converting the translation to float.
+    const GigaVoxelChunkBaseTransform ChunkTransform =
+        GigaVoxelChunkTransformBuffer[DrawItemIndex];
+    const float3x4 ChunkToRender = GetGigaVoxelChunkToRenderTransform(ChunkTransform, View.RenderBase);
+    const float3 RenderPosition = TransformPoint(ChunkToRender, Position);
+    const float4 PositionW = mul(View.Camera.RenderToNDC_ReversedZ, float4(RenderPosition, 1));
 
     DrawGigaVoxelVCVSOut Output = (DrawGigaVoxelVCVSOut)0;
     Output.Position = PositionW;
     Output.RenderableIndexType = (RenderableIndex & 0xFFFFFu) | (MI_RENDERABLE_TYPE_GigaVoxel << 20);
     Output.GlobalChunkIndex = GlobalChunkIndex;
     Output.SubchunkIndex = SubchunkIndex;
+    Output.DrawItemIndex = DrawItemIndex;
     return Output;
 }
 
@@ -96,7 +99,7 @@ uint4 EncodeGigaVoxelVCVisibility (
     uint BaryZF16 = f32tof16(Barycentrics.z) & 0xFFFFu;
     return uint4(
         Input.RenderableIndexType,
-        Input.GlobalChunkIndex,
+        Input.DrawItemIndex,
         (ChunkPrimitiveIndex & 0xFFFFu) | (BaryYF16 << 16),
         BaryZF16 | (Input.SubchunkIndex << 16)
     );
@@ -133,7 +136,6 @@ DrawGigaVoxelVCPSOut DrawGigaVoxelVCPS (
 // shows the far leaves from their back; DecodeVisibility turns the normal of
 // such a pixel to the viewer.
 // =============================================================================
-StructuredBuffer<RenderableHeader> RenderableHeaderBuffer;
 StructuredBuffer<GigaVoxelHeader> GigaVoxelHeaderBuffer;
 StructuredBuffer<GigaVoxelVertex> GigaVoxelVertexBuffer;
 StructuredBuffer<uint> GigaVoxelIndexBuffer;

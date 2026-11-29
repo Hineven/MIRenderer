@@ -114,7 +114,7 @@ struct VisibleSet {
 };
 
 // Conservative AABB/frustum test shared by the CPU reference path and smoke checks.
-bool IsDrawItemAABBVisible(const AABB & world_bounds, const CullViewState & view_state);
+bool IsDrawItemAABBVisible(const WorldAABB & world_bounds, const CullViewState & view_state);
 
 // Reference implementation for validating adapters and future GPU culling.
 // History HiZ is deliberately not consumed by this frustum-only reference.

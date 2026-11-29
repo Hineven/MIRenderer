@@ -56,7 +56,7 @@ public:
 
     void CreateResources();
     SunShadowRasterState BuildLevelRasterState(uint32_t level, const CullViewState & main_view,
-        const glm::vec3 & light_travel_direction, const AABB & caster_bounds) const;
+        const glm::vec3 & light_travel_direction, const WorldAABB & caster_bounds) const;
     bool NeedsLevelRaster(uint32_t level, const SunShadowRasterState & state,
         uint64_t sun_direction_revision, uint64_t geometry_revision) const;
     uint32_t SelectLevelToRaster(uint64_t frame_index) const;

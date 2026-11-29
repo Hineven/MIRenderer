@@ -297,6 +297,8 @@ public:
 
         SHADER_RESOURCE_PARAMETER(PartitionedAccelerationStructure, PTLAS)
         SHADER_RESOURCE_PARAMETER(StructuredBuffer, RenderableHeaderBuffer)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, RenderableTransformBuffer)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, RenderableWorldBaseBuffer)
         SHADER_RESOURCE_PARAMETER(StructuredBuffer, StaticMeshDescriptionBuffer)
         SHADER_RESOURCE_PARAMETER(StructuredBuffer, GeometryHeaderBuffer)
         SHADER_RESOURCE_PARAMETER(StructuredBuffer, StaticMeshHeaderBuffer)
@@ -393,6 +395,8 @@ void Renderer::Render_HardwareVisibilityRayTracing(
 
     params->PTLAS = view->scene_->GetDeviceScene()->PTLAS_.Raw();
     params->RenderableHeaderBuffer = builder.Import(view->scene_->GetDeviceScene()->d_renderable_headers_.Raw());
+    params->RenderableTransformBuffer = builder.Import(view->scene_->GetDeviceScene()->d_renderable_transforms_.Raw());
+    params->RenderableWorldBaseBuffer = builder.Import(view->scene_->GetDeviceScene()->d_renderable_world_bases_.Raw());
     params->StaticMeshDescriptionBuffer = builder.Import(device_allocator_->GetStaticMeshDescriptionUberBuffer()->GetRHI());
     params->GeometryHeaderBuffer = builder.Import(device_allocator_->GetGeometryHeaderBuffer());
     params->StaticMeshHeaderBuffer = builder.Import(device_allocator_->GetStaticMeshHeaderBuffer());

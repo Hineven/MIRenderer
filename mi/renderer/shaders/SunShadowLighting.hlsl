@@ -21,7 +21,7 @@ ConstantBuffer<HybridTracingUB> HybridTracing_UB;
 Texture2D<float> G_DepthTexture;
 Texture2D<float4> G_NormalTexture;
 Texture2D<uint> G_GeometryNormal;
-Texture2D<float4> G_WorldPosition;
+Texture2D<float4> G_RenderPosition;
 Texture2D<float> G_HiZBuffer;
 Texture2D<float> G_HistoryDepthTexture;
 Texture2D<uint> G_FlagsTexture;
@@ -91,12 +91,12 @@ void SpawnSunShadowRays(uint2 GroupID : SV_GroupID, uint2 LocalID : SV_GroupThre
         InterlockedAdd(RWSunShadowStats[SUN_SHADOW_STATS_RAY_OVERFLOW], 1u);
         return;
     }
-    const float3 WorldPosition = G_WorldPosition.Load(uint3(PixelIndex, 0)).xyz;
+    const float3 RenderPosition = G_RenderPosition.Load(uint3(PixelIndex, 0)).xyz;
     const float3 GeometryNormal = UnpackGeometryNormal(
         G_GeometryNormal.Load(uint3(PixelIndex, 0)).x);
     const float3 OffsetNormal = dot(GeometryNormal, Direction) >= 0.0f
         ? GeometryNormal : -GeometryNormal;
-    const float3 ToReceiver = WorldPosition - View.Camera.Position;
+    const float3 ToReceiver = RenderPosition - View.Camera.RenderPosition;
     const bool CameraNear = dot(ToReceiver, ToReceiver)
         < SunShadow_UB.CameraNearDistance * SunShadow_UB.CameraNearDistance;
     const bool FullRT = (SunShadow_UB.Flags & SUN_SHADOW_LIGHTING_FULL_RT) != 0;
@@ -104,8 +104,7 @@ void SpawnSunShadowRays(uint2 GroupID : SV_GroupID, uint2 LocalID : SV_GroupThre
     const bool MapNear = (SunShadow_UB.Flags & SUN_SHADOW_LIGHTING_MAP_NEAR) != 0;
     const bool BypassMap = FullRT && !DualRT && !MapNear;
     const bool TraceNear = !BypassMap && CameraNear && !MapNear;
-    RWSunShadowRayOriginBuffer[RayIndex] = OffsetRayOrigin(
-        WorldPosition, OffsetNormal, View.SnapPosition);
+    RWSunShadowRayOriginBuffer[RayIndex] = OffsetRayOrigin(RenderPosition, OffsetNormal);
     RWSunShadowRayDirectionBuffer[RayIndex] = Direction;
     RWSunShadowRayStateBuffer[RayIndex] = PackRayToTraceState(0.0f, false);
     RWSunShadowRayTMaxBuffer[RayIndex] = SunShadow_UB.MaxDistance;
@@ -137,7 +136,7 @@ void ScreenSpaceTraceSunShadowRays(uint DispatchID : SV_DispatchThreadID) {
         InterlockedAdd(RWSunShadowStats[SUN_SHADOW_STATS_SSRT_RAY], WaveRayCount);
     }
 
-    const float3 Origin = RWSunShadowRayOriginBuffer[RayIndex] + View.SnapPosition;
+    const float3 Origin = RWSunShadowRayOriginBuffer[RayIndex];
     const float3 Direction = RWSunShadowRayDirectionBuffer[RayIndex];
     const float TraceTMax = RWSunShadowRayTMaxBuffer[RayIndex];
     bool Hit = false;
@@ -151,10 +150,10 @@ void ScreenSpaceTraceSunShadowRays(uint DispatchID : SV_DispatchThreadID) {
             View.Camera, G_DepthTexture, G_HiZBuffer, G_FlagsTexture, OrFlagsTexture,
             PointBorder1Sampler, Origin, Direction, TraceTMax,
             40, HybridTracing_UB.SSRT_RelativeTexelThickness, 0, false,
-            Hit, HitUVZ, LastVisibleUVZ, HitTileZ, LastValidUVZ);
-        const float3 HitWorldPosition = RecoverWorldPositionNDC2(View.Camera,
+            Hit, HitUVZ, LastVisibleUVZ, HitTileZ, LastValidUVZ, true);
+        const float3 HitRenderPosition = RecoverRenderPositionNDC2(View.Camera,
             UVToNDC2(HitUVZ.xy), ReversedZDepthToLinearDepth(View.Camera, HitUVZ.z));
-        HitDistance = min(length(HitWorldPosition - Origin), TraceTMax);
+        HitDistance = min(length(HitRenderPosition - Origin), TraceTMax);
         if (Hit) {
             const uint PixelIndex1 = RWSunShadowRayPixelIndexBuffer[RayIndex];
             const uint2 PixelIndex = uint2(PixelIndex1 % View.Camera.FilmDimensions.x,
@@ -235,8 +234,8 @@ void CombineSunShadowRays(uint DispatchID : SV_DispatchThreadID) {
     const float3 WorldNormal = normalize(
         G_NormalTexture.SampleLevel(PointEdgeSampler, PixelUV, 0).xyz - 0.5f.xxx);
     const float NoL = saturate(dot(WorldNormal, Direction));
-    const float3 WorldPosition = G_WorldPosition.Load(uint3(PixelIndex, 0)).xyz;
-    const float3 ToReceiver = WorldPosition - View.Camera.Position;
+    const float3 RenderPosition = G_RenderPosition.Load(uint3(PixelIndex, 0)).xyz;
+    const float3 ToReceiver = RenderPosition - View.Camera.RenderPosition;
     const bool CameraNear = dot(ToReceiver, ToReceiver)
         < SunShadow_UB.CameraNearDistance * SunShadow_UB.CameraNearDistance;
     const bool UseRT = BypassMap || (!MapNear && CameraNear);
@@ -245,7 +244,7 @@ void CombineSunShadowRays(uint DispatchID : SV_DispatchThreadID) {
     if (!UseRT) {
         FarVisibility = SunShadow_MarchVisibility(SunShadowDepthArray, SunShadowLevels,
             RWSunShadowStats, RWSunShadowMarchDebug, DualRT ? RayIndex : 0xFFFFFFFFu,
-            RWSunShadowRayOriginBuffer[RayIndex] + View.SnapPosition, Direction,
+            RWSunShadowRayOriginBuffer[RayIndex], Direction,
             0.0f, SunShadow_UB.MaxDistance, NoL,
             SunShadow_UB.MaxMarchSteps, SunShadow_UB.MaxStepsPerLevel,
             SunShadow_UB.RefineSteps, SunShadow_UB.DepthBiasScale);

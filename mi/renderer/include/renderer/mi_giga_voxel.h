@@ -25,6 +25,7 @@
 #include <renderer/mi_renderer_fwd.h>
 #include <renderer/mi_resource_allocator.h>
 #include <renderer/mi_texture.h>
+#include <rhi/rhi_bindlesskeeper.h>
 #include <rdg/rdg_ray_tracing_registry.h>
 
 #include "../../shaders/shared/SharedGigaVoxel.hlsl"
@@ -662,7 +663,7 @@ protected:
     // known empty node is required while the ideal cut descends into its
     // parent, a node with content while the last tick needed it; one that
     // nothing needs leaves after the registration grace.
-    void SweepLFCRegistrations(const glm::vec3 & local_position,
+    void SweepLFCRegistrations(const glm::dvec3 & local_position,
         const std::array<float, kGigaVoxelLFCMaxLevel + 1> & raster_split_distances,
         const std::array<float, kGigaVoxelLFCMaxLevel + 1> & rt_split_distances,
         uint64_t frame, uint32_t interval);
@@ -806,7 +807,7 @@ protected:
     Camera lfc_last_camera_ {};
     glm::uvec2 lfc_last_film_size_ {0, 0};
     bool lfc_last_occlusion_enabled_ = false;
-    glm::vec3 lfc_last_local_position_ {0.0f};
+    glm::dvec3 lfc_last_local_position_ {0.0};
     std::array<float, kGigaVoxelLFCMaxLevel + 1> lfc_last_raster_split_distances_ {};
     std::array<float, kGigaVoxelLFCMaxLevel + 1> lfc_last_rt_split_distances_ {};
     // Scratch of TickLFCStreaming, reused between frames. A position indexes
@@ -854,6 +855,9 @@ protected:
     // list would change. Attached GigaVoxelInstances compare against their last
     // seen revision and lazily rebuild.
     uint64_t instances_revision_ {0};
+    // Raster visibility and payload changes also require instance-side chunk
+    // transforms to be published before the draw registry consumes the dirty set.
+    uint64_t raster_draw_revision_ {0};
     uint64_t last_residency_tick_frame_ {static_cast<uint64_t>(-1)};
     // Dense index of this asset in its GigaVoxelShellRegistry (low 8 bits of
     // instance customIndex). Set by the registry.
@@ -895,6 +899,7 @@ public:
     constexpr static RenderableType kRenderableType = RenderableType::kGigaVoxelInstance;
 
     FORCEINLINE GigaVoxel * GetGigaVoxel() const { return giga_voxel_.Raw(); }
+    FORCEINLINE WorldAABB GetWorldAABB() const override { return world_aabb_; }
 
     void Update(RendererView * view, RenderGraphBuilder & builder) override;
 
@@ -938,8 +943,12 @@ protected:
     // advances or the instance transform changes. GetPartitionedBLASInstances
     // is a pure accessor over this vector.
     std::vector<RenderableBLASInstance> cached_instances_;
+    // Computed directly from double chunk origins and the instance transform;
+    // the legacy float asset-space AABB never participates in world culling.
+    WorldAABB world_aabb_ {};
     uint64_t instances_revision_seen_ {static_cast<uint64_t>(-1)};
     uint64_t lfc_rt_instances_revision_seen_ {static_cast<uint64_t>(-1)};
+    uint64_t raster_draw_revision_seen_ {static_cast<uint64_t>(-1)};
 };
 
 MI_NAMESPACE_END

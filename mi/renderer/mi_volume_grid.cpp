@@ -253,7 +253,7 @@ std::span<const RenderableBLASInstance> VolumeGridInstance::GetGlobalBLASInstanc
         || IsTransformDirty()) {
         RenderableBLASInstance inst {};
         inst.blas = blas;
-        inst.transform = GetTransform();
+        inst.transform = GetBaseTransform();
         inst.instance_custom_index = GetInstanceCustomIndex();
         inst.instance_mask = 0xFF;
         inst.instance_contribution_to_hit_group_index = GetRayTracedClassIndex();

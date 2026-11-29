@@ -34,12 +34,12 @@ struct RenderableBLASInstance {
     // Non-owning. DeviceScene's PTLAS reference set extends this BLAS lifetime
     // across build and trace submissions after the renderer gathers instances.
     RHIAccelerationStructure * blas {nullptr};
-    Transform transform {};          // world-space instance transform
+    WorldBaseTransform transform {};   // integer world base + local-to-base transform
     uint32_t  instance_custom_index {0};
     uint8_t   instance_mask {0xFF};
     uint32_t  instance_contribution_to_hit_group_index {0};  // SBT offset
     uint32_t  partition_index {0};   // non-global: allocator-assigned; global: special value
-    AABB      explicit_aabb {};      // world-space (PTLAS requires this)
+    WorldAABB explicit_aabb {};      // authoritative world-space bounds (PTLAS converts per render base)
 };
 
 enum class RenderableFlagBits : uint32_t {
@@ -138,14 +138,24 @@ public:
 
     FORCEINLINE void SetTransform (const Transform& transform) {
         transform_dirty_ = true;
+        base_transform_dirty_ = true;
         transform_ = transform;
     }
     FORCEINLINE const Transform& GetTransform () const {
         return transform_;
     }
 
+    FORCEINLINE const WorldBaseTransform & GetBaseTransform () const {
+        if (base_transform_dirty_) {
+            base_transform_ = WorldBaseTransform::FromTransform(transform_);
+            base_transform_dirty_ = false;
+        }
+        return base_transform_;
+    }
+
     FORCEINLINE Transform & EditTransform () {
         transform_dirty_ = true;
+        base_transform_dirty_ = true;
         return transform_;
     }
 
@@ -173,6 +183,10 @@ public:
         return aabb_;
     }
 
+    FORCEINLINE virtual WorldAABB GetWorldAABB () const {
+        return aabb_.Transformed(transform_);
+    }
+
     FORCEINLINE RenderableFlags GetRenderableFlags () const { return flags_; }
 
     FORCEINLINE bool IsBLASUpdated () const { return blas_updated_; }
@@ -181,6 +195,8 @@ public:
 protected:
 
     Transform transform_ {};
+    mutable WorldBaseTransform base_transform_ {};
+    mutable bool base_transform_dirty_ {true};
     Scene * scene_;
 
     // Keep the index of the renderable in the scene, delayed release.

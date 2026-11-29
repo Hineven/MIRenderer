@@ -93,7 +93,12 @@ struct RendererView {
     // Double-precision CPU matrices retained for history. GPU parameters are
     // converted from these values during SetupViewCommonShaderParameters.
     glm::dmat4 unjittered_world_to_ndc_ {1.0};
+    glm::dmat4 world_to_ndc_ {1.0};
+    glm::dmat4 world_to_view_ {1.0};
     glm::dmat4 world_to_ndc_reversed_z_ {1.0};
+    // Integer snapped origin shared by raster, temporal history, culling and RT.
+    glm::ivec3 render_base_ {};
+    glm::dvec3 render_origin_ {};
     // Persistent culling state for the main camera. Other views own independent instances.
     CullView main_cull_view_ {};
 
@@ -244,7 +249,7 @@ struct RendererView {
         // If true, use the whole scene bounds as mapping_world_bounds_.
         // Otherwise, use the existing mapping_world_bounds_.
         bool use_world_bounds_ {true};
-        AABB mapping_world_bounds_ {};
+        WorldAABB mapping_world_bounds_ {};
         glm::mat4x4 light_world_to_ndc_ {};
     } shadow_mapping_;
 

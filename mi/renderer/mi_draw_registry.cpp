@@ -14,6 +14,10 @@ MI_NAMESPACE_BEGIN
 
 namespace {
 
+bool IsGigaVoxelDrawSource(DrawSourceType type) {
+    return type == DrawSourceType::kGigaVoxelExactChunk || type == DrawSourceType::kGigaVoxelLFCNode;
+}
+
 bool DrawBatchConfigurationLess(const DrawBatch & a, const DrawBatch & b) {
     if (a.source_type != b.source_type) return a.source_type < b.source_type;
     if (a.pass_family != b.pass_family) return a.pass_family.flags < b.pass_family.flags;
@@ -98,12 +102,46 @@ void DrawRegistry::UpdateItemCullData(DrawItemId item_id) {
         data = {};
         return;
     }
-    data.world_bounds_min = glm::vec4(item->desc.world_bounds.min, 0.0f);
-    data.world_bounds_max = glm::vec4(item->desc.world_bounds.max, 0.0f);
+    data.render_bounds_min = {};
+    data.render_bounds_max = {};
     data.candidate_pass_mask = item->desc.candidate_pass_mask.flags;
     data.active = item->active && !item->retired ? 1u : 0u;
     data.generation = item->generation;
     data.padding = 0;
+}
+
+void DrawRegistry::MarkGigaVoxelTransformDirty(DrawItemId item_id) {
+    if (giga_voxel_transform_dirty_[item_id]) return;
+    giga_voxel_transform_dirty_[item_id] = 1;
+    dirty_giga_voxel_transform_rows_.push_back(item_id);
+}
+
+void DrawRegistry::MarkPrevGigaVoxelTransformDirty(DrawItemId item_id) {
+    if (prev_giga_voxel_transform_dirty_[item_id]) return;
+    prev_giga_voxel_transform_dirty_[item_id] = 1;
+    dirty_prev_giga_voxel_transform_rows_.push_back(item_id);
+}
+
+void DrawRegistry::ConsumeGigaVoxelTransformUploads() {
+    for (const DrawItemId row : dirty_giga_voxel_transform_rows_) {
+        giga_voxel_transform_dirty_[row] = 0;
+    }
+    for (const DrawItemId row : dirty_prev_giga_voxel_transform_rows_) {
+        prev_giga_voxel_transform_dirty_[row] = 0;
+    }
+    dirty_giga_voxel_transform_rows_.clear();
+    dirty_prev_giga_voxel_transform_rows_.clear();
+}
+
+void DrawRegistry::BuildItemCullData(
+    const glm::ivec3 & render_base, std::vector<DrawItemCullData> & output) const {
+    output = item_cull_data_;
+    output.resize(items_.size());
+    for (size_t i = 0; i < items_.size(); ++i) {
+        const AABB render_bounds = items_[i].desc.world_bounds.ToRender(render_base);
+        output[i].render_bounds_min = glm::vec4(render_bounds.min, 0.0f);
+        output[i].render_bounds_max = glm::vec4(render_bounds.max, 0.0f);
+    }
 }
 
 DrawItemId DrawRegistry::AddItem(const DrawItemDesc & desc) {
@@ -116,6 +154,22 @@ DrawItemId DrawRegistry::AddItem(const DrawItemDesc & desc) {
     item.desc = desc;
     item.generation = 1;
     item.active = true;
+    if (IsGigaVoxelDrawSource(desc.source_type)) {
+        if (id >= giga_voxel_transforms_.size()) {
+            const size_t size = static_cast<size_t>(id) + 1;
+            giga_voxel_transforms_.resize(size);
+            prev_giga_voxel_transforms_.resize(size);
+            giga_voxel_transform_dirty_.resize(size, 0);
+            prev_giga_voxel_transform_dirty_.resize(size, 0);
+            giga_voxel_history_pending_.resize(size, 0);
+        }
+        giga_voxel_transform_row_count_ = std::max(giga_voxel_transform_row_count_, static_cast<size_t>(id) + 1);
+        giga_voxel_transforms_[id] = desc.base_transform;
+        prev_giga_voxel_transforms_[id] = desc.base_transform;
+        giga_voxel_history_pending_[id] = 0;
+        MarkGigaVoxelTransformDirty(id);
+        MarkPrevGigaVoxelTransformDirty(id);
+    }
     UpdateItemCullData(id);
     return id;
 }
@@ -123,6 +177,18 @@ DrawItemId DrawRegistry::AddItem(const DrawItemDesc & desc) {
 bool DrawRegistry::UpdateItem(DrawItemId item_id, const DrawItemDesc & desc) {
     auto * item = GetItem(item_id);
     if (!item || item->retired) return false;
+    if (IsGigaVoxelDrawSource(desc.source_type)) {
+        const bool transform_changed = item->desc.base_transform != desc.base_transform;
+        const bool header_changed = item->desc.source_header_id != desc.source_header_id;
+        giga_voxel_transforms_[item_id] = desc.base_transform;
+        if (transform_changed) {
+            if (!giga_voxel_history_pending_[item_id]) {
+                giga_voxel_history_pending_[item_id] = 1;
+                giga_voxel_history_rows_.push_back(item_id);
+            }
+        }
+        if (transform_changed || header_changed) MarkGigaVoxelTransformDirty(item_id);
+    }
     item->desc = desc;
     ++item->generation;
     UpdateItemCullData(item_id);
@@ -442,6 +508,12 @@ void DrawRegistry::ReleaseSlot(const SlotRelease & release) {
 
 void DrawRegistry::AdvanceFrame() {
     ++frame_index_;
+    for (const DrawItemId row : giga_voxel_history_rows_) {
+        prev_giga_voxel_transforms_[row] = giga_voxel_transforms_[row];
+        giga_voxel_history_pending_[row] = 0;
+        MarkPrevGigaVoxelTransformDirty(row);
+    }
+    giga_voxel_history_rows_.clear();
     delayed_slots_.Tick();
 }
 
@@ -452,6 +524,15 @@ void DrawRegistry::Clear() {
     delayed_slots_.ClearAllNow();
     items_.clear();
     item_cull_data_.clear();
+    giga_voxel_transform_row_count_ = 0;
+    giga_voxel_transforms_.clear();
+    prev_giga_voxel_transforms_.clear();
+    dirty_giga_voxel_transform_rows_.clear();
+    dirty_prev_giga_voxel_transform_rows_.clear();
+    giga_voxel_history_rows_.clear();
+    giga_voxel_transform_dirty_.clear();
+    prev_giga_voxel_transform_dirty_.clear();
+    giga_voxel_history_pending_.clear();
     variants_.clear();
     ranges_.clear();
     batches_.clear();

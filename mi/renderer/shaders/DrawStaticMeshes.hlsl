@@ -11,6 +11,8 @@
 #include "resources/IntersectionEvaluationResources.hlsl"
 #include "resources/GigaVoxelResources.hlsl"
 
+StructuredBuffer<GigaVoxelChunkBaseTransform> PrevGigaVoxelChunkTransformBuffer;
+
 struct DrawDeferredStaticMeshesShaderUB {
     float FragmentOpaqueThreshold;
     uint32_t Padding0, Padding1, Padding2; // Pad to 16 bytes
@@ -38,9 +40,9 @@ DrawDeferredStaticMeshesVSOut DrawDeferredStaticMeshesVS (
     uint2 RenderableIndex_DescriptorIndex = RenderableIndexAndDescriptorIndexBuffer[InstanceIndex];
     uint RenderableIndex = RenderableIndex_DescriptorIndex.x;
     uint DescriptorIndex = RenderableIndex_DescriptorIndex.y;
-    float3x4 ToWorldTransform = RenderableTransformBuffer[RenderableIndex];
-    float3 WorldPosition = mul(ToWorldTransform, float4(Vertex.Position, 1));
-    float4 PositionW = mul(View.Camera.WorldToNDC_ReversedZ, float4(WorldPosition, 1));
+    float3x4 ToRenderTransform = GetRenderableToRenderTransform(RenderableIndex, View.RenderBase);
+    float3 RenderPosition = mul(ToRenderTransform, float4(Vertex.Position, 1));
+    float4 PositionW = mul(View.Camera.RenderToNDC_ReversedZ, float4(RenderPosition, 1));
     
     uint StaticMeshIndex = GetStaticMeshInstanceHeader(RenderableHeaderBuffer[RenderableIndex]).StaticMeshIndex;
     StaticMeshHeader StaticMeshHeader = StaticMeshHeaderBuffer[StaticMeshIndex];
@@ -114,6 +116,8 @@ RWTexture2D<float2> RWMetallicRoughness;
 RWTexture2D<float2> RWMotionVector;
 [[vk::image_format("rgba32f")]]
 RWTexture2D<float4> RWWorldPosition;
+[[vk::image_format("rgba32f")]]
+RWTexture2D<float4> RWRenderPosition;
 Texture2D<uint4> VisibilityTexture;
 Texture2D<float> DepthTexture;
 
@@ -153,6 +157,7 @@ void DecodeWriteIntersectionToGBuffers(uint2 PixelCoords,
     RWMetallicRoughness[PixelCoords] = Intersection.MetallicRoughness;
     RWMotionVector[PixelCoords] = Motion;
     RWWorldPosition[PixelCoords] = float4(Intersection.WorldPosition, 1.f);
+    RWRenderPosition[PixelCoords] = float4(Intersection.RenderPosition, 1.f);
 }
 
 [numthreads(TILE_SIZE, TILE_SIZE, 1)]
@@ -173,6 +178,8 @@ void DecodeVisibility (uint2 DispatchID : SV_DispatchThreadID) {
 
     IntersectionMaterial Intersection = (IntersectionMaterial)0;
     float3 LocalPosition = 0;
+    bool PreviousTransformFromChunk = false;
+    uint PreviousChunkIndex = 0;
 
     if (RenderableType == MI_RENDERABLE_TYPE_StaticMesh) {
         // StaticMesh payload: y[7:0] DescriptorIndex, y[31:8] PrimitiveIndex; z/w = Bary.y/.z
@@ -180,23 +187,22 @@ void DecodeVisibility (uint2 DispatchID : SV_DispatchThreadID) {
         uint PrimitiveIndex = Visibility.y >> 8;
         uint DescriptorRank = Visibility.y & 0xFFu;
         Intersection = EvaluateStaticMeshRenderableIntersectionMaterial(
-            RenderableIndex, DescriptorRank, PrimitiveIndex, Barycentrics, 0);
+            RenderableIndex, DescriptorRank, PrimitiveIndex, Barycentrics, 0, View.RenderBase);
         LocalPosition = Intersection.LocalPosition;
     } else if (RenderableType == MI_RENDERABLE_TYPE_GigaVoxel) {
         // GigaVoxel VC payload layout: see the DrawGigaVoxel.hlsl header
         // (Bary.x = 1 - Bary.y - Bary.z is derived).
-        uint GlobalChunkIndex = Visibility.y;
+        uint DrawItemIndex = Visibility.y;
         uint SubchunkIndex = Visibility.w >> 16;
         uint PrimitiveIndex = Visibility.z & 0xFFFFu;
         float BaryY = f16tof32(Visibility.z >> 16);
         float BaryZ = f16tof32(Visibility.w & 0xFFFFu);
         float2 Barycentrics = float2(BaryY, BaryZ);
-        // Vertices are chunk-local: build the chunk-local -> world transform from
-        // the chunk header's ChunkOrigin (a pure translation; the raster path has
-        // no ObjectToWorld3x4() builtin).
         Intersection = EvaluateGigaVoxelVisibilityIntersectionMaterial(
-            RenderableIndex, GlobalChunkIndex, SubchunkIndex, PrimitiveIndex, Barycentrics);
+            RenderableIndex, DrawItemIndex, SubchunkIndex, PrimitiveIndex, Barycentrics, View.RenderBase);
         LocalPosition = Intersection.LocalPosition;
+        PreviousTransformFromChunk = true;
+        PreviousChunkIndex = DrawItemIndex;
     } else {
         // Unknown / deprecated type: leave empty.
         return;
@@ -207,12 +213,19 @@ void DecodeVisibility (uint2 DispatchID : SV_DispatchThreadID) {
     uint CurrHash = RenderableHashBuffer[RenderableIndex];
     uint PrevHash = PrevRenderableHashBuffer[RenderableIndex];
     bool ValidHistory = CurrHash == PrevHash;
-    float3x4 PrevToWorld = PrevRenderableTransformBuffer[RenderableIndex];
-    float3 PrevWorldPos = mul(PrevToWorld, float4(LocalPosition, 1));
-    float4 PrevClip = mul(View.PreviousCamera.WorldToNDC, float4(PrevWorldPos, 1));
+    float3x4 PrevToRender;
+    if (PreviousTransformFromChunk) {
+        const GigaVoxelChunkBaseTransform PrevChunkTransform =
+            PrevGigaVoxelChunkTransformBuffer[PreviousChunkIndex];
+        PrevToRender = GetGigaVoxelChunkToRenderTransform(PrevChunkTransform, View.RenderBase);
+    } else {
+        PrevToRender = GetPrevRenderableToRenderTransform(RenderableIndex, View.RenderBase);
+    }
+    float3 PrevRenderPos = mul(PrevToRender, float4(LocalPosition, 1));
+    float4 PrevClip = mul(View.PreviousCamera.RenderToNDC, float4(PrevRenderPos, 1));
     float2 PrevNDC = PrevClip.xy / max(PrevClip.w, 1e-8f);
     PrevNDC.xy -= C.PrevJitter;
-    float4 CurrClip = mul(View.Camera.WorldToNDC, float4(Intersection.WorldPosition, 1));
+    float4 CurrClip = mul(View.Camera.RenderToNDC, float4(Intersection.RenderPosition, 1));
     float2 CurrNDC = CurrClip.xy / max(CurrClip.w, 1e-8f);
     CurrNDC.xy -= C.Jitter;
     float2 Motion = ValidHistory ? (CurrNDC - PrevNDC) : 0;
@@ -237,9 +250,9 @@ DrawForwardStaticMeshesVSOut DrawForwardStaticMeshesVS (
     uint2 RenderableIndex_DescriptorIndex = RenderableIndexAndDescriptorIndexBuffer[InstanceIndex];
     uint RenderableIndex = RenderableIndex_DescriptorIndex.x;
     uint DescriptorIndex = RenderableIndex_DescriptorIndex.y;
-    float3x4 ToWorldTransform = RenderableTransformBuffer[RenderableIndex];
-    float3 WorldPosition = mul(ToWorldTransform, float4(Vertex.Position, 1));
-    float4 PositionW = mul(View.Camera.WorldToNDC_ReversedZ, float4(WorldPosition, 1));
+    float3x4 ToRenderTransform = GetRenderableToRenderTransform(RenderableIndex, View.RenderBase);
+    float3 RenderPosition = mul(ToRenderTransform, float4(Vertex.Position, 1));
+    float4 PositionW = mul(View.Camera.RenderToNDC_ReversedZ, float4(RenderPosition, 1));
 
     DrawForwardStaticMeshesVSOut Output = (DrawForwardStaticMeshesVSOut)0;
     Output.Position = PositionW;

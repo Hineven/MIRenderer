@@ -56,6 +56,7 @@ BEGIN_SHADER_PARAMETERS(DirectLightingShaderParameters)
 
     SHADER_RESOURCE_PARAMETER(StructuredBuffer, RenderableHeaderBuffer)
     SHADER_RESOURCE_PARAMETER(StructuredBuffer, RenderableTransformBuffer)
+    SHADER_RESOURCE_PARAMETER(StructuredBuffer, RenderableWorldBaseBuffer)
     SHADER_RESOURCE_PARAMETER(StructuredBuffer, MaterialHeaderBuffer)
     SHADER_RESOURCE_PARAMETER(StructuredBuffer, StaticMeshHeaderBuffer)
     SHADER_RESOURCE_PARAMETER(StructuredBuffer, GeometryHeaderBuffer)
@@ -254,6 +255,7 @@ void Renderer::Render_ComputeDiffuseDirectLighting(RendererView *view, RenderGra
 
         params->RenderableHeaderBuffer = builder.Import(view->scene_->GetDeviceScene()->d_renderable_headers_.Raw());
         params->RenderableTransformBuffer = builder.Import(view->scene_->GetDeviceScene()->d_renderable_transforms_.Raw());
+    params->RenderableWorldBaseBuffer = builder.Import(view->scene_->GetDeviceScene()->d_renderable_world_bases_.Raw());
         params->MaterialHeaderBuffer = builder.Import(device_allocator_->GetMaterialHeaderBuffer());
         params->StaticMeshHeaderBuffer = builder.Import(device_allocator_->GetStaticMeshHeaderBuffer());
         params->GeometryHeaderBuffer = builder.Import(device_allocator_->GetGeometryHeaderBuffer());

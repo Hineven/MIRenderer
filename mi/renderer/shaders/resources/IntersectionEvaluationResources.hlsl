@@ -17,7 +17,8 @@ IntersectionMaterial EvaluateStaticMeshRenderableIntersectionMaterial_InputTrans
     uint DescriptorRank, // Descriptor rank of the static mesh this renderable refers to
     uint PrimitiveIndex, // Triangle index of the geometry
     float2 Barycentrics, // Intersection triangle barycentrics
-    float3x4 RenderableTransform, // Transform matrix for the renderable
+    float3x4 RenderableTransform, // Legacy absolute world transform for unmigrated GI
+    float3x4 RenderableRenderTransform, // Transform into the current render space
     float3x3 RenderableNormalTransform, // Normal transform matrix for the renderable
     float LOD = -1 // LOD level, -1 means automatic LOD selection (only works in PS)
 ) {
@@ -53,6 +54,7 @@ IntersectionMaterial EvaluateStaticMeshRenderableIntersectionMaterial_InputTrans
     float3x4 ToWorldTransform = RenderableTransform;
     Intersection.LocalPosition = InterpolatedVertex.Position;
     Intersection.WorldPosition = TransformPoint(ToWorldTransform, InterpolatedVertex.Position);
+    Intersection.RenderPosition = TransformPoint(RenderableRenderTransform, InterpolatedVertex.Position);
 
     MaterialHeader Material = MaterialHeaderBuffer[MaterialIndex];
 
@@ -147,14 +149,16 @@ IntersectionMaterial EvaluateStaticMeshRenderableIntersectionMaterial (
     uint DescriptorRank, // Descriptor rank of the static mesh this renderable refers to
     uint PrimitiveIndex, // Triangle index of the geometry
     float2 Barycentrics, // Intersection triangle barycentrics
-    float LOD = -1 // LOD level, -1 means automatic LOD selection (only works in PS)
+    float LOD = -1, // LOD level, -1 means automatic LOD selection (only works in PS)
+    int3 RenderBase = int3(0, 0, 0)
 ) {
     return EvaluateStaticMeshRenderableIntersectionMaterial_InputTransforms(
         RenderableIndex,
         DescriptorRank,
         PrimitiveIndex,
         Barycentrics,
-        RenderableTransformBuffer[RenderableIndex],
+        GetRenderableToWorldTransform(RenderableIndex),
+        GetRenderableToRenderTransform(RenderableIndex, RenderBase),
         RenderableNormalTransformBuffer[RenderableIndex],
         LOD
     );

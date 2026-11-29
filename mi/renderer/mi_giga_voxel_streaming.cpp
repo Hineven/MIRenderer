@@ -207,6 +207,7 @@ const std::vector<GigaVoxelSubchunkDrawRange> * GigaVoxel::GetChunkSubchunkDrawR
 void GigaVoxel::MarkRasterDrawDirty(GigaVoxelChunkId id) {
     if (raster_draw_dirty_chunk_set_.insert(id).second) {
         raster_draw_dirty_chunks_.push_back(id);
+        ++raster_draw_revision_;
     }
 }
 

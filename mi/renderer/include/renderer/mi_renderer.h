@@ -139,12 +139,13 @@ protected:
 
     // Per-subchunk draw header for GigaVoxel VC raster. Each non-empty subchunk
     // across all visible GigaVoxelInstance renderables becomes one draw; the
-    // renderer uploads (renderable_index, global_chunk_index, subchunk_index)
-    // per draw for the VS and the visibility payload.
+    // renderer uploads (renderable_index, draw_item_id, subchunk_index,
+    // global_chunk_index) per draw for transform lookup and payload decoding.
     struct GigaVoxelDrawHeader {
         uint32_t renderable_index;
         uint32_t global_chunk_index;
         uint32_t subchunk_index;
+        uint32_t draw_item_id = kInvalidDrawItemId;
         RHIDrawIndexedIndirectCommand indirect_command;
     };
 
@@ -152,8 +153,8 @@ protected:
         RendererView * view, RenderGraphBuilder & builder
     );
     void Render_CullDrawBatch(
-        RenderGraphBuilder & builder, const CullView & cull_view, const DrawBatch & batch,
-        RDGBuffer * item_cull_data, RDGBuffer * output_commands, RDGBuffer * output_command_counts,
+        RenderGraphBuilder & builder, const CullView & cull_view, const glm::ivec3 & render_base,
+        const DrawBatch & batch, RDGBuffer * item_cull_data, RDGBuffer * output_commands, RDGBuffer * output_command_counts,
         uint32_t output_command_offset, uint32_t output_command_count_offset, uint32_t output_first_instance
     );
     void Render_DrawDeferredStaticMeshes (
@@ -162,6 +163,7 @@ protected:
 
     // GigaVoxel VC chunk visibility-buffer rasterization.
     void Render_PrepareGigaVoxel(RendererView * view, RenderGraphBuilder & builder);
+    void Render_UploadGigaVoxelTransforms(RendererView * view, RenderGraphBuilder & builder);
     void Render_DrawGigaVoxelVC(RendererView * view, RenderGraphBuilder & builder);
 
     // Unified visibility-buffer decode -> G-buffer. Runs AFTER both the static
@@ -481,6 +483,11 @@ protected:
     TRef<RDGResourcePool> pool_;
     DrawRegistry draw_registry_;
     TRef<DrawRegistryAdapter> draw_registry_adapter_;
+    // DrawItemId-indexed GigaVoxel transforms. Imported into RDG for every
+    // upload and shader read; re-snap alone never dirties these buffers.
+    TRef<RHIBuffer> giga_voxel_draw_transforms_buffer_;
+    TRef<RHIBuffer> prev_giga_voxel_draw_transforms_buffer_;
+    size_t giga_voxel_draw_transform_capacity_ = 0;
     AsyncStreamer async_streamer_;
 
     // Sampling related resources

@@ -50,11 +50,14 @@ void ScreenSpaceRayTrace(
     inout float3 OutHitUVZ,
     inout float3 OutLastVisibleUVZ,
     inout float OutHitReversedTileZ,
-    inout float3 OutLastValidUVZ
+    inout float3 OutLastValidUVZ,
+    bool bRenderSpace = false
 ) {
     float3 RayStartUVZ;
     {
-        float3 Homogeneous = TransformPoint(C.WorldToNDC_ReversedZ, RayWorldOrigin);
+        const float3 Homogeneous = bRenderSpace
+            ? TransformPoint(C.RenderToNDC_ReversedZ, RayWorldOrigin)
+            : TransformPoint(C.WorldToNDC_ReversedZ, RayWorldOrigin);
         RayStartUVZ = float3(
             NDC2ToUV(Homogeneous.xy) * C.UVToHZBScale,
             Homogeneous.z
@@ -63,14 +66,18 @@ void ScreenSpaceRayTrace(
     float3 RayEndUVZ;
     {
         float3 ViewRayDirection = TransformVector(To3x3(C.WorldToView), RayWorldDirection);
-        float OriginLinearDepth = -mul(C.WorldToView, float4(RayWorldOrigin, 1.f)).z;
+        const float OriginLinearDepth = bRenderSpace
+            ? -mul(C.RenderToView, float4(RayWorldOrigin, 1.f)).z
+            : -mul(C.WorldToView, float4(RayWorldOrigin, 1.f)).z;
         // Clamp the ray end to the near plane, avoid bad homogenous coordinates
         float RayEndWorldDistance = ViewRayDirection.z > 0.0
                                         ? min(0.99f * (OriginLinearDepth - C.NearPlane) / ViewRayDirection.z, MaxTraceDistance)
                                         : MaxTraceDistance;
 
         float3 RayWorldEnd = RayWorldOrigin + RayWorldDirection * RayEndWorldDistance;
-        float3 Homogeneous = TransformPoint(C.WorldToNDC_ReversedZ, RayWorldEnd);
+        const float3 Homogeneous = bRenderSpace
+            ? TransformPoint(C.RenderToNDC_ReversedZ, RayWorldEnd)
+            : TransformPoint(C.WorldToNDC_ReversedZ, RayWorldEnd);
         RayEndUVZ = float3(NDC2ToUV(Homogeneous.xy) * C.UVToHZBScale, Homogeneous.z);
 
         float2 ScreenEdgeIntersections = LineBoxIntersect(RayStartUVZ, RayEndUVZ, 0.xxx, float3(C.UVToHZBScale, 1));

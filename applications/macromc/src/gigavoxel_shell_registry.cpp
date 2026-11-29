@@ -184,7 +184,7 @@ void GigaVoxelShellRegistry::DumpDebugInfo() const {
         const auto* asset = instance->GetGigaVoxel();
         const auto& transform = instance->GetTransform();
         const mi::AABB local = instance->GetAABB();
-        const mi::AABB world = local.IsValid() ? local.Transformed(transform) : mi::AABB::Empty();
+        const mi::WorldAABB world = local.IsValid() ? instance->GetWorldAABB() : mi::WorldAABB::Empty();
         MI_LOG(mi::MIInfraLogType::kInfo,
                "MacroMC render shell={} chunks={} position=({:.3f}, {:.3f}, {:.3f}) "
                "rotation=({:.3f}, {:.3f}, {:.3f}) scale=({:.3f}, {:.3f}, {:.3f})",

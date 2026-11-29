@@ -140,6 +140,7 @@ void TraceVisibilityRaysAnyHit_StaticMesh(inout RayPayload Payload: SV_RayPayloa
         DescriptionRank,
         Triangle,
         Attributes.barycentrics,
+        GetRenderableToWorldTransform(Instance),
         ObjectToWorld3x4(),
         transpose(To3x3(WorldToObject3x4()))
     );
@@ -182,6 +183,7 @@ void TraceVisibilityRaysClosestHit_StaticMesh(inout RayPayload Payload: SV_RayPa
         DescriptionRank,
         Triangle,
         Attributes.barycentrics,
+        GetRenderableToWorldTransform(Instance),
         ObjectToWorld3x4(),
         transpose(To3x3(WorldToObject3x4()))
     );

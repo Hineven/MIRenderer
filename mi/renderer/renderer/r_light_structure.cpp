@@ -154,16 +154,16 @@ void FillUniformBufferForLightStructure(RendererView *view, LightStructureUB *UB
     auto max_num_lights = Renderer::Get().GetDeviceAllocator()->GetAreaLightsUberBuffer()
         ->GetAllocationLimitByteOffset() / sizeof(RawLight);
     auto scene_aabb = view->scene_->GetAABB();
-    const glm::vec3 camera_pos = glm::vec3(view->camera_.position);
+    const glm::dvec3 camera_pos = view->camera_.position;
     auto dist_to_min = scene_aabb.min - camera_pos;
     auto dist_to_max = scene_aabb.max - camera_pos;
     auto maxv = glm::max(glm::abs(dist_to_min), glm::abs(dist_to_max));
     auto hmaxv = std::max(maxv.x, std::max(maxv.y, maxv.z));
-    float grid_cell_size = 4.01f * float(double(hmaxv) / pow(2, kLightGridNumCascades) / kLightGridSize);
+    float grid_cell_size = 4.01f * float(hmaxv / pow(2, kLightGridNumCascades) / kLightGridSize);
     grid_cell_size = std::max(grid_cell_size, CVar_MinLightGridSize.Get());
     UB->LightGridSize = glm::uvec3(kLightGridSize);
     UB->LightGridCellSize = grid_cell_size;
-    UB->LightGridCenter = camera_pos;
+    UB->LightGridCenter = glm::vec3(camera_pos);
     UB->LighGridNumCascadesUsed = kLightGridNumCascades;
     UB->LightGridMaxNumGridLights = CVar_MaxNumGridLights.Get();
     UB->LightGridNumCascadeGrids = kLightGridSize * kLightGridSize * kLightGridSize;
@@ -172,10 +172,11 @@ void FillUniformBufferForLightStructure(RendererView *view, LightStructureUB *UB
     UB->LightGridNumGrids = UB->LightGridNumCascadeGrids * UB->LighGridNumCascadesUsed;
     UB->LightInjectionIntensityThreshold = CVar_LightInjectionIntensityThreshold.Get();
     for (int i = 0; i < kLightGridNumCascades; i++) {
-        auto min = camera_pos + 0.5f * glm::vec3(-grid_cell_size, -grid_cell_size, -grid_cell_size) * float(kLightGridSize << i);
-        auto max = camera_pos + 0.5f * glm::vec3(grid_cell_size, grid_cell_size, grid_cell_size) * float(kLightGridSize << i);
-        UB->LightGridCascadeMin[i] = glm::vec4(min, 1.0f);
-        UB->LightGridCascadeMax[i] = glm::vec4(max, 1.0f);
+        const double half_extent = 0.5 * double(grid_cell_size) * double(kLightGridSize << i);
+        auto min = camera_pos - glm::dvec3(half_extent);
+        auto max = camera_pos + glm::dvec3(half_extent);
+        UB->LightGridCascadeMin[i] = glm::vec4(glm::vec3(min), 1.0f);
+        UB->LightGridCascadeMax[i] = glm::vec4(glm::vec3(max), 1.0f);
     }
     if (CVar_DebugFreezeFrameSeed.Get()) UB->FrameIndex = 0;
     else UB->FrameIndex = view->persistent_data_->frame_index_;
@@ -275,6 +276,7 @@ BEGIN_SHADER_PARAMETERS(LightStructureParameters)
     SHADER_RESOURCE_PARAMETER(RWStructuredBuffer, LightGrid_RWNextEnvironmentVisibilityBuffer)
 
     SHADER_RESOURCE_PARAMETER(StructuredBuffer, RenderableTransformBuffer)
+    SHADER_RESOURCE_PARAMETER(StructuredBuffer, RenderableWorldBaseBuffer)
     SHADER_RESOURCE_PARAMETER(StructuredBuffer, RenderableHeaderBuffer)
     SHADER_RESOURCE_PARAMETER(StructuredBuffer, StaticMeshHeaderBuffer)
     SHADER_RESOURCE_PARAMETER(StructuredBuffer, StaticMeshDescriptionBuffer)
@@ -619,6 +621,7 @@ void Renderer::Render_BuildLightStructure (RendererView * view, RenderGraphBuild
         params->LightStructure_UB = UB;
 
         params->RenderableTransformBuffer = builder.Import(view->scene_->GetDeviceScene()->d_renderable_transforms_.Raw());
+        params->RenderableWorldBaseBuffer = builder.Import(view->scene_->GetDeviceScene()->d_renderable_world_bases_.Raw());
         params->RenderableHeaderBuffer = builder.Import(view->scene_->GetDeviceScene()->d_renderable_headers_.Raw());
         params->StaticMeshHeaderBuffer = builder.Import(device_allocator_->GetStaticMeshHeaderBuffer());
         params->StaticMeshDescriptionBuffer = builder.Import(device_allocator_->GetStaticMeshDescriptionUberBuffer()->GetRHI());

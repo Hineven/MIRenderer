@@ -253,6 +253,44 @@ TEST(CullViewSmoke, HistoryAgeCountsOnlyViewRasters) {
         CullHistoryInvalidationReason::kTooOld);
 }
 
+TEST(DrawRegistryTransformSmoke, PublishesDirtyRowsAndAdvancesHistory) {
+    DrawRegistry registry;
+    Transform transform {};
+    transform.position = {1024.25, -2048.5, 4096.75};
+    DrawItemDesc desc {};
+    desc.source_type = DrawSourceType::kGigaVoxelExactChunk;
+    desc.source_header_id = 7;
+    desc.base_transform = WorldBaseTransform::FromTransform(transform);
+    const auto id = registry.AddItem(desc);
+    ASSERT_NE(id, kInvalidDrawItemId);
+    EXPECT_EQ(registry.GetDirtyGigaVoxelTransformRows().size(), 1);
+    EXPECT_EQ(registry.GetDirtyPrevGigaVoxelTransformRows().size(), 1);
+    registry.ConsumeGigaVoxelTransformUploads();
+
+    registry.AdvanceFrame();
+    EXPECT_TRUE(registry.GetDirtyGigaVoxelTransformRows().empty());
+    EXPECT_TRUE(registry.GetDirtyPrevGigaVoxelTransformRows().empty());
+    // An unchanged world transform, including a render-only re-snap, has no row work.
+    registry.UpdateItem(id, desc);
+    EXPECT_TRUE(registry.GetDirtyGigaVoxelTransformRows().empty());
+
+    const auto initial = desc.base_transform;
+    transform.position.x += 3.5;
+    desc.base_transform = WorldBaseTransform::FromTransform(transform);
+    registry.UpdateItem(id, desc);
+    EXPECT_EQ(registry.GetDirtyGigaVoxelTransformRows().size(), 1);
+    EXPECT_TRUE(registry.GetDirtyPrevGigaVoxelTransformRows().empty());
+    EXPECT_EQ(registry.GetPrevGigaVoxelTransforms()[id], initial);
+    registry.ConsumeGigaVoxelTransformUploads();
+
+    registry.AdvanceFrame();
+    EXPECT_EQ(registry.GetDirtyPrevGigaVoxelTransformRows().size(), 1);
+    EXPECT_EQ(registry.GetPrevGigaVoxelTransforms()[id], desc.base_transform);
+    registry.ConsumeGigaVoxelTransformUploads();
+    registry.AdvanceFrame();
+    EXPECT_TRUE(registry.GetDirtyPrevGigaVoxelTransformRows().empty());
+}
+
 TEST(SunShadowSmoke, OwnsSingleDepthArray) {
     SunShadowClipmap clipmap;
     clipmap.CreateResources();

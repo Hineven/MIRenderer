@@ -55,8 +55,9 @@ protected:
     ~DeviceScene();
 
     // Indexed with renderable index.
-    TRef<RHIBuffer> d_renderable_transforms_; // Array of float3x4 matrices (to world)
-    TRef<RHIBuffer> d_renderable_inverse_transforms_; // Array of float3x4 matrices (to local)
+    TRef<RHIBuffer> d_renderable_transforms_; // Array of float3x4 local-to-base matrices
+    TRef<RHIBuffer> d_renderable_world_bases_; // Array of int4 integer world bases
+    TRef<RHIBuffer> d_renderable_inverse_transforms_; // Array of float3x4 matrices (world to local)
     TRef<RHIBuffer> d_renderable_normal_transforms_;
     TRef<RHIBuffer> d_renderable_headers_;
 
@@ -103,7 +104,7 @@ protected:
     uint32_t ptlas_partition_count_ {0};
     uint32_t ptlas_instance_count_ {0};
     // Origin represented by the last recorded instance transforms and AABBs.
-    glm::vec3 ptlas_render_origin_ {};
+    glm::ivec3 ptlas_render_origin_ {};
     bool ptlas_render_origin_valid_ {false};
 
     // Track last built TLAS instance count to decide Build vs Update.
@@ -161,7 +162,7 @@ public:
     // updated in the renderer. See renderer implementation for details.
     void CreateOnDevice () ;
 
-    FORCEINLINE const AABB & GetAABB () const {
+    FORCEINLINE const WorldAABB & GetAABB () const {
         return aabb_;
     }
 
@@ -188,7 +189,7 @@ public:
 
 protected:
 
-    AABB aabb_;
+    WorldAABB aabb_;
 
     TRef<Texture> sky_cube_;
 

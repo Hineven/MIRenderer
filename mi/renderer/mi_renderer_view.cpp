@@ -445,6 +445,9 @@ void RendererViewPersistentData::Init() {
 void RendererViewPersistentData::FinalUpdate(RendererView *view) {
     prev_camera = view->camera_;
     prev_unjittered_world_to_ndc_ = view->unjittered_world_to_ndc_;
+    prev_world_to_ndc_ = view->world_to_ndc_;
+    prev_world_to_view_ = view->world_to_view_;
+    prev_world_to_ndc_reversed_z_ = view->world_to_ndc_reversed_z_;
     prev_unjittered_world_to_ndc_valid_ = true;
     prev_camera_parameters_ = view->view_common_params_->Camera;
     prev_camera_jitter_ = view->camera_jitter_;
@@ -675,17 +678,22 @@ void RendererView::SetupViewCommonShaderParameters(RenderGraphBuilder &builder) 
 
     view_common_params_ = builder.Allocate<ViewCommonShaderParameters>();
     view_common_params_->PreviousCamera = persistent_data_->prev_camera_parameters_;
-    view_common_params_->SnapPosition = {};
+    render_base_ = {};
     if (CVar_RenderOriginSnap.Get()) {
-        const double cell_size = std::max(1.0, static_cast<double>(CVar_RenderOriginSnapCellSize.Get()));
+        const int32_t cell_size = std::max(1, static_cast<int32_t>(CVar_RenderOriginSnapCellSize.Get()));
         // Deliberately use no hysteresis so boundary crossings exercise every update.
-        const glm::dvec3 snapped = glm::floor(glm::dvec3(camera_.position) / cell_size) * cell_size;
-        view_common_params_->SnapPosition = glm::vec3(snapped);
+        render_base_ = glm::ivec3(glm::floor(camera_.position / static_cast<double>(cell_size))) * cell_size;
     }
+    render_origin_ = glm::dvec3(render_base_);
+    view_common_params_->SnapPosition = glm::vec3(render_origin_);
+    view_common_params_->RenderBase = render_base_;
+    view_common_params_->RenderBasePadding = 0;
 
     auto & camera = view_common_params_->Camera;
 
     camera.Position = glm::vec3(camera_.position);
+    camera.RenderPosition = glm::vec3(camera_.position - render_origin_);
+    camera.PaddingRenderPosition = 0.0f;
     const double aspect_ratio = static_cast<double>(film_width_) / static_cast<double>(film_height_);
     {
         const glm::dvec3 camera_right = camera_.GetRight();
@@ -750,6 +758,9 @@ void RendererView::SetupViewCommonShaderParameters(RenderGraphBuilder &builder) 
     const glm::dmat4 view_matrix = glm::lookAt(
         camera_.position, camera_.position + camera_.direction, camera_.up
     );
+    world_to_view_ = view_matrix;
+    const glm::dmat4 render_origin_matrix = glm::translate(glm::dmat4(1.0), render_origin_);
+    const glm::dmat4 render_view_matrix = view_matrix * render_origin_matrix;
     glm::dmat4 proj_matrix = glm::perspectiveRH_ZO(
         camera_.fov_Y, aspect_ratio, camera_.near_plane, camera_.far_plane
     );
@@ -759,7 +770,10 @@ void RendererView::SetupViewCommonShaderParameters(RenderGraphBuilder &builder) 
     proj_matrix[2][0] += -camera_jitter_.x;
     proj_matrix[2][1] += -camera_jitter_.y;
     camera.WorldToNDC = glm::mat4(proj_matrix * view_matrix);
+    world_to_ndc_ = proj_matrix * view_matrix;
     camera.WorldToView = glm::mat4(view_matrix);
+    camera.RenderToNDC = glm::mat4(proj_matrix * render_view_matrix);
+    camera.RenderToView = glm::mat4(render_view_matrix);
     camera.ViewToNDC = glm::mat4(proj_matrix);
 
     {
@@ -784,7 +798,24 @@ void RendererView::SetupViewCommonShaderParameters(RenderGraphBuilder &builder) 
 
     world_to_ndc_reversed_z_ = proj_matrix_reversed_z * view_matrix;
     camera.WorldToNDC_ReversedZ = glm::mat4(world_to_ndc_reversed_z_);
+    camera.RenderToNDC_ReversedZ = glm::mat4(proj_matrix_reversed_z * render_view_matrix);
     camera.ViewToNDC_ReversedZ = glm::mat4(proj_matrix_reversed_z);
+
+    auto & previous_camera = view_common_params_->PreviousCamera;
+    const bool has_previous = persistent_data_->prev_unjittered_world_to_ndc_valid_;
+    const glm::dmat4 & previous_world_to_ndc = has_previous
+        ? persistent_data_->prev_world_to_ndc_ : world_to_ndc_;
+    const glm::dmat4 & previous_world_to_view = has_previous
+        ? persistent_data_->prev_world_to_view_ : world_to_view_;
+    const glm::dmat4 & previous_world_to_ndc_reversed_z = has_previous
+        ? persistent_data_->prev_world_to_ndc_reversed_z_ : world_to_ndc_reversed_z_;
+    previous_camera.RenderToNDC = glm::mat4(previous_world_to_ndc * render_origin_matrix);
+    previous_camera.RenderToView = glm::mat4(previous_world_to_view * render_origin_matrix);
+    previous_camera.RenderToNDC_ReversedZ =
+        glm::mat4(previous_world_to_ndc_reversed_z * render_origin_matrix);
+    previous_camera.RenderPosition = glm::vec3(
+        (has_previous ? persistent_data_->prev_camera.position : camera_.position) - render_origin_);
+    previous_camera.PaddingRenderPosition = 0.0f;
 
     // Store jitter values in camera params for shaders.
     camera.Jitter = glm::vec2(camera_jitter_);

@@ -17,6 +17,8 @@
 #include <renderer/mi_scene.h>
 #include <rhi/rhi.h>
 #include <rhi/rhi_as.h>
+#include <rhi/rhi_bindless.h>
+#include <rhi/rhi_buffer.h>
 
 #include "shaders/shared/SharedRenderable.hlsl"
 #include "rdg/rdg_ray_tracing_registry.h"
@@ -1281,10 +1283,13 @@ TRef<GigaVoxelInstance> GigaVoxelInstance::Create(Scene * scene, TRef<GigaVoxel>
 void GigaVoxelInstance::RebuildCachedInstances() {
     cached_instances_.clear();
     // Renderable::aabb_ stays in asset space: chunk origins are included, but
-    // Scene::UpdateAABB applies the instance transform exactly once.
+    // Scene::UpdateAABB applies the instance transform exactly once. World culling
+    // uses the parallel double bound below instead of this legacy float bound.
     AABB instance_local_aabb = AABB::Empty();
+    WorldAABB instance_world_aabb = WorldAABB::Empty();
     if (!giga_voxel_) {
         aabb_ = instance_local_aabb;
+        world_aabb_ = instance_world_aabb;
         return;
     }
     cached_instances_.reserve(giga_voxel_->chunk_handles_.size());
@@ -1295,40 +1300,31 @@ void GigaVoxelInstance::RebuildCachedInstances() {
     // the low 16 bits -> GigaVoxelChunkHeaderBuffer row (chunk geometry span).
     // See SharedGigaVoxel.hlsl (GigaVoxelInstanceRTHeader).
     const uint32_t rt_header_slot = rt_header_slot_;
-    // Compose the instance's own transform (set via SetTransform) on top of each
-    // chunk's local-to-world placement so moving/rotating the GigaVoxelInstance
-    // relocates every chunk consistently.
     const Transform & instance_transform = GetTransform();
-    // The records are read in place, LFC nodes and exact chunks separately.
-    // Every LFC node would otherwise cost a lookup of its key, its record and
-    // its partition to decide whether it is traced.
+
     const auto append_chunk = [&](GigaVoxelChunkId id, const GigaVoxel::ChunkRecord & record,
                                   bool rt_visible) {
-        if (!rt_visible || !record.current || !record.current->blas) return;
+        if (!record.current) return;
+        const bool raster_visible = giga_voxel_->IsChunkRasterVisible(id);
+        if (!raster_visible && !rt_visible) return;
         const GigaVoxelChunkHandle & h = record.current->handle;
-        auto pit = giga_voxel_->chunk_partitions_.find(id);
-        const glm::vec3 origin = GigaVoxelChunkWorldOrigin(record.coord);
+        const glm::dvec3 origin = glm::dvec3(GigaVoxelChunkWorldBase(record.coord));
         const AABB & local_aabb = record.current->local_aabb;
-        AABB chunk_local_aabb(local_aabb.min + origin, local_aabb.max + origin);
+        const AABB chunk_local_aabb(local_aabb.min + glm::vec3(origin), local_aabb.max + glm::vec3(origin));
         instance_local_aabb.Encapsulate(chunk_local_aabb);
-        // PTLAS uses world-space bounds. Transform every corner so rotation and
-        // scale produce a valid enclosing AABB.
-        AABB world_aabb = chunk_local_aabb.Transformed(instance_transform);
+        const WorldAABB world_aabb = WorldAABB(local_aabb).Translated(origin).Transformed(instance_transform);
+        instance_world_aabb.Encapsulate(world_aabb);
 
+        Transform chunk_transform = instance_transform;
+        chunk_transform.position = instance_transform.TransformPoint(origin);
+        const WorldBaseTransform base_transform = WorldBaseTransform::FromTransform(chunk_transform);
+
+        if (!rt_visible || !record.current->blas) return;
+        auto pit = giga_voxel_->chunk_partitions_.find(id);
         RenderableBLASInstance inst {};
         inst.blas = record.current->blas.Raw();
-        // Vertices are chunk-local: the per-chunk TLAS instance transform carries
-        // the chunk's world placement (further transformed by the instance
-        // transform). RT hit shaders read it via ObjectToWorld3x4().
-        // The chunk origin is a renderable-local offset, so it must pass through
-        // the instance rotation/scale before the instance translation is added:
-        // world = instance_transform * (Position + origin). Adding the raw origin
-        // to the transform translation only matches when the instance has no
-        // rotation/scale, and would disagree with the raster/decode composition.
-        inst.transform = instance_transform;
-        inst.transform.position = instance_transform.TransformPoint(origin);
+        inst.transform = base_transform;
         // customIndex encodes: [rt_header_slot:8bits][chunk_header_index:16bits].
-        // See the layout note at the top of this function.
         mi_assert(rt_header_slot < 256, "GigaVoxelInstanceRTHeader slot exceeds 8-bit encoding.");
         mi_check(h.chunk_header_index < GigaVoxelGeometryHeap::kMaxNumChunkHeaderSlots,
                  "GigaVoxel chunk_header_index exceeds the 16-bit RT encoding.");
@@ -1336,12 +1332,8 @@ void GigaVoxelInstance::RebuildCachedInstances() {
         inst.instance_mask = 0xFF;
         inst.instance_contribution_to_hit_group_index =
             GigaVoxelInstance::kClassRegistrator.GetClassIndex();
-        // Per-chunk partition: each chunk lives in its own partition (assigned by
-        // the GigaVoxel partition allocator). Falls back to partition 0 if a chunk
-        // has not been assigned one.
         inst.partition_index =
             (pit != giga_voxel_->chunk_partitions_.end()) ? pit->second.id : 0;
-        // PTLAS requires a world-space explicit_aabb.
         inst.explicit_aabb = world_aabb;
         cached_instances_.push_back(inst);
     };
@@ -1351,9 +1343,12 @@ void GigaVoxelInstance::RebuildCachedInstances() {
     for (const auto & [key, node] : giga_voxel_->lfc_nodes_) {
         append_chunk(node.id, node.stream, node.rt_visible);
     }
+
     instances_revision_seen_ = giga_voxel_->instances_revision_;
     lfc_rt_instances_revision_seen_ = giga_voxel_->lfc_rt_instances_revision_;
+    raster_draw_revision_seen_ = giga_voxel_->raster_draw_revision_;
     aabb_ = instance_local_aabb;
+    world_aabb_ = instance_world_aabb;
 }
 
 void GigaVoxelInstance::Update([[maybe_unused]] RendererView * view, [[maybe_unused]] RenderGraphBuilder & builder) {
@@ -1386,6 +1381,7 @@ void GigaVoxelInstance::Update([[maybe_unused]] RendererView * view, [[maybe_unu
     // AFTER BuildDirtyChunkBLAS_Async so the revision bump from the build is seen.
     if (giga_voxel_ && (instances_revision_seen_ != giga_voxel_->instances_revision_
                         || lfc_rt_instances_revision_seen_ != giga_voxel_->lfc_rt_instances_revision_
+                        || raster_draw_revision_seen_ != giga_voxel_->raster_draw_revision_
                         || IsTransformDirty())) {
         RebuildCachedInstances();
     }

@@ -69,7 +69,12 @@ volume_grid_slots_(kMaxNumVolumeGrids){
     prev_renderable_transform_buffer_ = RHI::Get().CreateBuffer(
         {sizeof(glm::mat4x3) * Scene::kMaxNumRenderables, RHIBufferUsageFlagBits::kStorage | RHIBufferUsageFlagBits::kTransferSrc}
     );
-    prev_renderable_transform_buffer_->SetName("PrevRenderableTransforms");
+    prev_renderable_transform_buffer_->SetName("PrevRenderableToBaseTransforms");
+
+    prev_renderable_world_base_buffer_ = RHI::Get().CreateBuffer(
+        {sizeof(glm::ivec4) * Scene::kMaxNumRenderables, RHIBufferUsageFlagBits::kStorage | RHIBufferUsageFlagBits::kTransferSrc}
+    );
+    prev_renderable_world_base_buffer_->SetName("PrevRenderableWorldBases");
 
     renderable_hash_buffer_ = RHI::Get().CreateBuffer(
         {sizeof(uint32_t) * Scene::kMaxNumRenderables, RHIBufferUsageFlagBits::kStorage | RHIBufferUsageFlagBits::kTransferSrc}

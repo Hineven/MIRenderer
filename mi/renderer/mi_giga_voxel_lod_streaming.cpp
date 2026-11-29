@@ -33,7 +33,7 @@ static CVar<bool> CVar_GigaVoxelLFCRasterOcclusion(
 class RasterDepthBoundsOcclusionQuery final : public GigaVoxelLFCOcclusionQuery {
 public:
     RasterDepthBoundsOcclusionQuery(
-        const RendererView::RasterDepthBoundsSnapshot & snapshot, const glm::mat4x3 & local_to_world)
+        const RendererView::RasterDepthBoundsSnapshot & snapshot, const glm::dmat4x3 & local_to_world)
         : local_to_world_(local_to_world) {
         depth_.pyramid = snapshot.pyramid;
         depth_.dimensions = snapshot.dimensions;
@@ -43,7 +43,7 @@ public:
     bool IsFullyOccluded(const AABB & local_aabb) const override {
         ++query_count;
         const bool occluded = IsGigaVoxelLFCAABBFullyOccluded(
-            local_aabb.Transformed(local_to_world_), depth_);
+            WorldAABB(local_aabb).Transformed(local_to_world_), depth_);
         if (occluded) ++occluded_count;
         else ++unknown_count;
         return occluded;
@@ -55,7 +55,7 @@ public:
 
 private:
     GigaVoxelLFCDepthBoundsView depth_ {};
-    glm::mat4x3 local_to_world_ {};
+    glm::dmat4x3 local_to_world_ {};
 };
 
 struct ChunkCoordHash {
@@ -511,11 +511,13 @@ void GigaVoxel::TickLFCStreaming(RendererView * view, const Transform & instance
         return;
     }
 
-    const glm::mat4x3 to_local = instance_transform.GetToLocalTransformMatrix();
+    const glm::dmat4x3 to_local = instance_transform.GetToLocalTransformMatrix();
     GigaVoxelLFCView local_view {};
-    local_view.position = to_local * glm::vec4(glm::vec3(view->camera_.position), 1.0f);
-    local_view.forward = glm::normalize(to_local * glm::vec4(glm::vec3(view->camera_.direction), 0.0f));
-    local_view.up = glm::normalize(to_local * glm::vec4(glm::vec3(view->camera_.up), 0.0f));
+    local_view.position = to_local * glm::dvec4(view->camera_.position, 1.0);
+    local_view.forward = glm::vec3(glm::normalize(
+        to_local * glm::dvec4(glm::dvec3(view->camera_.direction), 0.0)));
+    local_view.up = glm::vec3(glm::normalize(
+        to_local * glm::dvec4(glm::dvec3(view->camera_.up), 0.0)));
     local_view.tan_half_fov_y = static_cast<float>(std::tan(view->camera_.fov_Y * 0.5));
     local_view.aspect_ratio = view->film_height_ ? float(view->film_width_) / float(view->film_height_) : 1.0f;
     local_view.near_plane = static_cast<float>(view->camera_.near_plane);
@@ -568,9 +570,9 @@ void GigaVoxel::TickLFCStreaming(RendererView * view, const Transform & instance
         auto & node = entry.second;
         auto & stream = node.stream;
         const auto box = GetGigaVoxelLFCNodeLocalAABB(key);
-        const glm::vec3 delta = glm::max(glm::max(box.min - local_view.position,
-            local_view.position - box.max), glm::vec3(0.0f));
-        stream.distance_to_camera = glm::length(delta);
+        const glm::dvec3 delta = glm::max(glm::max(glm::dvec3(box.min) - local_view.position,
+            local_view.position - glm::dvec3(box.max)), glm::dvec3(0.0));
+        stream.distance_to_camera = static_cast<float>(glm::length(delta));
         const bool raster_ready = node.current_mesh_valid
             && node.current_source_revision >= node.desc.source_revision;
         const bool rt_ready = raster_ready
@@ -897,9 +899,9 @@ void GigaVoxel::TickLFCStreaming(RendererView * view, const Transform & instance
     };
     const auto distance_of = [&](GigaVoxelLFCNodeKey key) {
         const auto box = GetGigaVoxelLFCNodeLocalAABB(key);
-        const glm::vec3 delta = glm::max(glm::max(box.min - local_view.position,
-            local_view.position - box.max), glm::vec3(0.0f));
-        return glm::length(delta);
+        const glm::dvec3 delta = glm::max(glm::max(glm::dvec3(box.min) - local_view.position,
+            local_view.position - glm::dvec3(box.max)), glm::dvec3(0.0));
+        return static_cast<float>(glm::length(delta));
     };
     for (const uint32_t position : lfc_tick_exact_leaves_) {
         if (!required[position]) continue;
@@ -1095,7 +1097,7 @@ void GigaVoxel::TickLFCStreaming(RendererView * view, const Transform & instance
     lfc_last_rt_split_distances_ = rt_split_distances;
 }
 
-void GigaVoxel::SweepLFCRegistrations(const glm::vec3 & local_position,
+void GigaVoxel::SweepLFCRegistrations(const glm::dvec3 & local_position,
     const std::array<float, kGigaVoxelLFCMaxLevel + 1> & raster_split_distances,
     const std::array<float, kGigaVoxelLFCMaxLevel + 1> & rt_split_distances,
     uint64_t frame, uint32_t interval) {
@@ -1103,8 +1105,8 @@ void GigaVoxel::SweepLFCRegistrations(const glm::vec3 & local_position,
     const size_t removal_budget = size_t{lfc_config_.max_registration_removals_per_frame} * interval;
     const auto beyond_retention = [&](GigaVoxelLFCNodeKey key) {
         const auto box = GetGigaVoxelLFCNodeLocalAABB(key);
-        const glm::vec3 delta = glm::max(glm::max(box.min - local_position,
-            local_position - box.max), glm::vec3(0.0f));
+        const glm::dvec3 delta = glm::max(glm::max(glm::dvec3(box.min) - local_position,
+            local_position - glm::dvec3(box.max)), glm::dvec3(0.0));
         const float keep_distance = std::max(raster_split_distances[key.level],
             rt_split_distances[key.level]) + lfc_config_.residency_margin;
         return glm::length(delta) > keep_distance;

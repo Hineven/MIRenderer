@@ -59,8 +59,8 @@ size_t GetDrawPassFamilyIndex(DrawPassFlags pass_family);
 // CPU mirrors consumed by the batch culling compute shader. These arrays are
 // updated with their owning records and uploaded without rebuilding draw lists.
 struct DrawItemCullData {
-    glm::vec4 world_bounds_min;
-    glm::vec4 world_bounds_max;
+    glm::vec4 render_bounds_min;
+    glm::vec4 render_bounds_max;
     uint32_t candidate_pass_mask;
     uint32_t active;
     uint32_t generation;
@@ -83,8 +83,13 @@ struct DrawItemDesc {
     // Adapters assign an identity that remains stable when device payload slots are reused.
     uint64_t logical_node_id = UINT64_MAX;
     AABB local_bounds = AABB::Empty();
-    AABB world_bounds = AABB::Empty();
+    WorldAABB world_bounds = WorldAABB::Empty();
     uint64_t transform_id = UINT64_MAX;
+    // GigaVoxel nodes keep their instance-specific placement beside the stable
+    // item id so raster passes can use ordinary RDG buffers instead of bindless
+    // per-instance tables. source_header_id addresses the geometry heap.
+    WorldBaseTransform base_transform {};
+    uint32_t source_header_id = UINT32_MAX;
     uint64_t source_revision = 0;
     DrawPassFlags candidate_pass_mask = DrawPassFlagBits::kMainRaster;
     DrawItemId parent_item = kInvalidDrawItemId;
@@ -214,7 +219,17 @@ public:
     const DrawBatch * GetBatch(DrawBatchId id) const;
 
     std::span<const DrawItem> GetItems() const { return items_; }
-    std::span<const DrawItemCullData> GetItemCullData() const { return item_cull_data_; }
+    // Project authoritative double world bounds into the current render space.
+    void BuildItemCullData(
+        const glm::ivec3 & render_base, std::vector<DrawItemCullData> & output) const;
+
+    size_t GetGigaVoxelTransformRowCount() const { return giga_voxel_transform_row_count_; }
+    std::span<const WorldBaseTransform> GetGigaVoxelTransforms() const { return giga_voxel_transforms_; }
+    std::span<const WorldBaseTransform> GetPrevGigaVoxelTransforms() const { return prev_giga_voxel_transforms_; }
+    std::span<const uint32_t> GetDirtyGigaVoxelTransformRows() const { return dirty_giga_voxel_transform_rows_; }
+    std::span<const uint32_t> GetDirtyPrevGigaVoxelTransformRows() const { return dirty_prev_giga_voxel_transform_rows_; }
+    void ConsumeGigaVoxelTransformUploads();
+
     std::span<const DrawVariant> GetVariants() const { return variants_; }
     std::span<const DrawRange> GetRanges() const { return ranges_; }
     std::span<const DrawBatch> GetBatches() const { return batches_; }
@@ -252,6 +267,8 @@ private:
 
     static bool CanAllocate(const ExtendableSlotAllocator & allocator);
     void UpdateItemCullData(DrawItemId item_id);
+    void MarkGigaVoxelTransformDirty(DrawItemId item_id);
+    void MarkPrevGigaVoxelTransformDirty(DrawItemId item_id);
     void InsertOrderedBatch(DrawBatchId batch_id);
     void RemoveOrderedBatch(DrawBatchId batch_id);
     void RetireSlot(SlotType type, uint32_t slot, DrawBatchId batch_id = kInvalidDrawBatchId);
@@ -259,6 +276,15 @@ private:
 
     std::vector<DrawItem> items_;
     std::vector<DrawItemCullData> item_cull_data_;
+    size_t giga_voxel_transform_row_count_ = 0;
+    std::vector<WorldBaseTransform> giga_voxel_transforms_;
+    std::vector<WorldBaseTransform> prev_giga_voxel_transforms_;
+    std::vector<uint32_t> dirty_giga_voxel_transform_rows_;
+    std::vector<uint32_t> dirty_prev_giga_voxel_transform_rows_;
+    std::vector<uint32_t> giga_voxel_history_rows_;
+    std::vector<uint8_t> giga_voxel_transform_dirty_;
+    std::vector<uint8_t> prev_giga_voxel_transform_dirty_;
+    std::vector<uint8_t> giga_voxel_history_pending_;
     std::vector<DrawVariant> variants_;
     std::vector<DrawRange> ranges_;
     std::vector<DrawBatch> batches_;

@@ -154,6 +154,9 @@ struct RendererViewPersistentData {
     // uploaded as PreviousCamera and is never used to rebuild CPU history.
     Camera prev_camera {};
     glm::dmat4 prev_unjittered_world_to_ndc_ {1.0};
+    glm::dmat4 prev_world_to_ndc_ {1.0};
+    glm::dmat4 prev_world_to_view_ {1.0};
+    glm::dmat4 prev_world_to_ndc_reversed_z_ {1.0};
     bool prev_unjittered_world_to_ndc_valid_ = false;
     CameraParameters prev_camera_parameters_ {};
 

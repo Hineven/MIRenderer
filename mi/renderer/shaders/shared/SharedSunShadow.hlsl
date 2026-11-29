@@ -12,11 +12,13 @@
 MI_SHARED_HLSL_BEGIN
 
 struct SunShadowLightShaderParameters {
-    float4x4 WorldToNDCReversedZ;
+    float4x4 RenderToNDCReversedZ;
+    int3 RenderBase;
+    uint Padding;
 };
 
 struct SunShadowLevelShaderParameters {
-    float4x4 WorldToNDCReversedZ;
+    float4x4 RenderToNDCReversedZ;
     float4 LightOriginAndExtent;
     float4 DepthRangeAndTexelSize;
     uint2 UpdateSerial;
@@ -70,8 +72,8 @@ MI_SHARED_HLSL_END
 
 bool SunShadow_LevelInterval(SunShadowLevelShaderParameters Level,
     float3 Origin, float3 Direction, out float Enter, out float Exit) {
-    const float4 Q = mul(Level.WorldToNDCReversedZ, float4(Origin, 1.0f));
-    const float4 D = mul(Level.WorldToNDCReversedZ, float4(Direction, 0.0f));
+    const float4 Q = mul(Level.RenderToNDCReversedZ, float4(Origin, 1.0f));
+    const float4 D = mul(Level.RenderToNDCReversedZ, float4(Direction, 0.0f));
     const float3 Lower = float3(-1.0f, -1.0f, 0.0f);
     const float3 Upper = float3(1.0f, 1.0f, 1.0f);
     Enter = 0.0f;
@@ -99,7 +101,7 @@ bool SunShadow_LevelInterval(SunShadowLevelShaderParameters Level,
 float SunShadow_SinglePointVisibility(Texture2DArray<float> DepthArray,
     SunShadowLevelShaderParameters Level, uint LevelIndex,
     float3 Origin, float3 Direction, float T, float BiasNDC) {
-    const float3 Q = mul(Level.WorldToNDCReversedZ,
+    const float3 Q = mul(Level.RenderToNDCReversedZ,
         float4(Origin + Direction * T, 1.0f)).xyz;
     if (any(Q.xy < -1.0f) || any(Q.xy > 1.0f) || Q.z <= 0.0f || Q.z >= 1.0f) return 1.0f;
     const float2 UV = NDC2ToUV(Q.xy);
@@ -199,9 +201,9 @@ float SunShadow_MarchVisibility(Texture2DArray<float> DepthArray,
         }
         SegmentEnd = max(SegmentEnd, T);
         const SunShadowLevelShaderParameters Level = Levels[CurrentLevel];
-        const float4 Q0 = mul(Level.WorldToNDCReversedZ,
+        const float4 Q0 = mul(Level.RenderToNDCReversedZ,
             float4(Origin + Direction * T, 1.0f));
-        const float4 QD = mul(Level.WorldToNDCReversedZ, float4(Direction, 0.0f));
+        const float4 QD = mul(Level.RenderToNDCReversedZ, float4(Direction, 0.0f));
         const float2 UV0 = NDC2ToUV(Q0.xy);
         const float2 UVD = float2(0.5f, -0.5f) * QD.xy;
         const float2 TexelPosition = UV0 * SUN_SHADOW_RESOLUTION;

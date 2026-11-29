@@ -9,6 +9,9 @@ struct CameraParameters {
     float3 Position;
     float  NearPlane;
 
+    float3 RenderPosition;
+    float  PaddingRenderPosition;
+
     float3 Direction;
     float  FarPlane;
 
@@ -57,6 +60,12 @@ struct CameraParameters {
     // Projection matrix with reversed Z
     float4x4 ViewToNDC_ReversedZ;
 
+    // Current render-space transforms. PreviousCamera uses the current frame's
+    // render base as well, so motion vectors remain continuous across re-snap.
+    float4x4 RenderToNDC;
+    float4x4 RenderToView;
+    float4x4 RenderToNDC_ReversedZ;
+
     float4x4 Reprojection; // current NDC -> previous frame NDC (normal z)
 
     // TAA jitter values (in NDC units per-axis). Current is applied to this frame, Previous belongs to the last frame.
@@ -72,6 +81,8 @@ struct ViewCommonShaderParameters {
 
     uint FrameIndex;
     float3 SnapPosition; // World-space origin of the current RT render space.
+    int3 RenderBase;
+    uint RenderBasePadding;
 };
 
 struct DirectionalLightForShadowMap

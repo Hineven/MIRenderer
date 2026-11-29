@@ -60,13 +60,18 @@ struct GigaVoxelChunkCoord {
     bool operator == (const GigaVoxelChunkCoord &) const = default;
 };
 
+// Integer world base (minimum corner) of a chunk. Vertices are chunk-local.
+FORCEINLINE glm::ivec3 GigaVoxelChunkWorldBase(GigaVoxelChunkCoord coord) {
+    return {
+        coord.x * static_cast<int32_t>(kGigaVoxelChunkSizeX),
+        coord.y * static_cast<int32_t>(kGigaVoxelChunkSizeY),
+        coord.z * static_cast<int32_t>(kGigaVoxelChunkSizeZ)
+    };
+}
+
 // World-space origin (minimum corner) of a chunk. Vertices are chunk-local.
 FORCEINLINE glm::vec3 GigaVoxelChunkWorldOrigin(GigaVoxelChunkCoord coord) {
-    return glm::vec3(
-        static_cast<float>(coord.x * static_cast<int32_t>(kGigaVoxelChunkSizeX)),
-        static_cast<float>(coord.y * static_cast<int32_t>(kGigaVoxelChunkSizeY)),
-        static_cast<float>(coord.z * static_cast<int32_t>(kGigaVoxelChunkSizeZ))
-    );
+    return glm::vec3(GigaVoxelChunkWorldBase(coord));
 }
 
 // Chunk-local AABB for a full chunk (the maximal extent a chunk-local vertex

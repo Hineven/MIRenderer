@@ -34,6 +34,9 @@ struct GeometryBufferData : public RefCounted<> {
     TRef<RDGTexture> G_motion_vector_;
     // Exact decoded surface position from Visibility + barycentrics.
     TRef<RDGTexture> G_world_position_;
+    // The same surface point relative to the current render base. This is a
+    // transitional channel for RenderSpace consumers while GI keeps WorldPosition.
+    TRef<RDGTexture> G_render_position_;
 
     // Flags (R8Uint)
     TRef<RDGTexture> G_flags_;

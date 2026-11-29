@@ -72,6 +72,11 @@ void GeometryBufferData::Allocate([[maybe_unused]] RenderGraphBuilder &builder, 
         | RHITextureUsageFlagBits::kTransfer);
     G_world_position_->SetName("GBuffer WorldPosition");
 
+    G_render_position_ = RDGTexture::Create2D(width, height, PixelFormatType::kR32G32B32A32_FLOAT,
+        RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kUnorderedAccess
+        | RHITextureUsageFlagBits::kTransfer);
+    G_render_position_->SetName("GBuffer RenderPosition");
+
     G_flags_ = RDGTexture::Create2D(width, height, PixelFormatType::kR8_UINT,
         RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kUnorderedAccess
         |RHITextureUsageFlagBits::kRenderTarget | RHITextureUsageFlagBits::kTransfer);

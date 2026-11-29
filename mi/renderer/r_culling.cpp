@@ -37,8 +37,8 @@ IMPLEMENT_RDG_COMPUTE_SHADER(
     CullDrawBatchShader, "mi/renderer/shaders/CullDrawBatch.hlsl", "CullDrawBatch");
 
 void Renderer::Render_CullDrawBatch(
-    RenderGraphBuilder & builder, const CullView & cull_view, const DrawBatch & batch,
-    RDGBuffer * item_cull_data, RDGBuffer * output_commands, RDGBuffer * output_command_counts,
+    RenderGraphBuilder & builder, const CullView & cull_view, const glm::ivec3 & render_base,
+    const DrawBatch & batch, RDGBuffer * item_cull_data, RDGBuffer * output_commands, RDGBuffer * output_command_counts,
     uint32_t output_command_offset, uint32_t output_command_count_offset, uint32_t output_first_instance) {
     constexpr size_t kMaxBatchRangeCount = 1 << 20;
     if (!item_cull_data || !output_commands || !output_command_counts
@@ -73,8 +73,11 @@ void Renderer::Render_CullDrawBatch(
     params->CullView = builder.Allocate<CullViewShaderParameters>();
     const auto & current = cull_view.GetCurrentState();
     const auto & history = cull_view.GetHistory();
-    params->CullView->CurrentWorldToNDCReversedZ = glm::mat4(current.world_to_ndc_reversed_z);
-    params->CullView->HistoryWorldToNDCReversedZ = glm::mat4(history.view_state.world_to_ndc_reversed_z);
+    const glm::dmat4 render_origin = glm::translate(glm::dmat4(1.0), glm::dvec3(render_base));
+    params->CullView->CurrentRenderToNDCReversedZ =
+        glm::mat4(current.world_to_ndc_reversed_z * render_origin);
+    params->CullView->HistoryRenderToNDCReversedZ =
+        glm::mat4(history.view_state.world_to_ndc_reversed_z * render_origin);
     params->CullView->HistoryHZBDimensions = history.view_state.hiz_dimensions;
     params->CullView->HistoryFilmDimensions = history.view_state.viewport_dimensions;
     params->CullView->HistoryValid = CVar_DrawRegistryHistoryHiZ.Get()
@@ -88,7 +91,7 @@ void Renderer::Render_CullDrawBatch(
     params->Batch->OutputCommandCountOffset = output_command_count_offset;
     params->Batch->OutputFirstInstance = output_first_instance;
     params->Batch->OutputCapacity = static_cast<uint32_t>(output_capacity);
-    const auto item_count = draw_registry_.GetItemCullData().size();
+    const auto item_count = draw_registry_.GetItems().size();
     params->Batch->ItemCount = static_cast<uint32_t>(item_count);
     const size_t max_index_count = batch.index_buffer
         ? batch.index_buffer->GetBufferSize() / sizeof(uint32_t) : 0;

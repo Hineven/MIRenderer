@@ -236,6 +236,9 @@ public:
     FORCEINLINE RHIBuffer * GetPrevRenderableTransformBuffer() const {
         return prev_renderable_transform_buffer_.Raw();
     }
+    FORCEINLINE RHIBuffer * GetPrevRenderableWorldBaseBuffer() const {
+        return prev_renderable_world_base_buffer_.Raw();
+    }
     FORCEINLINE RHIBuffer * GetRenderableHashBuffer() const {
         return renderable_hash_buffer_.Raw();
     }
@@ -297,8 +300,9 @@ protected:
     // Underlying buffer holding the material headers. This is updated on a per-frame basis.
     // Allocated a proper size upon construction.
     TRef<RHIBuffer> material_header_buffer_;
-    // History buffer of renderable transforms (float3x4 per renderable)
+    // History buffer of renderable local-to-base transforms (float3x4 per renderable)
     TRef<RHIBuffer> prev_renderable_transform_buffer_;
+    TRef<RHIBuffer> prev_renderable_world_base_buffer_;
     // Hash buffers for renderables
     TRef<RHIBuffer> renderable_hash_buffer_;
     TRef<RHIBuffer> prev_renderable_hash_buffer_;

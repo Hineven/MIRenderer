@@ -12,13 +12,13 @@
 
 MI_NAMESPACE_BEGIN
 
-Transform Transform::FromMatrix(glm::mat4 to_world) {
+Transform Transform::FromMatrix(const glm::dmat4 & to_world) {
     Transform transform;
 
     // Translation
-    transform.position = glm::vec3(to_world[3]);
+    transform.position = glm::dvec3(to_world[3]);
 
-    // Extract 3x3
+    // Extract 3x3. Rotation and scale remain in the small linear transform.
     glm::mat3 M(to_world);
 
     // Scale from column lengths

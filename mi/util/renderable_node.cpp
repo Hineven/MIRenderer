@@ -97,17 +97,17 @@ void RenderableNode::AddChild(TRef<RenderableNode> child) {
 }
 
 Transform RenderableNode::Compose(const Transform& parent, const Transform& local) {
-    glm::mat4 parent_m = ToMat4(parent);
-    glm::mat4 local_m = ToMat4(local);
-    glm::mat4 world_m = parent_m * local_m;
+    glm::dmat4 parent_m = ToMat4(parent);
+    glm::dmat4 local_m = ToMat4(local);
+    glm::dmat4 world_m = parent_m * local_m;
     return Transform::FromMatrix(world_m);
 }
 
-glm::mat4 RenderableNode::ToMat4(const Transform& t) {
-    glm::mat4 scale_m = glm::scale(glm::mat4(1.0f), t.scale);
+glm::dmat4 RenderableNode::ToMat4(const Transform& t) {
+    glm::dmat4 scale_m = glm::scale(glm::dmat4(1.0), glm::dvec3(t.scale));
     glm::quat q(t.rotation);
-    glm::mat4 rot_m = glm::mat4_cast(q);
-    glm::mat4 trans_m = glm::translate(glm::mat4(1.0f), t.position);
+    glm::dmat4 rot_m = glm::dmat4(glm::mat4_cast(q));
+    glm::dmat4 trans_m = glm::translate(glm::dmat4(1.0), t.position);
     return trans_m * rot_m * scale_m;
 }
 

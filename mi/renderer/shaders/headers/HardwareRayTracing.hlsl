@@ -64,8 +64,9 @@ void SetupRayDesc(uint RayIndex, out RayDesc OutRay)
     float ReversedZDepth = G_Depth.SampleLevel(PointEdgeSampler, UV, 0);
     float LinearDepth = ReversedZDepthToLinearDepth(C, ReversedZDepth);
     float3 GeometryNormal = UnpackGeometryNormal(G_GeometryNormal.SampleLevel(PointEdgeSampler, UV, 0).x);
-    float3 WorldPosition = RecoverOffsetedWorldPositionFromScreenPixel(C, PixelIndex, LinearDepth, GeometryNormal, 0.45f);
-    OutRay.Origin = WorldPosition - View.SnapPosition;
+    float3 RenderPosition = RecoverOffsetedRenderPositionFromScreenPixel(
+        C, PixelIndex, LinearDepth, GeometryNormal, 0.45f);
+    OutRay.Origin = RenderPosition;
 #endif
     
     // Set ray direction

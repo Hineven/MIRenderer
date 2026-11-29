@@ -19,9 +19,12 @@ StructuredBuffer<GigaVoxelVertex>      GigaVoxelVertexBuffer;
 StructuredBuffer<uint>                 GigaVoxelIndexBuffer;
 StructuredBuffer<GigaVoxelHeader>      GigaVoxelHeaderBuffer;
 // Per-chunk geometry header (one row per chunk). Indexed by the chunk_header_index
-// in the low 16 bits of the RT instance_custom_index / visibility payload y.
+// in the low 16 bits of the RT instance_custom_index. Raster visibility instead
+// carries a DrawItemId whose transform row stores the same chunk header index.
 // Carries ChunkOrigin: the chunk-local -> world translation for chunk-local verts.
 StructuredBuffer<GigaVoxelChunkHeader> GigaVoxelChunkHeaderBuffer;
+// DrawItemId-indexed placement used by raster and visibility decode.
+StructuredBuffer<GigaVoxelChunkBaseTransform> GigaVoxelChunkTransformBuffer;
 // Per-instance RT header side table (256 entries). Indexed by the high 8 bits of
 // a GigaVoxel RT instance_custom_index; each row holds the instance's
 // RenderableIndex + GigaVoxelIndex. See SharedGigaVoxel.hlsl.
@@ -152,13 +155,12 @@ IntersectionMaterial EvaluateGigaVoxelRenderableIntersectionMaterial (
     float w1 = Barycentrics.x;
     float w2 = Barycentrics.y;
 
-    // Vertices are chunk-local; ObjectToWorld (per-chunk TLAS instance transform)
-    // maps them to world space.
+    // ObjectToWorld maps chunk-local vertices into the current PTLAS render
+    // space. Legacy GI consumers recover their float world position from it.
     float3 LocalPosition = VA.position * w0 + VB.position * w1 + VC.position * w2;
-    // Local position in the intersection is relative to the renderable
     Intersection.LocalPosition = LocalPosition + CH.ChunkOrigin;
-    // LocalPosition is chunk local. And ObejctToWorld is Chunk->World transform (not RenderableTransform(shell->world))
-    Intersection.WorldPosition = TransformPoint(ObjectToWorld, LocalPosition);
+    Intersection.RenderPosition = TransformPoint(ObjectToWorld, LocalPosition);
+    Intersection.WorldPosition = Intersection.RenderPosition + View.SnapPosition;
 
     // Geometry normal from the triangle winding (axis-aligned faces -> exact
     // flat normal). This is also the shading normal: with a per-triangle
@@ -232,12 +234,13 @@ IntersectionMaterial EvaluateGigaVoxelRenderableIntersectionMaterial (
     float w1 = Barycentrics.x;
     float w2 = Barycentrics.y;
 
-    // Vertices are chunk-local; ObjectToWorld (per-chunk TLAS instance transform)
-    // maps them to world space.
+    // This overload runs outside a hit shader, so it uses the legacy renderable
+    // world transform and the asset-space origin carried by the chunk header.
     float3 LocalPosition = VA.position * w0 + VB.position * w1 + VC.position * w2;
     Intersection.LocalPosition = LocalPosition + CH.ChunkOrigin;
-    float3x4 ShellToWorld = RenderableTransformBuffer[RT.RenderableIndex];
+    const float3x4 ShellToWorld = GetRenderableToWorldTransform(RT.RenderableIndex);
     Intersection.WorldPosition = TransformPoint(ShellToWorld, Intersection.LocalPosition);
+    Intersection.RenderPosition = Intersection.WorldPosition - View.SnapPosition;
 
     // Geometry normal from the triangle winding; also the shading normal.
     float3x3 NormalTransform = RenderableNormalTransformBuffer[RT.RenderableIndex];
@@ -265,20 +268,21 @@ IntersectionMaterial EvaluateGigaVoxelRenderableIntersectionMaterial (
 //
 // Visibility payload (GigaVoxel VC, per gigavoxel_visibility_buffer.md §3.2):
 //   x[19:0]  RenderableIndex, x[31:20] RenderableType (= kGigaVoxel)
-//   y        GlobalChunkIndex
+//   y        DrawItemIndex (the transform row stores GlobalChunkIndex)
 //   z[15:0]  ChunkPrimitiveIndex (subchunk-local), z[31:16] = f16(Bary.y)
 //   w[15:0]  f16(Bary.z), w[31:16] = SubchunkIndex
 //
 // Bary.x = 1 - Bary.y - Bary.z (derived). This mirrors the RT path but resolves
-// the chunk from the payload's GlobalChunkIndex instead of InstanceID().
+// the DrawItemId and its transform row instead of InstanceID().
 //
 // =============================================================================
 IntersectionMaterial EvaluateGigaVoxelVisibilityIntersectionMaterial (
     uint RenderableIndex,
-    uint GlobalChunkIndex,
+    uint DrawItemIndex,
     uint SubchunkIndex,
     uint ChunkPrimitiveIndex, // subchunk-local
-    float2 Barycentrics    // (.y, .z); .x derived
+    float2 Barycentrics,   // (.y, .z); .x derived
+    int3 RenderBase
 ) {
     IntersectionMaterial Intersection = (IntersectionMaterial)0;
 
@@ -286,7 +290,10 @@ IntersectionMaterial EvaluateGigaVoxelVisibilityIntersectionMaterial (
     uint GigaVoxelIndex = GetGigaVoxelInstanceHeader(RenderableHeaderBuffer[RenderableIndex]).GigaVoxelIndex;
     GigaVoxelHeader GV = GigaVoxelHeaderBuffer[GigaVoxelIndex];
 
-    // Chunk-level: geometry span in the global uber buffers.
+    // Chunk-level: geometry span in the global uber buffers. The visibility
+    // payload carries a DrawItemId; its transform row stores the heap index.
+    const GigaVoxelChunkBaseTransform ChunkTransform = GigaVoxelChunkTransformBuffer[DrawItemIndex];
+    const uint GlobalChunkIndex = ChunkTransform.ChunkHeaderIndex;
     GigaVoxelChunkHeader CH = GigaVoxelChunkHeaderBuffer[GlobalChunkIndex];
 
     // Resolve this subchunk's metadata. The raster path draws one subchunk at a
@@ -321,11 +328,11 @@ IntersectionMaterial EvaluateGigaVoxelVisibilityIntersectionMaterial (
 
     // Chunk-local position
     float3 LocalPosition = VA.position * w0 + VB.position * w1 + VC.position * w2;
-    // Local position in the intersection is relative to the renderable
-    Intersection.LocalPosition = LocalPosition + CH.ChunkOrigin;
-    // world = RenderableTransform * (chunk-local + ChunkOrigin).
-    float3x4 ShellToWorldTransform = RenderableTransformBuffer[RenderableIndex];
-    Intersection.WorldPosition = TransformPoint(ShellToWorldTransform, Intersection.LocalPosition);
+    Intersection.LocalPosition = LocalPosition;
+    Intersection.WorldPosition = TransformPoint(
+        GetGigaVoxelChunkToWorldTransform(ChunkTransform), LocalPosition);
+    Intersection.RenderPosition = TransformPoint(
+        GetGigaVoxelChunkToRenderTransform(ChunkTransform, RenderBase), LocalPosition);
 
     float3 LocalGeoNormal = normalize(cross(VB.position - VA.position, VC.position - VA.position));
     // Transform to world space.

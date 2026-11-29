@@ -141,6 +141,17 @@ float3 RecoverWorldPositionPixelCoords(CameraParameters C, uint2 PixelCoords, fl
     return RecoverWorldPositionNDC2(C, NDC2, LinearDepth);
 }
 
+float3 RecoverRenderPositionNDC2(CameraParameters C, float2 NDC2, float LinearDepth)
+{
+    return C.RenderPosition + NDC2ToCameraDirectionUnnormalized(C, NDC2) * LinearDepth;
+}
+
+float3 RecoverRenderPositionPixelCoords(CameraParameters C, uint2 PixelCoords, float LinearDepth)
+{
+    float2 UV = (PixelCoords + 0.5f.xx) / C.FilmDimensions;
+    return RecoverRenderPositionNDC2(C, UVToNDC2(UV), LinearDepth);
+}
+
 float2 GetPixelWorldSize(CameraParameters C, float LinearDepth)
 {
     return C.FilmPixelWorldSize * LinearDepth;
@@ -177,6 +188,18 @@ float3 RecoverOffsetedWorldPositionFromScreenPixel(
     float3 WorldPosition = RecoverWorldPositionPixelCoords(C, PixelCoords, LinearDepth);
     return OffsetWorldPositionFromScreenPixel(
         C, PixelCoords, LinearDepth, GeometryNormal, MaxPixelOffsetFraction, WorldPosition);
+}
+
+float3 RecoverOffsetedRenderPositionFromScreenPixel(
+    CameraParameters C,
+    uint2 PixelCoords,
+    float LinearDepth,
+    float3 GeometryNormal,
+    float MaxPixelOffsetFraction)
+{
+    const float3 RenderPosition = RecoverRenderPositionPixelCoords(C, PixelCoords, LinearDepth);
+    return OffsetWorldPositionFromScreenPixel(
+        C, PixelCoords, LinearDepth, GeometryNormal, MaxPixelOffsetFraction, RenderPosition);
 }
 
 float3 ReprojectToPreviousUVZFromUVZ(CameraParameters C, float3 UVZ) {

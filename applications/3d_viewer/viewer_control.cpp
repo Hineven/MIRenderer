@@ -242,7 +242,7 @@ void ViewerControlUI::DrawControlUI(ViewerApp& app, ViewerApp::FrameInternalDela
             ImGui::Text("Index: %d", renderable->GetIndex());
             ImGui::Text("Type: %s", ToString(renderable->GetType()).c_str());
             Transform& t = renderable->EditTransform();
-            ImGui::InputFloat3("Position", &t.position[0]);
+            ImGui::InputScalarN("Position", ImGuiDataType_Double, &t.position[0], 3, nullptr, nullptr, "%.6f");
             ImGui::InputFloat3("Rotation", &t.rotation[0]);
             ImGui::InputFloat3("Scale", &t.scale[0]);
             ImGui::Text("AABB: Min(%.2f, %.2f, %.2f) Max(%.2f, %.2f, %.2f)",

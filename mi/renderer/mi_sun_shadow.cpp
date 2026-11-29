@@ -32,7 +32,7 @@ void SunShadowClipmap::CreateResources() {
 
 SunShadowRasterState SunShadowClipmap::BuildLevelRasterState(uint32_t level_index,
     const CullViewState & main_view, const glm::vec3 & light_travel_direction,
-    const AABB & caster_bounds) const {
+    const WorldAABB & caster_bounds) const {
     mi_assert(level_index < kSunShadowLevelCount, "Invalid sun shadow level.");
     const auto & level = levels_[level_index];
     const auto previous_camera = level.cull_view.GetCurrentState().camera;
@@ -62,9 +62,10 @@ SunShadowRasterState SunShadowClipmap::BuildLevelRasterState(uint32_t level_inde
         center_light.z};
     const glm::dvec3 center = inverse_orientation * glm::dvec4(snapped_center_light, 1.0);
 
-    const AABB bounds = caster_bounds.IsValid() ? caster_bounds
-        : AABB::FromCenterAndHalfSize(glm::vec3(main_view.camera.position), glm::vec3(64.0f));
-    const double scene_diameter = glm::length(glm::dvec3(bounds.max - bounds.min));
+    const WorldAABB bounds = caster_bounds.IsValid() ? caster_bounds
+        : WorldAABB(glm::dvec3(main_view.camera.position) - glm::dvec3(64.0),
+            glm::dvec3(main_view.camera.position) + glm::dvec3(64.0));
+    const double scene_diameter = glm::length(bounds.max - bounds.min);
     const double eye_distance = std::max(1024.0, scene_diameter + extent);
     const glm::dvec3 eye = center - forward * eye_distance;
     const glm::dmat4 world_to_view = glm::lookAt(eye, center, up);

@@ -49,6 +49,7 @@ public:
         SHADER_UNIFORM_BUFFER(SunShadowLightShaderParameters, LightView)
         SHADER_RESOURCE_PARAMETER(StructuredBuffer, RenderableHeaderBuffer)
         SHADER_RESOURCE_PARAMETER(StructuredBuffer, RenderableTransformBuffer)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, RenderableWorldBaseBuffer)
         SHADER_RESOURCE_PARAMETER(StructuredBuffer, RenderableIndexAndDescriptorIndexBuffer)
         SHADER_RESOURCE_PARAMETER(StructuredBuffer, StaticMeshDescriptionBuffer)
         SHADER_RESOURCE_PARAMETER(StructuredBuffer, StaticMeshHeaderBuffer)
@@ -79,7 +80,10 @@ public:
         SHADER_UNIFORM_BUFFER(SunShadowLightShaderParameters, LightView)
         SHADER_RESOURCE_PARAMETER(StructuredBuffer, RenderableIndexAndChunkIndexBuffer)
         SHADER_RESOURCE_PARAMETER(StructuredBuffer, GigaVoxelChunkHeaderBuffer)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, GigaVoxelChunkTransformBuffer)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, RenderableHeaderBuffer)
         SHADER_RESOURCE_PARAMETER(StructuredBuffer, RenderableTransformBuffer)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, RenderableWorldBaseBuffer)
         SHADER_VERTEX_BUFFER(sizeof(GigaVoxelVertex), VertexBuffer)
         SHADER_VERTEX_ATTRIBUTE(0, offsetof(GigaVoxelVertex, position), RHIVertexAttributeFormatType::k3xFp32, position)
         SHADER_RENDER_TARGET(PixelFormatType::kD32_FLOAT, Depth, {})
@@ -103,8 +107,10 @@ public:
         SHADER_UNIFORM_BUFFER(SunShadowLightShaderParameters, LightView)
         SHADER_RESOURCE_PARAMETER(StructuredBuffer, RenderableIndexAndChunkIndexBuffer)
         SHADER_RESOURCE_PARAMETER(StructuredBuffer, GigaVoxelChunkHeaderBuffer)
-        SHADER_RESOURCE_PARAMETER(StructuredBuffer, RenderableTransformBuffer)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, GigaVoxelChunkTransformBuffer)
         SHADER_RESOURCE_PARAMETER(StructuredBuffer, RenderableHeaderBuffer)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, RenderableTransformBuffer)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, RenderableWorldBaseBuffer)
         SHADER_RESOURCE_PARAMETER(StructuredBuffer, GigaVoxelHeaderBuffer)
         SHADER_RESOURCE_PARAMETER(StructuredBuffer, GigaVoxelVertexBuffer)
         SHADER_RESOURCE_PARAMETER(StructuredBuffer, GigaVoxelIndexBuffer)
@@ -252,7 +258,7 @@ void Renderer::Render_PrepareSunShadow(RendererView * view, RenderGraphBuilder &
         Helpers::Clear(builder, output.bindings.Raw(), 0);
         view->upload_context_.Add(output.bindings.Raw(), batch.binding_table.data(),
             batch.binding_table.size());
-        Render_CullDrawBatch(builder, level.cull_view, batch, ctx.d_draw_item_cull_data.Raw(),
+        Render_CullDrawBatch(builder, level.cull_view, view->render_base_, batch, ctx.d_draw_item_cull_data.Raw(),
             output.commands.Raw(), output.command_count.Raw(), 0, 0, 0);
         view->upload_context_.AddExtraBarrier(output.commands.Raw());
         view->upload_context_.AddExtraBarrier(output.bindings.Raw());
@@ -274,7 +280,11 @@ void Renderer::Render_DrawSunShadow(RendererView * view, RenderGraphBuilder & bu
     Helpers::Clear(builder, clipmap->GetDepthArray(), glm::vec4(0.0f), 0, active_level, 1);
 
     auto light_view = builder.Allocate<SunShadowLightShaderParameters>();
-    light_view->WorldToNDCReversedZ = glm::mat4(ctx.sun_shadow.raster_state.view_state.world_to_ndc_reversed_z);
+    const glm::dmat4 render_origin = glm::translate(glm::dmat4(1.0), view->render_origin_);
+    light_view->RenderToNDCReversedZ =
+        glm::mat4(ctx.sun_shadow.raster_state.view_state.world_to_ndc_reversed_z * render_origin);
+    light_view->RenderBase = view->render_base_;
+    light_view->Padding = 0;
     auto * scene = view->scene_->GetDeviceScene();
     auto * heap = GigaVoxel::GetGlobalGeometryHeap();
 
@@ -293,6 +303,7 @@ void Renderer::Render_DrawSunShadow(RendererView * view, RenderGraphBuilder & bu
             params->LightView = light_view;
             params->RenderableHeaderBuffer = builder.Import(scene->d_renderable_headers_.Raw());
             params->RenderableTransformBuffer = builder.Import(scene->d_renderable_transforms_.Raw());
+            params->RenderableWorldBaseBuffer = builder.Import(scene->d_renderable_world_bases_.Raw());
             params->RenderableIndexAndDescriptorIndexBuffer = output.bindings.Raw();
             params->StaticMeshDescriptionBuffer = builder.Import(
                 device_allocator_->GetStaticMeshDescriptionUberBuffer()->GetRHI());
@@ -325,7 +336,11 @@ void Renderer::Render_DrawSunShadow(RendererView * view, RenderGraphBuilder & bu
             params->LightView = light_view;
             params->RenderableIndexAndChunkIndexBuffer = output.bindings.Raw();
             params->GigaVoxelChunkHeaderBuffer = builder.Import(heap->GetGPUChunkHeaderBuffer());
+            params->GigaVoxelChunkTransformBuffer = giga_voxel_draw_transforms_buffer_
+                ? builder.Import(giga_voxel_draw_transforms_buffer_.Raw()) : nullptr;
+            params->RenderableHeaderBuffer = builder.Import(scene->d_renderable_headers_.Raw());
             params->RenderableTransformBuffer = builder.Import(scene->d_renderable_transforms_.Raw());
+            params->RenderableWorldBaseBuffer = builder.Import(scene->d_renderable_world_bases_.Raw());
             params->Depth = clipmap->GetDepthArray();
             params->Depth.array_layer = active_level;
             params->Depth.load_op = RHILoadOpType::kLoad;
@@ -348,8 +363,11 @@ void Renderer::Render_DrawSunShadow(RendererView * view, RenderGraphBuilder & bu
             params->LightView = light_view;
             params->RenderableIndexAndChunkIndexBuffer = output.bindings.Raw();
             params->GigaVoxelChunkHeaderBuffer = builder.Import(heap->GetGPUChunkHeaderBuffer());
-            params->RenderableTransformBuffer = builder.Import(scene->d_renderable_transforms_.Raw());
+            params->GigaVoxelChunkTransformBuffer = giga_voxel_draw_transforms_buffer_
+                ? builder.Import(giga_voxel_draw_transforms_buffer_.Raw()) : nullptr;
             params->RenderableHeaderBuffer = builder.Import(scene->d_renderable_headers_.Raw());
+            params->RenderableTransformBuffer = builder.Import(scene->d_renderable_transforms_.Raw());
+            params->RenderableWorldBaseBuffer = builder.Import(scene->d_renderable_world_bases_.Raw());
             params->GigaVoxelHeaderBuffer = builder.Import(device_allocator_->GetGigaVoxelHeaderBuffer());
             params->GigaVoxelVertexBuffer = builder.Import(heap->GetGPUVertexBuffer());
             params->GigaVoxelIndexBuffer = builder.Import(heap->GetGPUIndexBuffer());
@@ -405,9 +423,10 @@ void Renderer::Render_UploadSunShadowParameters(RendererView * view, RenderGraph
     for (uint32_t level_index = 0; level_index < kSunShadowLevelCount; ++level_index) {
         const auto & level = clipmap->GetLevels()[level_index];
         auto & output = published[level_index];
-        output.WorldToNDCReversedZ = glm::mat4(level.capture_world_to_ndc_reversed_z);
+        const glm::dmat4 render_origin = glm::translate(glm::dmat4(1.0), view->render_origin_);
+        output.RenderToNDCReversedZ = glm::mat4(level.capture_world_to_ndc_reversed_z * render_origin);
         output.LightOriginAndExtent = glm::vec4(
-            glm::vec3(level.light_origin), SunShadowClipmap::GetLevelExtentMeters(level_index));
+            glm::vec3(level.light_origin - view->render_origin_), SunShadowClipmap::GetLevelExtentMeters(level_index));
         output.DepthRangeAndTexelSize = glm::vec4(
             glm::vec2(level.light_depth_range), static_cast<float>(level.texel_world_size), 0.0f);
         output.UpdateSerial = glm::uvec2(

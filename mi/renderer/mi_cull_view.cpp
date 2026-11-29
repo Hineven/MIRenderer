@@ -139,7 +139,7 @@ void VisibleSet::Clear() {
     unknown_bounds_items = 0;
 }
 
-bool IsDrawItemAABBVisible(const AABB & world_bounds, const CullViewState & view_state) {
+bool IsDrawItemAABBVisible(const WorldAABB & world_bounds, const CullViewState & view_state) {
     // Unknown bounds stay visible until an adapter supplies a conservative volume.
     if (!world_bounds.IsValid()) return true;
     const glm::dmat4 & matrix = view_state.world_to_ndc_reversed_z;
@@ -154,8 +154,8 @@ bool IsDrawItemAABBVisible(const AABB & world_bounds, const CullViewState & view
         row2, row3 - row2,
     };
 
-    const glm::dvec3 center = glm::dvec3(world_bounds.GetCenter());
-    const glm::dvec3 extent = glm::dvec3(world_bounds.max - world_bounds.min) * 0.5;
+    const glm::dvec3 center = world_bounds.GetCenter();
+    const glm::dvec3 extent = (world_bounds.max - world_bounds.min) * 0.5;
     for (const auto & plane : planes) {
         if (!IsFinite(plane)) return true;
         const glm::dvec3 normal {plane};

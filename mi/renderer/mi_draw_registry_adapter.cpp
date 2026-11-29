@@ -66,7 +66,7 @@ struct DrawRegistryAdapter::Impl : public RefCounted<> {
     struct GigaVoxelInstanceState {
         GigaVoxelInstance * instance = nullptr;
         GigaVoxel * asset = nullptr;
-        glm::mat4x3 to_world {1.0f};
+        glm::dmat4x3 to_world {1.0};
         bool visible = false;
         bool initialized = false;
         uint64_t seen_serial = 0;
@@ -81,7 +81,7 @@ struct DrawRegistryAdapter::Impl : public RefCounted<> {
         DrawVariantId shadow_variant_id = kInvalidDrawVariantId;
         std::vector<DrawRangeId> ranges;
         std::vector<DrawRangeId> shadow_ranges;
-        glm::mat4x3 to_world {1.0f};
+        glm::dmat4x3 to_world {1.0};
         uint64_t instance_revision = UINT64_MAX;
         uint64_t mesh_revision = UINT64_MAX;
         bool visible = false;
@@ -160,17 +160,24 @@ struct DrawRegistryAdapter::Impl : public RefCounted<> {
                 }
 
                 const auto debug_info = state.asset->GetChunkDebugInfo(id);
-                const glm::vec3 origin = GigaVoxelChunkWorldOrigin(handle.coord);
+                const glm::dvec3 origin = glm::dvec3(GigaVoxelChunkWorldBase(handle.coord));
                 const AABB local_bounds {
-                    debug_info.local_aabb.min + origin, debug_info.local_aabb.max + origin};
+                    debug_info.local_aabb.min + glm::vec3(origin),
+                    debug_info.local_aabb.max + glm::vec3(origin)};
+                const WorldAABB world_bounds = WorldAABB(debug_info.local_aabb)
+                    .Translated(origin).Transformed(state.instance->GetTransform());
                 DrawItemDesc desc {};
                 desc.source_type = level >= 0 ? DrawSourceType::kGigaVoxelLFCNode
                     : DrawSourceType::kGigaVoxelExactChunk;
                 desc.instance_id = state.instance->GetIndex();
                 desc.logical_node_id = GigaVoxelLFCNodeKeyHash {}(logical_key);
                 desc.local_bounds = local_bounds;
-                desc.world_bounds = local_bounds.Transformed(state.instance->GetTransform());
+                desc.world_bounds = world_bounds;
                 desc.transform_id = state.instance->GetIndex();
+                Transform chunk_transform = state.instance->GetTransform();
+                chunk_transform.position = chunk_transform.TransformPoint(origin);
+                desc.base_transform = WorldBaseTransform::FromTransform(chunk_transform);
+                desc.source_header_id = handle.chunk_header_index;
                 desc.source_revision = debug_info.device_revision;
                 desc.candidate_pass_mask = DrawPassFlagBits::kMainRaster | DrawPassFlagBits::kShadowDepth;
                 desc.lod_level = level;
@@ -214,8 +221,8 @@ struct DrawRegistryAdapter::Impl : public RefCounted<> {
                     command.vertex_offset = static_cast<uint32_t>(
                         handle.vertex_offset + source_range.vertex_offset);
                     const std::array<uint32_t, 4> binding {
-                        state.instance->GetIndex(), handle.chunk_header_index,
-                        source_range.subchunk_index, 0};
+                        state.instance->GetIndex(), node.item_id,
+                        source_range.subchunk_index, handle.chunk_header_index};
 
                     auto found = node.ranges.find(logical_subchunk);
                     DrawRangeId range_id = found == node.ranges.end() ? kInvalidDrawRangeId : found->second;
@@ -347,7 +354,7 @@ struct DrawRegistryAdapter::Impl : public RefCounted<> {
         desc.instance_id = instance.GetIndex();
         desc.logical_node_id = instance.GetIndex();
         desc.local_bounds = mesh->GetAABB();
-        desc.world_bounds = instance.GetAABB().Transformed(instance.GetTransform());
+        desc.world_bounds = instance.GetWorldAABB();
         desc.transform_id = instance.GetIndex();
         desc.source_revision = instance.GetRasterRevision() ^ mesh->GetRasterRevision();
         desc.candidate_pass_mask = DrawPassFlagBits::kMainRaster | DrawPassFlagBits::kShadowDepth;

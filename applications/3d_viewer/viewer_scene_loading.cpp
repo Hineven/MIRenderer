@@ -64,7 +64,7 @@ static Transform ParseTransformOrDefault(const json& j) {
         return t;
     }
 
-    TryGetVec3(j, "position", t.position);
+    TryGetDVec3(j, "position", t.position);
     if (!TryGetVec3(j, "scale", t.scale)) {
         t.scale = glm::vec3(1.0f);
     }

@@ -24,7 +24,9 @@ RetiredPTLASBLASReferences::~RetiredPTLASBLASReferences() = default;
 DeviceScene::DeviceScene () {
     auto & rhi = RHI::Get();
     d_renderable_transforms_ = rhi.CreateBuffer(sizeof(glm::mat4x3) * Scene::kMaxNumRenderables, RHIBufferUsageFlagBits::kStorage);
-    d_renderable_transforms_->SetName("RenderableTransforms");
+    d_renderable_transforms_->SetName("RenderableToBaseTransforms");
+    d_renderable_world_bases_ = rhi.CreateBuffer(sizeof(glm::ivec4) * Scene::kMaxNumRenderables, RHIBufferUsageFlagBits::kStorage);
+    d_renderable_world_bases_->SetName("RenderableWorldBases");
     d_renderable_inverse_transforms_ = rhi.CreateBuffer(sizeof(glm::mat4x3) * Scene::kMaxNumRenderables, RHIBufferUsageFlagBits::kStorage);
     d_renderable_inverse_transforms_->SetName("RenderableInverseTransforms");
     d_renderable_normal_transforms_ = rhi.CreateBuffer(sizeof(glm::mat3x3) * Scene::kMaxNumRenderables, RHIBufferUsageFlagBits::kStorage);
@@ -79,13 +81,12 @@ TRef<TDelayedReleaseKeeper<Scene>> Scene::AllocateRenderableSlot () {
 }
 
 void Scene::UpdateAABB() {
-    aabb_ = {};
+    aabb_ = WorldAABB::Empty();
     for (const auto & renderable : renderables_) {
         if (renderable) {
-            auto aabb = renderable->GetAABB();
+            const WorldAABB aabb = renderable->GetWorldAABB();
             if (aabb.IsValid()) {
-                auto transform = renderable->GetTransform().GetToWorldTransformMatrix();
-                aabb_.Encapsulate(aabb.Transformed(transform));
+                aabb_.Encapsulate(aabb);
             }
 #ifndef NDEBUG
             if (glm::any(glm::isnan(aabb_.min)) || glm::any(glm::isnan(aabb_.max))) {

@@ -14,6 +14,7 @@
 StructuredBuffer<uint2> RenderableIndexAndDescriptorIndexBuffer;
 StructuredBuffer<uint4> RenderableIndexAndChunkIndexBuffer;
 StructuredBuffer<GigaVoxelChunkHeader> GigaVoxelChunkHeaderBuffer;
+StructuredBuffer<GigaVoxelChunkBaseTransform> GigaVoxelChunkTransformBuffer;
 StructuredBuffer<GigaVoxelHeader> GigaVoxelHeaderBuffer;
 StructuredBuffer<GigaVoxelVertex> GigaVoxelVertexBuffer;
 StructuredBuffer<uint> GigaVoxelIndexBuffer;
@@ -33,8 +34,8 @@ SunShadowStaticMeshVSOut SunShadowStaticMeshVS(
     uint2 RenderableDescriptor = RenderableIndexAndDescriptorIndexBuffer[VS_INSTANCE_INDEX];
     uint RenderableIndex = RenderableDescriptor.x;
     uint DescriptorIndex = RenderableDescriptor.y;
-    float3x4 ToWorldTransform = RenderableTransformBuffer[RenderableIndex];
-    float3 WorldPosition = mul(ToWorldTransform, float4(Vertex.Position, 1));
+    float3x4 ToRenderTransform = GetRenderableToRenderTransform(RenderableIndex, LightView.RenderBase);
+    float3 RenderPosition = mul(ToRenderTransform, float4(Vertex.Position, 1));
 
     uint StaticMeshIndex = GetStaticMeshInstanceHeader(RenderableHeaderBuffer[RenderableIndex]).StaticMeshIndex;
     StaticMeshHeader StaticMeshHeader = StaticMeshHeaderBuffer[StaticMeshIndex];
@@ -42,7 +43,7 @@ SunShadowStaticMeshVSOut SunShadowStaticMeshVS(
         StaticMeshHeader.DescriptionOffset + DescriptorIndex];
 
     SunShadowStaticMeshVSOut Output = (SunShadowStaticMeshVSOut)0;
-    Output.Position = mul(LightView.WorldToNDCReversedZ, float4(WorldPosition, 1));
+    Output.Position = mul(LightView.RenderToNDCReversedZ, float4(RenderPosition, 1));
     Output.MaterialIndex = GeometryMaterialPair.y;
     Output.UV = Vertex.UV;
     return Output;
@@ -72,15 +73,15 @@ SunShadowGigaVoxelVSOut SunShadowGigaVoxelVS(
 ) {
     uint4 RenderableChunk = RenderableIndexAndChunkIndexBuffer[VS_INSTANCE_INDEX];
     uint RenderableIndex = RenderableChunk.x;
-    uint GlobalChunkIndex = RenderableChunk.y;
-    float3 ChunkOrigin = GigaVoxelChunkHeaderBuffer[GlobalChunkIndex].ChunkOrigin;
-    float3x4 ShellToWorld = RenderableTransformBuffer[RenderableIndex];
-    float3 WorldPosition = TransformPoint(ShellToWorld, Position + ChunkOrigin);
+    uint DrawItemIndex = RenderableChunk.y;
+    const GigaVoxelChunkBaseTransform ChunkTransform = GigaVoxelChunkTransformBuffer[DrawItemIndex];
+    const float3x4 ChunkToRender = GetGigaVoxelChunkToRenderTransform(ChunkTransform, LightView.RenderBase);
+    const float3 RenderPosition = TransformPoint(ChunkToRender, Position);
 
     SunShadowGigaVoxelVSOut Output = (SunShadowGigaVoxelVSOut)0;
-    Output.Position = mul(LightView.WorldToNDCReversedZ, float4(WorldPosition, 1));
+    Output.Position = mul(LightView.RenderToNDCReversedZ, float4(RenderPosition, 1));
     Output.RenderableIndex = RenderableIndex;
-    Output.GlobalChunkIndex = GlobalChunkIndex;
+    Output.GlobalChunkIndex = RenderableChunk.w;
     Output.SubchunkIndex = RenderableChunk.z;
     return Output;
 }

@@ -248,6 +248,7 @@ BEGIN_SHADER_PARAMETERS(DiffuseIndirectLightingParams)
     // Geometry & Material & Lighting
     SHADER_RESOURCE_PARAMETER(StructuredBuffer, RenderableHeaderBuffer)
     SHADER_RESOURCE_PARAMETER(StructuredBuffer, RenderableTransformBuffer)
+    SHADER_RESOURCE_PARAMETER(StructuredBuffer, RenderableWorldBaseBuffer)
     SHADER_RESOURCE_PARAMETER(StructuredBuffer, MaterialHeaderBuffer)
     SHADER_RESOURCE_PARAMETER(StructuredBuffer, StaticMeshHeaderBuffer)
     SHADER_RESOURCE_PARAMETER(StructuredBuffer, GeometryHeaderBuffer)
@@ -933,6 +934,7 @@ void Renderer::Render_UpdateDiffuseIndirectLighting(RendererView * view, RenderG
         {
             params->RenderableHeaderBuffer = builder.Import(view->scene_->GetDeviceScene()->d_renderable_headers_.Raw());
             params->RenderableTransformBuffer = builder.Import(view->scene_->GetDeviceScene()->d_renderable_transforms_.Raw());
+            params->RenderableWorldBaseBuffer = builder.Import(view->scene_->GetDeviceScene()->d_renderable_world_bases_.Raw());
             params->MaterialHeaderBuffer = builder.Import(device_allocator_->GetMaterialHeaderBuffer());
             params->StaticMeshHeaderBuffer = builder.Import(device_allocator_->GetStaticMeshHeaderBuffer());
             params->GeometryHeaderBuffer = builder.Import(device_allocator_->GetGeometryHeaderBuffer());
@@ -1257,7 +1259,7 @@ static void FillSecondaryHitResolveParameters (
     RendererView * view, RenderGraphBuilder & builder,
     DiffuseIndirectLightingParams * params, const SecondaryHitRayBatch & batch,
     RDGBuffer * renderable_header_buffer, RDGBuffer * renderable_transform_buffer,
-    DeviceBindlessResourceAllocator * device_allocator
+    RDGBuffer * renderable_world_base_buffer, DeviceBindlessResourceAllocator * device_allocator
 ) {
     params->View = view->view_common_params_;
     // The secondary hit kernels use a part of the shared parameter struct only. Every declared
@@ -1301,6 +1303,7 @@ static void FillSecondaryHitResolveParameters (
     {
         params->RenderableHeaderBuffer = renderable_header_buffer;
         params->RenderableTransformBuffer = renderable_transform_buffer;
+        params->RenderableWorldBaseBuffer = renderable_world_base_buffer;
         params->MaterialHeaderBuffer = builder.Import(device_allocator->GetMaterialHeaderBuffer());
         params->StaticMeshHeaderBuffer = builder.Import(device_allocator->GetStaticMeshHeaderBuffer());
         params->GeometryHeaderBuffer = builder.Import(device_allocator->GetGeometryHeaderBuffer());
@@ -1351,6 +1354,7 @@ void Renderer::Render_ShadeSecondaryHitsWithDirectLighting (
     FillSecondaryHitResolveParameters(view, builder, params, batch,
         builder.Import(scene_ds->d_renderable_headers_.Raw()),
         builder.Import(scene_ds->d_renderable_transforms_.Raw()),
+        builder.Import(scene_ds->d_renderable_world_bases_.Raw()),
         device_allocator_.Raw());
     uint32_t wave_size = RHI::Get().GetDeviceProperties().wave_size;
     const uint32_t max_num_rays = static_cast<uint32_t>(
@@ -1399,6 +1403,7 @@ void Renderer::Render_ResolveSecondaryHitsFromWorldCache (
     FillSecondaryHitResolveParameters(view, builder, params, batch,
         builder.Import(scene_ds->d_renderable_headers_.Raw()),
         builder.Import(scene_ds->d_renderable_transforms_.Raw()),
+        builder.Import(scene_ds->d_renderable_world_bases_.Raw()),
         device_allocator_.Raw());
     uint32_t wave_size = RHI::Get().GetDeviceProperties().wave_size;
     const uint32_t max_num_rays = static_cast<uint32_t>(

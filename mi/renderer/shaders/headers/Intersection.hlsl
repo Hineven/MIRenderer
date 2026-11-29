@@ -5,7 +5,8 @@
 
 struct IntersectionMaterial {
     float3 LocalPosition; // Renderable local space position
-    float3 WorldPosition; // World space position
+    float3 WorldPosition; // Legacy absolute world space position for unmigrated GI
+    float3 RenderPosition; // Position relative to the current render base
     float3 Albedo;
     float Opacity;
     float3 GeometryNormal;

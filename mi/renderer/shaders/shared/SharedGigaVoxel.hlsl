@@ -41,8 +41,7 @@ struct GigaVoxelHeader {
 // CHUNK-LOCAL space (origin at the chunk's min corner), and ChunkOrigin is the
 // world position of that corner. The RT path gets this automatically via
 // ObjectToWorld3x4() (the per-chunk TLAS instance transform); the raster /
-// visibility path reads ChunkOrigin from here to place chunk-local vertices
-// into world space.
+// visibility path reads the DrawItemId-indexed GigaVoxelChunkBaseTransform.
 //
 // Atlas is intentionally NOT here: the block atlas is process-global (one
 // MC-resource-pack), carried per-asset in GigaVoxelHeader.AtlasBindlessIndex.
@@ -65,6 +64,40 @@ struct GigaVoxelChunkHeader {
     // 0: atlas tile entries. 1: direct RGB8 + opaque flag (LFC).
     uint MaterialMode;
 };
+
+struct GigaVoxelChunkBaseTransform {
+#ifdef __cplusplus
+    glm::mat4x3 ToBaseTransform;
+#else
+    float3x4 ToBaseTransform;
+#endif
+    int3 WorldBase;
+    uint ChunkHeaderIndex;
+};
+#ifdef __cplusplus
+static_assert(sizeof(GigaVoxelChunkBaseTransform) == 64);
+#else
+float3x4 GetGigaVoxelChunkToRenderTransform(
+    GigaVoxelChunkBaseTransform Transform, int3 RenderBase) {
+    float3x4 Result = Transform.ToBaseTransform;
+    const float3 Delta = float3(Transform.WorldBase - RenderBase);
+    Result[0][3] += Delta.x;
+    Result[1][3] += Delta.y;
+    Result[2][3] += Delta.z;
+    return Result;
+}
+
+// Legacy GI and shading consumers still request absolute world positions.
+// RenderSpace users must use GetGigaVoxelChunkToRenderTransform instead.
+float3x4 GetGigaVoxelChunkToWorldTransform(GigaVoxelChunkBaseTransform Transform) {
+    float3x4 Result = Transform.ToBaseTransform;
+    const float3 Base = float3(Transform.WorldBase);
+    Result[0][3] += Base.x;
+    Result[1][3] += Base.y;
+    Result[2][3] += Base.z;
+    return Result;
+}
+#endif
 
 #define GIGA_VOXEL_MATERIAL_MODE_ATLAS 0u
 #define GIGA_VOXEL_MATERIAL_MODE_DIRECT_RGB8 1u
@@ -105,7 +138,7 @@ void UnpackNonEmptySubchunkMetadataListOffset_Count(uint Packed, out uint Offset
 //
 // Positions are chunk-local (origin = the chunk's min corner); world position
 // = ChunkOrigin + position, carried by the TLAS instance transform in RT and
-// by GigaVoxelChunkHeader.ChunkOrigin in the raster / visibility path.
+// by the DrawItem transform row in the raster / visibility path.
 //
 // Atlas UV: the vertex carries no UV. A greedy quad tiles exactly one atlas
 // tile per block, so the tile-local coordinate is derived from the chunk-local
@@ -142,6 +175,9 @@ struct GigaVoxelInstanceRTHeader {
     uint RenderableIndex;  // -> RenderableHeaderBuffer / Hash / PrevTransform (scene-level)
     uint GigaVoxelIndex;   // -> GigaVoxelHeaderBuffer (asset-level atlas)
 };
+#ifdef __cplusplus
+static_assert(sizeof(GigaVoxelInstanceRTHeader) == 8);
+#endif
 
 // Bit layout for the GigaVoxel RT InstanceCustomIndex.
 // [GigaVoxelInstanceRTHeaderIndex:8 bits 16-23][chunk_header_index:16 bits 0-15].

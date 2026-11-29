@@ -844,7 +844,7 @@ std::span<const RenderableBLASInstance> StaticMeshInstance::GetGlobalBLASInstanc
     auto * blas = GetBLAS();
     if (!blas) return {};
     cached_global_instance_.blas = blas;
-    cached_global_instance_.transform = GetTransform();
+    cached_global_instance_.transform = GetBaseTransform();
     cached_global_instance_.instance_custom_index = GetInstanceCustomIndex();
     cached_global_instance_.instance_mask = 0xFF;
     cached_global_instance_.instance_contribution_to_hit_group_index = GetRayTracedClassIndex();
