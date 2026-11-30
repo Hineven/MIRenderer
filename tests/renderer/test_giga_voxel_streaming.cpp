@@ -25,6 +25,7 @@
 #include <cstring>
 #include <functional>
 #include <memory>
+#include <set>
 #include <vector>
 
 // NOTE: project headers are included with angle brackets. The renderer headers
@@ -40,6 +41,7 @@
 #include <rdg/rdg_pool.h>
 #include <renderer/mi_renderer.h>
 #include <renderer/mi_resource_allocator.h>
+#include <renderer/mi_rt_instances.h>
 #include <renderer/mi_scene.h>
 #include <rhi/rhi.h>
 #include <rhi/rhi_buffer.h>
@@ -207,8 +209,9 @@ public:
     // One headless frame: instance Update (streaming decisions + BLAS build
     // recording), streamer flush, frame advance, streamer publish, allocator
     // delayed-destruction tick.
-    void StepFrame() {
+    void StepFrame(GigaVoxelInstance * additional_instance = nullptr) {
         instance_->Update(view_.get(), builder_);
+        if (additional_instance) additional_instance->Update(view_.get(), builder_);
         Renderer::Get().GetAsyncStreamer().Flush();
         RHI::Get().AdvanceFrame().wait();
         Renderer::Get().GetAsyncStreamer().Tick();
@@ -262,6 +265,7 @@ public:
 
     GigaVoxel & asset() { return *asset_; }
     GigaVoxelInstance & instance() { return *instance_; }
+    Scene & scene() { return *scene_; }
     RendererView & view() { return *view_; }
     DeviceBindlessResourceAllocator & allocator() { return *allocator_; }
 
@@ -950,7 +954,140 @@ void RunLFCRequestAfterRegistrationScenario(bool force_transfer_queue_fallback) 
     EXPECT_FALSE(uploaded->needs_payload);
 }
 
+void RunRTInstanceLifecycleScenario(bool force_transfer_queue_fallback) {
+    GigaVoxelStreamingHarness harness(force_transfer_queue_fallback);
+    ASSERT_TRUE(harness.IsValid()) << "harness initialization failed";
+    auto & asset = harness.asset();
+    auto & table = harness.instance().GetRTInstances().GetTable();
+    const auto mesh = MakeQuadChunk(0.0f, 0x11u);
+    constexpr GigaVoxelChunkId first_id = 1100;
+    constexpr GigaVoxelChunkId second_id = 1101;
+    const auto upload = [&](GigaVoxelChunkId id, GigaVoxelChunkCoord coord) {
+        ASSERT_EQ(GigaVoxelUpdateResult::kSuccess, asset.UploadChunk_Async(id, coord,
+            mesh.subchunk_vertex_offsets, mesh.subchunk_index_offsets,
+            mesh.subchunk_metadata, mesh.vertices, mesh.indices, mesh.triangle_materials));
+    };
+    struct ObservedBuild {
+        bool recreate = false;
+        bool rewrite_all = false;
+        uint32_t reused_slots = 0;
+        std::vector<uint32_t> writes;
+        std::vector<uint32_t> updates;
+    };
+    const auto consume_build = [&] {
+        const auto plan = table.PrepareBuild(harness.view().render_base_);
+        ObservedBuild result {plan.recreate, plan.rewrite_all, plan.reused_slot_count,
+            std::vector<uint32_t>(plan.write_slots.begin(), plan.write_slots.end()),
+            std::vector<uint32_t>(plan.update_slots.begin(), plan.update_slots.end())};
+        if (plan.recreate && !table.GetPTLAS()) {
+            const auto sizes = RHI::Get().GetPartitionedTLASBuildSizes(plan.input);
+            table.SetPTLAS(RHI::Get().CreatePartitionedTLAS(
+                sizes.acceleration_structure_size, plan.input));
+        }
+        table.FinishBuild(plan);
+        return result;
+    };
+
+    upload(first_id, {0, 0, 0});
+    ASSERT_TRUE(harness.PumpUntil(kMaxWaitFrames, [&] {
+        return harness.instance().GetPartitionedBLASInstances().size() == 1;
+    }));
+    ASSERT_EQ(1u, table.GetSlotStorageCount());
+    constexpr uint32_t first_slot = 0;
+    const uint32_t first_generation = table.GetSlotGeneration(first_slot);
+    const auto initial = consume_build();
+    EXPECT_TRUE(initial.recreate);
+    EXPECT_TRUE(initial.rewrite_all);
+
+    upload(second_id, {1, 0, 0});
+    ASSERT_TRUE(harness.PumpUntil(kMaxWaitFrames, [&] {
+        return harness.instance().GetPartitionedBLASInstances().size() == 2;
+    }));
+    ASSERT_EQ(2u, table.GetSlotStorageCount());
+    EXPECT_TRUE(table.IsSlotPresent(first_slot));
+    EXPECT_EQ(first_generation, table.GetSlotGeneration(first_slot));
+    const auto addition = consume_build();
+    EXPECT_FALSE(addition.recreate);
+    EXPECT_FALSE(addition.rewrite_all);
+    EXPECT_EQ(std::vector<uint32_t>({1}), addition.writes);
+    EXPECT_TRUE(addition.updates.empty());
+
+    const auto original_desc = table.GetSlotDescriptor(first_slot);
+    auto replacement_desc = original_desc;
+    replacement_desc.blas = table.GetSlotDescriptor(1).blas;
+    const RTInstanceHandle current_first {first_slot, table.GetSlotGeneration(first_slot)};
+    harness.instance().GetRTInstances().UpdateInstance(current_first, replacement_desc);
+    harness.instance().GetRTInstances().UpdateInstance(current_first, original_desc);
+    const auto blas_update = consume_build();
+    EXPECT_FALSE(blas_update.recreate);
+    EXPECT_TRUE(blas_update.writes.empty());
+    EXPECT_EQ(std::vector<uint32_t>({first_slot}), blas_update.updates);
+
+    harness.view().camera_.position = kCameraMid + glm::vec3(32.0f, 0.0f, 0.0f);
+    ASSERT_TRUE(harness.PumpUntil(kMaxWaitFrames, [&] {
+        return asset.GetChunkDebugInfo(first_id).representation == GigaVoxelChunkRepresentation::kTFC
+            && asset.GetChunkDebugInfo(second_id).representation == GigaVoxelChunkRepresentation::kTFC;
+    }));
+    auto partitions = harness.instance().GetPartitionedBLASInstances();
+    ASSERT_EQ(2u, partitions.size());
+    EXPECT_EQ(partitions[0].partition_index, partitions[1].partition_index);
+    EXPECT_EQ(first_generation, table.GetSlotGeneration(first_slot));
+    consume_build();
+
+    harness.view().camera_.position = kCameraNear;
+    ASSERT_TRUE(harness.PumpUntil(kMaxWaitFrames, [&] {
+        return asset.GetChunkDebugInfo(first_id).representation == GigaVoxelChunkRepresentation::kVC
+            && asset.GetChunkDebugInfo(second_id).representation == GigaVoxelChunkRepresentation::kVC;
+    }));
+    consume_build();
+
+    asset.RemoveChunk(first_id);
+    harness.StepFrame();
+    EXPECT_FALSE(table.IsSlotPresent(first_slot));
+    EXPECT_FALSE(table.IsSlotTraceActive(first_slot));
+    EXPECT_EQ(nullptr, table.GetSlotDescriptor(first_slot).blas);
+    const auto removal = consume_build();
+    EXPECT_EQ(std::vector<uint32_t>({first_slot}), removal.writes);
+    EXPECT_TRUE(removal.updates.empty());
+
+    upload(first_id, {0, 0, 0});
+    ASSERT_TRUE(harness.PumpUntil(kMaxWaitFrames, [&] {
+        return harness.instance().GetPartitionedBLASInstances().size() == 2;
+    }));
+    EXPECT_TRUE(table.IsSlotPresent(first_slot));
+    EXPECT_NE(first_generation, table.GetSlotGeneration(first_slot));
+    const auto restoration = consume_build();
+    EXPECT_EQ(1u, restoration.reused_slots);
+    EXPECT_EQ(std::vector<uint32_t>({first_slot}), restoration.writes);
+    harness.instance().GetRTInstances().RemoveInstance({first_slot, first_generation});
+    EXPECT_TRUE(table.IsSlotPresent(first_slot));
+
+    auto second_instance = GigaVoxelInstance::Create(&harness.scene(), harness.instance().GetGigaVoxel());
+    ASSERT_TRUE(second_instance);
+    harness.StepFrame(second_instance.Raw());
+    consume_build();
+    std::set<uint32_t> first_partitions;
+    std::set<uint32_t> second_partitions;
+    for (const auto & desc : harness.instance().GetPartitionedBLASInstances())
+        first_partitions.insert(desc.partition_index);
+    for (const auto & desc : second_instance->GetPartitionedBLASInstances())
+        second_partitions.insert(desc.partition_index);
+    EXPECT_EQ(2u, first_partitions.size());
+    EXPECT_EQ(2u, second_partitions.size());
+    for (const uint32_t partition : first_partitions)
+        EXPECT_FALSE(second_partitions.contains(partition));
+    second_instance.SafeRelease();
+}
+
 } // namespace
+
+TEST(RendererGigaVoxelStreamingTest, RTInstanceLifecycleDedicatedTransferQueue) {
+    RunRTInstanceLifecycleScenario(false);
+}
+
+TEST(RendererGigaVoxelStreamingTest, RTInstanceLifecycleForcedTransferFallback) {
+    RunRTInstanceLifecycleScenario(true);
+}
 
 TEST(RendererGigaVoxelStreamingTest, StreamingLifecycleDedicatedTransferQueue) {
     RunStreamingScenario(false);

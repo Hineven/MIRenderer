@@ -91,27 +91,25 @@ public:
     // Override the functions if the renderable can be ray-traced.
     virtual RHIASGeometryInstanceFlags GetASGeometryInstanceFlags () const { return RHIASGeometryInstanceFlagBits::kNone; }
 
-    // ---- Multi-BLAS instance gathering (TLAS/PTLAS) ----
-    // A renderable contributes zero or more BLAS instances to the TLAS/PTLAS.
-    // Two categories:
-    //   - Global partition instances: each is an independent dynamic instance
-    //     (does not occupy a partition slot). The legacy single-BLAS renderables
-    //     (StaticMesh etc.) use this with one element.
-    //   - Partitioned instances: each belongs to an allocator-assigned partition
-    //     (supports PTLAS partial rebuild). GigaVoxel (per-chunk BLAS) uses this.
-    // The returned span must remain valid until the next Update(); renderables
-    // that override these must maintain a stable backing buffer.
-    // Default: no instances (subclasses provide via GetBLAS legacy path or these).
+    // ---- Single-BLAS global instance adapter ----
+    // StaticMesh and VolumeGrid expose one descriptor for the default
+    // RenderableRTInstanceSet synchronization. Multi-BLAS owners override
+    // SyncRTInstances and write incremental operations directly instead.
+    // The returned span remains valid until the next Update().
     virtual std::span<const RenderableBLASInstance> GetGlobalBLASInstances () const { return {}; }
-    virtual std::span<const RenderableBLASInstance> GetPartitionedBLASInstances () const { return {}; }
+
+    // Persistent RT instance state. The default sync supports single-BLAS
+    // global renderables; multi-BLAS owners override it with incremental writes.
+    RenderableRTInstanceSet & GetRTInstances() const { return *rt_instances_; }
+    virtual void SyncRTInstances();
 
     constexpr static uint32_t kInvalidRenderableIndex = 0xFFFFFFFFu;
     // GetInstanceCustomIndex returns the value packed into the RT
     // instance_custom_index (24-bit). The contract is PER-RENDERABLE-TYPE:
     //   - StaticMesh / VolumeGrid: the full 24 bits are the plain RenderableIndex.
-    //   - GigaVoxel: [RTHeaderIndex:8][chunk_header_index:16] (encoded in
-    //     GigaVoxelInstance::RebuildCachedInstances; GetInstanceCustomIndex is
-    //     only used by the legacy single-BLAS path and returns the plain index).
+    //   - GigaVoxel: [RTHeaderIndex:8][chunk_header_index:16], encoded by
+    //     BuildRTChunkInstance. GetInstanceCustomIndex returns the plain index
+    //     for the legacy single-BLAS contract.
     // Renderable type is determined by the SBT hit group, not by any bits here.
     virtual uint32_t GetInstanceCustomIndex () const { return kInvalidRenderableIndex; }
 
@@ -201,6 +199,7 @@ protected:
 
     // Keep the index of the renderable in the scene, delayed release.
     TRef<TDelayedReleaseKeeper<Scene>> index_keeper_;
+    TRef<RenderableRTInstanceSet> rt_instances_;
 
     uint32_t hash_ {0};
 

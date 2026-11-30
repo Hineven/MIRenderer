@@ -25,12 +25,6 @@
 
 MI_NAMESPACE_BEGIN
 
-static void ReleaseChunkPartitionDelayed(DeviceBindlessResourceAllocator * owner, uint32_t partition) {
-    if (auto * partition_allocator = owner->GetPartitionAllocator()) {
-        partition_allocator->FreePartition(partition);
-    }
-}
-
 // ============================= DeviceGigaVoxel =============================
 DeviceGigaVoxel::DeviceGigaVoxel(DeviceBindlessResourceAllocator * allocator) {
     slot_ = allocator->AllocateGigaVoxelSlotKeeper();
@@ -92,16 +86,12 @@ size_t GigaVoxelTFCPartitionGroupCoordHash::operator () (
 }
 
 GigaVoxel::ChunkPartition GigaVoxel::AllocateChunkPartition() {
-    auto * allocator = Renderer::Get().GetDeviceAllocator();
-    auto * partition_allocator = allocator->GetPartitionAllocator();
-    mi_check(partition_allocator != nullptr, "GigaVoxel requires a partition allocator.");
-    const uint32_t partition = partition_allocator->AllocatePartition();
-    return ChunkPartition{
-        partition,
-        TRef<DelayedDestructionResource>(
-            new TDelayedReleaseKeeper<DeviceBindlessResourceAllocator>(
-                allocator, partition, &ReleaseChunkPartitionDelayed))
-    };
+    // Group identity is asset-local CPU metadata. The independently allocated
+    // PTLAS lease lives in GigaVoxelInstance's RTInstanceSet.
+    ChunkPartition partition;
+    partition.id = next_partition_group_id_++;
+    mi_check(next_partition_group_id_ != 0, "GigaVoxel partition group id space exhausted.");
+    return partition;
 }
 
 void GigaVoxel::UpdateChunkPartition(GigaVoxelChunkId id, GigaVoxelChunkCoord coord,
@@ -1269,6 +1259,8 @@ void GigaVoxel::BuildDirtyChunkBLAS_Async(DeviceBindlessResourceAllocator * allo
                 cpu_profile->giga_voxel_blas_command_record_ms += command_record_ms;
             }
             // The BLAS makes the node ready for the RT coverage. The next streaming tick resolves again.
+            ++lfc_plan_input_revision_;
+            MarkRTInstanceDirty(id);
             if (FindLFCNode(id)) {
                 ++lfc_streaming_version_;
                 if (IsChunkRTVisible(id)) ++lfc_rt_instances_revision_;
@@ -1293,6 +1285,7 @@ GigaVoxelInstance::GigaVoxelInstance(Scene * scene)
 }
 
 GigaVoxelInstance::~GigaVoxelInstance() {
+    if (giga_voxel_) giga_voxel_->UnregisterRTInstance(this);
     if (rt_header_slot_ != 0xFFFFFFFFu) {
         Renderer::Get().GetDeviceAllocator()->FreeGigaVoxelInstanceRTHeaderSlot(rt_header_slot_);
         rt_header_slot_ = 0xFFFFFFFFu;
@@ -1306,13 +1299,119 @@ TRef<GigaVoxelInstance> GigaVoxelInstance::Create(Scene * scene, TRef<GigaVoxel>
         inst->SetTransform(transform);
         inst->scene_ = scene;
         inst->giga_voxel_ = std::move(giga_voxel);  // instance owns the asset
+        inst->giga_voxel_->RegisterRTInstance(inst.Raw());
         return std::move(inst);
     }
     return {};
 }
 
-void GigaVoxelInstance::RebuildCachedInstances() {
-    cached_instances_.clear();
+bool GigaVoxelInstance::BuildRTChunkInstance(GigaVoxelChunkId id,
+    RenderableBLASInstance & desc, uint32_t & group) const {
+    if (!giga_voxel_ || !giga_voxel_->IsChunkRTVisible(id)) return false;
+    const auto * record = giga_voxel_->FindChunkRecord(id);
+    if (!record || !record->current || !record->current->blas) return false;
+    const auto partition = giga_voxel_->chunk_partitions_.find(id);
+    if (partition == giga_voxel_->chunk_partitions_.end()) return false;
+
+    const auto & handle = record->current->handle;
+    const glm::dvec3 origin = glm::dvec3(GigaVoxelChunkWorldBase(record->coord));
+    const auto & local_aabb = record->current->local_aabb;
+    Transform chunk_transform = GetTransform();
+    chunk_transform.position = chunk_transform.TransformPoint(origin);
+
+    desc = {};
+    desc.blas = record->current->blas.Raw();
+    desc.transform = WorldBaseTransform::FromTransform(chunk_transform);
+    desc.instance_custom_index = (rt_header_slot_ << 16) | handle.chunk_header_index;
+    desc.instance_mask = 0xFF;
+    desc.instance_contribution_to_hit_group_index = kClassRegistrator.GetClassIndex();
+    desc.partition_index = partition->second.id;
+    desc.explicit_aabb = WorldAABB(local_aabb).Translated(origin).Transformed(chunk_transform);
+    group = partition->second.id;
+    return true;
+}
+
+RTPartitionHandle GigaVoxelInstance::AcquireRTPartition(uint32_t group) {
+    if (const auto it = rt_partition_groups_.find(group); it != rt_partition_groups_.end()) {
+        return it->second.handle;
+    }
+    RTPartitionGroup record;
+    record.handle = GetRTInstances().CreatePartition();
+    auto [it, inserted] = rt_partition_groups_.emplace(group, record);
+    mi_check(inserted, "GigaVoxel RT partition group was created twice.");
+    return it->second.handle;
+}
+
+void GigaVoxelInstance::ReleaseRTPartition(uint32_t group) {
+    const auto it = rt_partition_groups_.find(group);
+    if (it == rt_partition_groups_.end() || it->second.member_count != 0) return;
+    GetRTInstances().ReleasePartition(it->second.handle);
+    rt_partition_groups_.erase(it);
+}
+
+void GigaVoxelInstance::MarkRTInstanceDirty(GigaVoxelChunkId id) {
+    if (rt_dirty_chunk_set_.insert(id).second) rt_dirty_chunks_.push_back(id);
+}
+
+void GigaVoxelInstance::SyncRTChunk(GigaVoxelChunkId id) {
+    RenderableBLASInstance desc {};
+    uint32_t group = UINT32_MAX;
+    const bool valid = BuildRTChunkInstance(id, desc, group);
+    auto existing = rt_chunk_instances_.find(id);
+    if (!valid) {
+        if (existing == rt_chunk_instances_.end()) return;
+        GetRTInstances().RemoveInstance(existing->second.handle);
+        auto & group_record = rt_partition_groups_[existing->second.group];
+        mi_check(group_record.member_count > 0, "GigaVoxel RT group membership underflow.");
+        if (group_record.member_count > 0) --group_record.member_count;
+        const uint32_t old_group = existing->second.group;
+        rt_chunk_instances_.erase(existing);
+        ReleaseRTPartition(old_group);
+        return;
+    }
+
+    if (existing == rt_chunk_instances_.end()) {
+        const auto partition = AcquireRTPartition(group);
+        const auto handle = GetRTInstances().CreateInstance(partition, desc);
+        if (!handle) {
+            ReleaseRTPartition(group);
+            return;
+        }
+        rt_chunk_instances_.emplace(id, RTChunkInstance {handle, group});
+        ++rt_partition_groups_[group].member_count;
+        return;
+    }
+
+    if (existing->second.group != group) {
+        const auto partition = AcquireRTPartition(group);
+        GetRTInstances().MoveInstance(existing->second.handle, partition);
+        ++rt_partition_groups_[group].member_count;
+        auto & old_record = rt_partition_groups_[existing->second.group];
+        mi_check(old_record.member_count > 0, "GigaVoxel RT group membership underflow.");
+        if (old_record.member_count > 0) --old_record.member_count;
+        const uint32_t old_group = existing->second.group;
+        existing->second.group = group;
+        ReleaseRTPartition(old_group);
+    }
+    GetRTInstances().UpdateInstance(existing->second.handle, desc);
+}
+
+void GigaVoxelInstance::SyncRTInstances() {
+    if (!giga_voxel_) return;
+    const uint64_t frame = RHI::Get().GetFrameIndex();
+    if (rt_sync_frame_ == frame) return;
+    rt_sync_frame_ = frame;
+    if (rt_sync_all_ || IsTransformDirty()) {
+        for (const auto & [id, record] : giga_voxel_->chunk_records_) SyncRTChunk(id);
+        for (const auto & [key, node] : giga_voxel_->lfc_nodes_) SyncRTChunk(node.id);
+        rt_sync_all_ = false;
+    }
+    for (const auto id : rt_dirty_chunks_) SyncRTChunk(id);
+    rt_dirty_chunks_.clear();
+    rt_dirty_chunk_set_.clear();
+}
+
+void GigaVoxelInstance::RebuildVisibleAABB() {
     // Renderable::aabb_ stays in asset space: chunk origins are included, but
     // Scene::UpdateAABB applies the instance transform exactly once. World culling
     // uses the parallel double bound below instead of this legacy float bound.
@@ -1323,50 +1422,18 @@ void GigaVoxelInstance::RebuildCachedInstances() {
         world_aabb_ = instance_world_aabb;
         return;
     }
-    cached_instances_.reserve(giga_voxel_->chunk_handles_.size());
-    // The per-chunk RT InstanceCustomIndex encodes:
-    //   [rt_header_slot:8 bits 16-23][chunk_header_index:16 bits 0-15]
-    // RT hit shaders decode the high 8 bits -> GigaVoxelInstanceRTHeaderBuffer
-    // slot (owned by this instance, holds RenderableIndex + GigaVoxelIndex), and
-    // the low 16 bits -> GigaVoxelChunkHeaderBuffer row (chunk geometry span).
-    // See SharedGigaVoxel.hlsl (GigaVoxelInstanceRTHeader).
-    const uint32_t rt_header_slot = rt_header_slot_;
     const Transform & instance_transform = GetTransform();
-
     const auto append_chunk = [&](GigaVoxelChunkId id, const GigaVoxel::ChunkRecord & record,
                                   bool rt_visible) {
         if (!record.current) return;
         const bool raster_visible = giga_voxel_->IsChunkRasterVisible(id);
         if (!raster_visible && !rt_visible) return;
-        const GigaVoxelChunkHandle & h = record.current->handle;
         const glm::dvec3 origin = glm::dvec3(GigaVoxelChunkWorldBase(record.coord));
         const AABB & local_aabb = record.current->local_aabb;
         const AABB chunk_local_aabb(local_aabb.min + glm::vec3(origin), local_aabb.max + glm::vec3(origin));
         instance_local_aabb.Encapsulate(chunk_local_aabb);
-        const WorldAABB world_aabb = WorldAABB(local_aabb).Translated(origin).Transformed(instance_transform);
-        instance_world_aabb.Encapsulate(world_aabb);
-
-        Transform chunk_transform = instance_transform;
-        chunk_transform.position = instance_transform.TransformPoint(origin);
-        const WorldBaseTransform base_transform = WorldBaseTransform::FromTransform(chunk_transform);
-
-        if (!rt_visible || !record.current->blas) return;
-        auto pit = giga_voxel_->chunk_partitions_.find(id);
-        RenderableBLASInstance inst {};
-        inst.blas = record.current->blas.Raw();
-        inst.transform = base_transform;
-        // customIndex encodes: [rt_header_slot:8bits][chunk_header_index:16bits].
-        mi_assert(rt_header_slot < 256, "GigaVoxelInstanceRTHeader slot exceeds 8-bit encoding.");
-        mi_check(h.chunk_header_index < GigaVoxelGeometryHeap::kMaxNumChunkHeaderSlots,
-                 "GigaVoxel chunk_header_index exceeds the 16-bit RT encoding.");
-        inst.instance_custom_index = (rt_header_slot << 16) | h.chunk_header_index;
-        inst.instance_mask = 0xFF;
-        inst.instance_contribution_to_hit_group_index =
-            GigaVoxelInstance::kClassRegistrator.GetClassIndex();
-        inst.partition_index =
-            (pit != giga_voxel_->chunk_partitions_.end()) ? pit->second.id : 0;
-        inst.explicit_aabb = world_aabb;
-        cached_instances_.push_back(inst);
+        instance_world_aabb.Encapsulate(
+            WorldAABB(local_aabb).Translated(origin).Transformed(instance_transform));
     };
     for (const auto & [id, record] : giga_voxel_->chunk_records_) {
         append_chunk(id, record, giga_voxel_->IsChunkRTVisible(id));
@@ -1374,9 +1441,6 @@ void GigaVoxelInstance::RebuildCachedInstances() {
     for (const auto & [key, node] : giga_voxel_->lfc_nodes_) {
         append_chunk(node.id, node.stream, node.rt_visible);
     }
-
-    instances_revision_seen_ = giga_voxel_->instances_revision_;
-    lfc_rt_instances_revision_seen_ = giga_voxel_->lfc_rt_instances_revision_;
     raster_draw_revision_seen_ = giga_voxel_->raster_draw_revision_;
     aabb_ = instance_local_aabb;
     world_aabb_ = instance_world_aabb;
@@ -1411,18 +1475,14 @@ void GigaVoxelInstance::Update([[maybe_unused]] RendererView * view, [[maybe_unu
         SetBLASUpdated(true);
     }
 
-    // Rebuild the cached per-chunk BLAS instance list when the asset's chunk
-    // topology / BLAS set changed (instances_revision bumped by UploadChunk /
-    // RemoveChunk / Compact / BuildDirtyChunkBLAS_Async) OR the instance
-    // transform changed. Done here in Update (stable timing, before the TLAS
-    // gather) instead of lazily in GetPartitionedBLASInstances. This must run
-    // AFTER BuildDirtyChunkBLAS_Async so the revision bump from the build is seen.
-    if (giga_voxel_ && (instances_revision_seen_ != giga_voxel_->instances_revision_
-                        || lfc_rt_instances_revision_seen_ != giga_voxel_->lfc_rt_instances_revision_
-                        || raster_draw_revision_seen_ != giga_voxel_->raster_draw_revision_
-                        || IsTransformDirty())) {
-        RendererViewCpuScope scope(view->cpu_profile_.giga_voxel_cached_instances_ms);
-        RebuildCachedInstances();
+    // Raster visibility changes refresh only the culling AABB. RT descriptors
+    // are synchronized independently through the chunk dirty protocol below.
+    const bool refresh_visible_aabb = giga_voxel_
+        && (raster_draw_revision_seen_ != giga_voxel_->raster_draw_revision_
+            || IsTransformDirty());
+    if (refresh_visible_aabb) {
+        RendererViewCpuScope scope(view->cpu_profile_.giga_voxel_visible_aabb_ms);
+        RebuildVisibleAABB();
     }
 
     // Refresh this instance's row in the GigaVoxelInstanceRTHeaderBuffer side
@@ -1442,6 +1502,11 @@ void GigaVoxelInstance::Update([[maybe_unused]] RendererView * view, [[maybe_unu
                           sizeof(GigaVoxelInstanceRTHeader)},
             &row, sizeof(row));
     }
+    {
+        RendererViewCpuScope scope(view->cpu_profile_.rt_instance_sync_ms);
+        SyncRTInstances();
+    }
+
     // Intentionally do NOT clear dirty_: the instance stays dirty every frame so
     // Update runs unconditionally (see HasDirtyBLAS note above). The renderer's
     // IsDirty() gate at the Update loop is what selects this; clearing it would
@@ -1449,9 +1514,16 @@ void GigaVoxelInstance::Update([[maybe_unused]] RendererView * view, [[maybe_unu
 }
 
 std::span<const RenderableBLASInstance> GigaVoxelInstance::GetPartitionedBLASInstances() const {
-    // Pure accessor. The cached list is rebuilt in Update() (see the revision /
-    // transform-dirty check there) so it is already up to date by the time the
-    // TLAS gather calls this.
+    // Compatibility and diagnostics only. The renderer consumes RTInstanceTable
+    // directly and never builds this snapshot in its hot path.
+    cached_instances_.clear();
+    const auto & table = GetRTInstances().GetTable();
+    for (const auto & [id, record] : rt_chunk_instances_) {
+        const uint32_t slot = record.handle.slot;
+        if (!table.IsSlotPresent(slot) || !table.IsSlotTraceActive(slot)) continue;
+        cached_instances_.push_back(table.GetSlotDescriptor(slot));
+        cached_instances_.back().partition_index = table.GetSlotPartitionIndex(slot);
+    }
     return std::span<const RenderableBLASInstance>(cached_instances_);
 }
 
@@ -1463,9 +1535,8 @@ RenderableHeader GigaVoxelInstance::GetDeviceRenderableHeader() const {
 }
 
 RHIAccelerationStructure * GigaVoxelInstance::GetBLAS() const {
-    // Per-chunk BLASes are owned by the GigaVoxel asset, not exposed here. A
-    // TLAS/PTLAS over those chunk BLASes lands in a later phase; until then the
-    // instance contributes no single BLAS to the scene TLAS.
+    // Chunk BLASes are exposed through RTInstanceTable; there is no single BLAS
+    // representing the whole GigaVoxelInstance.
     return nullptr;
 }
 
@@ -1476,9 +1547,8 @@ uint32_t GigaVoxelInstance::GetRayTracedClassIndex() const {
 }
 
 uint32_t GigaVoxelInstance::GetInstanceCustomIndex() const {
-    // Only the legacy single-BLAS path uses this; the partitioned path encodes
-    // [RTHeaderIndex:8][chunk_header_index:16] in RebuildCachedInstances. Return
-    // the plain RenderableIndex here for consistency with the legacy contract.
+    // BuildRTChunkInstance encodes [RTHeaderIndex:8][chunk_header_index:16].
+    // The legacy single-BLAS contract uses the plain RenderableIndex.
     return GetIndex();
 }
 

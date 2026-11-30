@@ -60,7 +60,7 @@ struct MacroMCStartConfig {
     uint32_t window_height = 1080;
     float window_scale = 1.0f;
     float ui_scale = 1.5f;
-    float view_distance_m = 64000.0f;
+    float view_distance_m = 64000.0f + 64000.0f;
     uint32_t lfc_root_level = 11;
     // Executed once after startup; set from MACROMC_STARTUP_COMMAND.
     std::string startup_command;

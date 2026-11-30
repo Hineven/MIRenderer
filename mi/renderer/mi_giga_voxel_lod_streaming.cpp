@@ -299,7 +299,10 @@ GigaVoxelChunkId GigaVoxel::GetLFCChunkId(GigaVoxelLFCNodeKey key) const {
 
 void GigaVoxel::ClearLFCNodes() {
     // Exact chunks may reappear when the suppression coverage is cleared.
-    for (const auto & [id, record] : chunk_records_) MarkRasterDrawDirty(id);
+    for (const auto & [id, record] : chunk_records_) {
+        MarkRasterDrawDirty(id);
+        MarkRTInstanceDirty(id);
+    }
     const auto retire = [this](const LFCTable & nodes) {
         for (const auto & [key, node] : nodes) {
             const_cast<LFCNodeRecord &>(node).stream.generation = node.stream.generation + 1;
@@ -448,6 +451,13 @@ void GigaVoxel::UpdateLFCStats() {
 // records.
 void GigaVoxel::TickLFCStreaming(RendererView * view, const Transform & instance_transform) {
     if (!view || lfc_nodes_.empty()) {
+        lfc_resolver_.ResetTargets();
+        for (const auto & [id, record] : chunk_records_) {
+            if (lfc_rt_suppressed_exact_.contains({record.coord, 0})) MarkRTInstanceDirty(id);
+        }
+        for (const auto & [key, node] : lfc_nodes_) {
+            if (node.rt_visible) MarkRTInstanceDirty(node.id);
+        }
         const bool rt_changed = !lfc_rt_selection_.empty() || !lfc_rt_suppressed_exact_.empty();
         if (!view) {
             // Without a view there is no coverage. The per-node state goes
@@ -503,6 +513,7 @@ void GigaVoxel::TickLFCStreaming(RendererView * view, const Transform & instance
         std::max(1u, lfc_config_.registration_grace_frames + 1));
     if (!view_changed && !transfer_finished && !lfc_streaming_retry_
         && lfc_streaming_version_ == lfc_streaming_version_seen_
+        && lfc_plan_input_revision_ == lfc_plan_input_revision_seen_
         && instances_revision_ == lfc_instances_revision_seen_) {
         if (frame % sweep_interval == 0) {
             SweepLFCRegistrations(lfc_last_local_position_, lfc_last_raster_split_distances_,
@@ -549,83 +560,61 @@ void GigaVoxel::TickLFCStreaming(RendererView * view, const Transform & instance
     auto & resolver = lfc_resolver_;
     auto & nodes = lfc_resolver_nodes_;
     auto & node_flags = lfc_tick_node_flags_;
-    nodes.clear();
-    node_flags.clear();
-    lfc_tick_exact_leaves_.clear();
-    const size_t capacity = node_count + chunk_handles_.size();
-    nodes.reserve(capacity);
-    node_flags.reserve(capacity);
-    for (auto & entry : lfc_nodes_) {
-        const auto & key = entry.first;
-        auto & node = entry.second;
-        auto & stream = node.stream;
-        const auto box = GetGigaVoxelLFCNodeLocalAABB(key);
-        const glm::dvec3 delta = glm::max(glm::max(glm::dvec3(box.min) - local_view.position,
-            local_view.position - glm::dvec3(box.max)), glm::dvec3(0.0));
-        stream.distance_to_camera = static_cast<float>(glm::length(delta));
-        const bool raster_ready = node.current_mesh_valid
-            && node.current_source_revision >= node.desc.source_revision;
-        const bool rt_ready = raster_ready
-            && (node.current_mesh_empty || (stream.current && stream.current->blas));
-        uint32_t flags = raster_ready ? kGigaVoxelLFCNodeRasterReady : 0;
-        if (rt_ready) flags |= kGigaVoxelLFCNodeRTReady;
-        node_flags.push_back(flags);
-        nodes.push_back({key, box, node.desc.child_mask, node.desc.non_empty,
-            false, false, false, !node.current_mesh_empty, node.empty_child_mask,
-            stream.distance_to_camera});
-    }
-    // Only exact leaves outside the persistent tree need a temporary position
-    // map. Registered L0 leaves already have a position in lfc_node_positions_.
-    std::unordered_map<GigaVoxelChunkCoord, uint32_t, ChunkCoordHash> leaf_position;
-    leaf_position.reserve(chunk_handles_.size());
-    for (const auto & [id, record] : chunk_records_) {
-        if (!record.current) continue;
-        const GigaVoxelLFCNodeKey leaf_key {record.coord, 0};
-        uint32_t exact = kGigaVoxelLFCNodeRasterExact;
-        if (record.current->blas) exact |= kGigaVoxelLFCNodeRTExact;
-        uint32_t position;
-        if (const auto leaf = lfc_node_positions_.find(leaf_key); leaf != lfc_node_positions_.end()) {
-            position = leaf->second;
-        } else if (const auto appended = leaf_position.find(record.coord); appended != leaf_position.end()) {
-            position = appended->second;
-        } else {
-            const auto box = GetGigaVoxelLFCNodeLocalAABB(leaf_key);
-            const glm::dvec3 delta = glm::max(glm::max(glm::dvec3(box.min) - local_view.position,
-                local_view.position - glm::dvec3(box.max)), glm::dvec3(0.0));
-            const float distance_to_view = static_cast<float>(glm::length(delta));
-            position = static_cast<uint32_t>(nodes.size());
-            leaf_position.emplace(record.coord, position);
-            node_flags.push_back(0);
-            // A leaf that stands for the exact chunks over an L0 node without a registration.
-            nodes.push_back({leaf_key, box, 0, true, false});
-            nodes.back().distance_to_view = distance_to_view;
+    const bool input_changed = lfc_streaming_version_ != lfc_streaming_version_seen_
+        || lfc_plan_input_revision_ != lfc_plan_input_revision_seen_ || nodes.empty();
+    if (input_changed) {
+        nodes.clear();
+        node_flags.clear();
+        lfc_tick_exact_leaves_.clear();
+        const size_t capacity = node_count + chunk_handles_.size();
+        nodes.reserve(capacity);
+        node_flags.reserve(capacity);
+        for (auto & entry : lfc_nodes_) {
+            const auto & key = entry.first;
+            auto & node = entry.second;
+            auto & stream = node.stream;
+            const auto box = GetGigaVoxelLFCNodeLocalAABB(key);
+            const bool raster_ready = node.current_mesh_valid
+                && node.current_source_revision >= node.desc.source_revision;
+            const bool rt_ready = raster_ready
+                && (node.current_mesh_empty || (stream.current && stream.current->blas));
+            uint32_t flags = raster_ready ? kGigaVoxelLFCNodeRasterReady : 0;
+            if (rt_ready) flags |= kGigaVoxelLFCNodeRTReady;
+            node_flags.push_back(flags);
+            nodes.push_back({key, box, node.desc.child_mask, node.desc.non_empty,
+                false, false, false, !node.current_mesh_empty, node.empty_child_mask,
+                stream.distance_to_camera});
         }
-        if ((node_flags[position] & kGigaVoxelLFCNodeRasterExact) == 0) {
-            lfc_tick_exact_leaves_.push_back(position);
+        // Only exact leaves outside the persistent tree need a temporary position
+        // map. Registered L0 leaves already have a position in lfc_node_positions_.
+        std::unordered_map<GigaVoxelChunkCoord, uint32_t, ChunkCoordHash> leaf_position;
+        leaf_position.reserve(chunk_handles_.size());
+        for (const auto & [id, record] : chunk_records_) {
+            if (!record.current) continue;
+            const GigaVoxelLFCNodeKey leaf_key {record.coord, 0};
+            uint32_t exact = kGigaVoxelLFCNodeRasterExact;
+            if (record.current->blas) exact |= kGigaVoxelLFCNodeRTExact;
+            uint32_t position;
+            if (const auto leaf = lfc_node_positions_.find(leaf_key); leaf != lfc_node_positions_.end()) {
+                position = leaf->second;
+            } else if (const auto appended = leaf_position.find(record.coord); appended != leaf_position.end()) {
+                position = appended->second;
+            } else {
+                const auto box = GetGigaVoxelLFCNodeLocalAABB(leaf_key);
+                position = static_cast<uint32_t>(nodes.size());
+                leaf_position.emplace(record.coord, position);
+                node_flags.push_back(0);
+                // A leaf that stands for exact chunks over an L0 node without a registration.
+                nodes.push_back({leaf_key, box, 0, true, false});
+            }
+            if ((node_flags[position] & kGigaVoxelLFCNodeRasterExact) == 0) {
+                lfc_tick_exact_leaves_.push_back(position);
+            }
+            node_flags[position] |= exact;
         }
-        node_flags[position] |= exact;
-    }
 
-    resolver.SetNodes(nodes);
-    // Ancestors refine around exact leaves instead of drawing over them. The
-    // walk that set the flag on a node went on to the root, so the walk from
-    // another leaf stops there.
-    const auto mark_external_ancestors = [&](uint32_t position, uint32_t exact_mask) {
-        const uint32_t has_exact_mask = exact_mask == kGigaVoxelLFCNodeRasterExact
-            ? kGigaVoxelLFCNodeRasterHasExact : kGigaVoxelLFCNodeRTHasExact;
-        for (uint32_t ancestor = resolver.GetAncestor(position);
-             ancestor != kInvalidGigaVoxelLFCPosition; ancestor = resolver.GetAncestor(ancestor)) {
-            if ((node_flags[ancestor] & has_exact_mask) != 0) break;
-            node_flags[ancestor] |= has_exact_mask;
-        }
-    };
-    for (const uint32_t position : lfc_tick_exact_leaves_) {
-        const uint32_t exact = node_flags[position]
-            & (kGigaVoxelLFCNodeRasterExact | kGigaVoxelLFCNodeRTExact);
-        if (exact & kGigaVoxelLFCNodeRasterExact) {
-            mark_external_ancestors(position, kGigaVoxelLFCNodeRasterExact);
-        }
-        if (exact & kGigaVoxelLFCNodeRTExact) mark_external_ancestors(position, kGigaVoxelLFCNodeRTExact);
+        resolver.SetNodes(nodes, node_flags);
+        lfc_plan_input_revision_seen_ = lfc_plan_input_revision_;
     }
 
     view->cpu_profile_.giga_voxel_lfc_prepare_ms += std::chrono::duration<float, std::milli>(
@@ -643,23 +632,22 @@ void GigaVoxel::TickLFCStreaming(RendererView * view, const Transform & instance
         && depth_snapshot.valid && frame >= 2 && depth_snapshot.frame_index == frame - 2
         && depth_snapshot.dimensions == expected_depth_dimensions
         && depth_snapshot.camera == view->camera_ && instance_unchanged;
-    // `published_with_frustum` keeps the frustum and the occlusion query for
-    // the published coverage as well: an off-screen ready node is then
-    // retained instead of drawn. The RT coverage is published without either.
+    // Raster Target and Published coverage share the frustum and occlusion
+    // query. RT coverage uses neither: its cut depends on camera distance and
+    // readiness, not on the direction in which the camera happens to look.
     const auto resolve = [&](bool rt,
                              const std::array<float, kGigaVoxelLFCMaxLevel + 1> & split_distances,
-                             float hysteresis, bool with_occlusion, bool published_with_frustum,
+                             float hysteresis, bool with_occlusion, bool with_frustum,
                              GigaVoxelLFCResolveOutput & out) {
-        resolver.SetDomainState(node_flags, rt, lfc_tick_exact_leaves_);
-        if (resolver.TopologyChanged()) {
-            resolver.MarkPreviousTarget(rt ? lfc_rt_target_selection_ : lfc_raster_target_selection_);
-        } else {
-            resolver.MarkPreviousTargetPositions(out.target);
-        }
         local_view.enable_frustum = true;
         local_view.occlusion_query = with_occlusion && occlusion_usable ? &occlusion_query : nullptr;
-        resolver.ResolveTargetAndPublished(
-            nodes, split_distances, hysteresis, local_view, published_with_frustum);
+        resolver.Resolve(rt, split_distances, hysteresis, local_view, with_frustum);
+        view->cpu_profile_.giga_voxel_lfc_target_ms += resolver.target_ms;
+        view->cpu_profile_.giga_voxel_lfc_published_ms += resolver.published_ms;
+        view->cpu_profile_.giga_voxel_lfc_emit_ms += resolver.emit_ms;
+        view->cpu_profile_.giga_voxel_lfc_target_visits += resolver.target_visits;
+        view->cpu_profile_.giga_voxel_lfc_published_visits += resolver.published_visits;
+        view->cpu_profile_.giga_voxel_lfc_emitted_nodes += resolver.emitted_nodes;
         local_view.occlusion_query = nullptr;
         std::swap(resolver.output, out);
     };
@@ -674,6 +662,7 @@ void GigaVoxel::TickLFCStreaming(RendererView * view, const Transform & instance
 
     // ---- Marks by position ----
     const auto node_pass_start = std::chrono::steady_clock::now();
+    for (auto & flags : node_flags) flags &= ~kLFCTickOutputMask;
     const auto require = [&](const std::vector<uint32_t> & positions, uint32_t flag) {
         for (const uint32_t position : positions) node_flags[position] |= kLFCTickRequired | flag;
     };
@@ -725,6 +714,14 @@ void GigaVoxel::TickLFCStreaming(RendererView * view, const Transform & instance
             }
         }
     }
+    if (lfc_rt_suppressed_exact_ != rt_suppressed) {
+        for (const auto & [id, record] : chunk_records_) {
+            const GigaVoxelLFCNodeKey key {record.coord, 0};
+            if (lfc_rt_suppressed_exact_.contains(key) != rt_suppressed.contains(key)) {
+                MarkRTInstanceDirty(id);
+            }
+        }
+    }
     lfc_raster_suppressed_exact_ = std::move(raster_suppressed);
     lfc_rt_suppressed_exact_ = std::move(rt_suppressed);
     lfc_raster_unresolved_ = raster.unresolved;
@@ -755,6 +752,10 @@ void GigaVoxel::TickLFCStreaming(RendererView * view, const Transform & instance
     for (size_t position = 0; position < node_count; ++position) {
         auto & [key, node] = lfc_nodes_[position];
         auto & stream = node.stream;
+        const auto box = GetGigaVoxelLFCNodeLocalAABB(key);
+        const glm::dvec3 delta = glm::max(glm::max(glm::dvec3(box.min) - local_view.position,
+            local_view.position - glm::dvec3(box.max)), glm::dvec3(0.0));
+        stream.distance_to_camera = static_cast<float>(glm::length(delta));
         const uint32_t flags = node_flags[position];
         const bool required = (flags & kLFCTickRequired) != 0;
         const bool raster_target = (flags & kLFCTickRasterTarget) != 0;
@@ -771,7 +772,9 @@ void GigaVoxel::TickLFCStreaming(RendererView * view, const Transform & instance
         const bool next_raster_visible = (flags & kLFCTickRasterSelected) != 0;
         if (node.raster_visible != next_raster_visible) MarkRasterDrawDirty(node.id);
         node.raster_visible = next_raster_visible;
-        node.rt_visible = (flags & kLFCTickRTSelected) != 0;
+        const bool next_rt_visible = (flags & kLFCTickRTSelected) != 0;
+        if (node.rt_visible != next_rt_visible) MarkRTInstanceDirty(node.id);
+        node.rt_visible = next_rt_visible;
 
         // Residency. A mesh within the retention distance stays resident.
         if (node.last_required_frame == 0 || required) node.last_required_frame = frame;
@@ -920,7 +923,7 @@ void GigaVoxel::TickLFCStreaming(RendererView * view, const Transform & instance
         const auto reasons = cut_reasons(flags);
         if (reasons.flags == 0) continue;
         const auto & key = nodes[position].key;
-        send_unregistered(key, 1.0f / (1.0f + nodes[position].distance_to_view), reasons);
+        send_unregistered(key, 1.0f / (1.0f + distance_of(key)), reasons);
     }
     for (size_t begin = 0; begin < unknown.size();) {
         size_t end = begin + 1;

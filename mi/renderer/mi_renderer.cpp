@@ -5,12 +5,12 @@
  */
 
 #include <algorithm>
+#include <cstring>
 #include <ranges>
 
 #include "shaders/shared/SharedRenderable.hlsl"
 
 #include <barrier>
-#include <xxhash.h>
 #include <core/infra.h>
 #include <rhi/rhi_as.h>
 #include <rhi/rhi_ptlas.h>
@@ -21,6 +21,7 @@
 #include <renderer/mi_static_mesh.h>
 #include <renderer/mi_renderer_view.h>
 #include <renderer/mi_material.h>
+#include <renderer/mi_rt_instances.h>
 
 #include "core/util/debug_prof.h"
 #include "core/util/unordered_hashing.h"
@@ -44,13 +45,6 @@
 
 #include "dlss/ngx_context.h"
 #include "dlss/dlss_rr_context.h"
-
-// =============================================================================
-// Debug toggle: PTLAS explicit AABB for partitioned instances.
-// Define MI_PTLAS_DISABLE_EXPLICIT_AABB to drop the explicit AABB and let the
-// driver derive bounds.
-// =============================================================================
-#define MI_PTLAS_DISABLE_EXPLICIT_AABB
 
 MI_NAMESPACE_BEGIN
 static CVar<int> CVar_FinalOutputType(
@@ -261,7 +255,6 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
     std::vector<glm::mat4x3> renderable_inverse_transforms;
     std::vector<glm::mat3x3> renderable_normal_transforms;
     std::vector<RenderableHeader> renderable_headers;
-    std::vector<uint32_t> visible_renderable_indices;
     std::vector<uint32_t> renderable_hashes;
     {
         renderable_transforms.reserve(all_renderables.size());
@@ -284,7 +277,6 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
                 renderable_header = e->GetDeviceRenderableHeader();
                 renderable_hash = e->GetHash();
                 if (e->IsVisible()) {
-                    visible_renderable_indices.push_back(e->GetIndex());
                     if (e->GetType() == RenderableType::kVolumeGridInstance) {
                         should_render_volume_lighting = true;
                     }
@@ -334,304 +326,138 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
         renderable_hashes.size() * sizeof(uint32_t)
     );
 
-    // Prepare instance data for rebuilding TLAS.
-    // Collect BLAS instances across all visible ray-traced renderables, split by
-    // PTLAS partition category. A renderable contributes instances via two
-    // interfaces: GetGlobalBLASInstances (single-BLAS global-partition path, e.g.
-    // StaticMesh) and GetPartitionedBLASInstances (per-chunk partitioned path,
-    // e.g. GigaVoxel). Legacy renderables exposing only GetBLAS() fall back to a
-    // single global instance. The two vectors are kept separate so the PTLAS
-    // capacity (partition_count / global instance count) can be derived directly
-    // from their sizes, then merged into one flat list for TLAS build.
-    struct GatheredInstance {
-        Renderable * renderable;           // for transform-dirty / blas-updated flags
-        // Non-owning. DeviceScene::ptlas_blas_references_ extends the BLAS
-        // lifetime across PTLAS build and trace submissions after gathering.
-        RHIAccelerationStructure * blas;
-        const RenderableBLASInstance * desc;// points into the renderable's span (nullptr = legacy)
-    };
-    std::vector<GatheredInstance> global_gathered;      // global-partition instances
-    std::vector<GatheredInstance> partitioned_gathered; // explicitly-partitioned instances
-    bool visible_rt_renderable_transform_dirty = false;
-    for (auto e : visible_renderable_indices) {
-        if (auto renderable = all_renderables[e]) {
-            if (!renderable->IsRayTraced() || !renderable->IsVisible() || renderable->IsEmpty())
-                continue;
-            if (renderable->IsTransformDirty()) {
-                visible_rt_renderable_transform_dirty = true;
-                renderable->ClearTransformDirty();
-            }
-            auto global_instances = renderable->GetGlobalBLASInstances();
-            auto partitioned_instances = renderable->GetPartitionedBLASInstances();
-            for (const auto & inst : global_instances) {
-                if (inst.blas) global_gathered.push_back({renderable, inst.blas, &inst});
-                // global_gathered.push_back({renderable, inst.blas, nullptr});
-            }
-            for (const auto & inst : partitioned_instances) {
-                if (inst.blas) partitioned_gathered.push_back({renderable, inst.blas, &inst});
-            }
-            // Legacy fallback: ONLY when no multi-instance override exists.
-            // (A migrated renderable keeps GetBLAS() for vrt_hash / BLAS-update
-            // tracking, but must not be double-added here.)
-            // TODO remove this
-            if (global_instances.empty() && partitioned_instances.empty()) {
-                if (auto * legacy_blas = renderable->GetBLAS()) {
-                    global_gathered.push_back({renderable, legacy_blas, nullptr});
-                }
-            }
-        }
-    }
-    // Merge into one flat list. Order: global first, then partitioned. This order
-    // is stable across frames (given stable renderable iteration), so the vrt
-    // hash below remains consistent.
-    std::vector<GatheredInstance> gathered_instances;
-    gathered_instances.reserve(global_gathered.size() + partitioned_gathered.size());
-    gathered_instances.insert(gathered_instances.end(), global_gathered.begin(), global_gathered.end());
-    gathered_instances.insert(gathered_instances.end(), partitioned_gathered.begin(), partitioned_gathered.end());
-
-    // TODO: batched update all BLAS (they are performed in renderable->Update currently)
-
-    // If the set of BLAS handles changes, rebuild TLAS instead of update.
-    // Hash over the flat BLAS handle list (order-sensitive).
-    std::vector<void*> rt_handles;
-    rt_handles.reserve(gathered_instances.size());
-    bool vrt_blas_updated = false;
-    for (const auto & gi : gathered_instances) {
-        rt_handles.push_back(gi.blas->GetAPIHandle());
-        vrt_blas_updated |= gi.renderable->IsBLASUpdated() || gi.renderable->IsTransformDirty();
-        gi.renderable->SetBLASUpdated(false);
-    }
-    uint32_t vrt_hash = XXH32(rt_handles.data(), rt_handles.size() * sizeof(void*), 0);
-    bool should_rebuild_tlas = vrt_hash != view->scene_->GetDeviceScene()->TLAS_vrt_hash_;
-    bool should_update_tlas = visible_rt_renderable_transform_dirty || should_rebuild_tlas || vrt_blas_updated;
-    // Filter visible rendeables
-    ctx.visible_renderables.reserve(all_renderables.size());
-    for (auto & e : all_renderables) {
-        if (e && e->IsVisible()) ctx.visible_renderables.push_back(e);
-    }
-
-    TRef<RDGBuffer> ptlas_write_data_buffer {};
-    RHIPartitionedTLASInstancesInput ptlas_instances_input {};
-    bool ptlas_need_rebuild {};
-    // Write-instance records in the backend's layout, read when the upload
-    // context fires at the end of this function.
-    std::vector<uint64_t> ptlas_write_data;
-    // Prepare PTLAS build
+    // Synchronize each owner's persistent RT set. Multi-BLAS renderables write
+    // only their dirty instances; the table retains everything else.
+    auto * scene_ds = view->scene_->GetDeviceScene();
+    auto * rt_table = scene_ds->rt_instance_table_.Raw();
     {
-        auto scene_ds = view->scene_->GetDeviceScene();
-        const glm::ivec3 render_origin = view->render_base_;
-        should_update_tlas |= !scene_ds->ptlas_render_origin_valid_
-            || scene_ds->ptlas_render_origin_ != render_origin;
-        uint32_t instance_count = (uint32_t)gathered_instances.size();
-        if (instance_count == 0) {
-            // Empty instance set: the last visible ray-traced renderable went
-            // away (e.g. every GigaVoxel chunk evicted from device memory, or
-            // the instance hidden/removed). A zero-instance PTLAS build is not
-            // legal, so instead of leaving the previous PTLAS and its BLAS
-            // reference set alive (rays would keep hitting retired chunks),
-            // tear both down. RT passes then run exactly like they do for a
-            // scene that never had a PTLAS. Checked against the state, not
-            // should_update_tlas, so this also holds if a 32-bit VRT hash
-            // collision hides the empty transition.
-            if (scene_ds->PTLAS_ || scene_ds->ptlas_allocated_) {
-                // Dropping the TRef routes the PTLAS through the RHI delayed
-                // destruction queue: safe while in-flight submissions still
-                // reference it.
-                scene_ds->PTLAS_ = nullptr;
-                scene_ds->ptlas_allocated_ = false;
-                scene_ds->ptlas_partition_count_ = 0;
-                scene_ds->ptlas_instance_count_ = 0;
-                scene_ds->ptlas_render_origin_ = {};
-                scene_ds->ptlas_render_origin_valid_ = false;
-            }
-            if (!scene_ds->ptlas_blas_references_.empty()) {
-                std::vector<TRef<RHIAccelerationStructure>> retired_references;
-                retired_references.reserve(scene_ds->ptlas_blas_references_.size());
-                for (auto & entry : scene_ds->ptlas_blas_references_) {
-                    retired_references.emplace_back(std::move(entry.second.reference));
-                }
-                scene_ds->ptlas_blas_references_.clear();
-                ++scene_ds->ptlas_blas_reference_generation_;
-                // Keep the retired BLAS objects alive through Scene's
-                // fence-paced delayed-destruction queue (same path as partial
-                // reference removal below).
-                view->scene_->EnqueueForDelayedDestruction(
-                    new RetiredPTLASBLASReferences(std::move(retired_references)));
-            }
-        } else if (should_update_tlas) {
-            // Derive PTLAS capacity directly from the two gathered vectors.
-            // global_gathered feeds max_instance_in_global_partition_count;
-            // partitioned_gathered feeds partition_count via the max partition index.
-            // (kPTLASPartitionIndexGlobal never appears in partitioned_gathered, so
-            // max_partition + 1 cannot wrap — the ~4 GiB bogus-scratch bug is gone.)
-            uint32_t global_instance_count = (uint32_t)global_gathered.size();
-            uint32_t max_partition = 0;
-            for (const auto & gi : partitioned_gathered) {
-                if (gi.desc) max_partition = std::max(max_partition, gi.desc->partition_index);
-            }
-            // partition_count = number of non-global partitions. Clamp to a minimum of
-            // 1: the driver's getPartitionedAccelerationStructuresBuildSizesNV returns
-            // a corrupted buildScratchSize (upper bits set, ~4 GiB) when partitionCount
-            // is 0. An unused empty partition is harmless.
-            uint32_t partition_count = std::max<uint32_t>(1u, max_partition + 1);
-
-            // Capacity descriptor.
-            ptlas_instances_input.flags = RHIAccelerationStructureBuildFlagBits::kPreferFastTrace
-                        | RHIAccelerationStructureBuildFlagBits::kAllowUpdate;
-            ptlas_instances_input.instance_count = instance_count;
-            ptlas_instances_input.max_instance_per_partition_count = instance_count; // worst case
-            ptlas_instances_input.partition_count = partition_count;
-            ptlas_instances_input.max_instance_in_global_partition_count = global_instance_count;
-
-            // Any capacity change — growth OR shrink — replaces the PTLAS.
-            // Growth exceeds the old capacity (the build would write out of
-            // range). A shrink must also rebuild: an in-place update
-            // (src == dst) only rewrites the instances covered by this frame's
-            // WRITE_INSTANCE op batch; instances beyond the new smaller set
-            // and members of vacated partitions survive as stale traceable
-            // geometry (e.g. a GigaVoxel chunk evicted from device memory, or
-            // the last member leaving a TFC partition group). Equal counts
-            // (transform-only or same-size membership swaps) keep the cheap
-            // in-place update path, which rewrites every instance anyway.
-            ptlas_need_rebuild = !scene_ds->PTLAS_
-                || !scene_ds->ptlas_allocated_
-                || scene_ds->ptlas_partition_count_ != partition_count
-                || scene_ds->ptlas_instance_count_ != instance_count;
-
-            if (ptlas_need_rebuild) {
-                auto sizes = RHI::Get().GetPartitionedTLASBuildSizes(ptlas_instances_input);
-                scene_ds->PTLAS_ = RHI::Get().CreatePartitionedTLAS(
-                    sizes.acceleration_structure_size, ptlas_instances_input);
-                scene_ds->ptlas_allocated_ = true;
-                scene_ds->ptlas_partition_count_ = partition_count;
-                scene_ds->ptlas_instance_count_ = instance_count;
-            }
-
-            // Reconcile exact BLAS pointers only when this PTLAS write may change
-            // the set. The BLAS-updated flag covers handle changes hidden by a
-            // 32-bit VRT hash collision. Transform-only writes and idle frames
-            // keep the existing Map without scanning or copying BLAS references.
-            if (should_rebuild_tlas || vrt_blas_updated) {
-                if (scene_ds->ptlas_blas_references_.empty()) {
-                    scene_ds->ptlas_blas_references_.reserve(gathered_instances.size());
-                }
-                const uint64_t generation = ++scene_ds->ptlas_blas_reference_generation_;
-                for (const auto & gi : gathered_instances) {
-                    auto [it, inserted] = scene_ds->ptlas_blas_references_.try_emplace(gi.blas);
-                    if (inserted) {
-                        // One owning reference keeps a BLAS alive for any number
-                        // of PTLAS instances that share its device address.
-                        it->second.reference = gi.blas;
-                    }
-                    it->second.last_seen_generation = generation;
-                }
-                std::vector<TRef<RHIAccelerationStructure>> retired_references;
-                for (auto it = scene_ds->ptlas_blas_references_.begin();
-                     it != scene_ds->ptlas_blas_references_.end();) {
-                    if (it->second.last_seen_generation != generation) {
-                        retired_references.emplace_back(std::move(it->second.reference));
-                        it = scene_ds->ptlas_blas_references_.erase(it);
-                    } else {
-                        ++it;
-                    }
-                }
-                // Keep only removed BLAS objects alive through Scene's fence-paced
-                // queue. Entries shared by the old and new PTLAS contents never
-                // leave the current Map and need no retirement work.
-                if (!retired_references.empty()) {
-                    view->scene_->EnqueueForDelayedDestruction(
-                        new RetiredPTLASBLASReferences(std::move(retired_references)));
-                }
-            }
-
-            // Prepare WRITE_INSTANCE data for ALL instances.
-            std::vector<RHIPartitionedTLASWriteInstance> write_instances(instance_count, {});
-            for (uint32_t i = 0; i < instance_count; i++) {
-                const auto & gi = gathered_instances[i];
-                auto renderable = gi.renderable;
-                auto & wi = write_instances[i];
-                wi.instance_index = i;
-                // TODO make RT culling mode a per-renderable property.
-                // GigaVoxel only emits exterior faces; retaining back-face culling
-                // prevents coarse LOD surfaces from shadowing finer surfaces from below.
-                const auto culling_flags = renderable->GetType() == RenderableType::kGigaVoxelInstance
-                    ? RHIPTLASInstanceFlagBits::kNone
-                    : RHIPTLASInstanceFlagBits::kDisableTriangleCulling;
-
-                if (gi.desc) {
-                    // Multi-instance descriptor path (global or partitioned).
-                    const auto & d = *gi.desc;
-                    wi.instance_id = d.instance_custom_index;
-                    wi.instance_mask = d.instance_mask;
-                    // PTLAS instanceContributionToHitGroupIndex is a *hit-group INDEX*
-                    // (0, 1, 2, ...), NOT a byte offset like the regular TLAS field.
-                    // RenderableBLASInstance stores the raw class index, so pass it
-                    // through directly. (Multiplying by handle_size_aligned here was
-                    // the root cause of the GigaVoxel-only device-lost: it pushed the
-                    // SBT lookup out of the valid hit-group range.)
-                    wi.instance_contribution_to_hit_group_index =
-                        d.instance_contribution_to_hit_group_index;
-                    wi.partition_index = d.partition_index;
-                    wi.acceleration_structure = gi.blas->GetDeviceAddress();
-                    // Transform (row-major 3x4). Integer base subtraction happens
-                    // before the float conversion, including on every re-snap.
-                    const auto to_render = d.transform.GetToRenderTransformMatrix(render_origin);
-                    for (int x = 0; x < 4; x++)
-                        for (int y = 0; y < 3; y++) {
-                            wi.transform[y * 4 + x] = to_render[x][y];
-                        }
-
-#ifdef MI_PTLAS_DISABLE_EXPLICIT_AABB
-                    wi.instance_flags = culling_flags;
-#else
-                    if (d.partition_index != kPTLASPartitionIndexGlobal && d.explicit_aabb.IsValid()) {
-                        const AABB render_aabb = d.explicit_aabb.ToRender(render_origin);
-                        wi.explicit_aabb[0] = render_aabb.min.x;
-                        wi.explicit_aabb[1] = render_aabb.min.y;
-                        wi.explicit_aabb[2] = render_aabb.min.z;
-                        wi.explicit_aabb[3] = render_aabb.max.x;
-                        wi.explicit_aabb[4] = render_aabb.max.y;
-                        wi.explicit_aabb[5] = render_aabb.max.z;
-                        wi.instance_flags = RHIPTLASInstanceFlagBits::kEnableExplicitAABB | culling_flags;
-                    } else {
-                        // explicit_aabb stays zero (value-init above).
-                        wi.instance_flags = culling_flags;
-                    }
-#endif
-                } else {
-                    // Legacy single-BLAS path (global partition, no explicit AABB).
-                    wi.instance_id = renderable->GetInstanceCustomIndex();
-                    wi.instance_mask = 0xFF;
-                    // PTLAS hit-group INDEX, not byte offset (see note above).
-                    uint32_t class_index = renderable->GetRayTracedClassIndex();
-                    wi.instance_contribution_to_hit_group_index = class_index;
-                    wi.partition_index = kPTLASPartitionIndexGlobal;
-                    wi.acceleration_structure = renderable->GetBLAS()->GetDeviceAddress();
-                    const auto to_render = renderable->GetBaseTransform().GetToRenderTransformMatrix(render_origin);
-                    for (int x = 0; x < 4; x++)
-                        for (int y = 0; y < 3; y++) {
-                            wi.transform[y * 4 + x] = to_render[x][y];
-                        }
-                    wi.instance_flags = culling_flags;
-                }
-            }
-            // Upload write_instances to a device buffer.
-            // Translate RHI records into the backend's opaque layout before upload.
-            auto write_instance_stride = RHI::Get().GetPartitionedTLASWriteInstanceStride();
-            size_t write_data_size = instance_count * write_instance_stride;
-            ptlas_write_data_buffer = builder.CreateBuffer(RHIBufferUsageFlagBits::kAccelerationStructureBuildInput, write_data_size);
-            ptlas_write_data_buffer->SetName("PTLASWriteInstances");
-            // Not the builder's allocator: it caps one allocation at the size
-            // of its block, 512 KB, about five thousand records. The element
-            // type keeps the 64-bit device addresses of the records aligned.
-            ptlas_write_data.resize((write_data_size + sizeof(uint64_t) - 1) / sizeof(uint64_t));
-            RHI::Get().CreatePartitionedTLASWriteInstances(instance_count, write_instances.data(),
-                ptlas_write_data.data());
-            view->upload_context_.Add(ptlas_write_data_buffer.Raw(), ptlas_write_data.data(),
-                write_data_size);
-            scene_ds->ptlas_render_origin_ = render_origin;
-            scene_ds->ptlas_render_origin_valid_ = true;
+        RendererViewCpuScope scope(view->cpu_profile_.rt_instance_sync_ms);
+        for (auto * renderable : all_renderables) {
+            if (!renderable) continue;
+            auto & instances = renderable->GetRTInstances();
+            instances.SetActive(renderable->IsVisible() && renderable->IsRayTraced()
+                && !renderable->IsEmpty());
+            renderable->SyncRTInstances();
+            renderable->ClearTransformDirty();
+            renderable->SetBLASUpdated(false);
         }
+    }
+
+    auto ptlas_plan = rt_table->PrepareBuild(view->render_base_);
+    ctx.visible_renderables.reserve(all_renderables.size());
+    for (auto * renderable : all_renderables) {
+        if (renderable && renderable->IsVisible()) ctx.visible_renderables.push_back(renderable);
+    }
+    view->cpu_profile_.ptlas_dirty_partition_count += ptlas_plan.dirty_partition_count;
+    view->cpu_profile_.rt_instance_reused_slot_count += ptlas_plan.reused_slot_count;
+    view->cpu_profile_.ptlas_full_rebuild_count += ptlas_plan.recreate ? 1u : 0u;
+    view->cpu_profile_.ptlas_full_rewrite_count += ptlas_plan.rewrite_all ? 1u : 0u;
+    TRef<RDGBuffer> ptlas_write_data_buffer {};
+    TRef<RDGBuffer> ptlas_update_data_buffer {};
+    std::vector<uint64_t> ptlas_write_data;
+    std::vector<uint64_t> ptlas_update_data;
+    // Prepare only the dirty PTLAS operations. A full rewrite enumerates the
+    // canonical table capacity; incremental updates enumerate just its dirty slots.
+    {
+        RendererViewCpuScope scope(view->cpu_profile_.ptlas_write_ms);
+        if (ptlas_plan.recreate) {
+            const auto sizes = RHI::Get().GetPartitionedTLASBuildSizes(ptlas_plan.input);
+            scene_ds->PTLAS_ = RHI::Get().CreatePartitionedTLAS(
+                sizes.acceleration_structure_size, ptlas_plan.input);
+            rt_table->SetPTLAS(scene_ds->PTLAS_);
+        }
+
+        const auto make_write_instance = [&](uint32_t slot_index) {
+            RHIPartitionedTLASWriteInstance result {};
+            result.instance_index = slot_index;
+            if (slot_index >= rt_table->GetSlotStorageCount()) {
+                result.partition_index = 0;
+                return result;
+            }
+            const auto & desc = rt_table->GetSlotDescriptor(slot_index);
+            const bool trace_active = rt_table->IsSlotTraceActive(slot_index);
+            result.instance_id = desc.instance_custom_index;
+            result.instance_mask = desc.instance_mask;
+            result.instance_contribution_to_hit_group_index =
+                desc.instance_contribution_to_hit_group_index;
+            result.partition_index = rt_table->GetSlotPartitionIndex(slot_index);
+            result.acceleration_structure = trace_active && desc.blas
+                ? desc.blas->GetDeviceAddress() : 0;
+            const auto to_render = desc.transform.GetToRenderTransformMatrix(view->render_base_);
+            for (int x = 0; x < 4; ++x) {
+                for (int y = 0; y < 3; ++y) result.transform[y * 4 + x] = to_render[x][y];
+            }
+            const auto culling_flags = rt_table->GetSlotOwnerType(slot_index)
+                    == RenderableType::kGigaVoxelInstance
+                ? RHIPTLASInstanceFlagBits::kNone
+                : RHIPTLASInstanceFlagBits::kDisableTriangleCulling;
+            if (result.partition_index != kPTLASPartitionIndexGlobal && desc.explicit_aabb.IsValid()) {
+                const AABB render_aabb = desc.explicit_aabb.ToRender(view->render_base_);
+                result.explicit_aabb[0] = render_aabb.min.x;
+                result.explicit_aabb[1] = render_aabb.min.y;
+                result.explicit_aabb[2] = render_aabb.min.z;
+                result.explicit_aabb[3] = render_aabb.max.x;
+                result.explicit_aabb[4] = render_aabb.max.y;
+                result.explicit_aabb[5] = render_aabb.max.z;
+                result.instance_flags = RHIPTLASInstanceFlagBits::kEnableExplicitAABB | culling_flags;
+            } else {
+                result.instance_flags = culling_flags;
+            }
+            return result;
+        };
+
+        std::vector<RHIPartitionedTLASWriteInstance> write_instances;
+        if (ptlas_plan.rewrite_all) {
+            write_instances.reserve(ptlas_plan.input.instance_count);
+            for (uint32_t i = 0; i < ptlas_plan.input.instance_count; ++i) {
+                write_instances.push_back(make_write_instance(i));
+            }
+        } else {
+            write_instances.reserve(ptlas_plan.write_slots.size());
+            for (const uint32_t slot : ptlas_plan.write_slots) {
+                write_instances.push_back(make_write_instance(slot));
+            }
+        }
+        if (!write_instances.empty()) {
+#ifndef NDEBUG
+            for (const auto & instance : write_instances) {
+                mi_check(instance.instance_index < ptlas_plan.input.instance_count,
+                    "PTLAS instance index exceeds its configured capacity.");
+                mi_check(instance.partition_index == kPTLASPartitionIndexGlobal
+                        || instance.partition_index < ptlas_plan.input.partition_count,
+                    "PTLAS partition index exceeds its configured capacity.");
+            }
+#endif
+            const uint32_t count = static_cast<uint32_t>(write_instances.size());
+            const auto stride = RHI::Get().GetPartitionedTLASWriteInstanceStride();
+            const size_t bytes = count * stride;
+            ptlas_write_data_buffer = builder.CreateBuffer(
+                RHIBufferUsageFlagBits::kAccelerationStructureBuildInput, bytes);
+            ptlas_write_data_buffer->SetName("PTLASWriteInstances");
+            ptlas_write_data.resize((bytes + sizeof(uint64_t) - 1) / sizeof(uint64_t));
+            RHI::Get().CreatePartitionedTLASWriteInstances(
+                count, write_instances.data(), ptlas_write_data.data());
+            view->upload_context_.Add(ptlas_write_data_buffer.Raw(), ptlas_write_data.data(), bytes);
+        }
+        view->cpu_profile_.ptlas_write_instance_count += static_cast<uint32_t>(write_instances.size());
+
+        std::vector<RHIPartitionedTLASUpdateInstance> update_instances;
+        update_instances.reserve(ptlas_plan.update_slots.size());
+        for (const uint32_t slot : ptlas_plan.update_slots) {
+            const auto & desc = rt_table->GetSlotDescriptor(slot);
+            update_instances.push_back({slot, desc.instance_contribution_to_hit_group_index,
+                rt_table->IsSlotTraceActive(slot) && desc.blas ? desc.blas->GetDeviceAddress() : 0});
+        }
+        if (!update_instances.empty()) {
+            const size_t bytes = update_instances.size() * sizeof(RHIPartitionedTLASUpdateInstance);
+            ptlas_update_data_buffer = builder.CreateBuffer(
+                RHIBufferUsageFlagBits::kAccelerationStructureBuildInput, bytes);
+            ptlas_update_data_buffer->SetName("PTLASUpdateInstances");
+            ptlas_update_data.resize((bytes + sizeof(uint64_t) - 1) / sizeof(uint64_t));
+            std::memcpy(ptlas_update_data.data(), update_instances.data(), bytes);
+            view->upload_context_.Add(ptlas_update_data_buffer.Raw(), ptlas_update_data.data(), bytes);
+        }
+        view->cpu_profile_.ptlas_update_instance_count += static_cast<uint32_t>(update_instances.size());
     }
 
     // Sync persistent draw records before the legacy emitters. The emitters are
@@ -682,81 +508,78 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
     // Fire batched uploads to the RDG
     view->upload_context_.Fire(builder);
 
-    // Update vrt hash for scene (PTLAS rebuild decision uses this).
-    if (should_rebuild_tlas) {
-        view->scene_->GetDeviceScene()->TLAS_vrt_hash_ = vrt_hash;
-    }
-
-    // Partitioned TLAS build
-    // The renderer uses PTLAS exclusively for ray tracing. All gathered instances
-    // (global, partitioned, legacy) are written into the PTLAS. Partitioned
-    // instances (e.g. GigaVoxel per-chunk) use their assigned partition_index;
-    // non-partitioned instances (StaticMesh etc.) use the GLOBAL partition.
-    {
-        auto scene_ds = view->scene_->GetDeviceScene();
-        uint32_t instance_count = (uint32_t)gathered_instances.size();
-        if (instance_count > 0 && should_update_tlas) {
-            // Indirect commands buffer + count buffer (device-addressable, for vkCmdUpdateBuffer).
-            auto indirect_cmds_buffer = builder.CreateBuffer(RHIBufferUsageFlagBits::kShaderDeviceAddress | RHIBufferUsageFlagBits::kIndirect, 256);
-            auto indirect_count_buffer = builder.CreateBuffer(RHIBufferUsageFlagBits::kShaderDeviceAddress | RHIBufferUsageFlagBits::kIndirect, 16);
-
-            // Scratch buffer.
-            auto scratch_sizes = RHI::Get().GetPartitionedTLASBuildSizes(ptlas_instances_input);
-            auto scratch_buffer = builder.CreateBuffer(RHIBufferUsageFlagBits::kAccelerationStructureScratch, scratch_sizes.build_scratch_size);
-
-            builder.AddPass("BuildPartitionedTLAS", RDGPassType::kGeneric,
-            // PTLAS is not tracked by RDG. We have to specify no culling here.
-            RDGPassFlagBits::kNeverCull,
-                {}, {}, {},
-                [ptlas_write_data_buffer_raw = ptlas_write_data_buffer.Raw(),
-                    ptlas_instances_input,
-                    indirect_cmds_buffer_raw = indirect_cmds_buffer.Raw(),
-                    indirect_count_buffer_raw = indirect_count_buffer.Raw(),
-                    scratch_buffer_raw = scratch_buffer.Raw(),
-                    ptlas_need_rebuild,
-                    scene_ds, instance_count]([[maybe_unused]] RDGPass * pass, RHICommandQueueGraphics & queue) {
-
-                    // Build op: one WRITE_INSTANCE op covering all instances.
-                    auto * op = queue.Allocate<RHIPartitionedTLASBuildOp>();
-                    op->op_type = RHIPTLASOpType::kWriteInstance;
-                    op->arg_count = instance_count;
-                    auto ptlas_write_data_buffer_rhi = ptlas_write_data_buffer_raw->GetRHI();
-                    op->arg_data = ptlas_write_data_buffer_rhi.buffer->GetDeviceAddress() + ptlas_write_data_buffer_rhi.offset;
-                    op->arg_stride = RHI::Get().GetPartitionedTLASWriteInstanceStride();
-
-                    RHIPartitionedTLAS * src_ptlas = ptlas_need_rebuild ? nullptr : scene_ds->PTLAS_.Raw();
-
-                    // Barrier previous frame PTLAS RW - RW
-                    queue.PartitionedTLASBarrier(
-                        scene_ds->PTLAS_.Raw(),
-                        RHIPipelineStageFlagBits::kAll,
-                        RHIPipelineStageFlagBits::kAccelerationStructureBuild,
-                        RHIGPUAccessFlagBits::kAccelerationStructureRead | RHIGPUAccessFlagBits::kAccelerationStructureWrite,
-                        RHIGPUAccessFlagBits::kAccelerationStructureRead | RHIGPUAccessFlagBits::kAccelerationStructureWrite
-                    );
-
-                    queue.BuildPartitionedTLAS(
-                        scene_ds->PTLAS_.Raw(), src_ptlas,
-                        scratch_buffer_raw->GetRHI(),
-                        std::span<const RHIPartitionedTLASBuildOp>(op, 1),
-                        indirect_cmds_buffer_raw->GetRHI(),
-                        indirect_count_buffer_raw->GetRHI(),
-                        ptlas_instances_input);
-
-                    // Barrier the PTLAS backing buffer RW - RW, so that the current/next frames can safely use it.
-                    queue.PartitionedTLASBarrier(
-                        scene_ds->PTLAS_.Raw(),
-                        RHIPipelineStageFlagBits::kAccelerationStructureBuild,
-                        RHIPipelineStageFlagBits::kAll,
-                        RHIGPUAccessFlagBits::kAccelerationStructureRead | RHIGPUAccessFlagBits::kAccelerationStructureWrite,
-                        RHIGPUAccessFlagBits::kAccelerationStructureRead | RHIGPUAccessFlagBits::kAccelerationStructureWrite);
-                })->AddPTLASH_NoAutomaticBarrier(scene_ds->PTLAS_.Raw(), RHIGPUAccessFlagBits::kRW, RHIPipelineStageFlagBits::kAccelerationStructureBuild)
-            ->AddBuffer(ptlas_write_data_buffer.Raw(), RHIGPUAccessFlagBits::kRead, RHIPipelineStageFlagBits::kAccelerationStructureBuild)
-            ->AddBuffer(indirect_cmds_buffer.Raw(), RHIGPUAccessFlagBits::kRW, RHIPipelineStageFlagBits::kTransfer | RHIPipelineStageFlagBits::kAccelerationStructureBuild)
-            ->AddBuffer(indirect_count_buffer.Raw(), RHIGPUAccessFlagBits::kRW, RHIPipelineStageFlagBits::kTransfer | RHIPipelineStageFlagBits::kAccelerationStructureBuild)
-            ->AddBuffer(scratch_buffer.Raw(), RHIGPUAccessFlagBits::kRW, RHIPipelineStageFlagBits::kAccelerationStructureBuild);
+    const bool ptlas_has_build = ptlas_plan.active_instance_count > 0
+        && (ptlas_plan.recreate || ptlas_plan.rewrite_all
+            || ptlas_write_data_buffer || ptlas_update_data_buffer);
+    if (ptlas_has_build) {
+        auto indirect_cmds_buffer = builder.CreateBuffer(
+            RHIBufferUsageFlagBits::kAccelerationStructureBuildInput | RHIBufferUsageFlagBits::kIndirect, 256);
+        auto indirect_count_buffer = builder.CreateBuffer(
+            RHIBufferUsageFlagBits::kAccelerationStructureBuildInput | RHIBufferUsageFlagBits::kIndirect, 16);
+        const auto scratch_sizes = RHI::Get().GetPartitionedTLASBuildSizes(ptlas_plan.input);
+        auto scratch_buffer = builder.CreateBuffer(
+            RHIBufferUsageFlagBits::kAccelerationStructureScratch, scratch_sizes.build_scratch_size);
+        const uint32_t write_count = static_cast<uint32_t>(
+            ptlas_plan.rewrite_all ? ptlas_plan.input.instance_count : ptlas_plan.write_slots.size());
+        const uint32_t update_count = static_cast<uint32_t>(ptlas_plan.update_slots.size());
+        auto * pass = builder.AddPass("BuildPartitionedTLAS", RDGPassType::kGeneric,
+            RDGPassFlagBits::kNeverCull, {}, {}, {},
+            [write_raw = ptlas_write_data_buffer.Raw(), update_raw = ptlas_update_data_buffer.Raw(),
+                input = ptlas_plan.input, indirect_cmds_raw = indirect_cmds_buffer.Raw(),
+                indirect_count_raw = indirect_count_buffer.Raw(), scratch_raw = scratch_buffer.Raw(),
+                recreate = ptlas_plan.recreate, scene_ds, rt_table, write_count, update_count](
+                    RDGPass *, RHICommandQueueGraphics & queue) {
+                // The deferred RHI command retains this span until execution.
+                auto * ops = queue.Allocate<RHIPartitionedTLASBuildOp[]>(2);
+                uint32_t op_count = 0;
+                if (write_count) {
+                    auto & op = ops[op_count++];
+                    op.op_type = RHIPTLASOpType::kWriteInstance;
+                    op.arg_count = write_count;
+                    const auto rhi = write_raw->GetRHI();
+                    op.arg_data = rhi.buffer->GetDeviceAddress() + rhi.offset;
+                    op.arg_stride = RHI::Get().GetPartitionedTLASWriteInstanceStride();
+                }
+                if (update_count) {
+                    auto & op = ops[op_count++];
+                    op.op_type = RHIPTLASOpType::kUpdateInstance;
+                    op.arg_count = update_count;
+                    const auto rhi = update_raw->GetRHI();
+                    op.arg_data = rhi.buffer->GetDeviceAddress() + rhi.offset;
+                    op.arg_stride = sizeof(RHIPartitionedTLASUpdateInstance);
+                }
+                RHIPartitionedTLAS * src_ptlas = recreate ? nullptr : rt_table->GetPTLAS().Raw();
+                queue.PartitionedTLASBarrier(scene_ds->PTLAS_.Raw(),
+                    RHIPipelineStageFlagBits::kAll, RHIPipelineStageFlagBits::kAccelerationStructureBuild,
+                    RHIGPUAccessFlagBits::kAccelerationStructureRead | RHIGPUAccessFlagBits::kAccelerationStructureWrite,
+                    RHIGPUAccessFlagBits::kAccelerationStructureRead | RHIGPUAccessFlagBits::kAccelerationStructureWrite);
+                queue.BuildPartitionedTLAS(scene_ds->PTLAS_.Raw(), src_ptlas, scratch_raw->GetRHI(),
+                    std::span<const RHIPartitionedTLASBuildOp>(ops, op_count),
+                    indirect_cmds_raw->GetRHI(), indirect_count_raw->GetRHI(), input);
+                queue.PartitionedTLASBarrier(scene_ds->PTLAS_.Raw(),
+                    RHIPipelineStageFlagBits::kAccelerationStructureBuild, RHIPipelineStageFlagBits::kAll,
+                    RHIGPUAccessFlagBits::kAccelerationStructureRead | RHIGPUAccessFlagBits::kAccelerationStructureWrite,
+                    RHIGPUAccessFlagBits::kAccelerationStructureRead | RHIGPUAccessFlagBits::kAccelerationStructureWrite);
+            });
+        pass->AddPTLASH_NoAutomaticBarrier(scene_ds->PTLAS_.Raw(),
+            RHIGPUAccessFlagBits::kRW, RHIPipelineStageFlagBits::kAccelerationStructureBuild);
+        if (ptlas_write_data_buffer) {
+            pass->AddBuffer(ptlas_write_data_buffer.Raw(), RHIGPUAccessFlagBits::kRead,
+                RHIPipelineStageFlagBits::kAccelerationStructureBuild);
         }
+        if (ptlas_update_data_buffer) {
+            pass->AddBuffer(ptlas_update_data_buffer.Raw(), RHIGPUAccessFlagBits::kRead,
+                RHIPipelineStageFlagBits::kAccelerationStructureBuild);
+        }
+        pass->AddBuffer(indirect_cmds_buffer.Raw(), RHIGPUAccessFlagBits::kRW,
+            RHIPipelineStageFlagBits::kTransfer | RHIPipelineStageFlagBits::kAccelerationStructureBuild);
+        pass->AddBuffer(indirect_count_buffer.Raw(), RHIGPUAccessFlagBits::kRW,
+            RHIPipelineStageFlagBits::kTransfer | RHIPipelineStageFlagBits::kAccelerationStructureBuild);
+        pass->AddBuffer(scratch_buffer.Raw(), RHIGPUAccessFlagBits::kRW,
+            RHIPipelineStageFlagBits::kAccelerationStructureBuild);
     }
+    if (ptlas_plan.teardown) scene_ds->PTLAS_ = nullptr;
+    rt_table->FinishBuild(ptlas_plan);
 
     if (view->g_buffer_) {
         exports->RegisterResource("depth", view->g_buffer_->G_depth_.Raw());

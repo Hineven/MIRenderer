@@ -204,6 +204,20 @@ const std::vector<GigaVoxelSubchunkDrawRange> * GigaVoxel::GetChunkSubchunkDrawR
     return record && record->current ? &record->current->subchunks.draw_ranges : nullptr;
 }
 
+void GigaVoxel::RegisterRTInstance(GigaVoxelInstance * instance) {
+    mi_check(std::ranges::find(rt_instance_subscribers_, instance) == rt_instance_subscribers_.end(),
+        "GigaVoxel instance subscribed twice.");
+    rt_instance_subscribers_.push_back(instance);
+}
+
+void GigaVoxel::UnregisterRTInstance(GigaVoxelInstance * instance) {
+    std::erase(rt_instance_subscribers_, instance);
+}
+
+void GigaVoxel::MarkRTInstanceDirty(GigaVoxelChunkId id) {
+    for (auto * instance : rt_instance_subscribers_) instance->MarkRTInstanceDirty(id);
+}
+
 void GigaVoxel::MarkRasterDrawDirty(GigaVoxelChunkId id) {
     if (raster_draw_dirty_chunk_set_.insert(id).second) {
         raster_draw_dirty_chunks_.push_back(id);
@@ -370,6 +384,8 @@ GigaVoxelUpdateResult GigaVoxel::StartChunkUpload(GigaVoxelChunkId, ChunkRecord 
 void GigaVoxel::RetireDevicePayload(GigaVoxelChunkId id, ChunkRecord & record) {
     auto * lfc_node = FindLFCNode(id);
     if (!record.current && (!lfc_node || !lfc_node->current_mesh_valid)) return;
+    ++lfc_plan_input_revision_;
+    MarkRTInstanceDirty(id);
     MarkRasterDrawDirty(id);
     chunk_blas_dirty_.erase(id);
     // The handle leaving the index is hot only while its chunk is.
@@ -425,6 +441,8 @@ void GigaVoxel::PublishDevicePayload(
     }
     record.stream_state = record.pending ? GigaVoxelDeviceStreamState::kUploading
                                          : GigaVoxelDeviceStreamState::kResident;
+    ++lfc_plan_input_revision_;
+    MarkRTInstanceDirty(id);
     chunk_blas_dirty_.insert(id);
     aabb_dirty_ = true;
     ++streaming_stats_.uploads_published;
@@ -586,6 +604,7 @@ void GigaVoxel::TickChunkStreaming(const glm::vec3 & camera_position, const Tran
             if (representation_ready
                 && record.partition_is_tfc != (record.target_representation == GigaVoxelChunkRepresentation::kTFC)) {
                 UpdateChunkPartition(id, record.coord, record.target_representation);
+                MarkRTInstanceDirty(id);
                 BumpInstancesRevision();
                 SetDirty();
             }

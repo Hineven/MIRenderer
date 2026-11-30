@@ -185,6 +185,68 @@ void ExpectNoAncestorOverlap(std::span<const GigaVoxelLFCNodeKey> selection) {
     }
 }
 
+void SortLFCKeys(std::vector<GigaVoxelLFCNodeKey> & keys) {
+    std::sort(keys.begin(), keys.end(), [](const auto & a, const auto & b) {
+        if (a.level != b.level) return a.level > b.level;
+        if (a.base_leaf_coord.y != b.base_leaf_coord.y) return a.base_leaf_coord.y < b.base_leaf_coord.y;
+        if (a.base_leaf_coord.z != b.base_leaf_coord.z) return a.base_leaf_coord.z < b.base_leaf_coord.z;
+        return a.base_leaf_coord.x < b.base_leaf_coord.x;
+    });
+}
+
+GigaVoxelLFCResolveOutput ExpectIncrementalMatches(
+    const std::vector<GigaVoxelLFCResolverNode> & nodes, GigaVoxelLFCIncrementalResolver & incremental,
+    std::span<const GigaVoxelLFCNodeKey> previous_target,
+    const std::array<float, kGigaVoxelLFCMaxLevel + 1> & split_distances,
+    float hysteresis, const GigaVoxelLFCView & view, bool published_with_frustum = true,
+    bool refresh_nodes = true) {
+    GigaVoxelLFCResolverWorkspace full;
+    full.SetNodes(nodes);
+    full.MarkPreviousTarget(previous_target);
+    if (published_with_frustum) {
+        full.ResolveTargetAndPublished(nodes, split_distances, hysteresis, view);
+    } else {
+        auto target_view = view;
+        target_view.enable_frustum = false;
+        target_view.occlusion_query = nullptr;
+        full.ResolveTarget(nodes, split_distances, hysteresis, target_view);
+        auto published_view = target_view;
+        full.ResolvePublished(full.output.target, nodes, published_view);
+    }
+    full.AppendKnownEmptyChildren(full.output.dependencies, false);
+
+    if (refresh_nodes) incremental.SetNodes(nodes);
+    incremental.Resolve(false, split_distances, hysteresis, view, published_with_frustum);
+    const auto compare_positions = [](const char * name, std::vector<uint32_t> a, std::vector<uint32_t> b) {
+        SCOPED_TRACE(name);
+        std::sort(a.begin(), a.end());
+        std::sort(b.begin(), b.end());
+        EXPECT_EQ(a, b);
+    };
+    compare_positions("target", full.output.target, incremental.output.target);
+    compare_positions("refined", full.output.refined, incremental.output.refined);
+    compare_positions("selected", full.output.selected, incremental.output.selected);
+    compare_positions("retained", full.output.retained, incremental.output.retained);
+    compare_positions("dependencies", full.output.dependencies, incremental.output.dependencies);
+    compare_positions("suppressed", full.output.suppressed_external, incremental.output.suppressed_external);
+    compare_positions("unresolved_positions", full.output.unresolved_positions, incremental.output.unresolved_positions);
+    SortLFCKeys(full.output.target_unregistered);
+    SortLFCKeys(incremental.output.target_unregistered);
+    EXPECT_EQ(full.output.target_unregistered, incremental.output.target_unregistered);
+    SortLFCKeys(full.output.unresolved);
+    SortLFCKeys(incremental.output.unresolved);
+    EXPECT_EQ(full.output.unresolved, incremental.output.unresolved);
+    return full.output;
+}
+
+std::vector<GigaVoxelLFCNodeKey> TargetKeys(
+    const std::vector<GigaVoxelLFCResolverNode> & nodes, const GigaVoxelLFCResolveOutput & output) {
+    std::vector<GigaVoxelLFCNodeKey> keys;
+    for (const uint32_t position : output.target) keys.push_back(nodes[position].key);
+    keys.insert(keys.end(), output.target_unregistered.begin(), output.target_unregistered.end());
+    return keys;
+}
+
 // One pyramid level of 64x64 depth-bound texels, all at (0.95, 0.9).
 GigaVoxelLFCDepthBoundsView MakeDepthBounds(std::vector<std::vector<glm::vec2>> & pyramid) {
     pyramid.assign(1, std::vector<glm::vec2>(64 * 64, glm::vec2(0.95f, 0.9f)));
@@ -533,6 +595,121 @@ TEST(GigaVoxelLFCPublishedPlan, SuppressionComesOnlyFromFinalSelection) {
     EXPECT_TRUE(published.suppressed_external.empty());
     EXPECT_TRUE(ContainsKey(published.retained, l1_key));
     EXPECT_FALSE(published.unresolved.empty());
+}
+
+TEST(GigaVoxelLFCIncrementalResolver, SplitPublishMergeAndMissingSibling) {
+    auto nodes = MakeL1Family();
+    for (size_t i = 1; i < nodes.size(); ++i) nodes[i].ready = false;
+    GigaVoxelLFCIncrementalResolver incremental;
+    GigaVoxelLFCView view {};
+    SCOPED_TRACE("initial unresolved children");
+    auto output = ExpectIncrementalMatches(
+        nodes, incremental, {}, UniformSplitDistances(1000.0f), 0.0f, view);
+    auto previous = TargetKeys(nodes, output);
+
+    for (size_t i = 1; i < nodes.size(); ++i) nodes[i].ready = true;
+    SCOPED_TRACE("children ready");
+    output = ExpectIncrementalMatches(
+        nodes, incremental, previous, UniformSplitDistances(1000.0f), 0.0f, view);
+    previous = TargetKeys(nodes, output);
+
+    view.position = {200.0f, 0.0f, 0.0f};
+    SCOPED_TRACE("merge");
+    output = ExpectIncrementalMatches(
+        nodes, incremental, previous, UniformSplitDistances(100.0f), 10.0f, view);
+    previous = TargetKeys(nodes, output);
+
+    nodes.erase(nodes.begin() + 2);
+    SCOPED_TRACE("missing sibling");
+    view.position = {};
+    output = ExpectIncrementalMatches(
+        nodes, incremental, previous, UniformSplitDistances(1000.0f), 0.0f, view);
+    previous = TargetKeys(nodes, output);
+
+    nodes[0].child_mask &= ~1u;
+    nodes[0].has_external_coverage = true;
+    nodes[1].externally_covered = true;
+    SCOPED_TRACE("external coverage");
+    output = ExpectIncrementalMatches(
+        nodes, incremental, previous, UniformSplitDistances(0.0f), 0.0f, view);
+    EXPECT_FALSE(output.selected.empty());
+}
+
+TEST(GigaVoxelLFCIncrementalResolver, RTPublishesOffscreenRoots) {
+    auto nodes = MakeL1Family();
+    nodes.push_back(MakeLFCResolveNode({{-8, 0, 0}, 0}, true));
+    GigaVoxelLFCIncrementalResolver incremental;
+    GigaVoxelLFCView view {};
+    view.enable_frustum = true;
+    view.position = {-200.0f, 64.0f, 0.0f};
+    view.forward = {1.0f, 0.0f, 0.0f};
+    view.far_plane = 10000.0f;
+    ExpectIncrementalMatches(
+        nodes, incremental, {}, UniformSplitDistances(0.0f), 0.0f, view, false);
+}
+
+TEST(GigaVoxelLFCIncrementalResolver, TargetCacheTracksViewChangesWithoutInputRefresh) {
+    auto nodes = MakeL1Family();
+    GigaVoxelLFCIncrementalResolver incremental;
+    GigaVoxelLFCView view {};
+    view.enable_frustum = true;
+    view.position = {0.0f, 64.0f, -200.0f};
+    view.forward = {0.0f, 0.0f, 1.0f};
+    view.far_plane = 10000.0f;
+    const auto split_distances = UniformSplitDistances(1000.0f);
+    auto output = ExpectIncrementalMatches(
+        nodes, incremental, {}, split_distances, 10.0f, view);
+    auto previous = TargetKeys(nodes, output);
+
+    view.forward = {0.0f, 0.0f, -1.0f};
+    SCOPED_TRACE("root leaves the frustum");
+    output = ExpectIncrementalMatches(
+        nodes, incremental, previous, split_distances, 10.0f, view, true, false);
+    previous = TargetKeys(nodes, output);
+
+    view.forward = {0.0f, 0.0f, 1.0f};
+    SCOPED_TRACE("root enters the frustum");
+    output = ExpectIncrementalMatches(
+        nodes, incremental, previous, split_distances, 10.0f, view, true, false);
+    previous = TargetKeys(nodes, output);
+
+    view.forward = glm::normalize(glm::vec3 {0.1f, 0.0f, 1.0f});
+    SCOPED_TRACE("visible root reuses the distance-dependent cut");
+    output = ExpectIncrementalMatches(
+        nodes, incremental, previous, split_distances, 10.0f, view, true, false);
+    previous = TargetKeys(nodes, output);
+    EXPECT_EQ(incremental.target_visits, 0u);
+
+    AlwaysOccludedLFCQuery query;
+    view.occlusion_query = &query;
+    SCOPED_TRACE("occlusion bypasses the cache");
+    ExpectIncrementalMatches(
+        nodes, incremental, previous, split_distances, 10.0f, view, true, false);
+    EXPECT_GT(incremental.target_visits, 0u);
+}
+
+TEST(GigaVoxelLFCIncrementalResolver, RTSelectionDoesNotDependOnViewDirection) {
+    auto nodes = MakeL1Family();
+    GigaVoxelLFCIncrementalResolver incremental;
+    incremental.SetNodes(nodes);
+    GigaVoxelLFCView view {};
+    view.enable_frustum = true;
+    view.position = {0.0f, 64.0f, -200.0f};
+    view.forward = {0.0f, 0.0f, 1.0f};
+    view.far_plane = 10000.0f;
+    const auto split_distances = UniformSplitDistances(1000.0f);
+    const auto resolve = [&] {
+        incremental.Resolve(true, split_distances, 10.0f, view, false);
+        return std::pair {incremental.output.target, incremental.output.selected};
+    };
+    const auto initial = resolve();
+    for (const glm::vec3 forward : {glm::vec3 {0.0f, 0.0f, -1.0f},
+             glm::vec3 {1.0f, 0.0f, 0.0f}, glm::vec3 {0.0f, 0.0f, 1.0f}}) {
+        view.forward = forward;
+        SCOPED_TRACE("fixed-position RT rotation");
+        EXPECT_EQ(resolve(), initial);
+        EXPECT_EQ(incremental.target_visits, 0u);
+    }
 }
 
 int main(int argc, char ** argv) {

@@ -61,56 +61,10 @@ protected:
     TRef<RHIBuffer> d_renderable_normal_transforms_;
     TRef<RHIBuffer> d_renderable_headers_;
 
-    // Top level acceleration structure for ray-traced objects
-    TRef<RHIAccelerationStructure> TLAS_;
-    // Keep a hash value for TLAS update / rebuild decision.
-    // The hash value is updated within the renderer when the TLAS is built.
-    uint32_t TLAS_vrt_hash_ {};
-
-    // Partitioned TLAS for per-partition rebuilds (GigaVoxel per-chunk instances).
-    // Single-buffered, mirroring the legacy KHR TLAS approach: the same PTLAS is
-    // both the source (previous frame's state) and the destination of an update
-    // build. The NV PTLAS spec permits src == dst (in-place update); an initial
-    // build uses src == nullptr. Capacity is tracked below to decide Build vs Update.
-    //
-    // Special renderer-side lifetime convention: PTLAS instance records contain
-    // raw BLAS device addresses that RHI cannot recover from their device buffer.
-    // ptlas_blas_references_ owns the current unique BLAS set for both PTLAS
-    // builds and all subsequent ray traces. The renderer reconciles this Map only
-    // when a PTLAS write may change the BLAS set; unchanged entries retain their
-    // existing TRef. Removed references move into RetiredPTLASBLASReferences, and
-    // Scene releases them through the delayed queue ticked after the previous-
-    // frame GPU fence. This covers submissions that still use the previous PTLAS
-    // contents while their owners stream or replace chunk / mesh BLAS objects.
-    //
-    // An empty gathered instance set tears the PTLAS down entirely (PTLAS_
-    // released, all BLAS references retired through the same delayed queue);
-    // a zero-instance PTLAS build is not legal, and keeping the previous build
-    // would let rays hit retired chunks.
+    // Canonical RT instances, stable slots and BLAS references live in the
+    // table. PTLAS_ is retained here for shader parameter binding.
     TRef<RHIPartitionedTLAS> PTLAS_;
-    struct PTLASBLASReference {
-        TRef<RHIAccelerationStructure> reference;
-        uint64_t last_seen_generation {0};
-    };
-    std::unordered_map<RHIAccelerationStructure *, PTLASBLASReference> ptlas_blas_references_;
-    uint64_t ptlas_blas_reference_generation_ {0};
-    bool ptlas_allocated_ {false};  // whether PTLAS backing buffers exist
-    // Exact counts of the last PTLAS build. The renderer forces a full rebuild
-    // (fresh PTLAS, src == nullptr initial build) whenever either value
-    // CHANGES — growth exceeds the old capacity, and a shrink must not take
-    // the in-place update path because instances beyond the new set and
-    // members of vacated partitions would survive as stale traceable
-    // geometry. Equal counts keep the cheap in-place update.
-    uint32_t ptlas_partition_count_ {0};
-    uint32_t ptlas_instance_count_ {0};
-    // Origin represented by the last recorded instance transforms and AABBs.
-    glm::ivec3 ptlas_render_origin_ {};
-    bool ptlas_render_origin_valid_ {false};
-
-    // Track last built TLAS instance count to decide Build vs Update.
-    // Vulkan requires the number of primitives (instances) to remain the same for Update mode.
-    // Initialize to an invalid value to force a Build on first use.
-    uint32_t tlas_instance_count_ = UINT32_MAX;
+    TRef<RTInstanceTable> rt_instance_table_;
 };
 
 // Device light structure used for light sampling. Held by the scene and organizes all lights.

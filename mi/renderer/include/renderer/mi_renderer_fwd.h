@@ -21,6 +21,8 @@ class Texture;
 
 class DeviceScene;
 class Scene;
+class RTInstanceTable;
+class RenderableRTInstanceSet;
 
 class BatchedUploadContext;
 

@@ -347,7 +347,7 @@ public:
     // have the same contents and visit order as the two separate calls.
     void ResolveTargetAndPublished(std::span<const GigaVoxelLFCResolverNode> nodes,
         const std::array<float, kGigaVoxelLFCMaxLevel + 1> & split_distances,
-        float hysteresis, const GigaVoxelLFCView & view, bool published_with_frustum = true);
+        float hysteresis, const GigaVoxelLFCView & view, bool with_frustum = true);
     // Appends to `positions` every node of the array that is known empty and
     // whose parent the last resolves refined (`by_refinement` true) or
     // expanded in the target (`by_refinement` false). The resolves skip these
@@ -414,6 +414,110 @@ private:
     const std::array<float, kGigaVoxelLFCMaxLevel + 1> * split_distances_ = nullptr;
     float hysteresis_ = 0.0f;
     const GigaVoxelLFCView * view_ = nullptr;
+    bool published_without_frustum_ = false;
+};
+
+// Persistent Target/Published plans over stable tree nodes. SetNodes refreshes
+// the payload view and current input positions; plan identity and hysteresis
+// survive vector reordering and unregistered placeholders.
+class GigaVoxelLFCIncrementalResolver {
+public:
+    void SetNodes(std::span<const GigaVoxelLFCResolverNode> nodes,
+        std::span<const uint32_t> domain_states = {});
+    void ResetTargets();
+    void Resolve(bool rt, const std::array<float, kGigaVoxelLFCMaxLevel + 1> & split_distances,
+        float hysteresis, const GigaVoxelLFCView & view, bool with_frustum);
+    uint32_t Find(GigaVoxelLFCNodeKey key) const;
+    uint32_t GetAncestor(uint32_t input_position) const;
+
+    GigaVoxelLFCResolveOutput output;
+    // Last resolve breakdown for render-thread telemetry and dirty-set tuning.
+    float target_ms = 0.0f;
+    float published_ms = 0.0f;
+    float emit_ms = 0.0f;
+    uint32_t target_visits = 0;
+    uint32_t published_visits = 0;
+    uint32_t emitted_nodes = 0;
+
+private:
+    enum class TargetState : uint8_t { kNone, kLeaf, kRefined };
+    struct DomainPlan {
+        TargetState target = TargetState::kNone;
+        bool ready = false;
+        bool satisfied = false;
+        bool complete = false;
+        bool selected = false;
+        bool retained = false;
+        bool dependency = false;
+        bool unresolved = false;
+        bool suppressed = false;
+        uint32_t required_children = 0;
+        uint32_t satisfied_children = 0;
+    };
+    struct TargetCache {
+        std::vector<uint32_t> target;
+        std::vector<GigaVoxelLFCNodeKey> target_unregistered;
+        std::vector<uint32_t> refined;
+        std::vector<uint8_t> root_visibility;
+        std::array<float, kGigaVoxelLFCMaxLevel + 1> split_distances {};
+        glm::dvec3 view_position {0.0};
+        float hysteresis = 0.0f;
+        bool enable_frustum = false;
+        bool valid = false;
+    };
+    struct Node {
+        GigaVoxelLFCResolverNode data;
+        uint32_t parent = kInvalidGigaVoxelLFCPosition;
+        std::array<uint32_t, kGigaVoxelLFCChildCount> children {
+            kInvalidGigaVoxelLFCPosition, kInvalidGigaVoxelLFCPosition,
+            kInvalidGigaVoxelLFCPosition, kInvalidGigaVoxelLFCPosition,
+            kInvalidGigaVoxelLFCPosition, kInvalidGigaVoxelLFCPosition,
+            kInvalidGigaVoxelLFCPosition, kInvalidGigaVoxelLFCPosition
+        };
+        std::array<DomainPlan, 2> domains {};
+        std::array<uint32_t, 2> external_descendants {};
+        std::array<bool, 2> exact_state {};
+        uint32_t input_position = kInvalidGigaVoxelLFCPosition;
+        uint32_t seen_serial = 0;
+        uint32_t visibility_serial = 0;
+        uint32_t distance_serial = 0;
+        double distance_squared = 0.0;
+        bool visible = false;
+        bool registered = false;
+    };
+
+    uint32_t FindNode(GigaVoxelLFCNodeKey key) const;
+    uint32_t FindOrCreateNode(GigaVoxelLFCNodeKey key);
+    uint32_t FindOrCreateChild(uint32_t parent, uint32_t child);
+    void RebuildTopology();
+    void UpdateTarget(uint32_t id, bool root);
+    void ClearTargetSubtree(uint32_t id);
+    bool UpdatePublished(uint32_t id, bool published_root);
+    void EmitPublished(uint32_t id, bool blocked, bool selected_ancestor, bool published_root);
+    bool IsReady(uint32_t id) const;
+    bool IsExternal(uint32_t id) const;
+    bool IsExternalForDomain(uint32_t id, uint32_t domain) const;
+    bool HasExternal(uint32_t id) const;
+    bool IsVisible(uint32_t id);
+    void AppendPosition(std::vector<uint32_t> & positions, uint32_t id) const;
+
+    std::vector<Node> nodes_;
+    std::unordered_map<GigaVoxelLFCNodeKey, uint32_t, GigaVoxelLFCNodeKeyHash> lookup_;
+    std::vector<uint32_t> roots_;
+    std::array<TargetCache, 2> target_caches_ {};
+    std::vector<uint32_t> input_to_id_;
+    std::vector<uint32_t> previous_input_to_id_;
+    std::span<const uint32_t> domain_states_;
+    const std::array<float, kGigaVoxelLFCMaxLevel + 1> * split_distances_ = nullptr;
+    const GigaVoxelLFCView * view_ = nullptr;
+    GigaVoxelLFCView prepared_view_ {};
+    uint32_t serial_ = 0;
+    uint32_t visibility_serial_ = 0;
+    uint32_t distance_serial_ = 0;
+    glm::dvec3 distance_view_position_ {0.0};
+    bool distance_view_position_valid_ = false;
+    float hysteresis_ = 0.0f;
+    bool rt_ = false;
     bool published_without_frustum_ = false;
 };
 

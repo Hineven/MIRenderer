@@ -15,6 +15,7 @@ set(SOURCES
         mi_giga_voxel_lod_streaming.cpp
         mi_giga_voxel_heap.cpp
         mi_renderable.cpp
+        mi_rt_instances.cpp
         mi_scene.cpp
         mi_renderer_view.cpp
         mi_async_streamer.cpp

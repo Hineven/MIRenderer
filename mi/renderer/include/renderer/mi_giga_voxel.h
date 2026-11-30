@@ -24,6 +24,7 @@
 #include <renderer/mi_renderable.h>
 #include <renderer/mi_renderer_fwd.h>
 #include <renderer/mi_resource_allocator.h>
+#include <renderer/mi_rt_instances.h>
 #include <renderer/mi_texture.h>
 #include <rhi/rhi_bindlesskeeper.h>
 #include <rdg/rdg_ray_tracing_registry.h>
@@ -293,11 +294,8 @@ public:
     // (0..255). It occupies the low 8 bits of instance customIndex. Set once
     // when the registry registers the asset.
     void SetShellIndex(uint8_t shell_index) { shell_index_ = shell_index; }
-    // Monotonic revision bumped on every change that affects the cached
-    // per-chunk BLAS instance list (chunk topology add/remove/update/compact, or
-    // a BLAS build). GigaVoxelInstance stores the last revision it rebuilt its
-    // cached_instances_ from and lazily rebuilds when this differs. Mirrors the
-    // global_instances_dirty_ scheme on StaticMeshInstance.
+    // Monotonic revision for chunk topology and BLAS changes. Streaming uses it
+    // to invalidate dependent LFC coverage and diagnostic statistics.
     FORCEINLINE uint64_t GetInstancesRevision() const { return instances_revision_; }
     size_t GetChunkCount() const { return chunk_records_.size(); }
     size_t GetTFCPartitionGroupCount() const { return tfc_partition_groups_.size(); }
@@ -489,9 +487,7 @@ public:
 protected:
     GigaVoxel();
 
-    // Bump the instances revision. Called by every chunk topology change
-    // (add/remove/update/compact) and after a BLAS build so attached
-    // GigaVoxelInstances know to lazily rebuild their cached_instances_.
+    // Bump the instances revision after chunk topology or BLAS changes.
     void BumpInstancesRevision();
 
     GigaVoxelUpdateResult UploadChunkInternal(
@@ -703,6 +699,9 @@ protected:
     void PublishDevicePayload(GigaVoxelChunkId id, ChunkRecord & record, TRef<DevicePayload> payload);
     void RetireDevicePayload(GigaVoxelChunkId id, ChunkRecord & record);
     void MarkRasterDrawDirty(GigaVoxelChunkId id);
+    void RegisterRTInstance(GigaVoxelInstance * instance);
+    void UnregisterRTInstance(GigaVoxelInstance * instance);
+    void MarkRTInstanceDirty(GigaVoxelChunkId id);
     void EvictDevice(GigaVoxelChunkId id, ChunkRecord & record);
     void RecomputeAABB();
     void UpdateStreamingStats();
@@ -735,6 +734,9 @@ protected:
     // Coalesced payload and published-visibility changes for the draw adapter.
     std::vector<GigaVoxelChunkId> raster_draw_dirty_chunks_;
     std::unordered_set<GigaVoxelChunkId> raster_draw_dirty_chunk_set_;
+    // Non-owning render-thread subscribers. Each instance keeps its own dirty
+    // queue, so consuming events for one instance does not hide them from others.
+    std::vector<GigaVoxelInstance *> rt_instance_subscribers_;
     // Chunks of chunk_handles_ in the hot region. Zero lets the residency tick
     // skip its scan over the handles.
     size_t hot_chunk_count_ = 0;
@@ -743,6 +745,7 @@ protected:
     // chunk id -> partition id. VC entries are unique; TFC entries share the
     // keeper owned by their group below.
     std::unordered_map<GigaVoxelChunkId, ChunkPartition> chunk_partitions_;
+    uint32_t next_partition_group_id_ = 1;
     struct TFCPartitionGroup {
         ChunkPartition partition;
         std::unordered_set<GigaVoxelChunkId> members;
@@ -795,6 +798,9 @@ protected:
     // selections, the residency and the requests of that tick.
     uint64_t lfc_streaming_version_ = 1;
     uint64_t lfc_streaming_version_seen_ = 0;
+    // Payload and exact-coverage changes that require a resolver input sync.
+    uint64_t lfc_plan_input_revision_ = 1;
+    uint64_t lfc_plan_input_revision_seen_ = 0;
     uint64_t lfc_instances_revision_seen_ = 0;
     // A candidate that the last tick could not start waits for the next one.
     bool lfc_streaming_retry_ = false;
@@ -814,7 +820,7 @@ protected:
     // Scratch of TickLFCStreaming, reused between frames. A position indexes
     // the resolver arrays: the LFC nodes in the order of lfc_nodes_, then one
     // exact leaf per resident exact chunk whose L0 node is not registered.
-    GigaVoxelLFCResolverWorkspace lfc_resolver_;
+    GigaVoxelLFCIncrementalResolver lfc_resolver_;
     std::vector<GigaVoxelLFCResolverNode> lfc_resolver_nodes_;
     enum LFCTickFlagBits : uint32_t {
         kLFCTickRequired = 1u << 6,
@@ -887,9 +893,8 @@ protected:
 // 1:N is supported. When the instance is released (renderable delayed-free),
 // its TRef drops the asset, which in turn frees its device resources.
 //
-// The per-chunk BLAS instance list (one RenderableBLASInstance per uploaded
-// chunk, with this instance's RenderableIndex baked into customIndex) is cached
-// here and rebuilt lazily when the asset's instances_revision changes.
+// RT instance state is incremental and local to each GigaVoxelInstance. The
+// shared asset only broadcasts chunk changes to its subscribed instances.
 class GigaVoxelInstance : public Renderable {
 public:
     static TRef<GigaVoxelInstance> Create(Scene * scene, TRef<GigaVoxel> giga_voxel, Transform transform = {});
@@ -901,11 +906,11 @@ public:
     FORCEINLINE WorldAABB GetWorldAABB() const override { return world_aabb_; }
 
     void Update(RendererView * view, RenderGraphBuilder & builder) override;
+    void SyncRTInstances() override;
 
-    // Per-chunk BLAS instances. The instance itself is a single RenderableIndex
-    // slot but contributes N BLAS instances to the TLAS/PTLAS (one per chunk).
-    // Pure accessor over cached_instances_, which is rebuilt in Update().
-    std::span<const RenderableBLASInstance> GetPartitionedBLASInstances () const override;
+    // Diagnostic snapshot of this instance's canonical RT descriptors. The
+    // renderer consumes RTInstanceTable directly instead of building this list.
+    std::span<const RenderableBLASInstance> GetPartitionedBLASInstances () const;
 
     RHIAccelerationStructure * GetBLAS() const override;
     uint32_t GetInstanceCustomIndex() const override;
@@ -915,18 +920,12 @@ public:
     static RayTracedRenderableClassRegistrator<GigaVoxelInstance> kClassRegistrator;
 
 protected:
+    friend class GigaVoxel;
     GigaVoxelInstance(Scene * scene);
     ~GigaVoxelInstance() override;
 
-    // Rebuild cached_instances_ from the asset's chunk_handles_ + chunk_BLAS_ +
-    // chunk_partitions_ + chunk_aabbs_ + chunk_coords_. Each chunk with a built
-    // BLAS becomes one instance (customIndex encodes this instance's
-    // RenderableIndex + the chunk's global header index; transform = the chunk's
-    // world placement from its coord, since vertices are chunk-local; partition
-    // from the allocator). Chunks without a built BLAS yet are skipped. Also
-    // recomputes this instance's renderable-local AABB. Accesses asset privates
-    // via friend.
-    void RebuildCachedInstances();
+    // Recompute the raster culling bounds from the currently visible payloads.
+    void RebuildVisibleAABB();
 
     // Owning. Keeps the asset alive for the instance's lifetime.
     TRef<GigaVoxel> giga_voxel_;
@@ -937,16 +936,33 @@ protected:
     // hit shaders can reach this instance's RenderableIndex + GigaVoxelIndex.
     uint32_t rt_header_slot_ {0xFFFFFFFFu};
 
-    // Cached per-chunk BLAS instances for TLAS gathering. Rebuilt in Update()
-    // (NOT lazily in GetPartitionedBLASInstances) when the asset's revision
-    // advances or the instance transform changes. GetPartitionedBLASInstances
-    // is a pure accessor over this vector.
-    std::vector<RenderableBLASInstance> cached_instances_;
+    struct RTChunkInstance {
+        RTInstanceHandle handle {};
+        uint32_t group = UINT32_MAX;
+    };
+    struct RTPartitionGroup {
+        RTPartitionHandle handle {};
+        uint32_t member_count = 0;
+    };
+    bool BuildRTChunkInstance(GigaVoxelChunkId id,
+        RenderableBLASInstance & desc, uint32_t & group) const;
+    void SyncRTChunk(GigaVoxelChunkId id);
+    RTPartitionHandle AcquireRTPartition(uint32_t group);
+    void ReleaseRTPartition(uint32_t group);
+    void MarkRTInstanceDirty(GigaVoxelChunkId id);
+
+    std::unordered_map<GigaVoxelChunkId, RTChunkInstance> rt_chunk_instances_;
+    std::unordered_map<uint32_t, RTPartitionGroup> rt_partition_groups_;
+    std::vector<GigaVoxelChunkId> rt_dirty_chunks_;
+    std::unordered_set<GigaVoxelChunkId> rt_dirty_chunk_set_;
+    bool rt_sync_all_ = true;
+    uint64_t rt_sync_frame_ = UINT64_MAX;
+
+    // Scratch storage for diagnostic RT snapshots.
+    mutable std::vector<RenderableBLASInstance> cached_instances_;
     // Computed directly from double chunk origins and the instance transform;
     // the legacy float asset-space AABB never participates in world culling.
     WorldAABB world_aabb_ {};
-    uint64_t instances_revision_seen_ {static_cast<uint64_t>(-1)};
-    uint64_t lfc_rt_instances_revision_seen_ {static_cast<uint64_t>(-1)};
     uint64_t raster_draw_revision_seen_ {static_cast<uint64_t>(-1)};
 };
 

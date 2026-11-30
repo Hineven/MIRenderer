@@ -10,6 +10,7 @@
 #include <rhi/rhi.h>
 #include <renderer/mi_static_mesh.h>
 #include <renderer/mi_texture.h>
+#include <renderer/mi_rt_instances.h>
 #include <rhi/rhi_buffer.h>
 #include <rhi/rhi_as.h>
 
@@ -33,8 +34,6 @@ DeviceScene::DeviceScene () {
     d_renderable_normal_transforms_->SetName("RenderableNormalTransforms");
     d_renderable_headers_    = rhi.CreateBuffer(sizeof(RenderableHeader) * Scene::kMaxNumRenderables, RHIBufferUsageFlagBits::kStorage);
     d_renderable_headers_->SetName("RenderableHeaders");
-    // Force first TLAS build
-    tlas_instance_count_ = UINT32_MAX;
 }
 
 DeviceScene::~DeviceScene() {
@@ -67,6 +66,7 @@ void Scene::SetSkyCube(Texture *texture) {
 void Scene::CreateOnDevice() {
     if (!device_scene_) {
         device_scene_ = new DeviceScene();
+        device_scene_->rt_instance_table_ = TRef<RTInstanceTable>(new RTInstanceTable(this));
         mi_check(device_scene_.IsValid(), "Failed to allocate device scene.");
     }
 }
