@@ -1069,6 +1069,7 @@ bool MacroMCApp::RenderFrame() {
     const bool should_render_scene = !render_suspended_.load(std::memory_order_acquire)
         || one_frame_rendering_requested_.exchange(false, std::memory_order_acq_rel)
         || consume_debug_step;
+    if (!should_render_scene) view_->cpu_profile_.Reset();
 
     RenderGraphBuilder builder;
     auto backbuffer = builder.Import(RHI::Get().GetBackBuffer());
@@ -1214,9 +1215,12 @@ bool MacroMCApp::RenderFrame() {
         mi::RendererViewCpuScope scope(view_->cpu_profile_.graph_execute_ms);
         graph->Execute(pool_.Raw());
     }
-    render_ctx_->SetFrameCpuProfile(view_->cpu_profile_);
-    // The timestamps of the graph exist after its execution.
-    render_ctx_->SetFrameProfiling(graph->GetProfilingContext());
+    if (should_render_scene) {
+        render_ctx_->SetFrameCpuProfile(view_->cpu_profile_);
+        // The timestamps of the graph exist after its execution. Suspended
+        // display graphs leave the scene profiling history untouched.
+        render_ctx_->SetFrameProfiling(graph->GetProfilingContext());
+    }
 
     if (any_export_requests_pending) {
         RHI::Get().WaitForIdle();
@@ -1676,7 +1680,8 @@ ui::DebugSnapshot MacroMCApp::MakeDebugSnapshot() {
         for (const RenderFrameSample& sample : render_ctx_->GetFrameHistory()) {
             result.frame_history.push_back({sample.index, sample.frame_ms, sample.work_ms,
                                             sample.rhi_wait_ms, sample.gpu_wait_ms,
-                                            sample.gpu_ms});
+                                            sample.gpu_ms, sample.command_drain_ms,
+                                            sample.render_callback_ms, sample.renderer_cpu});
         }
         // The section names are copied once per published list.
         const auto sections = render_ctx_->GetGpuSections();

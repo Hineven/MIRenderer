@@ -295,9 +295,11 @@ void RenderThreadContext::TickRender() {
             previous_frame_sync_point_->Wait();
             previous_frame_sync_point_->Reset();
         }
-        ResolveFrameProfiling();
-        NoteFrameTiming(frame_start, wait_start, submitted, FrameClock::now(),
-                        previous_tick_rendered_, command_drain_ms, render_callback_ms);
+        if (scene_rendered) {
+            ResolveFrameProfiling();
+            NoteFrameTiming(frame_start, wait_start, submitted, FrameClock::now(),
+                            previous_tick_rendered_, command_drain_ms, render_callback_ms);
+        }
         timed = true;
     }
     previous_tick_rendered_ = scene_rendered && timed;
@@ -383,9 +385,9 @@ void RenderThreadContext::NoteFrameTiming(
     smooth(frame_timing_.work, work);
     smooth(frame_timing_.submit_wait, rhi_wait);
     smooth(frame_timing_.gpu_wait, gpu_wait);
-    // The history holds the frames that follow a rendered one, like the frame
-    // average: a pause leaves no gapless sample.
-    if (interval <= 0.0f) return;
+    // Keep every rendered scene frame. An isolated frame after a pause has no
+    // start-to-start interval, so its busy time stands in for the frame time.
+    const float sample_frame = interval > 0.0f ? interval : work + rhi_wait + gpu_wait;
     if (frame_sample_count_ == kFrameSampleHistory) {
         frame_sample_begin_ = (frame_sample_begin_ + 1) % kFrameSampleHistory;
         --frame_sample_count_;
@@ -393,7 +395,7 @@ void RenderThreadContext::NoteFrameTiming(
     RenderFrameSample & sample =
         frame_samples_[(frame_sample_begin_ + frame_sample_count_) % kFrameSampleHistory];
     ++frame_sample_count_;
-    sample = RenderFrameSample{tick, interval * 1000.0f, work * 1000.0f, rhi_wait * 1000.0f,
+    sample = RenderFrameSample{tick, sample_frame * 1000.0f, work * 1000.0f, rhi_wait * 1000.0f,
                                gpu_wait * 1000.0f, -1.0f};
     sample.command_drain_ms = command_drain_ms;
     sample.render_callback_ms = render_callback_ms;

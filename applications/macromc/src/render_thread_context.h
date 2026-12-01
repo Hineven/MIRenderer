@@ -93,9 +93,11 @@ struct RenderFrameTiming {
     float gpu = 0.0f;
 };
 
-// One frame of the render loop, with its own times instead of averages, for
-// the frame-time plot of the debug UI. `gpu_ms` stays negative until the GPU
-// time of the frame is resolved, in the tick after it was recorded.
+// One scene frame of the render loop, with its own times instead of averages,
+// for the frame-time plot of the debug UI. An isolated frame after a pause uses
+// its busy time as `frame_ms` because it has no start-to-start interval.
+// `gpu_ms` stays negative until the GPU time is resolved after a later
+// frame-overlap wait.
 struct RenderFrameSample {
     // The render tick that recorded the frame.
     uint64_t index = 0;

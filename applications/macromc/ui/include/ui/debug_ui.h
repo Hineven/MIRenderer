@@ -23,6 +23,7 @@
 #include <glm/glm.hpp>
 
 #include "core/util/command_line.h"
+#include "renderer/mi_renderer_view.h"
 #include "ui/command_completion.h"
 #include "ui/image.h"
 #include "ui/log_buffer.h"
@@ -77,6 +78,9 @@ struct DebugFrameSample {
     float rhi_wait_ms = 0.0f;
     float gpu_wait_ms = 0.0f;
     float gpu_ms = -1.0f;
+    float command_drain_ms = 0.0f;
+    float render_callback_ms = 0.0f;
+    mi::RendererViewCpuProfile renderer_cpu {};
 };
 
 // GPU time of one section of a frame's render graph.
@@ -430,6 +434,11 @@ private:
         TimeSeries trend_frame_raw_ms {600, 0.1f};
         int gpu_section_count = 16;
 
+        // Renderer thread CPU profiling over the same rendered-frame history.
+        size_t renderer_frame_count = 240;
+        float renderer_plot_y_max = 0.0f;
+        bool renderer_profile_scroll_top = true;
+
         // Streaming. Fed ten times a second. `stream_plot_mask` selects the
         // bit-ordered series of the streaming plot.
         double stream_stamp = -1.0;
@@ -523,6 +532,7 @@ private:
     void DrawStreamingTab(const DebugSnapshot& snapshot);
     void DrawRendererTab(const DebugSnapshot& snapshot);
     void DrawCameraTab(const DebugSnapshot& snapshot);
+    void DrawRendererThreadProfile();
     void DrawProfilerTab(const DebugSnapshot& snapshot);
     void DrawTerrainTab(const DebugSnapshot& snapshot);
     void DrawCommandsTab();

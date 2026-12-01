@@ -38,7 +38,7 @@ target_compile_definitions(macromc_ui PUBLIC
 
 # The terrain map reads the macro terrain planes.
 target_link_libraries(macromc_ui
-    PUBLIC core infra rhi rdg glm::glm macromc_worldgen
+    PUBLIC core infra rhi rdg renderer glm::glm macromc_worldgen
 )
 if(MACROMC_ENABLE_DEBUG_UI)
     target_link_libraries(macromc_ui PRIVATE imgui::imgui glfw)

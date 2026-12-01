@@ -299,8 +299,10 @@ void DebugUi::UpdateHistories(const DebugSnapshot& snapshot) {
 #if MACROMC_ENABLE_DEBUG_UI
     DebugState& debug = debug_;
     debug.frames.reserve(kFrameHistory);
+    bool render_profile_advanced = false;
     for (const DebugFrameSample& sample : snapshot.frame_history) {
         if (sample.index <= debug.last_frame_index) continue;
+        render_profile_advanced = true;
         debug.last_frame_index = sample.index;
         debug.frames.push_back(sample);
         debug.trend_frame_raw_ms.Push(ui_time_, sample.frame_ms);
@@ -328,9 +330,10 @@ void DebugUi::UpdateHistories(const DebugSnapshot& snapshot) {
                               (debug.frames.size() - kFrameHistory));
     }
 
-    // The averages of the render loop, every frame.
+    // Suspended display frames hold the last scene profiling trends. A debug
+    // step publishes a real scene sample and advances them once.
     const DebugFrameTiming& frame = snapshot.frame;
-    if (frame.fps > 0.0f) {
+    if (frame.fps > 0.0f && (!snapshot.render_suspended || render_profile_advanced)) {
         debug.trend_fps.Push(ui_time_, frame.fps);
         debug.trend_frame_ms.Push(ui_time_, frame.frame_ms);
         debug.trend_work_ms.Push(ui_time_, frame.work_ms);
