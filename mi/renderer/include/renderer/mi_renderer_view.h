@@ -9,6 +9,8 @@
 
 #include <array>
 #include <chrono>
+#include <functional>
+#include <utility>
 #include <vector>
 
 #include <core/util/alloc.h>
@@ -138,6 +140,26 @@ private:
     Clock::time_point begin_;
 };
 
+struct RendererView;
+
+// What the forward stage hands to the application passes that are registered
+// with RendererView::AddForwardPass.
+struct RendererViewForwardStage {
+    // Linear color, kR8G8B8A8_UNORM. The stage starts cleared and is composited
+    // over the resolved frame, with the sRGB conversion, when it ends. A pass
+    // draws into it with alpha blending and load op kLoad.
+    RDGTexture * color {};
+    // The scene depth of the frame, reversed-Z (1 near, 0 far). The renderer has
+    // finished writing it: bind it as a depth attachment that is only tested, or
+    // sample it. Never clear it or write it.
+    RDGTexture * depth {};
+};
+
+// An application-defined pass of the forward stage. It records its passes into
+// the graph of the frame. Called on the render thread.
+using RendererViewForwardPass =
+    std::function<void(RendererView & view, RenderGraphBuilder & builder, const RendererViewForwardStage & stage)>;
+
 // Holds all the states that a renderer uses to render a view of a frame.
 struct RendererView {
 
@@ -233,6 +255,17 @@ struct RendererView {
     TRef<RDGTexture> taa_radiance_;
     // Linear color overlay for gaussian RDF / forward passes (kR8G8B8A8_UNORM)
     TRef<RDGTexture> overlay_;
+
+    // Application passes of the forward stage. They run in registration order,
+    // after the forward static meshes and before the overlay is composited. The
+    // stage is after TAA and tonemapping: what a pass draws is not accumulated.
+    // An application shader takes part in the view through
+    // SHADER_UNIFORM_BUFFER(ViewCommonShaderParameters, View) set to view_common_params_.
+    // The type is defined by shaders/shared/SharedView.hlsl, which the shader
+    // and the C++ side of the application both include.
+    // Register before the first frame: the render thread reads the list.
+    std::vector<RendererViewForwardPass> forward_passes_;
+    void AddForwardPass (RendererViewForwardPass pass) { forward_passes_.push_back(std::move(pass)); }
     // Shaded diffuse radiance without emission, created & written by final composition, used for
     // lighting reuse (diffuse indirect lighting)
     TRef<RDGTexture> shaded_radiance_no_emission_;

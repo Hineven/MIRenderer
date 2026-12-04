@@ -319,6 +319,12 @@ protected:
         RendererView * view, RenderGraphBuilder & builder
     ) ;
 
+    // The application passes registered with RendererView::AddForwardPass, in
+    // the forward stage of the frame.
+    void Render_ForwardPasses (
+        RendererView * view, RenderGraphBuilder & builder
+    ) ;
+
     void Render_PathTracing (
         RendererView * view, RenderGraphBuilder & builder
     ) ;

@@ -15,6 +15,7 @@
 #endif
 
 #include <xxhash.h>
+#include <array>
 #include <iostream>
 #include <string>
 #include <codecvt>
@@ -79,7 +80,10 @@ public:
             // Open via Infra only
             TRef<BlobResourceInterface> blob = infra_->RIO_Open_Volatile(res_path, MIInfraResourceHintType::kShaderSource, BlobResourceAccessFlagBits::kRead);
             if (!blob.Raw()) {
-                return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+                // A file that does not exist is no failure: the compiler goes on
+                // with its next search directory. A failed result ends the search.
+                *ppIncludeSource = nullptr;
+                return S_OK;
             }
             size_t size = blob->GetSize();
             std::vector<char> buf(size);
@@ -301,11 +305,21 @@ static std::vector<std::wstring> GetImplicitCompileOptions (const wchar_t * shad
     }
     // Always add the global renderer shader directory for shared includes
     try {
-        std::filesystem::path global_shader_dir = std::filesystem::absolute("mi/renderer/shaders");
-        if (std::filesystem::exists(global_shader_dir)) {
-            std::wstring global_shader_dir_w = Utf8ToWide(global_shader_dir.string());
+        // It is looked up from the working directory (a launch from the project
+        // root) and from the resource directory, so that a shader of an
+        // application resolves the shared headers of the renderer wherever the
+        // application is launched from.
+        std::array<std::filesystem::path, 2> candidates {
+            std::filesystem::absolute("mi/renderer/shaders"), {}};
+        if (HasInfra()) candidates[1] = GetInfra().GetResourceDirectory() / "mi/renderer/shaders";
+        const std::filesystem::path * added = nullptr;
+        for (const auto & candidate : candidates) {
+            if (candidate.empty() || !std::filesystem::exists(candidate)) continue;
+            if (added && *added == candidate) continue;
+            std::wstring candidate_w = Utf8ToWide(candidate.string());
             add_option_allow_duplicate(L"-I");
-            add_option_allow_duplicate(global_shader_dir_w);
+            add_option_allow_duplicate(candidate_w);
+            added = &candidate;
         }
     } catch (...) {
         // ignore

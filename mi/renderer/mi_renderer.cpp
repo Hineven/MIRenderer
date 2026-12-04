@@ -763,6 +763,9 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
     // Extra pass for forward rendering (drawn to overlay)
     Render_DrawForwardStaticMeshes(view, builder);
 
+    // Passes of the application, in the same stage
+    Render_ForwardPasses(view, builder);
+
     // Composite overlay to backbuffer (sRGB conversion)
     Render_DrawToOutput(view, builder, view->overlay_.Raw(), DrawToOutputMappingType::eLinearToSRGB);
 
@@ -774,6 +777,16 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
     view->persistent_data_->FinalUpdate(view);
 
     return exports;
+}
+
+void Renderer::Render_ForwardPasses (RendererView * view, RenderGraphBuilder & builder) {
+    if (view->forward_passes_.empty()) return;
+    RDGSectionGuard section_guard(builder, "ForwardPasses");
+    RendererViewForwardStage stage {view->overlay_.Raw(), view->g_buffer_->G_depth_.Raw()};
+    // By index: a pass that registers another pass appends to the list.
+    for (size_t i = 0; i < view->forward_passes_.size(); ++i) {
+        view->forward_passes_[i](*view, builder, stage);
+    }
 }
 
 MI_NAMESPACE_END

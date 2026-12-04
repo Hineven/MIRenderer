@@ -11,7 +11,7 @@
    * a. macromc 端区块的主动更新，和 LOD 的异步更新节拍。
    * b. macromc 端向渲染器增加自定义 forward pass，或者加 forward geometry，用来渲染当前鼠标选中的方块或物体的高亮框。
    * c. 用 Jolt 的 CPU 端射线追踪确定鼠标选中的方块。只依赖物理 shape 选取，不考虑半透明等情况。
-   2026-12-04 实现了最小版本：只放草方块，没有高亮框和 UI，状态见下面的「方块放置和破坏」。c 已随 Jolt 接入完成；a 的近处更新走整块重新网格化，LOD 的异步更新没有做；b 没有开始。
+   2026-12-04 实现了最小版本：只放草方块，没有 UI，状态见下面的「方块放置和破坏」。c 已随 Jolt 接入完成；a 的近处更新走整块重新网格化，LOD 的异步更新没有做；b 是选中框，2026-12-05 完成，见下面的「选中框」。
 3. 加入栅栏。它依赖「非 1m×1m×1m 方块」和「复杂变体方块」两项支持。需要增加 BlockState 来标记一个方块的不同状态；Meshing 时对这类方块做特殊处理，LOD 里也要特别处理。
 4. 改进 GI：
    * a. 无限平行光的阴影仍然走通用的直接光照降噪通路，这条通路会产生较严重的拖影，需要拆分出去。
@@ -38,7 +38,7 @@ Jolt 接入（路线图第 1 条，2026-12-04 实现。新增目录 `application
   * S0 在传送后的约 16 秒里 mean 7.4 到 7.7 ms、max 60 到 92 ms，S2 max 13 到 22 ms。预算为 0、不建 body 的运行里也有同量级的最大值（S0 max 77 ms，S2 max 25.5 ms）。来源没有查。
   * 传送后 15 秒内退出会挂在 `RDGShaderLibrary::Deinit()`：物理整条关闭时 6 次里复现 6 次，不传送的 2 次正常退出。来源没有查，记录在 HISTORICAL_LESSONS.md。
   * 广相优化的时机（8,192 个或 5 秒）是经验值，没有按帧时间分布调过。
-* 没有做：按子块更新碰撞几何（区块重新网格化后是对整个区块再次 `SetChunkMesh`，重建它全部的 body，改一个方块的代价是整块）；高亮框；点名液体的查询在游戏逻辑里的使用。放置和破坏见下一节。独立基准的数字移到了 HISTORICAL_LESSONS.md。
+* 没有做：按子块更新碰撞几何（区块重新网格化后是对整个区块再次 `SetChunkMesh`，重建它全部的 body，改一个方块的代价是整块）；点名液体的查询在游戏逻辑里的使用。放置和破坏见下一节。独立基准的数字移到了 HISTORICAL_LESSONS.md。
 
 方块放置和破坏（路线图第 2 条，2026-12-04 实现最小版本。只放草方块，没有方块选择和 UI）：
 * 写入模型：gameplay 线程对驻留区块有读写权，`EditBlock` 原地 `SetBlock`，区块对象在驻留期间身份不变。离开 gameplay 线程的读者读副本，副本由 tick 里的区块读阶段统一产出。
@@ -71,11 +71,18 @@ Jolt 接入（路线图第 1 条，2026-12-04 实现。新增目录 `application
 * 没有做：
   * 每次编辑重新网格化并重传整个区块（32×64×32），面邻区块跟着重传；Jolt 那边同样重建该区块的全部 body。子块级的渲染更新（`UpdateSubchunk_Async`，热区块）留给后续。
   * 被编辑区块自己的 L0 节点和包含它的上级 final 节点不会重新归并，存档里的 LOD 记录也不更新（`lfc_generation_service.cpp` 的 `TODO(block update)`），远处的 LOD 保持改动前的形状。
-  * 高亮框（路线图 2b）、方块选择、UI。放置只要求目标是空气，没有和玩家体积的检查，没有保护规则和撤销。
+  * 方块选择、UI。放置只要求目标是空气，没有和玩家体积的检查，没有保护规则和撤销。
   * 网格任务的副本是整块的。mesher 只读面邻区块贴着公共面的一层，邻区块可以只复制这一层；LFC 的采纳同理。先看预算 128 下 S1b 的耗时，有必要再做。
 * 未解决：
   * 新方块的阴影要过一会儿才出现。斜视图里放置后按固定间隔取帧，阴影区变暗量占最终变暗量的比例：0.06 秒 0.01，0.46 秒 0.28，0.84 秒 0.55，1.24 秒 0.76，1.61 秒 0.88，2.5 秒 0.98。破坏后阴影消失得快：0.45 秒剩 0.21，0.85 秒剩 0.06。几何、准星和碰撞都是几十毫秒内更新的，只有阴影滞后。这是 denoiser 的问题，暂时不处理。
   * 网格派发的上限是每 tick 的复制预算：128 份副本，一套七个区块，约 18 个网格。流送期间排空的快慢由它决定，这个值没有按帧时间分布和最慢帧调过。
+
+选中框（路线图第 2 条 b，2026-12-05 实现）：
+* 渲染器的接口是 `RendererView::AddForwardPass`。应用在 view 上登记 `RendererViewForwardPass`（参数是 view、builder 和 `RendererViewForwardStage` 的 `std::function`），`Renderer::Render` 在 forward 静态网格之后、overlay 合成之前按登记顺序调用，交出 overlay 的颜色（线性 `kR8G8B8A8_UNORM`，已清空，用 `kLoad` 接着画）和 `G_depth_`（reversed-Z，只测试不写）。这一段在 TAA 和 tonemap 之后，画的内容不进时间累积，尺寸是 film 尺寸。应用着色器用 `SHADER_UNIFORM_BUFFER(ViewCommonShaderParameters, View)` 绑定 view，结构体来自 `shaders/shared/SharedView.hlsl`。游戏自己的效果写在应用里，渲染器只提供这个阶段和这两张图。
+* macromc 的实现：`applications/macromc/shaders/SelectionBox.hlsl`、`src/selection_box.h/.cpp`。一次 draw 72 个顶点（12 条边各 6 个），没有顶点缓冲。每条边在屏幕空间挤成固定像素宽的带，clip 空间的偏移乘 `w`；一端在相机后方时，沿这条边的齐次直线把它挪到 `w = 1e-4`，带朝消失点的方向延伸；两端都在后方或者边正对相机时不画。片元按到带中心的距离做解析抗锯齿。深度作为附件做 `kGreater` 测试，不写；alpha 混合进 stage 的颜色。
+* 接入：`InitRenderer` 里登记一个 pass，`r.selection.outline`（默认开）打开且拾取有命中才画。盒子是 `hit.block` 到 `hit.block + 1`，每侧外扩 0.002 m；黑色，alpha 0.4；宽 `max(1, round(2 × 短边 / 1080))` 像素，1080p 下是 2。
+* 导出图（`%TEMP%\mi_selection_smoke.py`、`mi_selection_turn.py`，只传送和转视角，每个姿态开关 cvar 各导出一帧）：框套在 `mc player pick` 报告的方块上，地形挡住的边不显示；转 10°、30°、−30°、60° 后框跟到新的方块；朝天空和关闭 cvar 时没有框。`color`、`backbuffer` 和 `overlay` 三个通道里都有框，`overlay` 里只有 alpha 变化。贴近地面 0.15 m 向下 45° 看时，顶面的两条近边在画面顶部呈「Λ」，位置和按相机位姿算的投影一致。
+* 没有做：拾取在 gameplay tick 的 S4 里算，框落后相机最多一个 tick，快速转视角时晚一拍换格；没有准星；只有盒子，没有通用的线段或调试绘制列表。
 
 ### 地形生成管线（qoduck-develop 分支）
 设计见 `applications/macromc/planning/TERRAIN_PIPELINE_DESIGN.md`，代码在 `worldgen/`。
@@ -173,7 +180,7 @@ Jolt 接入（路线图第 1 条，2026-12-04 实现。新增目录 `application
 
 ### 其他
 * 待讨论：VC/TFC 共存、LOD 选择、renderer streaming 和 MacroMC 命令契约。
-* 待做：方块编辑的后续（子块级渲染更新、被编辑区块的 LOD 重新归并、高亮框，见上面的「方块放置和破坏」）；VC 区块光栅迁移到 mesh shader（大规模 GPU-driven culling 的前置）；动态天空盒渲染。
+* 待做：方块编辑的后续（子块级渲染更新、被编辑区块的 LOD 重新归并，见上面的「方块放置和破坏」）；VC 区块光栅迁移到 mesh shader（大规模 GPU-driven culling 的前置）；动态天空盒渲染。
 * 未解决（2026-12-04 发现，没有改）：`core_task` 测试有竞态。`mi/core/task.cpp` 的 `Task::Execute` 先 `promise_.set_value()` 再写 `state_ = kFinished`，测试在 `WaitForTask` 之后读状态会读到 `kRunning`。`TaskExceptionHandling`、`CancellationTokenCooperative`、`TaskPriority` 都出现过；一次会话末尾统计的 33 次运行里失败 3 次，成簇出现。把状态写入挪到 `set_value()` 之前可以消除这个窗口。
 * 阴影改造配套：主光栅和阴影共用持久 draw slot。subchunk 删除先写 0 index/0 instance 的 tombstone，采用稳定 slot allocator 和延迟回收，空项积累后集中压缩并原子交换；不为每次删除即时压缩。通用 culling 之后单独讨论。
 * 通用 culling 前置计划已写在 [GENERAL_CULLING_PLAN.md](../planning/gigavoxel/GENERAL_CULLING_PLAN.md)：renderer 级 DrawRegistry，DrawItem 可表示 GigaVoxel LOD Node，DrawRange 表示 subchunk/geometry，CullView 跨帧保存 History HiZ 和视图状态。先固定容量稀疏输出，暂不做历史可见列表和 GPU count。

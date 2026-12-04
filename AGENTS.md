@@ -264,6 +264,8 @@ Shaders are in `mi/*/shaders/` directories:
 - `mi/rdg/shaders/`: Render graph utilities
 - `mi/util/shaders/`: Utility shaders
 
+Applications keep their own shaders in `applications/<app>/shaders/`. They include the shared headers of the renderer the same way its own shaders do (`#include "shared/SharedView.hlsl"`), and the same header gives the C++ side the matching parameter structs.
+
 #### Hot Reload
 
 HLSL shaders are compiled to SPIR-V by DXC at runtime. In Debug / RelWithDebInfo builds, the renderer loads `.hlsl` files **directly from their source location**: edit the `.hlsl`, then use `pymi` for hot reload and frame capture (see the Tooling section). The change is live. A `cmake --build` does not apply shader edits; it only triggers the resource-copy step.
@@ -381,6 +383,7 @@ These notes are intentionally brief and supplementary. They should not override 
 
 - New rendering features usually require coordinated updates across `Renderer::Render()`, `RendererView` persistent state, RDG pass setup, shader parameters, and debug / console exposure.
 - Prefer tracing the full feature path before editing only one stage.
+- An effect that belongs to one application (a selection outline, a game effect) is implemented in that application: its shader and its passes live under the application. The renderer provides stages and resources through interfaces, never a function per effect. `RendererView::AddForwardPass` registers an application pass; the renderer runs these passes in the forward stage, after the scene is resolved, and hands them the overlay color and the scene depth. Extend the renderer when an application needs a stage or a resource that this interface does not give.
 
 ### Build and Debug
 

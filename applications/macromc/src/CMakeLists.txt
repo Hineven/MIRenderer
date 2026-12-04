@@ -16,6 +16,8 @@ set(SOURCES
     gigavoxel_shell_handle.h
     lfc_generation_service.cpp
     lfc_generation_service.h
+    selection_box.cpp
+    selection_box.h
 )
 
 add_executable(macromc_app ${SOURCES})

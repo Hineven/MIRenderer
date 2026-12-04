@@ -40,6 +40,7 @@
 
 #include "gigavoxel_bridge/gigavoxel_bridge.h"
 
+#include "selection_box.h"
 
 #include <renderer/mi_giga_voxel.h>
 #include <renderer/mi_texture.h>
@@ -62,6 +63,11 @@ CVar<bool> CVar_PhysicsStrictTick(
     "r.physics.strict_tick",
     "Clamp the physics step to one game tick (default: up to two)",
     false);
+
+CVar<bool> CVar_SelectionOutline(
+    "r.selection.outline",
+    "Draw an outline around the block the crosshair points at",
+    true);
 
 // How long one gameplay tick may spend building collision shapes (see
 // StageS4_LoosePhysics). Chunks over the budget wait for the next tick.
@@ -252,6 +258,15 @@ void MacroMCApp::InitRenderer() {
     scene_ = std::make_unique<Scene>();
     view_ = std::make_unique<RendererView>();
     view_->scene_ = scene_.get();
+    // The outline of the picked block is drawn in the forward stage of the
+    // view. The pick is the one of the last gameplay tick.
+    view_->AddForwardPass(
+        [this](RendererView& view, RenderGraphBuilder& builder,
+               const RendererViewForwardStage& stage) {
+            if (!CVar_SelectionOutline.Get()) return;
+            const PlayerPickSnapshot pick = GetPickSnapshot();
+            if (pick.has_hit) DrawSelectionBoxPass(view, builder, stage, pick.hit.block);
+        });
     Renderer::Get().Init(resource_allocator_.Raw(), pool_.Raw());
 }
 
