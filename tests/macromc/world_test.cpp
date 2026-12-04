@@ -4,8 +4,10 @@
  * See LICENSE for licensing.
  */
 
+#include <algorithm>
 #include <gtest/gtest.h>
 #include <cstring>
+#include <vector>
 #include "world/block_data.h"
 #include "world/chunk_data.h"
 #include "world/chunk_codec.h"
@@ -755,7 +757,7 @@ TEST_F(ChunkReadStageTest, RequestIsServedByTheNextPublish) {
     EXPECT_EQ(stage_->GetPendingCount(), 1u);
     EXPECT_EQ(stage_->Acquire(ChunkCoord{2, 3, 4}).Raw(), nullptr);
 
-    EXPECT_EQ(stage_->Publish(glm::vec3(0.0f), 4), 1u);
+    EXPECT_EQ(stage_->Publish(4), 1u);
     EXPECT_EQ(stage_->GetPendingCount(), 0u);
     const mi::TRef<ChunkData> copy = stage_->Acquire(ChunkCoord{2, 3, 4});
     ASSERT_NE(copy.Raw(), nullptr);
@@ -766,7 +768,7 @@ TEST_F(ChunkReadStageTest, RequestIsServedByTheNextPublish) {
 
     // Every reader gets the same copy, and nothing more is copied.
     EXPECT_EQ(stage_->Acquire(ChunkCoord{2, 3, 4}).Raw(), copy.Raw());
-    EXPECT_EQ(stage_->Publish(glm::vec3(0.0f), 4), 0u);
+    EXPECT_EQ(stage_->Publish(4), 0u);
     EXPECT_EQ(stage_->GetPublishedTotal(), 1u);
     EXPECT_EQ(stage_->GetSnapshotCount(), 1u);
 }
@@ -777,36 +779,120 @@ TEST_F(ChunkReadStageTest, RepeatedRequestsShareOneCopy) {
     stage_->Request(ChunkCoord{0, 0, 0});
     EXPECT_EQ(stage_->Acquire(ChunkCoord{0, 0, 0}).Raw(), nullptr);
     EXPECT_EQ(stage_->GetPendingCount(), 1u);
-    EXPECT_EQ(stage_->Publish(glm::vec3(0.0f), 4), 1u);
+    EXPECT_EQ(stage_->Publish(4), 1u);
     // A request for a chunk whose copy is current copies nothing.
     stage_->Request(ChunkCoord{0, 0, 0});
     EXPECT_EQ(stage_->GetPendingCount(), 0u);
-    EXPECT_EQ(stage_->Publish(glm::vec3(0.0f), 4), 0u);
+    EXPECT_EQ(stage_->Publish(4), 0u);
 }
 
-TEST_F(ChunkReadStageTest, BudgetCopiesTheNearestChunksFirst) {
+TEST_F(ChunkReadStageTest, RefreshAsksForTheChunkAgain) {
+    const auto source = Install(ChunkCoord{0, 0, 0});
+    const uint32_t held_by_owner = source->GetRefCount();
+    stage_->Request(ChunkCoord{0, 0, 0});
+    stage_->Publish(4);
+    const mi::TRef<ChunkData> first = stage_->Acquire(ChunkCoord{0, 0, 0});
+    ASSERT_NE(first.Raw(), nullptr);
+
+    // The copy is gone from the table and the chunk is registered again. The
+    // stage lets go of the chunk; the reader that holds the old copy keeps it.
+    stage_->Refresh(ChunkCoord{0, 0, 0});
+    EXPECT_EQ(stage_->GetSnapshotCount(), 0u);
+    EXPECT_EQ(stage_->GetPendingCount(), 1u);
+    EXPECT_EQ(source->GetRefCount(), held_by_owner);
+    EXPECT_EQ(stage_->Acquire(ChunkCoord{0, 0, 0}).Raw(), nullptr);
+    EXPECT_EQ(first->GetBlockId(1, 1, 1), BuiltinBlocks::kStoneId);
+
+    EXPECT_EQ(stage_->Publish(4), 1u);
+    const mi::TRef<ChunkData> second = stage_->Acquire(ChunkCoord{0, 0, 0});
+    ASSERT_NE(second.Raw(), nullptr);
+    EXPECT_NE(second.Raw(), first.Raw());
+    // A chunk that is registered already is left alone.
+    stage_->Refresh(ChunkCoord{0, 0, 0});
+    stage_->Refresh(ChunkCoord{0, 0, 0});
+    EXPECT_EQ(stage_->GetSnapshotCount(), 0u);
+    EXPECT_EQ(stage_->GetPendingCount(), 1u);
+    stage_->Forget(ChunkCoord{0, 0, 0});
+    EXPECT_EQ(stage_->GetPendingCount(), 0u);
+}
+
+TEST_F(ChunkReadStageTest, BudgetServesTheRequestsInTheirOrder) {
     Install(ChunkCoord{20, 0, 0});
     Install(ChunkCoord{5, 0, 0});
     Install(ChunkCoord{0, 0, 0});
     Install(ChunkCoord{0, 0, 30});
-    for (const auto& [coord, chunk] : world_) stage_->Request(coord);
-    // The camera is at the centre of the chunk at the origin.
-    EXPECT_EQ(stage_->Publish(glm::vec3(16.0f, 32.0f, 16.0f), 2), 2u);
-    EXPECT_NE(stage_->Acquire(ChunkCoord{0, 0, 0}).Raw(), nullptr);
-    EXPECT_NE(stage_->Acquire(ChunkCoord{5, 0, 0}).Raw(), nullptr);
-    // The two farther chunks were dropped; asking for them registers them again.
-    EXPECT_EQ(stage_->Acquire(ChunkCoord{20, 0, 0}).Raw(), nullptr);
-    EXPECT_EQ(stage_->Acquire(ChunkCoord{0, 0, 30}).Raw(), nullptr);
-    EXPECT_EQ(stage_->GetPendingCount(), 2u);
-    EXPECT_EQ(stage_->Publish(glm::vec3(16.0f, 32.0f, 16.0f), 4), 2u);
+    // Asked for from far to near: the order of the requests is the order of
+    // the copies. A reader that goes nearest first registers nearest first.
+    for (const ChunkCoord& coord : {ChunkCoord{20, 0, 0}, ChunkCoord{0, 0, 30},
+                                    ChunkCoord{0, 0, 0}, ChunkCoord{5, 0, 0}}) {
+        stage_->Request(coord);
+    }
+    EXPECT_EQ(stage_->Publish(2), 2u);
     EXPECT_NE(stage_->Acquire(ChunkCoord{20, 0, 0}).Raw(), nullptr);
     EXPECT_NE(stage_->Acquire(ChunkCoord{0, 0, 30}).Raw(), nullptr);
+    // The two that came after the budget were dropped; asking registers them again.
+    EXPECT_EQ(stage_->Acquire(ChunkCoord{0, 0, 0}).Raw(), nullptr);
+    EXPECT_EQ(stage_->Acquire(ChunkCoord{5, 0, 0}).Raw(), nullptr);
+    EXPECT_EQ(stage_->GetPendingCount(), 2u);
+    EXPECT_EQ(stage_->Publish(4), 2u);
+    EXPECT_NE(stage_->Acquire(ChunkCoord{0, 0, 0}).Raw(), nullptr);
+    EXPECT_NE(stage_->Acquire(ChunkCoord{5, 0, 0}).Raw(), nullptr);
+}
+
+// The loop of the S2 stage over meshes that wait for their copies: each one
+// asks for its chunk and its six face neighbours, which registers what it
+// lacks, and the pass stops once the stage holds a budget of requests. The
+// meshes are a ring of chunks around the camera, wide enough that the table of
+// copies (four budgets) turns over before the three rings it needs are copied.
+// Copied by the distance of each chunk, a mesh never held all seven at once:
+// the chunks of the ring inside it were gone by the time those outside came.
+TEST_F(ChunkReadStageTest, MeshesOnAWideRingAllGetTheirChunks) {
+    constexpr int kRadius = 30;
+    constexpr size_t kBudget = 16;
+    const ChunkCoord kFaces[] = {{0, 0, 0}, {1, 0, 0}, {-1, 0, 0}, {0, 1, 0},
+                                 {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
+    std::vector<ChunkCoord> waiting;
+    // Three layers: a mesh also reads the chunks above and below it.
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -kRadius - 1; dx <= kRadius + 1; ++dx) {
+            for (int dz = -kRadius - 1; dz <= kRadius + 1; ++dz) {
+                Install(ChunkCoord{dx, dy, dz});
+                if (dy == 0 && std::max(dx < 0 ? -dx : dx, dz < 0 ? -dz : dz) == kRadius) {
+                    waiting.push_back(ChunkCoord{dx, 0, dz});
+                }
+            }
+        }
+    }
+    // 240 meshes, and a tick copies 16 chunks: two or three meshes.
+    ASSERT_EQ(waiting.size(), 240u);
+    for (int tick = 0; tick < 400 && !waiting.empty(); ++tick) {
+        stage_->Publish(kBudget);
+        std::vector<ChunkCoord> still_waiting;
+        for (size_t i = 0; i < waiting.size(); ++i) {
+            bool complete = true;
+            for (const ChunkCoord& face : kFaces) {
+                const ChunkCoord c{waiting[i].x + face.x, waiting[i].y + face.y, waiting[i].z + face.z};
+                // A miss registers the chunk.
+                if (!stage_->Acquire(c)) complete = false;
+            }
+            if (!complete) {
+                still_waiting.push_back(waiting[i]);
+                // The rest would only queue behind these requests.
+                if (stage_->GetPendingCount() >= kBudget) {
+                    still_waiting.insert(still_waiting.end(), waiting.begin() + i + 1, waiting.end());
+                    break;
+                }
+            }
+        }
+        waiting.swap(still_waiting);
+    }
+    EXPECT_TRUE(waiting.empty());
 }
 
 TEST_F(ChunkReadStageTest, EditMakesTheCopyStale) {
     const auto source = Install(ChunkCoord{0, 0, 0});
     stage_->Request(ChunkCoord{0, 0, 0});
-    stage_->Publish(glm::vec3(0.0f), 4);
+    stage_->Publish(4);
     const mi::TRef<ChunkData> before = stage_->Acquire(ChunkCoord{0, 0, 0});
     ASSERT_NE(before.Raw(), nullptr);
 
@@ -816,7 +902,7 @@ TEST_F(ChunkReadStageTest, EditMakesTheCopyStale) {
     // The reader that holds the old copy keeps the old blocks.
     EXPECT_EQ(before->GetBlockId(1, 1, 1), BuiltinBlocks::kStoneId);
 
-    EXPECT_EQ(stage_->Publish(glm::vec3(0.0f), 4), 1u);
+    EXPECT_EQ(stage_->Publish(4), 1u);
     const mi::TRef<ChunkData> after = stage_->Acquire(ChunkCoord{0, 0, 0});
     ASSERT_NE(after.Raw(), nullptr);
     EXPECT_NE(after.Raw(), before.Raw());
@@ -830,7 +916,7 @@ TEST_F(ChunkReadStageTest, ReloadedChunkIsNotTheCopiedOne) {
     const auto first = Install(ChunkCoord{0, 0, 0});
     const uint32_t held_by_owner = first->GetRefCount();
     stage_->Request(ChunkCoord{0, 0, 0});
-    stage_->Publish(glm::vec3(0.0f), 4);
+    stage_->Publish(4);
     ASSERT_NE(stage_->Acquire(ChunkCoord{0, 0, 0}).Raw(), nullptr);
     // The stage keeps the chunk while it holds the copy, so that no other
     // chunk can take its address.
@@ -853,13 +939,13 @@ TEST_F(ChunkReadStageTest, ReloadedChunkIsNotTheCopiedOne) {
 
 TEST_F(ChunkReadStageTest, ChunkThatIsNotResidentIsNotCopied) {
     stage_->Request(ChunkCoord{7, 0, 0});
-    EXPECT_EQ(stage_->Publish(glm::vec3(0.0f), 4), 0u);
+    EXPECT_EQ(stage_->Publish(4), 0u);
     EXPECT_EQ(stage_->GetPendingCount(), 0u);
     EXPECT_EQ(stage_->GetSnapshotCount(), 0u);
     // Once it is resident, the next request gets it.
     Install(ChunkCoord{7, 0, 0});
     EXPECT_EQ(stage_->Acquire(ChunkCoord{7, 0, 0}).Raw(), nullptr);
-    EXPECT_EQ(stage_->Publish(glm::vec3(0.0f), 4), 1u);
+    EXPECT_EQ(stage_->Publish(4), 1u);
 }
 
 TEST_F(ChunkReadStageTest, ForgetDropsAPendingRequest) {
@@ -869,7 +955,7 @@ TEST_F(ChunkReadStageTest, ForgetDropsAPendingRequest) {
     EXPECT_EQ(stage_->GetPendingCount(), 0u);
     // The chunk is still resident: a later request is served again.
     stage_->Request(ChunkCoord{0, 0, 0});
-    EXPECT_EQ(stage_->Publish(glm::vec3(0.0f), 4), 1u);
+    EXPECT_EQ(stage_->Publish(4), 1u);
 }
 
 TEST_F(ChunkReadStageTest, OldestCopiesGoWhenTheTableIsFull) {
@@ -877,7 +963,7 @@ TEST_F(ChunkReadStageTest, OldestCopiesGoWhenTheTableIsFull) {
     for (int x = 0; x < 65; ++x) {
         Install(ChunkCoord{x, 0, 0});
         stage_->Request(ChunkCoord{x, 0, 0});
-        ASSERT_EQ(stage_->Publish(glm::vec3(0.0f), 1), 1u);
+        ASSERT_EQ(stage_->Publish(1), 1u);
     }
     EXPECT_EQ(stage_->GetSnapshotCount(), 64u);
     EXPECT_EQ(stage_->Acquire(ChunkCoord{0, 0, 0}).Raw(), nullptr);

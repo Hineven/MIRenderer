@@ -82,10 +82,14 @@ mi::TRef<GigaVoxelInstance> CreateGigaVoxelBringUp(
     auto ctx = ChunkMeshingContext::Create(MACROMC_REGISTRY_NAMESPACE::GetGlobalBlockRegistry(), reads.Raw());
     for (const auto & [coord, chunk] : shell->GetAllChunks()) {
         ctx->RegisterChunk(coord);
+    }
+    // A mesh is asked for with its whole neighbourhood, so every chunk is
+    // registered first.
+    for (const auto & [coord, chunk] : shell->GetAllChunks()) {
         ctx->RequestChunkReads(coord);
     }
     // Every chunk of the scene is copied before the first mesh reads one.
-    reads->Publish(glm::vec3(0.0f), shell->GetChunkCount() + 1);
+    reads->Publish(shell->GetChunkCount() + 1);
     for (const auto & [coord, chunk] : shell->GetAllChunks()) {
         if (coord.y >= kBringUpChunkCountY ||
             coord.x < -kBringUpChunkRadius || coord.x > kBringUpChunkRadius ||

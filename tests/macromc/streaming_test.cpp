@@ -207,7 +207,7 @@ protected:
             ctx_->RequestChunkReads(coord);
             ++it;
         }
-        reads_->Publish(camera, 4096);
+        reads_->Publish(4096);
         std::vector<mi::TaskRef> tasks;
         for (auto it = dirty.begin(); it != dirty.end();) {
             auto task = ctx_->RequestMesh(*it, camera);

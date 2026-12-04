@@ -87,9 +87,10 @@ public:
     // any in-flight mesh keeps its own copies valid until it finishes.
     void UnregisterChunk(MACROMC_WORLD_NAMESPACE::ChunkCoord coord);
 
-    // Registers the chunk reads of a mesh of `coord`: the chunk and each of its
-    // in-world face neighbors that is registered. Called in the chunk read
-    // stage of the tick, so that the copies exist when RequestMesh runs.
+    // Registers the chunk reads of a mesh of `coord`: its chunk and its in-world
+    // face neighbors, when all of them are registered, and none otherwise (as
+    // RequestMesh, which needs the whole neighbourhood). Called in the chunk
+    // read stage of the tick, so that the copies exist when RequestMesh runs.
     void RequestChunkReads(MACROMC_WORLD_NAMESPACE::ChunkCoord coord);
 
     // Request (re-)meshing of a chunk. Schedules one greedy-mesh task that meshes
@@ -97,13 +98,15 @@ public:
     // of the center + 6 face neighbors from ChunkReadStage, so it can read
     // boundary voxels lock-free on the worker. Every in-world face neighbor
     // must be registered; vertical neighbors outside the world height are
-    // treated as air. A copy that is not there yet is registered for the next
-    // chunk read stage.
+    // treated as air. When a copy is not there yet, the whole neighbourhood is
+    // registered again for the next chunk read stage, the copies that are
+    // there included, so that one stage copies them together.
     // camera_position keys the mesh task's priority (MeshTaskPriority). The
     // ChunkCoord overload places the camera at that chunk's centre.
-    // Returns the task (so the caller can wait/cancel). Nullptr if the chunk or
-    // any required face neighbor isn't registered, a copy is not ready, or a
-    // mesh is already running.
+    // Returns the task (so the caller can wait/cancel). Nullptr if a copy is
+    // not ready or a mesh is already running, and also if the chunk or any
+    // required face neighbor isn't registered; nothing is registered for the
+    // chunk read stage then.
     mi::TaskRef RequestMesh(MACROMC_WORLD_NAMESPACE::ChunkCoord coord,
                             const glm::vec3& camera_position);
     mi::TaskRef RequestMesh(MACROMC_WORLD_NAMESPACE::ChunkCoord coord,
@@ -127,6 +130,7 @@ public:
     std::shared_ptr<VoxelMeshJobResult> GetResult(MACROMC_WORLD_NAMESPACE::ChunkCoord coord);
     // The last mesh of the chunk failed (see GetResult).
     bool Failed(MACROMC_WORLD_NAMESPACE::ChunkCoord coord) const;
+
 
     // Wait for all current mesh tasks without cancelling them.
     void WaitForAll();

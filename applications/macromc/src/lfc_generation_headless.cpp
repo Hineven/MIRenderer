@@ -309,7 +309,7 @@ int main(int argc, char ** argv) {
         if (exact_radius > 0) registry->Advance();
         // Chunks installed by now are copied for the workers before the tick
         // asks for them.
-        chunk_reads->Publish(camera_position, kChunkReadBudget);
+        chunk_reads->Publish(kChunkReadBudget);
         service.Tick(camera_position, requests);
         RenderCommand command;
         while (command_queue->Pop(command)) ++uploaded_commands;

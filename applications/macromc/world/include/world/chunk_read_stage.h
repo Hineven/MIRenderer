@@ -32,7 +32,7 @@ MACROMC_WORLD_NAMESPACE_BEGIN
 //        registers the chunk for the next Publish
 //   S1   block edits
 //   S1b  mesh reads are registered, then Publish: copies of the registered
-//        chunks, nearest to the camera first, at most the budget per tick
+//        chunks in their request order, at most the budget per tick
 //   S2   mesh dispatches take their copies (Acquire)
 //
 // A copy is current while the resident chunk is the object it was made from,
@@ -44,6 +44,18 @@ MACROMC_WORLD_NAMESPACE_BEGIN
 // A request is served by the next Publish or dropped: a chunk that is not
 // resident then, or that comes after the budget, is not copied, and the reader
 // asks again.
+//
+// The order of the requests is the order of the copies. A reader registers the
+// chunks of one piece of work in a row and by its own priority (the mesh
+// dispatch goes through the mesh queue, nearest first), so that work gets its
+// chunks together. The copies of at most four budgets of chunks are kept: work
+// whose chunks are handed out one by one, by the distance of each chunk, does
+// not get them all before the first ones go, once a ring of chunks is wider
+// than the table. For the same reason a reader whose set is not complete
+// refreshes the whole set (Refresh) instead of asking only for what it lacks:
+// copies that came one per Publish are one Publish apart in age, and with the
+// table full the oldest of them goes at every Publish, so that the set is
+// never complete at once.
 //
 // Threading contract: every method runs on the gameplay thread. The copies go
 // out as TRef<ChunkData>; readers treat them as immutable.
@@ -64,14 +76,20 @@ public:
     // registers the chunk for the next Publish.
     mi::TRef<ChunkData> Acquire(const ChunkCoord& coord);
 
-    // Copies the registered chunks nearest to `camera` first, until `budget`
-    // is spent. The copies of at most four budgets of chunks are kept; when
-    // there are more, the oldest published go first. Returns the number of
-    // copies made.
-    size_t Publish(const glm::vec3& camera, size_t budget);
+    // Drops the copy of a chunk and registers the chunk, as Request does; a
+    // chunk that is registered already is left alone. A reader whose set of
+    // chunks is not complete calls it for the whole set, so that one Publish
+    // copies the set together.
+    void Refresh(const ChunkCoord& coord);
+
+    // Copies the registered chunks in their request order, until `budget` is
+    // spent. What comes after the budget is dropped: the readers ask again.
+    // Returns the number of copies made.
+    size_t Publish(size_t budget);
 
     // Drops what the stage holds for a chunk. Called when the chunk unloads.
     void Forget(const ChunkCoord& coord);
+
 
     // --- Accessors ---
     // The budget of the last Publish.

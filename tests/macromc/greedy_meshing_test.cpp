@@ -296,7 +296,7 @@ protected:
     // the world and before the mesh requests that read it.
     void Publish() {
         for (const auto& [coord, chunk] : world_) ctx_->RequestChunkReads(coord);
-        reads_->Publish(glm::vec3(0.0f), 256);
+        reads_->Publish(256);
     }
 
     std::unordered_map<ChunkCoord, mi::TRef<ChunkData>, ChunkCoordHash> world_;
@@ -407,6 +407,110 @@ TEST_F(MeshingSchedulerTest, RequestMeshWaitsForAllSixFaceNeighbors) {
     ASSERT_NE(task, nullptr);
     mi::TaskGraph::Get().WaitForTask(task);
     EXPECT_NE(ctx_->GetResult(center), nullptr);
+}
+
+// The copies of a mesh do not always come at once: those made for its
+// neighbours are one Publish apart in age. A tick copies 16 chunks and keeps
+// 64, so with other work publishing a budget per tick the oldest copy of such
+// a set goes at every Publish. Asked for one missing chunk at a time, the set
+// is never complete; asked for as a whole, one Publish copies it.
+TEST_F(MeshingSchedulerTest, AMeshWhoseCopiesCameOnePerPublishIsAskedForAsAWhole) {
+    constexpr size_t kBudget = 16;
+    const ChunkCoord center{0, 1, 0};
+    Register(center, mi::Create<ChunkData>(center));
+    std::vector<ChunkCoord> neighbors;
+    for (const auto& offset : kFaceNeighborChunkOffsets) {
+        const ChunkCoord coord{center.x + offset.x, center.y + offset.y, center.z + offset.z};
+        neighbors.push_back(coord);
+        Register(coord, mi::Create<ChunkData>(coord));
+    }
+
+    // Other work: chunks that a tick copies and nothing reads again.
+    int filler = 0;
+    const auto publish_a_budget = [&]() {
+        while (reads_->GetPendingCount() < kBudget) {
+            const ChunkCoord coord{100 + filler, 0, 100};
+            world_[coord] = mi::Create<ChunkData>(coord);
+            reads_->Request(coord);
+            ++filler;
+        }
+        reads_->Publish(kBudget);
+    };
+
+    // Six ticks, one copy of the neighbourhood per tick: four of them are
+    // still there when the mesh is first asked for.
+    for (const ChunkCoord& neighbor : neighbors) {
+        reads_->Request(neighbor);
+        publish_a_budget();
+    }
+    ASSERT_EQ(reads_->GetSnapshotCount(), 4 * kBudget);
+
+    mi::TaskRef task;
+    size_t ticks = 0;
+    for (; !task && ticks < 8; ++ticks) {
+        task = ctx_->RequestMesh(center, center);
+        publish_a_budget();
+    }
+    ASSERT_NE(task, nullptr) << "the mesh was not dispatched in " << ticks << " ticks";
+    // The first tick asks for the whole set, the second takes it.
+    EXPECT_EQ(ticks, 2u);
+    mi::TaskGraph::Get().WaitForTask(task);
+    EXPECT_NE(ctx_->GetResult(center), nullptr);
+}
+
+// The mesh dispatch of the app goes through the mesh queue, nearest first, and
+// ends its pass once the chunk read stage holds a budget of requests. A chunk
+// is registered when the pass reaches it, so a mesh is reached before the
+// neighbor it waits for when that one is farther. A row of such meshes asks
+// for nothing until that neighbor is registered: asked for the chunks they
+// lack, they spent the budget on meshes that could not be dispatched, and the
+// pass ended before the neighbors at every tick.
+TEST_F(MeshingSchedulerTest, MeshesWaitingForAFartherNeighborLeaveTheRequestsToOthers) {
+    constexpr int kMeshes = 60;
+    constexpr size_t kBudget = 16;
+    // A row of meshes along x. Their +z neighbors are the entries behind the
+    // row; everything else they read is registered from the start.
+    const auto resident = [&](const ChunkCoord& coord, bool registered) {
+        world_[coord] = mi::Create<ChunkData>(coord);
+        if (registered) ctx_->RegisterChunk(coord);
+    };
+    for (int x = 0; x < kMeshes; ++x) {
+        resident(ChunkCoord{x, 1, 0}, false);
+        resident(ChunkCoord{x, 1, 1}, false);
+        resident(ChunkCoord{x, 2, 0}, true);
+        resident(ChunkCoord{x, 0, 0}, true);
+        resident(ChunkCoord{x, 1, -1}, true);
+    }
+    resident(ChunkCoord{-1, 1, 0}, true);
+    resident(ChunkCoord{kMeshes, 1, 0}, true);
+
+    // Beyond 64 km every entry has the same key: the queue keeps the push order.
+    StreamWorkQueue<ChunkCoord> queue;
+    queue.SetCamera(glm::vec3(-100000.0f, 0.0f, 0.0f));
+    for (int x = 0; x < kMeshes; ++x) queue.Push(ChunkCoord{x, 1, 0}, StreamExtent{});
+    for (int x = 0; x < kMeshes; ++x) queue.Push(ChunkCoord{x, 1, 1}, StreamExtent{});
+
+    const glm::vec3 camera(0.0f);
+    std::vector<mi::TaskRef> tasks;
+    int ticks = 0;
+    for (; tasks.size() < static_cast<size_t>(kMeshes) && ticks < 80; ++ticks) {
+        reads_->Publish(kBudget);
+        queue.Visit([&](const StreamWorkQueue<ChunkCoord>::Entry& entry) -> StreamVisit {
+            const ChunkCoord coord = entry.item;
+            ctx_->RegisterChunk(coord);
+            // The +z neighbors need a mesh of their own no more than the
+            // app's mesh halo does.
+            if (coord.z == 1) return StreamVisit::kConsume;
+            mi::TaskRef task = ctx_->RequestMesh(coord, camera);
+            if (task) {
+                tasks.push_back(std::move(task));
+                return StreamVisit::kConsume;
+            }
+            return reads_->GetPendingCount() >= kBudget ? StreamVisit::kStop : StreamVisit::kKeep;
+        });
+    }
+    EXPECT_EQ(tasks.size(), static_cast<size_t>(kMeshes)) << "after " << ticks << " ticks";
+    mi::TaskGraph::Get().WaitForTasks(tasks);
 }
 
 TEST_F(MeshingSchedulerTest, SixSolidFaceNeighborsCullEveryChunkBoundary) {

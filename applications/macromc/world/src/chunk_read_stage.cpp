@@ -7,9 +7,7 @@
 #include "world/chunk_read_stage.h"
 
 #include <algorithm>
-#include <vector>
 
-#include "macromc/stream_work_queue.h"
 #include "world/chunk_registry.h"
 
 MACROMC_WORLD_NAMESPACE_BEGIN
@@ -46,33 +44,39 @@ mi::TRef<ChunkData> ChunkReadStage::Acquire(const ChunkCoord& coord) {
     return nullptr;
 }
 
-size_t ChunkReadStage::Publish(const glm::vec3& camera, size_t budget) {
+void ChunkReadStage::Refresh(const ChunkCoord& coord) {
+    const auto it = entries_.find(coord);
+    if (it != entries_.end() && it->second.copy) {
+        // Its record in published_ is dropped by a later pass.
+        --snapshot_count_;
+        it->second.copy = nullptr;
+        it->second.source = nullptr;
+    }
+    Request(coord);
+}
+
+size_t ChunkReadStage::Publish(size_t budget) {
     budget_ = budget;
     capacity_ = std::max(kMinCapacity, kCapacityBudgets * budget);
     if (pending_.empty()) return 0;
 
-    std::vector<std::pair<StreamKey, ChunkCoord>> order;
-    order.reserve(pending_.size());
-    for (const ChunkCoord& coord : pending_) {
+    size_t published = 0;
+    // In request order: the chunks of one piece of work come in a row, so they
+    // are copied together as long as they fit the budget.
+    while (!pending_.empty() && published < budget) {
+        const ChunkCoord coord = pending_.front();
+        pending_.pop_front();
         const auto it = entries_.find(coord);
         // A chunk that was forgotten and requested again is in twice.
         if (it == entries_.end() || !it->second.requested) continue;
         it->second.requested = false;
         --pending_count_;
-        order.emplace_back(MakeStreamKey(camera, ChunkStreamExtent(coord)), coord);
-    }
-    pending_.clear();
-    // Nearest first; among equally distant chunks, the earlier request first.
-    std::stable_sort(order.begin(), order.end(),
-                     [](const auto& a, const auto& b) { return a.first < b.first; });
-
-    size_t published = 0;
-    for (const auto& [key, coord] : order) {
-        const auto it = entries_.find(coord);
         Entry& entry = it->second;
         const mi::TRef<ChunkData> resident = resolver_ ? resolver_(coord) : nullptr;
-        if (!resident || published >= budget) {
+        if (!resident) {
             // Dropped. A chunk that keeps no copy leaves the table.
+            if (!entry.copy) entries_.erase(it);
+            continue;            // Dropped. A chunk that keeps no copy leaves the table.
             if (!entry.copy) entries_.erase(it);
             continue;
         }
@@ -86,6 +90,20 @@ size_t ChunkReadStage::Publish(const glm::vec3& camera, size_t budget) {
         ++published;
     }
     published_total_ += published;
+
+    // What is left waited for this Publish and did not get in. It is dropped,
+    // and the readers ask again.
+    while (!pending_.empty()) {
+        const ChunkCoord coord = pending_.front();
+        pending_.pop_front();
+        const auto it = entries_.find(coord);
+        if (it == entries_.end() || !it->second.requested) continue;
+        it->second.requested = false;
+        --pending_count_;
+        // A chunk that keeps no copy leaves the table.
+        // A chunk that keeps no copy leaves the table.
+        if (!it->second.copy) entries_.erase(it);
+    }
 
     // The oldest copies go once the table is full.
     while (snapshot_count_ > capacity_ && !published_.empty()) {

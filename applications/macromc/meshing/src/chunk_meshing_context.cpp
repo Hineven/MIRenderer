@@ -128,8 +128,9 @@ void ChunkMeshingContext::RequestChunkReads(ChunkCoord coord) {
     ChunkCoord read[kFaceNeighborChunkOffsets.size() + 1];
     const size_t count = MeshReadChunks(coord, read);
     for (size_t i = 0; i < count; ++i) {
-        if (chunks_.contains(read[i])) chunk_reads_->Request(read[i]);
+        if (!chunks_.contains(read[i])) return;
     }
+    for (size_t i = 0; i < count; ++i) chunk_reads_->Request(read[i]);
 }
 
 mi::TaskRef ChunkMeshingContext::RequestMesh(ChunkCoord coord, ChunkCoord camera_chunk) {
@@ -160,16 +161,23 @@ mi::TaskRef ChunkMeshingContext::RequestMesh(ChunkCoord coord, const glm::vec3& 
     const mi::TaskPriority priority = MeshTaskPriority(coord, camera_position);
 
     // Capture exactly the chunks that can cull a boundary face. Every in-world
-    // face neighbor must be ready before dispatch; treating a missing neighbor
-    // as air would bake temporary seam faces into the result. All of them are
-    // asked for, so that one call registers every chunk whose copy is missing.
-    // The request then waits for the next chunk read stage.
+    // face neighbor must be registered before dispatch; treating a missing
+    // neighbor as air would bake temporary seam faces into the result.
     ContextVoxelSource::Snapshot snapshot;
-    bool complete = true;
     ChunkCoord read[kFaceNeighborChunkOffsets.size() + 1];
     const size_t count = MeshReadChunks(coord, read);
+    // A mesh whose neighbourhood is not registered asks for nothing. The
+    // dispatch pass goes through the mesh queue nearest first and ends once
+    // the stage holds a budget of requests. A mesh is reached before the
+    // neighbor it waits for, which is farther and is registered when the pass
+    // reaches it: were the chunks such a mesh lacks registered, a row of them
+    // would spend the budget on meshes that cannot be dispatched, and the pass
+    // would end before their neighbors.
     for (size_t i = 0; i < count; ++i) {
         if (!chunks_.contains(read[i])) return nullptr;
+    }
+    bool complete = true;
+    for (size_t i = 0; i < count; ++i) {
         mi::TRef<ChunkData> copy = chunk_reads_->Acquire(read[i]);
         if (!copy) {
             complete = false;
@@ -177,7 +185,15 @@ mi::TaskRef ChunkMeshingContext::RequestMesh(ChunkCoord coord, const glm::vec3& 
         }
         snapshot.emplace(read[i], std::move(copy));
     }
-    if (!complete) return nullptr;
+    // A set that is not complete is asked for as a whole. The copies that are
+    // there came with other sets, one Publish apart, and the table of copies
+    // is too small for a queue of meshes: with the table full, the oldest of
+    // them goes at every Publish, and a set completed one chunk per Publish
+    // never is. The request then waits for the next chunk read stage.
+    if (!complete) {
+        for (size_t i = 0; i < count; ++i) chunk_reads_->Refresh(read[i]);
+        return nullptr;
+    }
 
     // The previous task is terminal here. Replace its group so completed tasks
     // return their TaskGraph slots instead of accumulating for the chunk's

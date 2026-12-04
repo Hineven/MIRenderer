@@ -40,6 +40,7 @@
 
 #include "gigavoxel_bridge/gigavoxel_bridge.h"
 
+
 #include <renderer/mi_giga_voxel.h>
 #include <renderer/mi_texture.h>
 #include <core/pixel_format.h>
@@ -76,6 +77,17 @@ IntCVar CVar_ChunkReadBudget(
     "r.stream.chunk_read_budget",
     "Chunks a gameplay tick copies for asynchronous readers",
     128);
+
+size_t ChunkReadBudget() {
+    return static_cast<size_t>(std::max(0, CVar_ChunkReadBudget.Get()));
+}
+
+// What the mesh dispatch may register per tick: three quarters of the chunk
+// read budget. The readers that register in S0 (the LFC chunk units) come
+// behind it in the next Publish and fill the budget up to its end.
+size_t MeshReadBudget(size_t chunk_read_budget) {
+    return chunk_read_budget - chunk_read_budget / 4;
+}
 
 // How far the crosshair reaches, in meters.
 constexpr float kPickReach = 5.0f;
@@ -1033,9 +1045,11 @@ void MacroMCApp::StageS1b_ChunkReads() {
     auto stage_scope = profiler_ ? profiler_->Scope("stage.S1b_chunk_reads") : Profiler::ScopeHandle{};
     if (!chunk_registry_ || !meshing_context_ || !streamer_ || !chunk_reads_) return;
     QueueMeshRequests();
-    const size_t budget = static_cast<size_t>(std::max(0, CVar_ChunkReadBudget.Get()));
-    PlanMeshReads(budget);
-    chunk_snapshots_last_ = chunk_reads_->Publish(stream_camera_, budget);
+    // The planner fills what the readers of S0 left of the budget.
+    PlanMeshReads(ChunkReadBudget());
+    // The planner fills what the readers of S0 left of the budget.
+    PlanMeshReads(ChunkReadBudget());
+    chunk_snapshots_last_ = chunk_reads_->Publish(ChunkReadBudget());
 }
 
 void MacroMCApp::QueueMeshRequests() {
@@ -1148,10 +1162,11 @@ void MacroMCApp::StageS2_Derivation() {
     constexpr size_t kMaxMeshesInFlight = 2048;
 
     // Dispatch nearest-first. Register each ready chunk before requesting its
-    // mesh. The copies the task reads come from the chunk read stage, which
-    // registered them in S1b. RequestMesh rejects an incomplete six-face
-    // neighborhood or a copy that is not there yet, leaving the request queued
-    // until a later tick.
+    // mesh. The copies the task reads come from the chunk read stage: a request
+    // whose copies are not all there registers its whole neighbourhood again,
+    // and the next chunk read stage copies them together. RequestMesh rejects
+    // an incomplete six-face neighborhood or a copy that is not there yet,
+    // leaving the request queued until a later tick.
     mesh_queue_.Visit([&](const macromc::StreamWorkQueue<ChunkCoord>::Entry& entry)
                           -> macromc::StreamVisit {
         if (meshes_in_flight_.size() >= kMaxMeshesInFlight) return macromc::StreamVisit::kStop;
@@ -1180,6 +1195,14 @@ void MacroMCApp::StageS2_Derivation() {
             meshes_in_flight_.insert(coord);
             mesh_requests_.erase(request);
             return macromc::StreamVisit::kConsume;
+        }
+        // A request that waits for its copies registered its whole
+        // neighbourhood, in the order of the queue. The copies of the nearest
+        // of them fill the next chunk read stage together; the ones behind
+        // would only wait in front of them. The pass stops here and reaches
+        // them once those are dispatched.
+        if (chunk_reads_ && chunk_reads_->GetPendingCount() >= MeshReadBudget(ChunkReadBudget())) {
+            return macromc::StreamVisit::kStop;
         }
         return macromc::StreamVisit::kKeep;
     });
