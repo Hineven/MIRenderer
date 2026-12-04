@@ -145,6 +145,20 @@ void SubChunk::Allocate() {
     state_ = SubChunkState::kMixed;
 }
 
+SubChunk SubChunk::Clone() const {
+    SubChunk copy(section_y_);
+    copy.state_ = state_;
+    copy.uniform_index_ = uniform_index_;
+    copy.single_index_ = single_index_;
+    copy.single_count_ = single_count_;
+    copy.single_valid_ = single_valid_;
+    if (indices_) {
+        copy.indices_ = std::make_unique<uint8_t[]>(kBlocksPerSubChunk);
+        std::memcpy(copy.indices_.get(), indices_.get(), kBlocksPerSubChunk);
+    }
+    return copy;
+}
+
 uint8_t* SubChunk::GetMutableIndices() {
     // The caller may write any cell, so nothing is known about the content
     // until RecomputeState reads it.

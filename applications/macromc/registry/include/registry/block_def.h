@@ -40,6 +40,10 @@ struct BlockDefinition {
     // between two of its own kind (water).
     bool mergeable = false;
 
+    // The class of the block (see BlockClass): how the mesher groups its
+    // faces, whether it blocks movement, and which ray queries reach it.
+    BlockClass block_class = BlockClass::kOpaque;
+
     // An axis-oriented block, such as a log. The state holds a BlockAxis: the
     // two faces along that axis show axis_end_texture, the other four
     // axis_side_texture.

@@ -26,11 +26,15 @@ add_resources(macromc_app shaders "../shaders/*.hlsl")
 # Crash stack traces (headless debugging without an attached debugger).
 find_package(cpptrace CONFIG REQUIRED)
 find_package(argparse CONFIG REQUIRED)
+# The physics module links Jolt privately; its exported link interface still
+# names Jolt::Jolt, which has to be visible in this directory.
+find_package(Jolt CONFIG REQUIRED)
 
 target_link_libraries(macromc_app PUBLIC
     infra core rhi rdg renderer util glfw app_zmq
     macromc_registry macromc_world macromc_worldgen macromc_meshing
     macromc_gigavoxel_bridge
+    macromc_physics
     macromc_archive macromc_lod
     macromc_input
     macromc_gameplay

@@ -86,6 +86,10 @@ public:
     // Call this after external modifications to the index array.
     void RecomputeState();
 
+    // An independent copy with the same state and content. ChunkData::Clone
+    // builds an edited chunk from copies of its subchunks.
+    SubChunk Clone() const;
+
 private:
     uint8_t section_y_ = 0;
     SubChunkState state_ = SubChunkState::kEmpty;

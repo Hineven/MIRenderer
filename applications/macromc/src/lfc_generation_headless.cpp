@@ -98,13 +98,18 @@ void WriteProfilingReport(const std::filesystem::path & path, Profiler & profile
 } // namespace
 
 int main(int argc, char ** argv) {
-    if (argc < 3 || argc > 6) {
-        std::cerr << "usage: macromc_lfc_headless <requests.txt> <database.sqlite3> [seconds] [profiling.csv] [max_outstanding_units]\n";
+    if (argc < 3 || argc > 7) {
+        std::cerr << "usage: macromc_lfc_headless <requests.txt> <database.sqlite3> [seconds] [profiling.csv] [max_outstanding_units] [exact_radius_chunks]\n";
         return 2;
     }
     const double duration_seconds = argc >= 4 ? std::stod(argv[3]) : 60.0;
     const std::filesystem::path profiling_path = argc >= 5 ? argv[4] : std::filesystem::path {};
-    const uint32_t max_outstanding_units = argc == 6 ? static_cast<uint32_t>(std::stoul(argv[5])) : 4096;
+    const uint32_t max_outstanding_units = argc >= 6 ? static_cast<uint32_t>(std::stoul(argv[5])) : 4096;
+    // With a radius, the exact chunks within it around the camera are loaded
+    // through the registry, as the streamer does in the app. The service then
+    // takes over resident chunks and folds their faces. Zero loads none, which
+    // keeps a run comparable with earlier ones.
+    const int32_t exact_radius = argc == 7 ? std::stoi(argv[6]) : 0;
     if (max_outstanding_units == 0) {
         std::cerr << "max_outstanding_units must be positive\n";
         return 2;
@@ -168,6 +173,13 @@ int main(int argc, char ** argv) {
     streamer_config.horizontal_visual_distance = 0;
     auto streamer = ChunkStreamer::Create(streamer_config);
     streamer->SetRegistry(registry.Raw());
+    // Workers read copies of the resident chunks, as in the app
+    // (MacroMCApp::StageS1b_ChunkReads).
+    auto chunk_reads = mi::Create<ChunkReadStage>(
+        [&world, shell_id](const ChunkCoord & coord) -> mi::TRef<ChunkData> {
+            auto shell = world->GetShell(shell_id);
+            return shell ? shell->GetChunk(coord) : nullptr;
+        });
 
     auto command_queue = std::make_unique<RenderCommandQueue>();
     LFCGenerationService service;
@@ -200,6 +212,7 @@ int main(int argc, char ** argv) {
     config.root_level = 11;
     config.root_radius = 1;
     config.max_outstanding_units = max_outstanding_units;
+    config.chunk_reads = chunk_reads.Raw();
     if (!service.Initialize(std::move(config), &archive, registry.Raw(), &blocks,
         command_queue.get())) {
         std::cerr << "failed to initialize LFC generation service\n";
@@ -238,6 +251,35 @@ int main(int argc, char ** argv) {
     const size_t visible_count = static_cast<size_t>(std::count_if(
         node_requests.begin(), node_requests.end(), [](const auto & node) { return node.priority >= 1.5f; }));
     std::cout << "seconds,visible_final,visible_provisional,visible_missing,visible_dependencies,all_final,raster_final,rt_final,generated,generated_chunks,nodes,retained,outstanding,queued,deferred,lod_hits,uploads,base_resident,base_loading,base_budgeted_loads\n";
+
+    // The exact chunks of the optional envelope, nearest to the camera first.
+    std::vector<ChunkCoord> exact_coords;
+    if (exact_radius > 0) {
+        const int32_t layers = std::min<int32_t>(exact_radius, 2);
+        for (int32_t dy = -layers; dy <= layers; ++dy) {
+            for (int32_t dz = -exact_radius; dz <= exact_radius; ++dz) {
+                for (int32_t dx = -exact_radius; dx <= exact_radius; ++dx) {
+                    const ChunkCoord coord {camera.x + dx, camera.y + dy, camera.z + dz};
+                    if (coord.y < 0 || coord.y >= static_cast<int32_t>(kWorldChunkCountY)) continue;
+                    exact_coords.push_back(coord);
+                }
+            }
+        }
+        const glm::vec3 camera_position(
+            (camera.x + 0.5f) * static_cast<float>(kChunkSizeX),
+            (camera.y + 0.5f) * static_cast<float>(kChunkSizeY),
+            (camera.z + 0.5f) * static_cast<float>(kChunkSizeZ));
+        std::sort(exact_coords.begin(), exact_coords.end(), [&](const ChunkCoord & a, const ChunkCoord & b) {
+            return MakeStreamKey(camera_position, ChunkStreamExtent(a))
+                < MakeStreamKey(camera_position, ChunkStreamExtent(b));
+        });
+    }
+    size_t exact_requested = 0;
+    uint64_t iteration = 0;
+    // The app's default budget of the chunk read stage.
+    constexpr size_t kChunkReadBudget = 128;
+    constexpr uint64_t kEnvelopeStartIterations = 10;
+
     while (true) {
         const auto now = Clock::now();
         const double elapsed = std::chrono::duration<double>(now - start).count();
@@ -252,6 +294,22 @@ int main(int argc, char ** argv) {
         streamer->Tick(camera, camera_position);
         streamer->ConsumeDirtySet();
         streamer->ConsumeUnloadedChunks();
+        // The envelope asks for all of its exact chunks at once, and a few
+        // iterations in: leaves are in flight by then, so some loads are
+        // satisfied by a leaf the service is producing, and the chunks are
+        // resident while the LOD data is still arriving, which is when a mesh
+        // reads the exact chunks across its boundary.
+        if (exact_radius > 0 && iteration >= kEnvelopeStartIterations) {
+            for (; exact_requested < exact_coords.size(); ++exact_requested) {
+                const ChunkCoord coord = exact_coords[exact_requested];
+                registry->RequestLoad(coord, ShellCategory::kTerrain, ChunkSim::kInactive,
+                    StreamTaskPriority(MakeStreamKey(camera_position, ChunkStreamExtent(coord))));
+            }
+        }
+        if (exact_radius > 0) registry->Advance();
+        // Chunks installed by now are copied for the workers before the tick
+        // asks for them.
+        chunk_reads->Publish(camera_position, kChunkReadBudget);
         service.Tick(camera_position, requests);
         RenderCommand command;
         while (command_queue->Pop(command)) ++uploaded_commands;
@@ -297,6 +355,7 @@ int main(int argc, char ** argv) {
                 << ',' << registry->GetBudgetedLoadCount() << '\n';
             next_report = now + std::chrono::seconds(1);
         }
+        ++iteration;
         next_tick += kTickInterval;
         std::this_thread::sleep_until(next_tick);
     }
@@ -307,6 +366,8 @@ int main(int argc, char ** argv) {
     if (!profiling_path.empty()) WriteProfilingReport(profiling_path, *profiler);
     Profiler::SetGlobal(nullptr);
     streamer = nullptr;
+    // Drops the copies and the chunks they keep alive.
+    chunk_reads = nullptr;
     registry = nullptr;
     world = nullptr;
     mi::TaskGraph::DestroySingleton();

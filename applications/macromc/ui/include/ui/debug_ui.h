@@ -144,8 +144,8 @@ struct DebugRenderSnapshot {
     uint32_t lfc_empty = 0;
     uint32_t lfc_raster = 0;
     uint32_t lfc_rt = 0;
-    uint32_t lfc_raster_fallback = 0;
-    uint32_t lfc_rt_fallback = 0;
+    uint32_t lfc_raster_unresolved = 0;
+    uint32_t lfc_rt_unresolved = 0;
     uint32_t lfc_pending_requests = 0;
     uint32_t lfc_raster_occluded = 0;
     size_t lfc_host_bytes = 0;

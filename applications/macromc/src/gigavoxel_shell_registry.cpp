@@ -168,8 +168,8 @@ GigaVoxelShellDebugStats GigaVoxelShellRegistry::GetDebugStats() const {
         total.lfc.required_uploading_nodes += l.required_uploading_nodes;
         total.lfc.raster_nodes += l.raster_nodes;
         total.lfc.rt_nodes += l.rt_nodes;
-        total.lfc.raster_fallback_nodes += l.raster_fallback_nodes;
-        total.lfc.rt_fallback_nodes += l.rt_fallback_nodes;
+        total.lfc.raster_unresolved_nodes += l.raster_unresolved_nodes;
+        total.lfc.rt_unresolved_nodes += l.rt_unresolved_nodes;
         total.lfc.pending_requests += l.pending_requests;
         total.lfc.payload_requests_emitted += l.payload_requests_emitted;
         total.lfc.host_bytes += l.host_bytes;
@@ -228,15 +228,15 @@ void GigaVoxelShellRegistry::DumpDebugInfo() const {
                asset ? asset->GetTFCPartitionGroupCount() : 0);
         MI_LOG(mi::MIInfraLogType::kInfo,
                "  lfc registered={} host={} uploading={} resident={} raster={} rt={} "
-               "fallback_raster={} fallback_rt={} requests={} rt_revision={}",
+               "unresolved_raster={} unresolved_rt={} requests={} rt_revision={}",
                asset ? asset->GetLFCStreamingStats().registered_nodes : 0,
                asset ? asset->GetLFCStreamingStats().host_nodes : 0,
                asset ? asset->GetLFCStreamingStats().uploading_nodes : 0,
                asset ? asset->GetLFCStreamingStats().resident_nodes : 0,
                asset ? asset->GetLFCStreamingStats().raster_nodes : 0,
                asset ? asset->GetLFCStreamingStats().rt_nodes : 0,
-               asset ? asset->GetLFCStreamingStats().raster_fallback_nodes : 0,
-               asset ? asset->GetLFCStreamingStats().rt_fallback_nodes : 0,
+               asset ? asset->GetLFCStreamingStats().raster_unresolved_nodes : 0,
+               asset ? asset->GetLFCStreamingStats().rt_unresolved_nodes : 0,
                asset ? asset->GetLFCStreamingStats().pending_requests : 0,
                asset ? asset->GetLFCStreamingStats().rt_instances_revision : 0);
         MI_LOG(mi::MIInfraLogType::kInfo,

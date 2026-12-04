@@ -24,12 +24,14 @@
 #include "core/task.h"
 #include "core/util/queue.h"
 
+#include "world/chunk_read_stage.h"
 #include "world/chunk_registry.h"
 #include "world/event_bus.h"
 #include "world/world_data.h"
 #include "meshing/chunk_meshing_context.h"
 #include "meshing/chunk_streamer.h"
 #include "meshing/types.h"
+#include "physics/voxel_physics_world.h"
 #include "registry/block_registry.h"
 #include "profiler/profiler.h"
 #include "worldgen/macro_terrain_worldgen.h"
@@ -67,6 +69,19 @@ struct MacroMCStartConfig {
     // Local pymi-compatible endpoint. Set MACROMC_ZMQ_ENDPOINT to override.
     std::string zmq_endpoint = "tcp://127.0.0.1:25958";
     bool zmq_enable = true;
+};
+
+// What the crosshair points at, as of the last gameplay tick.
+struct PlayerPickSnapshot {
+    // A block that blocks movement is within reach.
+    bool has_hit = false;
+    // Valid when has_hit.
+    VoxelPickHit hit {};
+    // The block at hit.block, read from the chunk data.
+    BlockId block_id = kAirBlockId;
+    // Collision geometry the pick ray was cast against.
+    uint32_t physics_chunks = 0;
+    uint32_t physics_bodies = 0;
 };
 
 // =============================================================================
@@ -137,6 +152,19 @@ public:
     // Publish the player's pose to the render thread (latest-wins view snapshot)
     // and to the streaming position read by S0/S2. Safe from the frame thread.
     void PublishPlayerView();
+    // The block the crosshair points at. Safe from any thread.
+    PlayerPickSnapshot GetPickSnapshot() const;
+    // --- Block edits. Gameplay thread only; the console commands reach them
+    // through the gameplay command queue. ---
+    // Changes one block of a resident chunk in place: the gameplay thread owns
+    // the chunk, and the readers that leave it work on copies (ChunkReadStage).
+    // A chunk edited in a tick is saved and its LOD contacts are examined once
+    // per tick, however many of its blocks changed. `reason` says why an edit
+    // was refused; placing with require_air refuses a target that is not air.
+    bool EditBlock(const glm::ivec3& block, BlockId new_id, bool require_air, std::string& reason);
+    // Tells the LFC service and the archive about this tick's edited chunks.
+    // Runs at the end of S1.
+    void CommitBlockEdits();
     // Schedule diagnostics on the threads that own the streamed and render data.
     // A positive delay counts down on gameplay ticks before scheduling both dumps.
     void RequestDebugDump(uint32_t delay_ticks = 0);
@@ -170,22 +198,39 @@ private:
 
     // --- Tick stages (TICK_PACING contract). ---
     // TickGameplay runs the simulation stages on the gameplay thread (or main,
-    // in bypass mode): S0→S1→S2→boundary→S4. The boundary transfers completed
-    // mesh commands to RenderThreadContext, whose command drain performs S3.
+    // in bypass mode): S0→S1→S1b→S2→boundary→S4. The boundary transfers
+    // completed mesh commands to RenderThreadContext, whose command drain
+    // performs S3.
     // physics_dt: physics step for this tick, clamped to [T, 2T] (or [T, T]
     // with r.physics.strict_tick). Game logic always advances exactly T.
     void TickGameplay(float physics_dt);
 
     // S0: chunk load/unload, registry Advance, active-set update. Single-thread.
     void StageS0_Registry();
-    // S1: gameplay tick (checkerboard). Stub.
+    // S1: gameplay tick (checkerboard), with the block edits at its start.
     void StageS1_Simulation();
+    // S1b: the chunk read stage. Queues this tick's mesh requests, registers
+    // the chunks the next mesh dispatches read, and has ChunkReadStage copy
+    // them. Runs after the edits, so a mesh of an edited chunk reads the
+    // edited blocks.
+    void StageS1b_ChunkReads();
     // S2: mesh rebuild + collision derivation. Parallel, drains dirty set.
     void StageS2_Derivation();
     // boundary: transfer completed mesh commands to the render thread.
     void StageBoundary();
-    // S4: loose physics, crosses into N+1. Stub.
+    // S4: builds the collision shapes queued by S2 within a time budget and
+    // casts the crosshair ray.
     void StageS4_LoosePhysics();
+
+    // S1b: moves the streamer's dirty set into the mesh queue and re-keys the
+    // queues once the camera moved by a chunk.
+    void QueueMeshRequests();
+    // S1b: walks the mesh queue nearest first and registers the chunk reads of
+    // the meshes that can be dispatched, until `budget` chunks wait for a copy.
+    void PlanMeshReads(size_t budget);
+    // The resident chunk of `coord` in the primary terrain shell, if any. The
+    // gameplay thread owns it: this is the object block edits change in place.
+    mi::TRef<ChunkData> ResidentChunk(const ChunkCoord& coord) const;
 
     // --- Rendering ---
     // Records one frame. Returns whether the scene was rendered; suspended
@@ -204,6 +249,9 @@ private:
     // Gameplay-thread side: merge the action events received since the last
     // tick. The local player's pose is never simulated here.
     void DrainPlayerActions();
+    // S1: the use button places grass in front of the block the crosshair
+    // points at, the attack button breaks that block.
+    void ApplyPlayerBlockEdits();
 
     // Latest player position for chunk streaming (S0/S2). Written by the frame
     // thread, read by the gameplay thread when the split model is active.
@@ -285,6 +333,27 @@ private:
         uint64_t lfc_exact_misses = 0;
         uint64_t lfc_lod_hits = 0;
         uint64_t lfc_generated_nodes = 0;
+        uint64_t physics_chunks = 0;
+        uint64_t physics_bodies = 0;
+        uint64_t physics_pending = 0;
+        uint64_t physics_unoptimized = 0;
+        uint64_t physics_slowest_chunk_us = 0;
+        uint64_t physics_slowest_shape_us = 0;
+        // Block edits since startup (EditBlock) and the last applied and the
+        // last refused one. A commit is one edited chunk handed to the LFC
+        // service and the archive by CommitBlockEdits; the edits of one tick on
+        // one chunk share it.
+        uint64_t block_edits_applied = 0;
+        uint64_t block_edits_rejected = 0;
+        uint64_t block_edit_commits = 0;
+        uint64_t last_block_edit_tick = 0;
+        std::string last_block_edit;
+        std::string last_block_edit_reject;
+        // Chunk copies: made in the last chunk read stage, waiting to be made,
+        // and made since startup.
+        uint64_t chunk_snapshots_published = 0;
+        uint64_t chunk_snapshots_pending = 0;
+        uint64_t chunk_snapshots_total = 0;
     };
     mutable std::mutex gameplay_debug_mutex_;
     GameplayDebugSnapshot gameplay_debug_snapshot_ {};
@@ -334,6 +403,12 @@ private:
     uint8_t lfc_root_level_ = 11;
     mutable std::mutex stream_position_mutex_;
     glm::dvec3 stream_position_ {};
+    // The player's view direction, published with the position.
+    glm::vec3 stream_view_forward_ {0.0f, 0.0f, -1.0f};
+    // The crosshair pick of the last gameplay tick. Written by the gameplay
+    // thread and read by commands from any thread.
+    mutable std::mutex pick_mutex_;
+    PlayerPickSnapshot pick_snapshot_ {};
 
     // Cross-thread command channels. main_to_gameplay is drained at the start
     // of every TickGameplay (gameplay thread, or main in bypass);
@@ -351,6 +426,9 @@ private:
     ShellId primary_terrain_shell_ = kInvalidShellId;
     mi::TRef<ChunkRegistry> chunk_registry_;
     mi::TRef<EventBus> event_bus_;
+    // Copies resident chunks for the workers that read them (mesh tasks, LFC
+    // units). Gameplay thread only; see StageS1b_ChunkReads.
+    mi::TRef<ChunkReadStage> chunk_reads_;
     mi::TRef<ChunkMeshingContext> meshing_context_;
     // The streaming driver: envelope maintenance, graceful unload, worldgen
     // harvest, dirty-set production. Extracted out so it can be driven headless
@@ -380,6 +458,8 @@ private:
     // Camera of the last mesh-priority refresh (kStreamRefreshDistance cadence).
     glm::vec3 mesh_key_camera_ {0.0f};
     bool has_mesh_key_camera_ = false;
+    // Chunk copies the last chunk read stage made.
+    uint64_t chunk_snapshots_last_ = 0;
     // Chunk and position the current tick streams around. Written once per
     // tick by TickGameplay so S0 and S2 agree.
     ChunkCoord stream_chunk_ {};
@@ -389,6 +469,26 @@ private:
     // the boundary to remove the renderer-side host record. Device residency
     // stays owned by the renderer; this only retires the host record.
     std::unordered_set<ChunkCoord, ChunkCoordHash> pending_removals_;
+
+    // --- Block collision geometry ---
+    // Static bodies built from the mesh results, for CPU ray queries (see
+    // physics/voxel_physics_world.h). Gameplay thread only. A mesh result
+    // harvested by S2 waits in pending_collision_ until S4 builds its shapes
+    // within the tick's budget; collision_queue_ orders the chunks near-first.
+    mi::TRef<VoxelPhysicsWorld> physics_;
+    std::unordered_map<ChunkCoord, std::shared_ptr<const VoxelMeshJobResult>, ChunkCoordHash> pending_collision_;
+    macromc::StreamWorkQueue<ChunkCoord> collision_queue_;
+
+    // --- Block edits ---
+    // The chunks edited in the current tick. Filled by EditBlock, emptied by
+    // CommitBlockEdits at the end of S1. Gameplay thread only.
+    std::unordered_set<ChunkCoord, ChunkCoordHash> tick_edited_chunks_;
+    uint64_t block_edits_applied_ = 0;
+    uint64_t block_edits_rejected_ = 0;
+    uint64_t block_edit_commits_ = 0;
+    uint64_t last_block_edit_tick_ = 0;
+    std::string last_block_edit_;
+    std::string last_block_edit_reject_;
 
     // The block registry is a global singleton; we hold a convenience pointer.
     BlockRegistry* block_registry_ = nullptr;

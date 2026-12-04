@@ -562,13 +562,13 @@ void DebugUi::DrawRendererTab(const DebugSnapshot& snapshot) {
         Row("empty", widgets::FormatCount(r.lfc_empty),
             "LFC nodes whose current data is valid and empty.");
         Row("raster", widgets::FormatCount(r.lfc_raster),
-            "LFC nodes that the raster selection of this frame uses.");
+            "LFC nodes of the raster cut that this frame draws.");
         Row("ray tracing", widgets::FormatCount(r.lfc_rt),
-            "LFC nodes that the ray tracing selection of this frame uses.");
-        Row("fallbacks", std::format("{} raster, {} ray tracing",
-                                     widgets::FormatCount(r.lfc_raster_fallback),
-                                     widgets::FormatCount(r.lfc_rt_fallback)),
-            "Selected nodes that are not ready and show an ancestor instead.");
+            "LFC nodes of the ray tracing cut that this frame traces.");
+        Row("holes", std::format("{} raster, {} ray tracing",
+                                 widgets::FormatCount(r.lfc_raster_unresolved),
+                                 widgets::FormatCount(r.lfc_rt_unresolved)),
+            "Cut nodes that have no drawable version yet.");
         Row("occluded", widgets::FormatCount(r.lfc_raster_occluded),
             "Raster nodes that the depth test of the previous frame hid.");
         Row("requests pending", widgets::FormatCount(r.lfc_pending_requests),

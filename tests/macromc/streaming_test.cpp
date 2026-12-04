@@ -28,6 +28,7 @@
 #include "meshing/chunk_meshing_context.h"
 #include "meshing/types.h"
 #include "profiler/profiler.h"
+#include "world/chunk_read_stage.h"
 #include "world/chunk_registry.h"
 #include "world/chunk_data.h"
 #include "world/chunk_coord.h"
@@ -113,7 +114,14 @@ protected:
         primary_terrain_shell_ = terrain_shell ? terrain_shell->GetId() : kInvalidShellId;
 
         registry_ = mi::Create<ChunkRegistry>();
-        ctx_ = ChunkMeshingContext::Create(GetGlobalBlockRegistry());
+        // Workers read copies of the chunks. The stage takes them from the
+        // terrain shell, as in the app.
+        reads_ = mi::Create<ChunkReadStage>(
+            [this](const ChunkCoord& coord) -> mi::TRef<ChunkData> {
+                auto shell = world_->GetShell(primary_terrain_shell_);
+                return shell ? shell->GetChunk(coord) : nullptr;
+            });
+        ctx_ = ChunkMeshingContext::Create(GetGlobalBlockRegistry(), reads_.Raw());
 
         // Wire worldgens (same adapter pattern as MacroMCApp::InitWorldSubsystems).
         macromc::WorldShellData* null_shell = nullptr;
@@ -171,11 +179,47 @@ protected:
         profiler_ = nullptr;
         streamer_ = nullptr;
         ctx_ = nullptr;
+        reads_ = nullptr;
         registry_ = nullptr;  // drops non-owning ChunkData* refs
         world_ = nullptr;     // releases the owning TRef<ChunkData> storage
         mi::TaskGraph::DestroySingleton();
         mi::GetInfra().Shutdown();
         mi::DestroyInfra();
+    }
+
+    // S1b and S2 (replica), as the app runs them: register the ready chunks of
+    // `dirty`, have the chunk read stage copy them and their registered face
+    // neighbours, then start the mesh of each one whose neighbourhood is
+    // complete. Requests that wait stay in `dirty`; `started` collects the
+    // chunks whose mesh was started.
+    std::vector<mi::TaskRef> MeshDirty(std::unordered_set<ChunkCoord, ChunkCoordHash>& dirty,
+                                       ChunkCoord camera_chunk,
+                                       std::unordered_set<ChunkCoord, ChunkCoordHash>* started = nullptr) {
+        const glm::vec3 camera(ChunkCoordToBlockOrigin(camera_chunk)
+                               + glm::ivec3(kChunkSizeX / 2, kChunkSizeY / 2, kChunkSizeZ / 2));
+        for (auto it = dirty.begin(); it != dirty.end();) {
+            const ChunkCoord coord = *it;
+            if (!registry_->Find(coord)) {
+                it = dirty.erase(it);
+                continue;
+            }
+            ctx_->RegisterChunk(coord);
+            ctx_->RequestChunkReads(coord);
+            ++it;
+        }
+        reads_->Publish(camera, 4096);
+        std::vector<mi::TaskRef> tasks;
+        for (auto it = dirty.begin(); it != dirty.end();) {
+            auto task = ctx_->RequestMesh(*it, camera);
+            if (task) {
+                tasks.push_back(task);
+                if (started) started->insert(*it);
+                it = dirty.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        return tasks;
     }
 
     // Helper: fully drain worldgen for the current camera position and return
@@ -200,6 +244,7 @@ protected:
     mi::TRef<WorldData> world_;
     ShellId primary_terrain_shell_ = kInvalidShellId;
     mi::TRef<ChunkRegistry> registry_;
+    mi::TRef<ChunkReadStage> reads_;
     mi::TRef<ChunkMeshingContext> ctx_;
     mi::TRef<ChunkStreamer> streamer_;
     mi::TRef<Profiler> profiler_;
@@ -577,6 +622,116 @@ TEST_F(StreamingStressTest, ConsumeDirtySetDrainsUntilNextHarvest) {
 }
 
 // ============================================================================
+// 5b. A block edit marks its chunk, and a face neighbour on whose shared face
+//     the block lies. Edge and corner neighbours share no face with the block.
+// ============================================================================
+TEST_F(StreamingStressTest, BlockEditMarksTheChunkAndTheTouchedFaceNeighbourDirty) {
+    last_cam_ = {0, 2, 0};
+    RunTicksAndDrain(*streamer_, *registry_, *ctx_, last_cam_, 2);
+    ASSERT_TRUE(streamer_->ConsumeDirtySet().empty());
+
+    const ChunkCoord centre{1, 2, 0};
+    const ChunkCoord plus_x{2, 2, 0};
+    const ChunkCoord minus_x{0, 2, 0};
+    const ChunkCoord below{1, 1, 0};
+    const ChunkCoord minus_z{1, 2, -1};
+    ASSERT_TRUE(registry_->Find(centre));
+    ASSERT_TRUE(registry_->Find(plus_x));
+
+    // A block in the interior of the chunk.
+    streamer_->MarkBlockEdited(glm::ivec3{1 * static_cast<int>(kChunkSizeX) + 5,
+                                          2 * static_cast<int>(kChunkSizeY) + 5, 5});
+    auto dirty = streamer_->ConsumeDirtySet();
+    ASSERT_EQ(dirty.size(), 1u);
+    EXPECT_EQ(dirty.count(centre), 1u);
+
+    // A block on the +x face: the chunk and its +x neighbour.
+    streamer_->MarkBlockEdited(glm::ivec3{1 * static_cast<int>(kChunkSizeX) + 31,
+                                          2 * static_cast<int>(kChunkSizeY) + 5, 5});
+    dirty = streamer_->ConsumeDirtySet();
+    ASSERT_EQ(dirty.size(), 2u);
+    EXPECT_EQ(dirty.count(centre), 1u);
+    EXPECT_EQ(dirty.count(plus_x), 1u);
+
+    // The corner block at local (0, 0, 0): the -x, -y and -z neighbours share
+    // a face with it.
+    streamer_->MarkBlockEdited(glm::ivec3{1 * static_cast<int>(kChunkSizeX),
+                                          2 * static_cast<int>(kChunkSizeY), 0});
+    dirty = streamer_->ConsumeDirtySet();
+    ASSERT_EQ(dirty.size(), 4u);
+    EXPECT_EQ(dirty.count(centre), 1u);
+    EXPECT_EQ(dirty.count(minus_x), 1u);
+    EXPECT_EQ(dirty.count(below), 1u);
+    EXPECT_EQ(dirty.count(minus_z), 1u);
+}
+
+// ============================================================================
+// 5c. After an edit the re-mesh reads the edited chunk: the resident object
+//     stays the same, the new mesh has the placed block, and a copy taken
+//     before the edit keeps the old blocks.
+// ============================================================================
+TEST_F(StreamingStressTest, EditedChunkRemeshesFromTheEditedChunk) {
+    last_cam_ = {0, 2, 0};
+    auto dirty = RunTicksAndDrain(*streamer_, *registry_, *ctx_, last_cam_, 2);
+    const ChunkCoord coord{0, 2, 0};
+    ASSERT_TRUE(dirty.count(coord));
+
+    std::vector<mi::TaskRef> mesh_tasks;
+    for (int pass = 0; pass < 2; ++pass) {
+        auto tasks = MeshDirty(dirty, last_cam_);
+        mesh_tasks.insert(mesh_tasks.end(), tasks.begin(), tasks.end());
+    }
+    mi::TaskGraph::Get().WaitForTasks(mesh_tasks);
+    auto first = ctx_->GetResult(coord);
+    ASSERT_TRUE(first);
+
+    // A copy of the chunk before the edit, as a worker dispatched earlier
+    // holds one.
+    const mi::TRef<ChunkData> before = reads_->Acquire(coord);
+    ASSERT_TRUE(before);
+
+    // The edit, as S1 performs it: the resident chunk changes in place.
+    const glm::ivec3 block{16, 2 * static_cast<int>(kChunkSizeY) + 60, 16};
+    const glm::ivec3 local = BlockWorldToLocal(block);
+    auto shell = world_->GetShell(primary_terrain_shell_);
+    const mi::TRef<ChunkData> chunk = shell->GetChunk(coord);
+    ASSERT_TRUE(chunk);
+    ASSERT_EQ(chunk->GetBlockId(local.x, local.y, local.z), kAirBlockId);
+    chunk->SetBlock(local.x, local.y, local.z, BuiltinBlocks::kGrassId);
+    streamer_->MarkBlockEdited(block);
+    dirty = streamer_->ConsumeDirtySet();
+    ASSERT_EQ(dirty.size(), 1u);
+
+    // The copy of the edited chunk is stale until the next chunk read stage.
+    EXPECT_FALSE(reads_->Acquire(coord));
+    const auto tasks = MeshDirty(dirty, last_cam_);
+    ASSERT_EQ(tasks.size(), 1u);
+    mi::TaskGraph::Get().WaitForTasks(tasks);
+    auto second = ctx_->GetResult(coord);
+    ASSERT_TRUE(second);
+
+    // The subchunk of the placed block had no triangles and now has the six
+    // faces of a block surrounded by air.
+    const uint8_t subchunk = ChunkLocalToSubChunkIndex(local.x, local.y, local.z);
+    ASSERT_EQ(before->GetSubChunk(subchunk).GetState(), SubChunkState::kEmpty);
+    EXPECT_TRUE(first->subchunk_meshes[subchunk].IsEmpty());
+    EXPECT_EQ(second->subchunk_meshes[subchunk].GetTriangleCount(), 12u);
+    EXPECT_EQ(second->GetTotalTriangleCount(), first->GetTotalTriangleCount() + 12u);
+
+    // The object in the registry is the one that was edited. The copy taken
+    // before the edit still has the old blocks; the current copy has the new
+    // one.
+    EXPECT_EQ(registry_->Find(coord), chunk.Raw());
+    EXPECT_EQ(shell->GetChunk(coord).Raw(), chunk.Raw());
+    EXPECT_EQ(chunk->GetBlockId(local.x, local.y, local.z), BuiltinBlocks::kGrassId);
+    EXPECT_EQ(before->GetBlockId(local.x, local.y, local.z), kAirBlockId);
+    const mi::TRef<ChunkData> after = reads_->Acquire(coord);
+    ASSERT_TRUE(after);
+    EXPECT_NE(after.Raw(), before.Raw());
+    EXPECT_EQ(after->GetBlockId(local.x, local.y, local.z), BuiltinBlocks::kGrassId);
+}
+
+// ============================================================================
 // 6. S2→S3 pipeline: dirty chunks get meshed (S2), and the results can be
 //    polled via GetResult (S3). This mirrors the app's StageS2/StageS3 logic
 //    but drives it through the public meshing-context API, verifying that a
@@ -590,38 +745,15 @@ TEST_F(StreamingStressTest, S3PollsCompletedMeshesFromS2) {
     auto dirty = RunTicksAndDrain(*streamer_, *registry_, *ctx_, last_cam_, 2);
     ASSERT_FALSE(dirty.empty());
 
-    // S2 (replica): register + request mesh for each dirty chunk, track coords.
-    // Find() returns a non-owning presence check; the owning TRef lease for the
-    // meshing context comes from WorldShellData (the sole owner).
+    // S1b and S2 (replica): register each ready chunk, let the chunk read stage
+    // copy it, and let RequestMesh defer it until all six in-world face
+    // neighbors are registered. Deferred requests persist into the next pass
+    // rather than being dispatched with a partial neighborhood.
     std::unordered_set<ChunkCoord, ChunkCoordHash> in_flight;
     std::vector<mi::TaskRef> mesh_tasks;
-    auto shell = world_->GetShell(primary_terrain_shell_);
-    // Match the app: register each ready chunk, then let RequestMesh defer it
-    // until all six in-world face neighbors are registered. Deferred requests
-    // persist into the next S2 pass rather than being dispatched with a partial
-    // neighborhood.
     for (int pass = 0; pass < 2; ++pass) {
-        for (auto it = dirty.begin(); it != dirty.end();) {
-            const ChunkCoord coord = *it;
-            if (!registry_->Find(coord)) {
-                it = dirty.erase(it);
-                continue;
-            }
-            auto chunk = shell ? shell->GetChunk(coord) : nullptr;
-            if (!chunk) {
-                it = dirty.erase(it);
-                continue;
-            }
-            ctx_->RegisterChunk(coord, chunk);
-            auto task = ctx_->RequestMesh(coord, last_cam_);
-            if (!task) {
-                ++it;
-                continue;
-            }
-            mesh_tasks.push_back(task);
-            in_flight.insert(coord);
-            it = dirty.erase(it);
-        }
+        auto tasks = MeshDirty(dirty, last_cam_, &in_flight);
+        mesh_tasks.insert(mesh_tasks.end(), tasks.begin(), tasks.end());
     }
     ASSERT_FALSE(in_flight.empty());
 

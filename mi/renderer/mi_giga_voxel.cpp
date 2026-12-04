@@ -1131,27 +1131,6 @@ void GigaVoxel::RemoveChunk(GigaVoxelChunkId id) {
     SetDirty();
 }
 
-void GigaVoxel::ClearAllChunks() {
-    ClearLFCNodes();
-    for (auto & [id, record] : chunk_records_) {
-        RetireDevicePayload(id, record);
-        record.pending = {};
-        record.upload = {};
-        host_cache_.Invalidate(GigaVoxelHostCacheKey::Exact(id));
-    }
-    chunk_records_.clear();
-    chunk_handles_.clear();
-    hot_chunk_count_ = 0;
-    chunk_blas_dirty_.clear();
-    chunk_partitions_.clear();
-    tfc_partition_groups_.clear();
-    aabb_ = AABB::Empty();
-    aabb_dirty_ = false;
-    UpdateStreamingStats();
-    BumpInstancesRevision();
-    SetDirty();
-}
-
 void GigaVoxel::BuildDirtyChunkBLAS_Async(DeviceBindlessResourceAllocator * alloc, RHICommandQueueGraphics & queue,
                                           RendererViewCpuProfile * cpu_profile) {
 
@@ -1276,7 +1255,7 @@ void GigaVoxel::BuildDirtyChunkBLAS_Async(DeviceBindlessResourceAllocator * allo
             // The BLAS makes the node ready for the RT coverage.
             MarkRTInstanceDirty(id);
             if (FindLFCNode(id)) {
-                lfc_debug_selection_dirty_ = true;
+                lfc_debug_lists_dirty_ = true;
                 if (const auto key = lfc_id_to_key_.find(id); key != lfc_id_to_key_.end()) {
                     SyncLFCNodeStats(key->second);
                     // A node the RT cut publishes starts drawing now.
@@ -1293,7 +1272,7 @@ void GigaVoxel::BuildDirtyChunkBLAS_Async(DeviceBindlessResourceAllocator * allo
     }
     chunk_blas_dirty_.clear();
     // Only BLASes participating in an RT coverage set invalidate the cached
-    // instances. Raster-only LFC uploads and fallback changes stay out of PTLAS.
+    // instances. Raster-only LFC uploads and raster cut changes stay out of PTLAS.
     if (regular_rt_changed) BumpInstancesRevision();
     SetDirty(false);
 }

@@ -73,13 +73,19 @@ mi::TRef<GigaVoxelInstance> CreateGigaVoxelBringUp(
     }
 
     // 3. Mesh every registered chunk through the neighbor-aware context.
-    //    The viewer's TaskGraph runs with 0 worker threads, so RequestMesh
-    //    executes synchronously on the current thread; WaitForTask is a no-op
-    //    but keeps the pattern explicit.
-    auto ctx = ChunkMeshingContext::Create(MACROMC_REGISTRY_NAMESPACE::GetGlobalBlockRegistry());
+    //    The mesh tasks read copies that the chunk read stage makes of the
+    //    shell. The viewer's TaskGraph runs with 0 worker threads, so
+    //    RequestMesh executes synchronously on the current thread; WaitForTask is a
+    //    no-op but keeps the pattern explicit.
+    auto reads = mi::Create<ChunkReadStage>(
+        [&shell](const ChunkCoord & coord) { return shell->GetChunk(coord); });
+    auto ctx = ChunkMeshingContext::Create(MACROMC_REGISTRY_NAMESPACE::GetGlobalBlockRegistry(), reads.Raw());
     for (const auto & [coord, chunk] : shell->GetAllChunks()) {
-        ctx->RegisterChunk(coord, chunk);
+        ctx->RegisterChunk(coord);
+        ctx->RequestChunkReads(coord);
     }
+    // Every chunk of the scene is copied before the first mesh reads one.
+    reads->Publish(glm::vec3(0.0f), shell->GetChunkCount() + 1);
     for (const auto & [coord, chunk] : shell->GetAllChunks()) {
         if (coord.y >= kBringUpChunkCountY ||
             coord.x < -kBringUpChunkRadius || coord.x > kBringUpChunkRadius ||
@@ -216,7 +222,6 @@ mi::TRef<GigaVoxelInstance> CreateGigaVoxelLFCTest(
     config.rt_split_distances[2] = 100.0f;
     config.rt_split_distances[1] = 50.0f;
     config.raster_hysteresis = config.rt_hysteresis = 12.0f;
-    config.residency_margin = 64.0f;
     gv->SetLFCStreamingConfig(config);
 
     const auto add_node = [&](GigaVoxelLFCNodeKey key, uint32_t child_mask,

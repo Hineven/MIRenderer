@@ -312,8 +312,8 @@ void ViewerZmqServer::AppendApplicationRpcHandlers(std::vector<RpcHandler>& tabl
                     {"registered_nodes", stats.registered_nodes}, {"host_nodes", stats.host_nodes},
                     {"uploading_nodes", stats.uploading_nodes}, {"resident_nodes", stats.resident_nodes},
                     {"raster_nodes", stats.raster_nodes}, {"rt_nodes", stats.rt_nodes},
-                    {"raster_fallback_nodes", stats.raster_fallback_nodes},
-                    {"rt_fallback_nodes", stats.rt_fallback_nodes}, {"pending_requests", stats.pending_requests},
+                    {"raster_unresolved_nodes", stats.raster_unresolved_nodes},
+                    {"rt_unresolved_nodes", stats.rt_unresolved_nodes}, {"pending_requests", stats.pending_requests},
                     {"payload_requests_emitted", stats.payload_requests_emitted},
                     {"host_bytes", stats.host_bytes}, {"resident_bytes", stats.resident_bytes},
                     {"pending_bytes", stats.pending_bytes}, {"rt_instances_revision", stats.rt_instances_revision},
@@ -329,15 +329,15 @@ void ViewerZmqServer::AppendApplicationRpcHandlers(std::vector<RpcHandler>& tabl
                         {"blas_restored_bytes", cache.blas_restored_bytes},
                         {"pending_downloads", cache.pending_downloads}
                     }},
-                    {"raster_selection", selection_to_json(gv->GetLFCRasterSelection())},
-                    {"rt_selection", selection_to_json(gv->GetLFCRTSelection())}
+                    {"raster_visible", selection_to_json(gv->GetLFCRasterVisible())},
+                    {"rt_visible", selection_to_json(gv->GetLFCRTVisible())}
                 });
             }
             return RpcOutcome::Ok({{"assets", std::move(assets)}});
         }
     });
     table.push_back({
-        "evict_gigavoxel_lfc_host", "Drop one LFC host mesh to exercise parent fallback and request feedback.",
+        "evict_gigavoxel_lfc_host", "Drop one LFC host mesh; a node that still needs it requests it again.",
         "level: int; x: int; y: int; z: int",
         [this, no_viewer](const json& args) -> RpcOutcome {
             if (!viewer_ || !viewer_->scene_) return no_viewer();

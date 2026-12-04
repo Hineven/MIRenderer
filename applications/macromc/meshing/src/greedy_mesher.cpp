@@ -60,10 +60,10 @@ bool GreedyMesher::HidesFace(BlockId owner, BlockId front, BlockFace front_face,
     return def && def->mergeable && front == owner;
 }
 
-bool GreedyMesher::IsDrawnOpaque(BlockId block_id, BlockFace face, bool masked_opaque) const {
+BlockClass GreedyMesher::GetMeshClass(BlockId block_id, bool masked_opaque) const {
     const BlockDefinition* def = registry_.GetDefinition(block_id);
-    if (masked_opaque && def && def->alpha_mask) return true;
-    return registry_.IsBlockOpaque(block_id, face);
+    const BlockClass block_class = def ? def->block_class : BlockClass::kOpaque;
+    return masked_opaque && block_class == BlockClass::kMaskedSolid ? BlockClass::kOpaque : block_class;
 }
 
 bool GreedyMesher::IsRenderable(BlockId block_id) const {
@@ -74,12 +74,13 @@ bool GreedyMesher::IsRenderable(BlockId block_id) const {
 }
 
 namespace {
-// Which block owns a visible face of the mask, and the atlas tile the face
-// shows. Cells merge into one quad only when both agree. kAirBlockId (0) as
-// the owner means no face.
+// Which block owns a visible face of the mask, the atlas tile the face shows
+// and the class its triangles belong to. Cells merge into one quad only when
+// all three agree. kAirBlockId (0) as the owner means no face.
 struct MaskEntry {
     BlockId owner = kAirBlockId;
     uint32_t texture = 0;
+    BlockClass mesh_class = BlockClass::kOpaque;
 
     bool operator==(const MaskEntry&) const = default;
 };
@@ -190,18 +191,21 @@ void GreedyMesher::MeshSubChunk(const ChunkData& chunk,
     }};
 
     std::unordered_map<uint32_t, uint32_t> weld_map;
+    MeshSink sink {out_mesh, {}};
     for (const auto& ax : kAxes) {
         MeshFaceDirection(chunk, source, ax.d, ax.u, ax.v,
                           subchunk_origin[ax.u], kUnit,
                           subchunk_origin[ax.v], kUnit,
                           subchunk_origin[ax.d], kUnit,
-                          +1, masked_opaque, weld_map, out_mesh);
+                          +1, masked_opaque, weld_map, sink);
         MeshFaceDirection(chunk, source, ax.d, ax.u, ax.v,
                           subchunk_origin[ax.u], kUnit,
                           subchunk_origin[ax.v], kUnit,
                           subchunk_origin[ax.d], kUnit,
-                          -1, masked_opaque, weld_map, out_mesh);
+                          -1, masked_opaque, weld_map, sink);
     }
+
+    GroupTrianglesByClass(sink);
 
     assert(out_mesh.triangle_materials.size() == out_mesh.indices.size() / 3
            && "triangle material table must be parallel to the index buffer");
@@ -213,7 +217,6 @@ void GreedyMesher::MeshChunk(const ChunkData& chunk,
                              VoxelMesh& out_mesh) const {
     (void) chunk_coord;
     out_mesh.Clear();
-    out_mesh.opaque = true;
     const bool masked_opaque = masked_blocks_ == GreedyMaskedBlockMode::kOpaque;
 
     struct Axis { int d, u, v; };
@@ -224,6 +227,7 @@ void GreedyMesher::MeshChunk(const ChunkData& chunk,
     }};
 
     std::unordered_map<uint32_t, uint32_t> weld_map;
+    MeshSink sink {out_mesh, {}};
     const auto axis_count = [](int axis) -> int {
         if (axis == 0) return static_cast<int>(kChunkSizeX);
         if (axis == 1) return static_cast<int>(kChunkSizeY);
@@ -232,14 +236,55 @@ void GreedyMesher::MeshChunk(const ChunkData& chunk,
     for (const auto& ax : kAxes) {
         MeshFaceDirection(chunk, source, ax.d, ax.u, ax.v,
                           0, axis_count(ax.u), 0, axis_count(ax.v), 0, axis_count(ax.d),
-                          +1, masked_opaque, weld_map, out_mesh);
+                          +1, masked_opaque, weld_map, sink);
         MeshFaceDirection(chunk, source, ax.d, ax.u, ax.v,
                           0, axis_count(ax.u), 0, axis_count(ax.v), 0, axis_count(ax.d),
-                          -1, masked_opaque, weld_map, out_mesh);
+                          -1, masked_opaque, weld_map, sink);
     }
+
+    GroupTrianglesByClass(sink);
 
     assert(out_mesh.triangle_materials.size() == out_mesh.indices.size() / 3
            && "triangle material table must be parallel to the index buffer");
+}
+
+void GreedyMesher::GroupTrianglesByClass(MeshSink& sink) {
+    VoxelMesh& mesh = sink.mesh;
+    constexpr int kClassCount = static_cast<int>(BlockClass::kCount);
+    const size_t triangle_count = sink.triangle_classes.size();
+
+    // Counting sort: first[c] is where the triangles of class c start.
+    uint32_t first[kClassCount + 1] = {};
+    for (const uint8_t cls : sink.triangle_classes) {
+        assert(cls < kClassCount);
+        ++first[cls + 1];
+    }
+    for (int c = 0; c < kClassCount; ++c) {
+        first[c + 1] += first[c];
+        mesh.triangle_class_counts[c] = first[c + 1] - first[c];
+    }
+    // Only an opaque block draws fully opaque.
+    mesh.opaque = first[1] == triangle_count;
+
+    if (std::is_sorted(sink.triangle_classes.begin(), sink.triangle_classes.end())) {
+        sink.triangle_classes.clear();
+        return;
+    }
+
+    uint32_t cursor[kClassCount];
+    std::copy(first, first + kClassCount, cursor);
+    std::vector<uint32_t> indices(mesh.indices.size());
+    std::vector<uint32_t> materials(mesh.triangle_materials.size());
+    for (size_t t = 0; t < triangle_count; ++t) {
+        const size_t dst = cursor[sink.triangle_classes[t]]++;
+        indices[dst * 3] = mesh.indices[t * 3];
+        indices[dst * 3 + 1] = mesh.indices[t * 3 + 1];
+        indices[dst * 3 + 2] = mesh.indices[t * 3 + 2];
+        materials[dst] = mesh.triangle_materials[t];
+    }
+    mesh.indices = std::move(indices);
+    mesh.triangle_materials = std::move(materials);
+    sink.triangle_classes.clear();
 }
 
 void GreedyMesher::MeshFaceDirection(const ChunkData& chunk,
@@ -251,7 +296,7 @@ void GreedyMesher::MeshFaceDirection(const ChunkData& chunk,
                                      int8_t normal_sign,
                                      bool masked_opaque,
                                      std::unordered_map<uint32_t, uint32_t>& weld_map,
-                                     VoxelMesh& out_mesh) const {
+                                     MeshSink& sink) const {
     // One sweep layer at a time over the (u,v) transverse plane; visibility
     // rule as documented on the class. Within-chunk neighbors (including
     // across subchunk boundaries) query the chunk; out-of-chunk neighbors go
@@ -315,6 +360,7 @@ void GreedyMesher::MeshFaceDirection(const ChunkData& chunk,
                 if (HidesFace(owner.id, front_id, neighbor_face, masked_opaque)) continue;
                 me.owner = owner.id;
                 me.texture = GetTextureIndex(owner.id, owner.state, owner_face);
+                me.mesh_class = GetMeshClass(owner.id, masked_opaque);
             }
         }
 
@@ -327,9 +373,6 @@ void GreedyMesher::MeshFaceDirection(const ChunkData& chunk,
                 if (merged[cell]) continue;
                 const MaskEntry entry = mask[cell];
                 if (entry.owner == kAirBlockId) continue;
-                if (!IsDrawnOpaque(entry.owner, owner_face, masked_opaque)) {
-                    out_mesh.opaque = false;
-                }
 
                 int w = 1;
                 while (iv + w < n_v) {
@@ -369,8 +412,8 @@ void GreedyMesher::MeshFaceDirection(const ChunkData& chunk,
                     const uint32_t key = PackWeldKey(p);
                     auto it = weld_map.find(key);
                     if (it != weld_map.end()) return it->second;
-                    const uint32_t idx = static_cast<uint32_t>(out_mesh.vertices.size());
-                    out_mesh.vertices.emplace_back(glm::vec3(p));
+                    const uint32_t idx = static_cast<uint32_t>(sink.mesh.vertices.size());
+                    sink.mesh.vertices.emplace_back(glm::vec3(p));
                     weld_map.emplace(key, idx);
                     return idx;
                 };
@@ -384,11 +427,13 @@ void GreedyMesher::MeshFaceDirection(const ChunkData& chunk,
                 // d == Y; flip when it disagrees with the face normal
                 // (normal_sign * axis[d]).
                 const bool flip_winding = (d == 1) ? (normal_sign > 0) : (normal_sign < 0);
+                const uint8_t mesh_class = static_cast<uint8_t>(entry.mesh_class);
                 auto emit = [&](uint32_t a, uint32_t b, uint32_t c) {
-                    out_mesh.indices.push_back(a);
-                    out_mesh.indices.push_back(b);
-                    out_mesh.indices.push_back(c);
-                    out_mesh.triangle_materials.push_back(tex);
+                    sink.mesh.indices.push_back(a);
+                    sink.mesh.indices.push_back(b);
+                    sink.mesh.indices.push_back(c);
+                    sink.mesh.triangle_materials.push_back(tex);
+                    sink.triangle_classes.push_back(mesh_class);
                 };
                 if (!flip_winding) {
                     emit(i00, i10, i11);

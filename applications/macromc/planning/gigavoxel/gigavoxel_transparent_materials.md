@@ -239,3 +239,11 @@ TFC 保留非 opaque 渲染是 2026-11-26 定的，和第 4 节「TFC 的 semi-t
 - **三角形粒度的拆分是候选方案，没有实施。** 做法是把子块的索引段排成前 opaque、后非 opaque，混合子块出两条 draw 指令。约束是 `SV_PrimitiveID` 从本次 draw 的起点计数，而 payload 和解码把它当作子块内的序号，现在成立是因为每条 draw 恰好画满一个子块；只画一段时每条 draw 要带一个起始三角形的偏移，每条 draw 的头部是 uint4，第 4 个分量空着。
 - **半透明混合没有做。** 第 5.1 节的排序和 forward pass 都还没有，水走第二组管线，按不透明写入。关闭背面剔除后，水面从下面也能看到。
 - **占位内容。** `MacroTerrainWorldgen::GenerateOriginTree` 在世界原点的地面上生成一棵橡树。
+
+### 10.5 方块类 `BlockClass` 与三角形分段（2026-12-04）
+
+- `registry/types.h` 的 `BlockClass` 枚举现在有 `kOpaque`、`kMaskedSolid`、`kLiquid` 三个值，每种方块在 `BlockDefinition::block_class` 里声明一个。它同时决定三件事：meshing 把这个方块的面归到哪一段，它是否阻挡移动，哪些射线查询能碰到它。阻挡移动的类排在前面，`kSolidBlockClassMask` 是它们的集合，`BlocksMovement(cls)` 判断单个类。以后加草丛这类既不阻挡移动也不是液体的方块，加一个枚举值并声明即可。
+- 当前的声明：石头等默认是 `kOpaque`，橡树树叶是 `kMaskedSolid`，水是 `kLiquid`。
+- meshing：`VoxelMesh` 的三角形按类分段，顺序同枚举。`triangle_class_counts[kCount]` 是每类的三角形数，`GetTriangleCount(cls)` 和 `GetFirstTriangle(cls)` 给出一段的范围。`GreedyMesher` 在子块和整块两条路径的末尾做一次计数排序（`GroupTrianglesByClass`），`indices` 和 `triangle_materials` 一起重排，仍然平行。`opaque` 标志的含义不变，现在由计数推出：masked solid 和 liquid 的数量都是 0。`kOpaque` 模式（LFC）下树叶归入 `kOpaque` 段，水仍是 `kLiquid`。
+- 光栅不受影响，draw 仍按子块的 `opaque` 标志分组。10.4 里「三角形粒度的拆分」需要的索引段排序已经就位；真要拆 draw，还要处理那里说的 `SV_PrimitiveID` 偏移。
+- 物理是分段的第一个消费者（`applications/macromc/physics/`）：每个子块、每个有三角形的类建一个 Jolt `MeshShape`。阻挡移动的类放在一棵广相树里，其余的类共用另一棵，只有点名这些类的射线查询才访问它。水因此照常渲染，也参与点名液体的查询，但不进默认的拾取。

@@ -615,7 +615,6 @@ void RunLFCScenario(bool force_transfer_queue_fallback) {
     config.rt_split_distances.fill(0.0f);
     config.raster_node_screen_size = config.rt_node_screen_size = 0.0f;
     config.raster_hysteresis = config.rt_hysteresis = 0.0f;
-    config.residency_margin = 0.0f;
     config.host_budget_bytes = 4u << 20;
     config.device_budget_bytes = 4u << 20;
     config.max_uploads_per_frame = 8;
@@ -656,7 +655,6 @@ void RunLFCScenario(bool force_transfer_queue_fallback) {
     const auto * root_request = find_request(initial_requests, root);
     ASSERT_NE(root_request, nullptr);
     EXPECT_NE(root_request->reason_mask.flags & static_cast<uint32_t>(GigaVoxelLFCRequestReasonFlagBits::kRaster), 0u);
-    EXPECT_EQ(root_request->reason_mask.flags & static_cast<uint32_t>(GigaVoxelLFCRequestReasonFlagBits::kFallback), 0u);
     EXPECT_NE(root_request->reason_mask.flags & static_cast<uint32_t>(GigaVoxelLFCRequestReasonFlagBits::kRT), 0u);
     EXPECT_TRUE(root_request->needs_payload);
     for (const auto & child : children) {
@@ -678,15 +676,15 @@ void RunLFCScenario(bool force_transfer_queue_fallback) {
         return asset.GetLFCStreamingStats().resident_nodes == 3
             && harness.instance().GetPartitionedBLASInstances().size() == 3;
     })) << "LFC parent and off-axis nodes never became RT-ready";
-    EXPECT_TRUE(ContainsLFCKey(asset.GetLFCRasterSelection(), root));
-    EXPECT_TRUE(ContainsLFCKey(asset.GetLFCRTSelection(), negative));
-    EXPECT_EQ(asset.GetLFCStreamingStats().raster_fallback_nodes, 0u);
+    EXPECT_TRUE(ContainsLFCKey(asset.GetLFCRasterVisible(), root));
+    EXPECT_TRUE(ContainsLFCKey(asset.GetLFCRTVisible(), negative));
+    EXPECT_EQ(asset.GetLFCStreamingStats().raster_unresolved_nodes, 0u);
     const auto root_id = asset.GetLFCChunkId(root);
     ASSERT_NE(root_id, kInvalidGigaVoxelChunkId);
     harness.ExpectChunkMaterialMode(root_id, GIGA_VOXEL_MATERIAL_MODE_DIRECT_RGB8);
 
-    // A ready sibling withheld by parent fallback must not be evicted before
-    // the remaining siblings arrive, even when its own keep distance is zero.
+    // A ready child waits for its siblings until the parent splits. Its
+    // payload stays until then: the parent's request keeps the child required.
     ASSERT_EQ(asset.UploadLFC_Async(children[0], side_mesh), GigaVoxelUpdateResult::kSuccess);
     ASSERT_TRUE(harness.PumpUntil(kMaxWaitFrames, [&] {
         return asset.GetLFCStreamingStats().resident_nodes == 4;
@@ -694,10 +692,10 @@ void RunLFCScenario(bool force_transfer_queue_fallback) {
     harness.StepFrame();
     harness.StepFrame();
     EXPECT_TRUE(asset.GetChunkDebugInfo(asset.GetLFCChunkId(children[0])).device_valid);
-    EXPECT_TRUE(ContainsLFCKey(asset.GetLFCRasterSelection(), root));
+    EXPECT_TRUE(ContainsLFCKey(asset.GetLFCRasterVisible(), root));
 
     harness.StepFrame();
-    const auto rt_before = asset.GetLFCRTSelection();
+    const auto rt_before = asset.GetLFCRTVisible();
     const auto rt_revision_before = asset.GetLFCStreamingStats().rt_instances_revision;
     const auto regular_revision_before = asset.GetInstancesRevision();
     std::vector<uint32_t> instance_ids_before;
@@ -706,9 +704,9 @@ void RunLFCScenario(bool force_transfer_queue_fallback) {
 
     harness.view().camera_.direction = {-1.0f, 0.0f, 0.0f};
     harness.StepFrame();
-    EXPECT_TRUE(ContainsLFCKey(asset.GetLFCRasterSelection(), negative));
-    EXPECT_FALSE(ContainsLFCKey(asset.GetLFCRasterSelection(), positive));
-    EXPECT_EQ(asset.GetLFCRTSelection(), rt_before);
+    EXPECT_TRUE(ContainsLFCKey(asset.GetLFCRasterVisible(), negative));
+    EXPECT_FALSE(ContainsLFCKey(asset.GetLFCRasterVisible(), positive));
+    EXPECT_EQ(asset.GetLFCRTVisible(), rt_before);
     EXPECT_EQ(asset.GetLFCStreamingStats().rt_instances_revision, rt_revision_before);
     EXPECT_EQ(asset.GetInstancesRevision(), regular_revision_before);
     std::vector<uint32_t> instance_ids_after;
@@ -723,12 +721,12 @@ void RunLFCScenario(bool force_transfer_queue_fallback) {
         ASSERT_EQ(asset.UploadLFC_Async(children[i], mesh), GigaVoxelUpdateResult::kSuccess);
     }
     ASSERT_TRUE(harness.PumpUntil(kMaxWaitFrames, [&] {
-        return !ContainsLFCKey(asset.GetLFCRasterSelection(), root)
+        return !ContainsLFCKey(asset.GetLFCRasterVisible(), root)
             && std::ranges::all_of(children, [&](const auto & key) {
-                return ContainsLFCKey(asset.GetLFCRasterSelection(), key);
+                return ContainsLFCKey(asset.GetLFCRasterVisible(), key);
             });
     })) << "raster never refined the ready sibling group";
-    EXPECT_TRUE(ContainsLFCKey(asset.GetLFCRTSelection(), root));
+    EXPECT_TRUE(ContainsLFCKey(asset.GetLFCRTVisible(), root));
     EXPECT_EQ(harness.instance().GetPartitionedBLASInstances().size(), 3u);
     EXPECT_EQ(asset.GetLFCStreamingStats().pending_requests, 0u);
     // Ready nodes keep their activity reasons so the producer does not evict
@@ -783,7 +781,7 @@ void RunLFCScenario(bool force_transfer_queue_fallback) {
     // Host eviction requests a replacement host copy but does not remove the
     // device version that is already published.
     EXPECT_TRUE(asset.GetChunkDebugInfo(root_id).device_valid);
-    EXPECT_TRUE(ContainsLFCKey(asset.GetLFCRTSelection(), root));
+    EXPECT_TRUE(ContainsLFCKey(asset.GetLFCRTVisible(), root));
     ASSERT_TRUE(harness.PumpUntil(kMaxWaitFrames, [&] {
         const auto info = asset.GetChunkDebugInfo(root_id);
         return info.device_valid && info.device_revision == info.host_revision
@@ -812,7 +810,7 @@ void RunLFCScenario(bool force_transfer_queue_fallback) {
     ASSERT_TRUE(asset.RegisterLFCNode(root, root_desc));
     harness.StepFrame();
     EXPECT_TRUE(asset.GetChunkDebugInfo(root_id).device_valid);
-    EXPECT_TRUE(ContainsLFCKey(asset.GetLFCRTSelection(), root));
+    EXPECT_TRUE(ContainsLFCKey(asset.GetLFCRTVisible(), root));
     const auto revision_requests = asset.ConsumeLFCRequests();
     root_request = find_request(revision_requests, root);
     ASSERT_NE(root_request, nullptr);
@@ -850,7 +848,6 @@ void RunLFCUploadBacklogScenario(bool force_transfer_queue_fallback) {
     config.rt_split_distances.fill(0.0f);
     config.raster_node_screen_size = config.rt_node_screen_size = 0.0f;
     config.raster_hysteresis = config.rt_hysteresis = 0.0f;
-    config.residency_margin = 0.0f;
     config.host_budget_bytes = 4u << 20;
     config.device_budget_bytes = 4u << 20;
     config.max_uploads_per_frame = 1;
@@ -891,11 +888,11 @@ void RunLFCUploadBacklogScenario(bool force_transfer_queue_fallback) {
         max_starts_per_frame = std::max(max_starts_per_frame,
             asset.GetStreamingStats().uploads_started);
         return std::ranges::all_of(children, [&](const auto & key) {
-            return ContainsLFCKey(asset.GetLFCRasterSelection(), key);
+            return ContainsLFCKey(asset.GetLFCRasterVisible(), key);
         });
     })) << "raster never refined into the backlogged children";
     EXPECT_EQ(max_starts_per_frame, 1u);
-    EXPECT_FALSE(ContainsLFCKey(asset.GetLFCRasterSelection(), root));
+    EXPECT_FALSE(ContainsLFCKey(asset.GetLFCRasterVisible(), root));
     for (const auto & child : children) {
         EXPECT_TRUE(asset.GetChunkDebugInfo(asset.GetLFCChunkId(child)).device_valid);
     }
@@ -917,7 +914,6 @@ void RunLFCRequestBeforeRegistrationScenario(bool force_transfer_queue_fallback)
     config.rt_split_distances.fill(0.0f);
     config.raster_node_screen_size = config.rt_node_screen_size = 0.0f;
     config.raster_hysteresis = config.rt_hysteresis = 0.0f;
-    config.residency_margin = 0.0f;
     config.host_budget_bytes = 4u << 20;
     config.device_budget_bytes = 4u << 20;
     // One cut visit a frame: the parent visited in a tick is the one whose
@@ -959,7 +955,7 @@ void RunLFCRequestBeforeRegistrationScenario(bool force_transfer_queue_fallback)
     const auto all_children_selected = [&] {
         for (const auto & group : children) {
             for (const auto & child : group) {
-                if (!ContainsLFCKey(asset.GetLFCRasterSelection(), child)) return false;
+                if (!ContainsLFCKey(asset.GetLFCRasterVisible(), child)) return false;
             }
         }
         return true;
@@ -967,7 +963,7 @@ void RunLFCRequestBeforeRegistrationScenario(bool force_transfer_queue_fallback)
     ASSERT_TRUE(harness.PumpUntil(kMaxWaitFrames, all_children_selected))
         << "a parent never refined into children requested before their registration";
     for (const auto & parent : parents) {
-        EXPECT_FALSE(ContainsLFCKey(asset.GetLFCRasterSelection(), parent));
+        EXPECT_FALSE(ContainsLFCKey(asset.GetLFCRasterVisible(), parent));
     }
 }
 
@@ -1007,13 +1003,13 @@ void RunLFCRollingMaintenanceScenario(bool force_transfer_queue_fallback) {
     };
     const auto stats_consistent = [&] {
         const auto & stats = asset.GetLFCStreamingStats();
-        return stats.raster_nodes == asset.GetLFCRasterSelection().size()
-            && stats.rt_nodes == asset.GetLFCRTSelection().size()
+        return stats.raster_nodes == asset.GetLFCRasterVisible().size()
+            && stats.rt_nodes == asset.GetLFCRTVisible().size()
             && stats.raster_nodes == sum(stats.raster_by_level)
             && stats.rt_nodes == sum(stats.rt_by_level)
-            && stats.raster_fallback_nodes == asset.GetLFCRasterUnresolved().size()
-            && stats.rt_fallback_nodes == asset.GetLFCRTUnresolved().size()
-            && stats.raster_fallback_nodes == sum(stats.raster_unresolved_by_level);
+            && stats.raster_unresolved_nodes == asset.GetLFCRasterUnresolved().size()
+            && stats.rt_unresolved_nodes == asset.GetLFCRTUnresolved().size()
+            && stats.raster_unresolved_nodes == sum(stats.raster_unresolved_by_level);
     };
     // The frustum test of the renderer decides what the selection has to hold.
     // Both sides become one digit per leaf, in leaf order.
@@ -1036,7 +1032,7 @@ void RunLFCRollingMaintenanceScenario(bool force_transfer_queue_fallback) {
         return result;
     };
     const auto visible_now = [&] {
-        const auto & selection = asset.GetLFCRasterSelection();
+        const auto & selection = asset.GetLFCRasterVisible();
         std::string result;
         for (const auto & leaf : leaves) result.push_back(ContainsLFCKey(selection, leaf) ? '1' : '0');
         return result;
@@ -1084,7 +1080,6 @@ void RunLFCKnownEmptyChildScenario(bool force_transfer_queue_fallback) {
     config.rt_split_distances.fill(0.0f);
     config.raster_node_screen_size = config.rt_node_screen_size = 0.0f;
     config.raster_hysteresis = config.rt_hysteresis = 0.0f;
-    config.residency_margin = 0.0f;
     asset.SetLFCStreamingConfig(config);
     harness.view().camera_.position = {16.0f, 64.0f, -200.0f};
     harness.view().camera_.direction = {0.0f, 0.0f, 1.0f};
@@ -1110,20 +1105,20 @@ void RunLFCKnownEmptyChildScenario(bool force_transfer_queue_fallback) {
     ASSERT_TRUE(asset.RegisterLFCNode(known_empty, empty_desc));
 
     ASSERT_TRUE(harness.PumpUntil(kMaxWaitFrames, [&] {
-        return ContainsLFCKey(asset.GetLFCRasterSelection(), content);
+        return ContainsLFCKey(asset.GetLFCRasterVisible(), content);
     })) << "the parent never refined into its child with content";
-    EXPECT_EQ(asset.GetLFCRasterTargetSelection().size(), 1u);
-    EXPECT_FALSE(ContainsLFCKey(asset.GetLFCRasterSelection(), root));
+    EXPECT_EQ(asset.GetLFCRasterCut().size(), 1u);
+    EXPECT_FALSE(ContainsLFCKey(asset.GetLFCRasterVisible(), root));
     EXPECT_FALSE(asset.GetChunkDebugInfo(asset.GetLFCChunkId(known_empty)).device_valid);
 
     leaf_desc.non_empty = true;
     ASSERT_EQ(asset.UploadLFC_Async(known_empty, leaf_desc, MakeLFCHostMesh(MakeQuadChunk(2.0f, 0), 0x40C0C0)),
         GigaVoxelUpdateResult::kSuccess);
     ASSERT_TRUE(harness.PumpUntil(kMaxWaitFrames, [&] {
-        return ContainsLFCKey(asset.GetLFCRasterSelection(), known_empty);
+        return ContainsLFCKey(asset.GetLFCRasterVisible(), known_empty);
     })) << "a child that gained content under a refined parent never joined the cut";
-    EXPECT_EQ(asset.GetLFCRasterTargetSelection().size(), 2u);
-    EXPECT_FALSE(ContainsLFCKey(asset.GetLFCRasterSelection(), root));
+    EXPECT_EQ(asset.GetLFCRasterCut().size(), 2u);
+    EXPECT_FALSE(ContainsLFCKey(asset.GetLFCRasterVisible(), root));
 }
 
 // A parent whose mesh is empty and whose listed children all registered empty
@@ -1139,7 +1134,6 @@ void RunLFCEmptySubtreeScenario(bool force_transfer_queue_fallback) {
     config.rt_split_distances.fill(0.0f);
     config.raster_node_screen_size = config.rt_node_screen_size = 0.0f;
     config.raster_hysteresis = config.rt_hysteresis = 0.0f;
-    config.residency_margin = 0.0f;
     asset.SetLFCStreamingConfig(config);
     harness.view().camera_.position = {16.0f, 64.0f, -200.0f};
     harness.view().camera_.direction = {0.0f, 0.0f, 1.0f};
@@ -1169,17 +1163,17 @@ void RunLFCEmptySubtreeScenario(bool force_transfer_queue_fallback) {
     ASSERT_TRUE(asset.RegisterLFCNode(content, leaf_desc));
     ASSERT_TRUE(asset.RegisterLFCNode(other, leaf_desc));
 
-    ASSERT_TRUE(harness.PumpUntil(kMaxWaitFrames, [&] { return asset.GetLFCRasterTargetSelection().empty(); }))
+    ASSERT_TRUE(harness.PumpUntil(kMaxWaitFrames, [&] { return asset.GetLFCRasterCut().empty(); }))
         << "a parent without any content below itself never left the cut";
 
     leaf_desc.non_empty = true;
     ASSERT_EQ(asset.UploadLFC_Async(content, leaf_desc, MakeLFCHostMesh(MakeQuadChunk(1.0f, 0), 0x40C040)),
         GigaVoxelUpdateResult::kSuccess);
     ASSERT_TRUE(harness.PumpUntil(kMaxWaitFrames, [&] {
-        return ContainsLFCKey(asset.GetLFCRasterSelection(), content);
+        return ContainsLFCKey(asset.GetLFCRasterVisible(), content);
     })) << "content below an empty line never brought the line back into the cut";
-    EXPECT_FALSE(ContainsLFCKey(asset.GetLFCRasterSelection(), root));
-    EXPECT_EQ(asset.GetLFCRasterTargetSelection().size(), 1u);
+    EXPECT_FALSE(ContainsLFCKey(asset.GetLFCRasterVisible(), root));
+    EXPECT_EQ(asset.GetLFCRasterCut().size(), 1u);
 }
 
 void RunLFCExactCoverageWithoutLeafScenario(bool force_transfer_queue_fallback) {
@@ -1191,7 +1185,6 @@ void RunLFCExactCoverageWithoutLeafScenario(bool force_transfer_queue_fallback) 
     config.rt_split_distances.fill(0.0f);
     config.raster_node_screen_size = config.rt_node_screen_size = 0.0f;
     config.raster_hysteresis = config.rt_hysteresis = 0.0f;
-    config.residency_margin = 0.0f;
     asset.SetLFCStreamingConfig(config);
     harness.view().camera_.position = {140.0f, 32.0f, 16.0f};
     harness.view().camera_.direction = {-1.0f, 0.0f, 0.0f};
@@ -1221,8 +1214,8 @@ void RunLFCExactCoverageWithoutLeafScenario(bool force_transfer_queue_fallback) 
         const auto root_info = asset.GetChunkDebugInfo(asset.GetLFCChunkId(root));
         return exact_info.device_valid && root_info.device_valid
             && exact_info.representation == GigaVoxelChunkRepresentation::kTFC
-            && !ContainsLFCKey(asset.GetLFCRasterSelection(), root)
-            && !ContainsLFCKey(asset.GetLFCRTSelection(), root);
+            && !ContainsLFCKey(asset.GetLFCRasterVisible(), root)
+            && !ContainsLFCKey(asset.GetLFCRTVisible(), root);
     })) << "exact TFC without an LFC leaf did not suppress its LFC parent";
 }
 
@@ -1263,8 +1256,8 @@ void RunLFCEmptyVersionScenario(bool force_transfer_queue_fallback) {
     EXPECT_EQ(asset.GetLFCStreamingStats().host_nodes, 1u);
     EXPECT_EQ(asset.GetLFCStreamingStats().resident_nodes, 1u);
     EXPECT_EQ(asset.GetLFCStreamingStats().empty_nodes, 1u);
-    EXPECT_FALSE(ContainsLFCKey(asset.GetLFCRasterSelection(), leaf));
-    EXPECT_FALSE(ContainsLFCKey(asset.GetLFCRTSelection(), leaf));
+    EXPECT_FALSE(ContainsLFCKey(asset.GetLFCRasterVisible(), leaf));
+    EXPECT_FALSE(ContainsLFCKey(asset.GetLFCRTVisible(), leaf));
     ASSERT_EQ(asset.UploadLFC_Async(leaf, mesh), GigaVoxelUpdateResult::kSuccess);
     ASSERT_TRUE(harness.PumpUntil(kMaxWaitFrames, [&] {
         const auto info = asset.GetChunkDebugInfo(id);
@@ -1272,7 +1265,7 @@ void RunLFCEmptyVersionScenario(bool force_transfer_queue_fallback) {
             && info.device_revision == info.host_revision;
     }));
     harness.StepFrame();
-    EXPECT_TRUE(ContainsLFCKey(asset.GetLFCRasterSelection(), leaf));
+    EXPECT_TRUE(ContainsLFCKey(asset.GetLFCRasterVisible(), leaf));
 
     const auto before_stale = asset.GetChunkDebugInfo(id);
     auto stale_desc = desc;
@@ -1318,8 +1311,6 @@ void RunLFCDependencyRetentionScenario(bool force_transfer_queue_fallback) {
     config.rt_split_distances = config.raster_split_distances;
     config.raster_node_screen_size = config.rt_node_screen_size = 0.0f;
     config.raster_hysteresis = config.rt_hysteresis = 0.0f;
-    config.registration_grace_frames = 0;
-    config.residency_margin = 0.0f;
     asset.SetLFCStreamingConfig(config);
     harness.view().camera_.position = {-32.0f, 16.0f, 16.0f};
     harness.view().camera_.direction = {1.0f, 0.0f, 0.0f};
@@ -1347,11 +1338,11 @@ void RunLFCDependencyRetentionScenario(bool force_transfer_queue_fallback) {
     EXPECT_EQ(asset.GetLFCStreamingStats().resident_nodes, 1u);
     // The parent is refined. Its child with content is the whole cut: the
     // three registered empty children are satisfied without entering it.
-    EXPECT_EQ(asset.GetLFCRasterTargetSelection().size(), 1u);
-    EXPECT_EQ(asset.GetLFCRTTargetSelection().size(), 1u);
-    EXPECT_TRUE(ContainsLFCKey(asset.GetLFCRasterTargetSelection(), GetGigaVoxelLFCChildKey(root, 0)));
-    EXPECT_TRUE(asset.GetLFCRasterSelection().empty());
-    EXPECT_TRUE(asset.GetLFCRTSelection().empty());
+    EXPECT_EQ(asset.GetLFCRasterCut().size(), 1u);
+    EXPECT_EQ(asset.GetLFCRTCut().size(), 1u);
+    EXPECT_TRUE(ContainsLFCKey(asset.GetLFCRasterCut(), GetGigaVoxelLFCChildKey(root, 0)));
+    EXPECT_TRUE(asset.GetLFCRasterVisible().empty());
+    EXPECT_TRUE(asset.GetLFCRTVisible().empty());
     EXPECT_TRUE(asset.GetChunkDebugInfo(asset.GetLFCChunkId(root)).valid);
     EXPECT_EQ(asset.GetLFCDeviceWorkingChunkSet().size(), 1u);
     for (uint32_t index = 0; index < 4; ++index) {
@@ -1376,7 +1367,6 @@ void RunLFCRequestAfterRegistrationScenario(bool force_transfer_queue_fallback) 
     config.rt_split_distances.fill(0.0f);
     config.raster_node_screen_size = config.rt_node_screen_size = 0.0f;
     config.raster_hysteresis = config.rt_hysteresis = 0.0f;
-    config.residency_margin = 0.0f;
     asset.SetLFCStreamingConfig(config);
     harness.view().camera_.position = {-32.0f, 16.0f, 16.0f};
     harness.view().camera_.direction = {1.0f, 0.0f, 0.0f};
@@ -1457,7 +1447,6 @@ void RunLFCDeviceEvictionScenario(bool force_transfer_queue_fallback) {
     GigaVoxelLFCStreamingConfig config;
     config.raster_node_screen_size = config.rt_node_screen_size = 0.0f;
     config.raster_hysteresis = config.rt_hysteresis = 0.0f;
-    config.residency_margin = 0.0f;
     // A node splits while it is closer than the threshold of its level.
     const auto apply_distances = [&](float distance) {
         config.raster_split_distances.fill(distance);
@@ -1485,7 +1474,7 @@ void RunLFCDeviceEvictionScenario(bool force_transfer_queue_fallback) {
         return asset.GetChunkDebugInfo(asset.GetLFCChunkId(key)).device_valid;
     };
     const auto in_raster_cut = [&](GigaVoxelLFCNodeKey key) {
-        return ContainsLFCKey(asset.GetLFCRasterTargetSelection(), key);
+        return ContainsLFCKey(asset.GetLFCRasterCut(), key);
     };
     const auto evictable = [&] { return asset.GetLFCStreamingStats().evictable_nodes; };
     const auto consistent = [&] { return asset.CountLFCEvictableMismatches() == 0; };

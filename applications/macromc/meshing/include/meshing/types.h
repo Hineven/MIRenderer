@@ -93,6 +93,10 @@ struct VoxelVertex {
 
 // VoxelMesh: output of greedy meshing for one meshing unit (per subchunk by default).
 // Pure host data; handed to a render-thread upload path in a later task.
+//
+// The triangles are grouped by the class of the block they mesh, in BlockClass
+// enum order: the triangles of class c are
+// [GetFirstTriangle(c), GetFirstTriangle(c) + GetTriangleCount(c)).
 struct VoxelMesh {
     std::vector<VoxelVertex>  vertices;
     std::vector<uint32_t>     indices;
@@ -100,18 +104,35 @@ struct VoxelMesh {
     // index buffer. Low 16 bits are the atlas tile index; high 16 bits are
     // reserved for material flags.
     std::vector<uint32_t>     triangle_materials;
-    bool opaque {true}; // true if all quads are opaque (no alpha testing)
+    uint32_t triangle_class_counts[static_cast<int>(BlockClass::kCount)] = {};
+    bool opaque {true}; // true if all triangles are opaque (no alpha testing)
 
     void Clear() {
         vertices.clear();
         indices.clear();
         triangle_materials.clear();
+        for (uint32_t& count : triangle_class_counts) {
+            count = 0;
+        }
     }
 
     bool IsEmpty() const { return indices.empty(); }
 
     uint32_t GetTriangleCount() const {
         return static_cast<uint32_t>(indices.size()) / 3;
+    }
+
+    uint32_t GetTriangleCount(BlockClass cls) const {
+        return triangle_class_counts[static_cast<int>(cls)];
+    }
+
+    // Index of the first triangle of the class.
+    uint32_t GetFirstTriangle(BlockClass cls) const {
+        uint32_t first = 0;
+        for (int c = 0; c < static_cast<int>(cls); ++c) {
+            first += triangle_class_counts[c];
+        }
+        return first;
     }
 };
 

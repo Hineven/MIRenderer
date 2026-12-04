@@ -50,15 +50,6 @@ bool GigaVoxel::HasPendingStreaming() const {
     return HasPendingLFCStreaming();
 }
 
-GigaVoxel::ChunkRecord & GigaVoxel::EmplaceChunkRecord(GigaVoxelChunkId id) {
-    auto [it, inserted] = chunk_records_.try_emplace(id);
-    if (inserted) {
-        it->second.cache_entry = host_cache_.Acquire(GigaVoxelHostCacheKey::Exact(id));
-        it->second.host_revision_counter = it->second.Host().revision;
-    }
-    return it->second;
-}
-
 void GigaVoxel::OnHostMeshChanged(ChunkRecord & record) {
     auto & entry = *record.cache_entry;
     entry.serialized_blas = std::vector<std::byte> {};
@@ -139,7 +130,6 @@ std::pair<GigaVoxel::LFCNodeRecord &, bool> GigaVoxel::EmplaceLFCNode(GigaVoxelL
     nodes.back().second.stream.cache_entry = host_cache_.Acquire(GigaVoxelHostCacheKey::LFC(key));
     nodes.back().second.stream.host_revision_counter = nodes.back().second.stream.Host().revision;
     positions.emplace(key, static_cast<uint32_t>(nodes.size() - 1));
-    if (empty) ++lfc_empty_by_level_[key.level];
     return {nodes.back().second, true};
 }
 
@@ -164,7 +154,6 @@ void GigaVoxel::EraseLFCNode(GigaVoxelLFCNodeKey key, bool empty) {
     const auto position = positions.find(key);
     if (position == positions.end()) return;
     EraseLFCNodeAt(nodes, positions, position->second);
-    if (empty) --lfc_empty_by_level_[key.level];
 }
 
 void GigaVoxel::MoveLFCNode(GigaVoxelLFCNodeKey key, bool to_empty) {
@@ -179,25 +168,6 @@ void GigaVoxel::MoveLFCNode(GigaVoxelLFCNodeKey key, bool to_empty) {
     EraseLFCNodeAt(from_nodes, from_positions, index);
     to_nodes.push_back(std::move(entry));
     to_positions.emplace(key, static_cast<uint32_t>(to_nodes.size() - 1));
-    lfc_empty_by_level_[key.level] += to_empty ? 1 : -1;
-}
-
-void GigaVoxel::RefreshEmptyChildMask(LFCNodeRecord & node, GigaVoxelLFCNodeKey key) {
-    node.empty_child_mask = 0;
-    ForEachGigaVoxelLFCChild(key.level, [&](uint32_t child) {
-        if (lfc_empty_positions_.contains(GetGigaVoxelLFCChildKey(key, child))) {
-            node.empty_child_mask |= 1u << child;
-        }
-    });
-}
-
-void GigaVoxel::RefreshParentEmptyChildMask(GigaVoxelLFCNodeKey key) {
-    if (key.level >= kGigaVoxelLFCMaxLevel) return;
-    const auto parent_key = GetGigaVoxelLFCParentKey(key);
-    const auto parent = lfc_node_positions_.find(parent_key);
-    if (parent != lfc_node_positions_.end()) {
-        RefreshEmptyChildMask(lfc_nodes_[parent->second].second, parent_key);
-    }
 }
 
 void GigaVoxel::CancelLFCNodeRequest(LFCNodeRecord & node, GigaVoxelLFCNodeKey key) {
@@ -442,17 +412,14 @@ void GigaVoxel::RetireDevicePayload(GigaVoxelChunkId id, ChunkRecord & record) {
                                          : GigaVoxelDeviceStreamState::kHostOnly;
     if (lfc_node) {
         const auto key = lfc_id_to_key_.find(id);
-        if (key != lfc_id_to_key_.end()) {
-            lfc_device_payload_keys_.erase(key->second);
-            SyncLFCEvictable(key->second, *lfc_node);
-        }
+        if (key != lfc_id_to_key_.end()) SyncLFCEvictable(key->second, *lfc_node);
     }
     aabb_dirty_ = true;
     if (!lfc_node) {
         SyncExactLFCCoverage(id);
         BumpInstancesRevision();
     } else {
-        lfc_debug_selection_dirty_ = true;
+        lfc_debug_lists_dirty_ = true;
         if (const auto key = lfc_id_to_key_.find(id); key != lfc_id_to_key_.end()) {
             SyncLFCNodeStats(key->second);
         }
@@ -493,10 +460,7 @@ void GigaVoxel::PublishDevicePayload(
                                          : GigaVoxelDeviceStreamState::kResident;
     if (lfc_node) {
         const auto key = lfc_id_to_key_.find(id);
-        if (key != lfc_id_to_key_.end()) {
-            lfc_device_payload_keys_.insert(key->second);
-            SyncLFCEvictable(key->second, *lfc_node);
-        }
+        if (key != lfc_id_to_key_.end()) SyncLFCEvictable(key->second, *lfc_node);
     }
     MarkRTInstanceDirty(id);
     if (!record.current->blas) {
@@ -508,7 +472,7 @@ void GigaVoxel::PublishDevicePayload(
         SyncExactLFCCoverage(id);
         BumpInstancesRevision();
     } else {
-        lfc_debug_selection_dirty_ = true;
+        lfc_debug_lists_dirty_ = true;
         if (const auto key = lfc_id_to_key_.find(id); key != lfc_id_to_key_.end()) {
             SyncLFCNodeStats(key->second);
         }

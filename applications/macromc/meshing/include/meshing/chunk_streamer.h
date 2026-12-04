@@ -127,6 +127,12 @@ public:
     void Tick(ChunkCoord cam_chunk);
     void Tick(ChunkCoord cam_chunk, const glm::vec3& camera_position);
 
+    // A block of a resident chunk changed. The gameplay thread edits chunks
+    // in place. The chunk joins the dirty set, and so does a face neighbor on whose
+    // shared face the block lies, because that neighbor culls faces against the
+    // block. Same conditions as the worldgen harvest: in the envelope.
+    void MarkBlockEdited(const glm::ivec3& block_world);
+
     // Drain and return the dirty set. Called by the app's S2 stage to decide
     // which chunks to RegisterChunk + RequestMesh. The set is cleared on read.
     std::unordered_set<ChunkCoord, ChunkCoordHash> ConsumeDirtySet();

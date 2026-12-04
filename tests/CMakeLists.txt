@@ -239,6 +239,14 @@ target_link_libraries(macromc_streaming_test PRIVATE
 mi_apply_app_manifest(macromc_streaming_test)
 add_test(NAME macromc_streaming COMMAND macromc_streaming_test)
 
+# MacroMC - Voxel physics (Jolt static block geometry for ray queries)
+find_package(Jolt CONFIG REQUIRED)
+add_executable(macromc_voxel_physics_test macromc/voxel_physics_test.cpp)
+target_link_libraries(macromc_voxel_physics_test PRIVATE
+    macromc_physics macromc_meshing macromc_world macromc_registry core infra ${GTEST_LIBRARIES})
+mi_apply_app_manifest(macromc_voxel_physics_test)
+add_test(NAME macromc_voxel_physics COMMAND macromc_voxel_physics_test)
+
 # MacroMC - Profiler (timers + counters + gauges, thread-local merge)
 add_executable(macromc_profiler_test macromc/profiler_test.cpp)
 target_link_libraries(macromc_profiler_test PRIVATE

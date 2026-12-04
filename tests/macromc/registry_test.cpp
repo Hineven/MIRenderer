@@ -138,6 +138,20 @@ TEST_F(BlockRegistryTest, LeavesAreAMergeableAlphaMaskThatHidesNoFace) {
     EXPECT_FALSE(water->mergeable);
 }
 
+// Stone is the opaque class, leaves the masked solid one and water the liquid
+// one. The first two block movement, so a default ray query tests them; water
+// does not.
+TEST_F(BlockRegistryTest, BuiltinBlocksDeclareTheirClass) {
+    auto& reg = GetGlobalBlockRegistry();
+    EXPECT_EQ(reg.GetDefinition(BuiltinBlocks::kStoneId)->block_class, BlockClass::kOpaque);
+    EXPECT_EQ(reg.GetDefinition(BuiltinBlocks::kOakLeavesId)->block_class, BlockClass::kMaskedSolid);
+    EXPECT_EQ(reg.GetDefinition(BuiltinBlocks::kWaterId)->block_class, BlockClass::kLiquid);
+    EXPECT_TRUE(BlocksMovement(BlockClass::kOpaque));
+    EXPECT_TRUE(BlocksMovement(BlockClass::kMaskedSolid));
+    EXPECT_FALSE(BlocksMovement(BlockClass::kLiquid));
+    EXPECT_EQ(kSolidBlockClassMask, MakeBlockClassMask(BlockClass::kOpaque) | MakeBlockClassMask(BlockClass::kMaskedSolid));
+}
+
 int main(int argc, char** argv) {
     testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

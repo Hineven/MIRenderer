@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <format>
 #include <iostream>
 #include <thread>
 #include <utility>
@@ -60,6 +61,24 @@ CVar<bool> CVar_PhysicsStrictTick(
     "r.physics.strict_tick",
     "Clamp the physics step to one game tick (default: up to two)",
     false);
+
+// How long one gameplay tick may spend building collision shapes (see
+// StageS4_LoosePhysics). Chunks over the budget wait for the next tick.
+CVar<float> CVar_CollisionBudgetMs(
+    "r.physics.collision_budget_ms",
+    "Collision shapes a gameplay tick may build, in milliseconds",
+    1.0f);
+
+// How many chunks the chunk read stage copies per gameplay tick (see
+// StageS1b_ChunkReads). A request over the budget waits for the next tick;
+// zero stops every mesh dispatch and LOD unit that reads a resident chunk.
+IntCVar CVar_ChunkReadBudget(
+    "r.stream.chunk_read_budget",
+    "Chunks a gameplay tick copies for asynchronous readers",
+    128);
+
+// How far the crosshair reaches, in meters.
+constexpr float kPickReach = 5.0f;
 
 class MacroMCSuspendedDisplayShader : public RDGShader {
     DECLARE_SHADER()
@@ -257,7 +276,13 @@ void MacroMCApp::InitWorldSubsystems() {
 
     chunk_registry_ = Create<ChunkRegistry>();
     event_bus_ = Create<EventBus>();
-    meshing_context_ = ChunkMeshingContext::Create(*block_registry_);
+    // Resident chunks belong to the gameplay thread, which edits them in
+    // place. Workers read copies, which the chunk read stage makes of the
+    // primary terrain shell (see StageS1b_ChunkReads).
+    chunk_reads_ = Create<ChunkReadStage>(
+        [this](const ChunkCoord& coord) { return ResidentChunk(coord); });
+    meshing_context_ = ChunkMeshingContext::Create(*block_registry_, chunk_reads_.Raw());
+    physics_ = VoxelPhysicsWorld::Create();
 
     // Profiler: owned here as a TRef, but installed as the process-wide global
     // so worker threads (worldgen/mesh, which can't hold a ref) reach it via
@@ -630,7 +655,13 @@ void MacroMCApp::Destroy() {
     pending_uploads_.clear();   // drop shared_ptr refs before meshing context goes
     pending_removals_.clear();
     meshes_in_flight_.clear();
+    physics_ = nullptr;
+    pending_collision_.clear();  // drops the mesh results it kept alive
+    collision_queue_.clear();
+    tick_edited_chunks_.clear();
     meshing_context_ = nullptr;
+    // Drops the copies and the chunks they keep alive.
+    chunk_reads_ = nullptr;
     event_bus_ = nullptr;
     chunk_registry_ = nullptr;  // drops non-owning ChunkData* refs
     world_data_ = nullptr;      // releases the owning TRef<ChunkData> storage
@@ -708,6 +739,7 @@ void MacroMCApp::TickGameplay(float physics_dt) {
 
     StageS0_Registry();
     StageS1_Simulation();
+    StageS1b_ChunkReads();
     StageS2_Derivation();
     StageBoundary();   // transfer completed meshes to the render command queue
     uint32_t dump_delay = debug_dump_delay_ticks_.load(std::memory_order_acquire);
@@ -735,6 +767,10 @@ void MacroMCApp::TickGameplay(float physics_dt) {
         }
         MI_PROF_GAUGE(meshes_in_flight, meshes_in_flight_.size());
         MI_PROF_GAUGE(pending_uploads, pending_uploads_.size());
+        if (chunk_reads_) {
+            MI_PROF_GAUGE(chunk_snapshots_kept, chunk_reads_->GetSnapshotCount());
+            MI_PROF_GAUGE(chunk_snapshots_pending, chunk_reads_->GetPendingCount());
+        }
         profiler_->MergeFrame();
         // The debug UI reads the metrics from the frame thread, which must
         // not touch the profiler: hand over a copy ten times a second.
@@ -760,6 +796,24 @@ void MacroMCApp::TickGameplay(float physics_dt) {
     snapshot.meshes_in_flight = meshes_in_flight_.size();
     snapshot.pending_uploads = pending_uploads_.size();
     snapshot.pending_removals = pending_removals_.size();
+    snapshot.physics_chunks = physics_ ? physics_->GetChunkCount() : 0;
+    snapshot.physics_bodies = physics_ ? physics_->GetBodyCount() : 0;
+    snapshot.physics_pending = pending_collision_.size();
+    snapshot.physics_unoptimized = physics_ ? physics_->GetUnoptimizedBodyCount() : 0;
+    const VoxelPhysicsWorld::BuildStats build = physics_ ? physics_->GetBuildStats() : VoxelPhysicsWorld::BuildStats {};
+    snapshot.physics_slowest_chunk_us = build.chunk_micros;
+    snapshot.physics_slowest_shape_us = build.shape_micros;
+    snapshot.block_edits_applied = block_edits_applied_;
+    snapshot.block_edits_rejected = block_edits_rejected_;
+    snapshot.block_edit_commits = block_edit_commits_;
+    snapshot.last_block_edit_tick = last_block_edit_tick_;
+    snapshot.last_block_edit = last_block_edit_;
+    snapshot.last_block_edit_reject = last_block_edit_reject_;
+    if (chunk_reads_) {
+        snapshot.chunk_snapshots_published = chunk_snapshots_last_;
+        snapshot.chunk_snapshots_pending = chunk_reads_->GetPendingCount();
+        snapshot.chunk_snapshots_total = chunk_reads_->GetPublishedTotal();
+    }
     snapshot.chunks_ready_total = chunk_registry_ ? chunk_registry_->GetReadyTotal() : 0;
     snapshot.stream_age_ms = stream_started_
         ? std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -854,6 +908,10 @@ void MacroMCApp::StageS0_Registry() {
             meshes_in_flight_.erase(coord);
             pending_uploads_.erase(coord);
             pending_removals_.insert(coord);
+            // Its queue entry goes at the next refresh or visit.
+            pending_collision_.erase(coord);
+            if (chunk_reads_) chunk_reads_->Forget(coord);
+            if (physics_) physics_->RemoveChunk(coord);
         }
     }
 
@@ -873,6 +931,13 @@ void MacroMCApp::StageS1_Simulation() {
     // Gameplay effects from this tick's action events (tick_player_actions_).
     // The local player's pose is frame-thread-owned; never integrate movement
     // here.
+    // The player's block edits. They aim with the pick of the previous tick's
+    // S4, the newest one there is when the press is read. The voxel writes of
+    // the tick happen here, before the chunk read stage copies the chunks.
+    if (tick_player_actions_.use_pressed || tick_player_actions_.attack_pressed) {
+        ApplyPlayerBlockEdits();
+    }
+    CommitBlockEdits();
     // Checkerboard gameplay tick. Drains events from the bus at start, emits
     // new events during the tick. Stub for now.
     if (event_bus_) {
@@ -880,10 +945,100 @@ void MacroMCApp::StageS1_Simulation() {
     }
 }
 
-void MacroMCApp::StageS2_Derivation() {
-    auto stage_scope = profiler_ ? profiler_->Scope("stage.S2_derivation") : Profiler::ScopeHandle{};
-    if (!chunk_registry_ || !meshing_context_ || !streamer_) return;
+mi::TRef<ChunkData> MacroMCApp::ResidentChunk(const ChunkCoord& coord) const {
+    if (!world_data_ || primary_terrain_shell_ == kInvalidShellId) return nullptr;
+    const mi::TRef<WorldShellData> shell = world_data_->GetShell(primary_terrain_shell_);
+    return shell ? shell->GetChunk(coord) : nullptr;
+}
 
+void MacroMCApp::ApplyPlayerBlockEdits() {
+    const PlayerPickSnapshot pick = GetPickSnapshot();
+    if (!pick.has_hit) {
+        ++block_edits_rejected_;
+        last_block_edit_reject_ = "no block within reach";
+        return;
+    }
+    std::string reason;
+    // Breaking first lets both buttons of one press replace the block aimed at.
+    if (tick_player_actions_.attack_pressed) EditBlock(pick.hit.block, kAirBlockId, false, reason);
+    if (tick_player_actions_.use_pressed) {
+        EditBlock(pick.hit.block + pick.hit.normal, BuiltinBlocks::kGrassId, true, reason);
+    }
+}
+
+bool MacroMCApp::EditBlock(const glm::ivec3& block, BlockId new_id, bool require_air, std::string& reason) {
+    reason.clear();
+    const auto refuse = [&](std::string why) {
+        reason = std::move(why);
+        ++block_edits_rejected_;
+        last_block_edit_reject_ = reason;
+        MI_LOG(MIInfraLogType::kWarning, "block edit refused: {}", reason);
+        return false;
+    };
+    const auto name_of = [](BlockId id) {
+        const BlockDefinition* def = GetGlobalBlockRegistry().GetDefinition(id);
+        return def ? def->name : std::format("block {}", static_cast<int>(id));
+    };
+    if (block.y < 0 || block.y >= static_cast<int32_t>(kWorldHeightY)) {
+        return refuse(std::format("block ({}, {}, {}) is outside the world height", block.x, block.y, block.z));
+    }
+    const ChunkCoord coord = BlockWorldToChunkCoord(block);
+    const glm::ivec3 local = BlockWorldToLocal(block);
+    // The resident chunk, ready in the registry and owned by the shell. The
+    // gameplay thread changes it in place.
+    const mi::TRef<ChunkData> chunk =
+        chunk_registry_ && chunk_registry_->Find(coord) ? ResidentChunk(coord) : nullptr;
+    if (!chunk) {
+        return refuse(std::format("block ({}, {}, {}) is in a chunk that is not loaded",
+                                  block.x, block.y, block.z));
+    }
+    const BlockId old_id = chunk->GetBlockId(static_cast<uint32_t>(local.x), static_cast<uint32_t>(local.y),
+                                             static_cast<uint32_t>(local.z));
+    if (require_air && old_id != kAirBlockId) {
+        return refuse(std::format("block ({}, {}, {}) holds {}", block.x, block.y, block.z, name_of(old_id)));
+    }
+    if (old_id == new_id) {
+        return refuse(std::format("block ({}, {}, {}) already is {}", block.x, block.y, block.z, name_of(new_id)));
+    }
+    chunk->SetBlock(static_cast<uint32_t>(local.x), static_cast<uint32_t>(local.y),
+                    static_cast<uint32_t>(local.z), new_id);
+    tick_edited_chunks_.insert(coord);
+    if (streamer_) streamer_->MarkBlockEdited(block);
+    ++block_edits_applied_;
+    last_block_edit_tick_ = tick_index_;
+    last_block_edit_ = new_id == kAirBlockId
+        ? std::format("broke {} at ({}, {}, {})", name_of(old_id), block.x, block.y, block.z)
+        : std::format("placed {} at ({}, {}, {})", name_of(new_id), block.x, block.y, block.z);
+    MI_LOG(MIInfraLogType::kInfo, "block edit: {}", last_block_edit_);
+    return true;
+}
+
+void MacroMCApp::CommitBlockEdits() {
+    if (tick_edited_chunks_.empty()) return;
+    for (const ChunkCoord& coord : tick_edited_chunks_) {
+        const mi::TRef<ChunkData> chunk = ResidentChunk(coord);
+        if (!chunk) continue;
+        if (lfc_service_) {
+            // The chunk reaches the LOD service as an edited chunk, and the
+            // archive under a revision above the one it has.
+            lfc_service_->NotifyExactInstall(coord, chunk);
+            lfc_service_->SaveExactEdit(coord, chunk);
+        }
+        ++block_edit_commits_;
+    }
+    tick_edited_chunks_.clear();
+}
+
+void MacroMCApp::StageS1b_ChunkReads() {
+    auto stage_scope = profiler_ ? profiler_->Scope("stage.S1b_chunk_reads") : Profiler::ScopeHandle{};
+    if (!chunk_registry_ || !meshing_context_ || !streamer_ || !chunk_reads_) return;
+    QueueMeshRequests();
+    const size_t budget = static_cast<size_t>(std::max(0, CVar_ChunkReadBudget.Get()));
+    PlanMeshReads(budget);
+    chunk_snapshots_last_ = chunk_reads_->Publish(stream_camera_, budget);
+}
+
+void MacroMCApp::QueueMeshRequests() {
     // Re-key both queues and the pending mesh tasks once the camera has moved
     // by a chunk. Keys are bucketed, so only chunks whose bucket changed
     // reach the TaskGraph.
@@ -895,6 +1050,8 @@ void MacroMCApp::StageS2_Derivation() {
         mesh_queue_.Refresh([this](const ChunkCoord& coord) { return mesh_requests_.contains(coord); });
         upload_queue_.SetCamera(stream_camera_);
         upload_queue_.Refresh([this](const ChunkCoord& coord) { return pending_uploads_.contains(coord); });
+        collision_queue_.SetCamera(stream_camera_);
+        collision_queue_.Refresh([this](const ChunkCoord& coord) { return pending_collision_.contains(coord); });
         meshing_context_->UpdatePriorities(stream_camera_);
     }
 
@@ -906,6 +1063,34 @@ void MacroMCApp::StageS2_Derivation() {
             mesh_queue_.Push(coord, ChunkStreamExtent(coord));
         }
     }
+}
+
+void MacroMCApp::PlanMeshReads(size_t budget) {
+    // A request whose copies are all current adds nothing, and a long queue of
+    // them must not cost the tick a pass over every entry.
+    constexpr size_t kMaxVisits = 1024;
+    size_t visits = 0;
+    mesh_queue_.Visit([&](const macromc::StreamWorkQueue<ChunkCoord>::Entry& entry)
+                          -> macromc::StreamVisit {
+        if (chunk_reads_->GetPendingCount() >= budget || ++visits > kMaxVisits) {
+            return macromc::StreamVisit::kStop;
+        }
+        const ChunkCoord coord = entry.item;
+        // S2 tells a request that ended from one that waits (in flight, halo,
+        // gone); here both are left alone.
+        if (!mesh_requests_.contains(coord)) return macromc::StreamVisit::kKeep;
+        if (meshes_in_flight_.contains(coord)) return macromc::StreamVisit::kKeep;
+        if (!chunk_registry_->Find(coord)) return macromc::StreamVisit::kKeep;
+        if (streamer_->IsMeshHalo(coord)) return macromc::StreamVisit::kKeep;
+        meshing_context_->RegisterChunk(coord);
+        meshing_context_->RequestChunkReads(coord);
+        return macromc::StreamVisit::kKeep;
+    });
+}
+
+void MacroMCApp::StageS2_Derivation() {
+    auto stage_scope = profiler_ ? profiler_->Scope("stage.S2_derivation") : Profiler::ScopeHandle{};
+    if (!chunk_registry_ || !meshing_context_ || !streamer_) return;
 
     // Result bookkeeping is gameplay-thread-only. Once GetResult returns, the
     // worker no longer writes the result and it can be flattened into a command.
@@ -918,6 +1103,16 @@ void MacroMCApp::StageS2_Derivation() {
         }
         auto result = meshing_context_->GetResult(coord);
         if (!result) {
+            // The task could not read its whole neighbourhood. Its result is
+            // no result: the mesh is requested again, and tried after the
+            // next chunk read stage.
+            if (meshing_context_->Failed(coord)) {
+                it = meshes_in_flight_.erase(it);
+                if (mesh_requests_.insert(coord).second) {
+                    mesh_queue_.Push(coord, ChunkStreamExtent(coord));
+                }
+                continue;
+            }
             ++it;
             continue;
         }
@@ -938,21 +1133,25 @@ void MacroMCApp::StageS2_Derivation() {
         const bool newly_queued = !pending_uploads_.contains(coord);
         pending_uploads_[coord] = RenderCommand(std::move(cmd));
         if (newly_queued) upload_queue_.Push(coord, ChunkStreamExtent(coord));
+        // S4 builds the collision shapes from the same result, within its
+        // budget. Only the visual envelope keeps collision geometry.
+        if (physics_ && streamer_->IsInEnvelope(coord)) {
+            const bool waiting = pending_collision_.contains(coord);
+            pending_collision_[coord] = result;
+            if (!waiting) collision_queue_.Push(coord, ChunkStreamExtent(coord));
+        }
         it = meshes_in_flight_.erase(it);
     }
 
     // Keep mesh tasks bounded alongside the streamer's worldgen budget. Requests
     // left in the queue are retried by later ticks after results are harvested.
     constexpr size_t kMaxMeshesInFlight = 2048;
-    mi::TRef<WorldShellData> shell;
-    if (world_data_ && primary_terrain_shell_ != kInvalidShellId) {
-        shell = world_data_->GetShell(primary_terrain_shell_);
-    }
 
     // Dispatch nearest-first. Register each ready chunk before requesting its
-    // mesh. RequestMesh rejects an incomplete six-face neighborhood, leaving the
-    // request queued until the missing neighbors become ready in this or a
-    // later tick.
+    // mesh. The copies the task reads come from the chunk read stage, which
+    // registered them in S1b. RequestMesh rejects an incomplete six-face
+    // neighborhood or a copy that is not there yet, leaving the request queued
+    // until a later tick.
     mesh_queue_.Visit([&](const macromc::StreamWorkQueue<ChunkCoord>::Entry& entry)
                           -> macromc::StreamVisit {
         if (meshes_in_flight_.size() >= kMaxMeshesInFlight) return macromc::StreamVisit::kStop;
@@ -965,13 +1164,12 @@ void MacroMCApp::StageS2_Derivation() {
         }
         // Dirty again while its previous mesh runs: wait for that result.
         if (meshes_in_flight_.contains(coord)) return macromc::StreamVisit::kKeep;
-        mi::TRef<ChunkData> chunk = shell ? shell->GetChunk(coord) : mi::TRef<ChunkData> {};
-        if (!chunk) {
+        if (!ResidentChunk(coord)) {
             mesh_requests_.erase(request);
             return macromc::StreamVisit::kConsume;
         }
 
-        meshing_context_->RegisterChunk(coord, chunk);
+        meshing_context_->RegisterChunk(coord);
         if (streamer_->IsMeshHalo(coord)) {
             mesh_requests_.erase(request);
             return macromc::StreamVisit::kConsume;
@@ -1025,9 +1223,74 @@ void MacroMCApp::StageBoundary() {
 
 void MacroMCApp::StageS4_LoosePhysics() {
     auto stage_scope = profiler_ ? profiler_->Scope("stage.S4_loose_physics") : Profiler::ScopeHandle{};
-    // Loose physics advances by physics_delta_time_ ([T, 2T]).
-    // Reads committed VoxelShape/body snapshot. Emits physics events back into
-    // the bus for next tick's S1. Stub.
+    // Loose physics advances by physics_delta_time_ ([T, 2T]). Nothing is
+    // simulated yet; the stage keeps the collision geometry current and casts
+    // the crosshair ray.
+    glm::dvec3 position;
+    glm::vec3 forward;
+    {
+        std::lock_guard<std::mutex> lock(stream_position_mutex_);
+        position = stream_position_;
+        forward = stream_view_forward_;
+    }
+    if (!physics_) return;
+
+    // Build the queued collision shapes nearest first until the budget is
+    // spent. The check follows each chunk, so a tick exceeds the budget by at
+    // most one chunk. A chunk that lost its result meanwhile is skipped.
+    const auto budget = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+        std::chrono::duration<double, std::milli>(std::max(0.0f, CVar_CollisionBudgetMs.Get())));
+    const auto deadline = std::chrono::steady_clock::now() + budget;
+    collision_queue_.Visit([&](const macromc::StreamWorkQueue<ChunkCoord>::Entry& entry)
+                             -> macromc::StreamVisit {
+        if (std::chrono::steady_clock::now() >= deadline) return macromc::StreamVisit::kStop;
+        const auto pending = pending_collision_.find(entry.item);
+        if (pending == pending_collision_.end()) return macromc::StreamVisit::kConsume;
+        physics_->SetChunkMesh(entry.item, *pending->second);
+        pending_collision_.erase(pending);
+        return macromc::StreamVisit::kConsume;
+    });
+    {
+        // The broad phase optimization that is due costs time in proportion
+        // to all bodies, so it has a timer of its own.
+        auto optimize_scope = profiler_ ? profiler_->Scope("physics.broad_phase") : Profiler::ScopeHandle{};
+        physics_->Maintain();
+    }
+
+    // The crosshair ray: from the eye, along the view, to the first block that
+    // blocks movement. Water and other such classes are passed over.
+    PlayerPickSnapshot pick;
+    {
+        pick.physics_chunks = physics_->GetChunkCount();
+        pick.physics_bodies = physics_->GetBodyCount();
+        VoxelPickHit hit;
+        if (physics_->RayCast(position, forward, kPickReach, kSolidBlockClassMask, hit)) {
+            // The mesh may be newer than the streamed chunk set; the chunk
+            // data names the block.
+            mi::TRef<WorldShellData> shell;
+            if (world_data_ && primary_terrain_shell_ != kInvalidShellId) {
+                shell = world_data_->GetShell(primary_terrain_shell_);
+            }
+            const mi::TRef<ChunkData> chunk =
+                shell ? shell->GetChunk(BlockWorldToChunkCoord(hit.block)) : mi::TRef<ChunkData> {};
+            if (chunk) {
+                const glm::ivec3 local = BlockWorldToLocal(hit.block);
+                pick.has_hit = true;
+                pick.hit = hit;
+                pick.block_id = chunk->GetBlockId(static_cast<uint32_t>(local.x), static_cast<uint32_t>(local.y),
+                                                  static_cast<uint32_t>(local.z));
+            }
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(pick_mutex_);
+        pick_snapshot_ = pick;
+    }
+}
+
+PlayerPickSnapshot MacroMCApp::GetPickSnapshot() const {
+    std::lock_guard<std::mutex> lock(pick_mutex_);
+    return pick_snapshot_;
 }
 
 bool MacroMCApp::RenderFrame() {
@@ -1507,6 +1770,7 @@ void MacroMCApp::PublishPlayerView() {
     {
         std::lock_guard<std::mutex> lock(stream_position_mutex_);
         stream_position_ = position;
+        stream_view_forward_ = player_->GetForward();
     }
     if (!render_ctx_) return;
 
@@ -1550,6 +1814,13 @@ void MacroMCApp::DumpGameplayDebugInfo() {
            streamer_ ? streamer_->GetDirtySetSize() : 0,
            mesh_requests_.size(), meshes_in_flight_.size(), pending_uploads_.size(),
            pending_removals_.size());
+    if (physics_) {
+        MI_LOG(MIInfraLogType::kInfo,
+            "MacroMC physics chunks={} bodies={} pending_collision={}",
+            physics_->GetChunkCount(), physics_->GetBodyCount(), pending_collision_.size());
+    }
+    MI_LOG(MIInfraLogType::kInfo, "MacroMC block edits applied={} rejected={} last={} (tick {})",
+        block_edits_applied_, block_edits_rejected_, last_block_edit_, last_block_edit_tick_);
     if (lfc_service_) {
         MI_LOG(MIInfraLogType::kInfo,
             "MacroMC LFC service nodes={} retained={} outstanding={} queued={} "
@@ -1603,10 +1874,11 @@ mi::CommandExecuteResult MacroMCApp::ExecuteConsoleCommand(const mi::CommandMatc
     const std::string_view name = match.command->GetName();
     const bool main_command = name.starts_with("mc.player.") || name.starts_with("mc.ui.")
         || name.starts_with("mc.camera.") || name.starts_with("mc.map.") || name == "mc.menu";
-    const bool gameplay_command = name.starts_with("mc.profiler.");
+    // Block edits change the world, which the gameplay thread owns.
+    const bool gameplay_command = name.starts_with("mc.profiler.") || name.starts_with("mc.world.");
     // These read state that any thread may read, or only ask for a stop.
     const bool thread_safe_command = name == "mc.debug.dump" || name == "mc.quit" ||
-                                     name == "mc.map.sample";
+                                     name == "mc.map.sample" || name == "mc.player.pick";
 
     auto execute = [this, match] {
         const auto result = match.command->Execute(match);
@@ -1724,8 +1996,8 @@ ui::DebugSnapshot MacroMCApp::MakeDebugSnapshot() {
         out.lfc_empty = lfc.empty_nodes;
         out.lfc_raster = lfc.raster_nodes;
         out.lfc_rt = lfc.rt_nodes;
-        out.lfc_raster_fallback = lfc.raster_fallback_nodes;
-        out.lfc_rt_fallback = lfc.rt_fallback_nodes;
+        out.lfc_raster_unresolved = lfc.raster_unresolved_nodes;
+        out.lfc_rt_unresolved = lfc.rt_unresolved_nodes;
         out.lfc_pending_requests = lfc.pending_requests;
         out.lfc_raster_occluded = lfc.raster_occluded_nodes;
         out.lfc_host_bytes = lfc.host_bytes;

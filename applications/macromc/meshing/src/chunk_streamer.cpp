@@ -180,6 +180,26 @@ void ChunkStreamer::UpdateEnvelope(ChunkCoord cam_chunk) {
     envelope_cam_chunk_ = cam_chunk;
 }
 
+void ChunkStreamer::MarkBlockEdited(const glm::ivec3& block_world) {
+    if (!registry_) return;
+    const ChunkCoord coord = BlockWorldToChunkCoord(block_world);
+    if (registry_->Find(coord) && envelope_.contains(coord)) dirty_set_.insert(coord);
+    // The block lies on the face shared with a neighbor only when its local
+    // coordinate along that axis is the first or the last one.
+    const glm::ivec3 local = BlockWorldToLocal(block_world);
+    for (const ChunkCoord& offset : kFaceNeighborChunkOffsets) {
+        const int32_t value = offset.x != 0 ? local.x : offset.y != 0 ? local.y : local.z;
+        const int32_t size = offset.x != 0 ? static_cast<int32_t>(kChunkSizeX)
+                           : offset.y != 0 ? static_cast<int32_t>(kChunkSizeY)
+                                           : static_cast<int32_t>(kChunkSizeZ);
+        const bool on_face = offset.x + offset.y + offset.z > 0 ? value == size - 1 : value == 0;
+        if (!on_face) continue;
+        const ChunkCoord nc{coord.x + offset.x, coord.y + offset.y, coord.z + offset.z};
+        // An absent neighbor is meshed fresh once its own neighborhood is ready.
+        if (registry_->Find(nc) && envelope_.contains(nc)) dirty_set_.insert(nc);
+    }
+}
+
 void ChunkStreamer::FlushGraceQueue() {
     if (!registry_ || pending_unloads_.empty()) return;
     auto now = std::chrono::steady_clock::now();
@@ -189,8 +209,8 @@ void ChunkStreamer::FlushGraceQueue() {
         // A lease pins the chunk past its grace timer.
         if ((now - it->second) >= grace && !registry_->HasLease(it->first)) {
             // Tear down meshing-side state before releasing the registry entry,
-            // so the meshing context drops its TRef lease and cancels any
-            // in-flight mesh task on this chunk.
+            // so the meshing context cancels any in-flight mesh task on this
+            // chunk.
             if (meshing_) meshing_->UnregisterChunk(it->first);
             dirty_set_.erase(it->first);
             registry_->RequestUnload(it->first);

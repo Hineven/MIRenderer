@@ -145,6 +145,7 @@ void BlockRegistry::RegisterBuiltinBlocks() {
     water.solid = false;
     water.transparent = true;
     water.render = true;
+    water.block_class = BlockClass::kLiquid;
     water.SetUniformTexture(AtlasTiles::kWater);
     // Water faces are not solid (allows seeing through adjacent water)
     for (int i = 0; i < static_cast<int>(BlockFace::kCount); ++i) {
@@ -199,6 +200,7 @@ void BlockRegistry::RegisterBuiltinBlocks() {
     oak_leaves.render = true;
     oak_leaves.alpha_mask = true;
     oak_leaves.mergeable = true;
+    oak_leaves.block_class = BlockClass::kMaskedSolid;
     oak_leaves.SetUniformTexture(AtlasTiles::kOakLeaves);
     for (int i = 0; i < static_cast<int>(BlockFace::kCount); ++i) {
         oak_leaves.face_solid[i] = false;

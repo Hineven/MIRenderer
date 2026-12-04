@@ -90,6 +90,8 @@ enum class GreedyMaskedBlockMode : uint8_t {
 //     VoxelMesh::triangle_materials. The shader derives the face normal and
 //     per-block tiling coordinate from the positions, so the pattern phase is
 //     independent of how quads were merged.
+//   - A triangle belongs to the class of the block it meshes. The triangles
+//     of a mesh are grouped by class in BlockClass enum order (see VoxelMesh).
 //
 // The mesher is constructed with the BlockRegistry (to resolve per-face
 // solid/render flags and texture indices, also by block state) and reused
@@ -119,6 +121,13 @@ public:
                    VoxelMesh& out_mesh) const;
 
 private:
+    // Where MeshFaceDirection appends to. Until GroupTrianglesByClass runs,
+    // `triangle_classes` holds the class of every triangle of `mesh`.
+    struct MeshSink {
+        VoxelMesh& mesh;
+        std::vector<uint8_t> triangle_classes;
+    };
+
     const MACROMC_REGISTRY_NAMESPACE::BlockRegistry& registry_;
     GreedyMaskedBlockMode masked_blocks_;
 
@@ -140,12 +149,6 @@ private:
     bool HidesFace(MACROMC_REGISTRY_NAMESPACE::BlockId owner,
                    MACROMC_REGISTRY_NAMESPACE::BlockId front,
                    MACROMC_WORLD_NAMESPACE::BlockFace front_face,
-                   bool masked_opaque) const;
-
-    // Is a face of `block_id` drawn fully opaque? A mesh with a face that is
-    // not is flagged for alpha testing.
-    bool IsDrawnOpaque(MACROMC_REGISTRY_NAMESPACE::BlockId block_id,
-                       MACROMC_WORLD_NAMESPACE::BlockFace face,
                        bool masked_opaque) const;
 
     // Should this block be rendered at all?
@@ -167,7 +170,7 @@ private:
     // normal_sign  : +1 (positive face) or -1 (negative face).
     // weld_map     : packed chunk-local position -> welded vertex index.
     //                Key = (y << 12) | (x << 6) | z (x/z <= 32, y <= 64).
-    void MeshFaceDirection(const MACROMC_WORLD_NAMESPACE::ChunkData& chunk,
+    void MeshFaceDirection(const ChunkData& chunk,
                            const VoxelSource& source,
                            int d, int u, int v,
                            int u_base, int u_count,
@@ -176,7 +179,16 @@ private:
                            int8_t normal_sign,
                            bool masked_opaque,
                            std::unordered_map<uint32_t, uint32_t>& weld_map,
-                           VoxelMesh& out_mesh) const;
+                           MeshSink& sink) const;
+
+    // The class of the triangles a face of the block becomes. Rendered opaque
+    // (`masked_opaque`), a masked solid block is meshed like an opaque one.
+    BlockClass GetMeshClass(BlockId block_id, bool masked_opaque) const;
+
+    // Groups the triangles of `sink.mesh` by class in BlockClass enum order
+    // and derives its class counts and `opaque` flag from them. Every triangle
+    // must have its class in `sink.triangle_classes`; the list is emptied.
+    static void GroupTrianglesByClass(MeshSink& sink);
 };
 
 MACROMC_MESHING_NAMESPACE_END

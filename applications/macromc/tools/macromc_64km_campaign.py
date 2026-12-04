@@ -71,7 +71,7 @@ STAGE_NAMES = ["static_convergence", "teleport_matrix", "tour", "border_jitter",
                "near_far", "soak", "image_sanity"]
 SUM_KEYS = ["registered_nodes", "host_nodes", "uploading_nodes", "resident_nodes", "empty_nodes",
             "ready_uploading_nodes", "stale_uploading_nodes", "required_uploading_nodes",
-            "raster_nodes", "rt_nodes", "raster_fallback_nodes", "rt_fallback_nodes",
+            "raster_nodes", "rt_nodes", "raster_unresolved_nodes", "rt_unresolved_nodes",
             "pending_requests", "host_bytes", "resident_bytes", "pending_bytes"]
 ERROR_LOG_PATTERN = re.compile(
     r"device\s*lost|validation error|vk::|assert|exception|corrupt|out of memory|fatal|gpu hang",
@@ -218,8 +218,8 @@ class Campaign:
                 agg[k] += int(a.get(k, 0))
             agg["raster_unresolved"] += len(a.get("raster_unresolved") or [])
             agg["rt_unresolved"] += len(a.get("rt_unresolved") or [])
-        for k in ("raster_unresolved", "rt_unresolved", "raster_fallback_nodes",
-                  "rt_fallback_nodes", "pending_requests", "uploading_nodes",
+        for k in ("raster_unresolved", "rt_unresolved", "raster_unresolved_nodes",
+                  "rt_unresolved_nodes", "pending_requests", "uploading_nodes",
                   "stale_uploading_nodes"):
             if agg[k]:
                 agg["settled"] = False
@@ -288,8 +288,8 @@ class Campaign:
         if strict:
             self.fail(f"{stage}/{label}: not settled after {budget_frames} frames "
                       f"(assets={agg['assets']} unresolved={agg['raster_unresolved']}"
-                      f"+{agg['rt_unresolved']} fallback={agg['raster_fallback_nodes']}"
-                      f"+{agg['rt_fallback_nodes']} pending={agg['pending_requests']} "
+                      f"+{agg['rt_unresolved']} unresolved={agg['raster_unresolved_nodes']}"
+                      f"+{agg['rt_unresolved_nodes']} pending={agg['pending_requests']} "
                       f"uploading={agg['uploading_nodes']} stale={agg['stale_uploading_nodes']})")
         return result
 

@@ -83,9 +83,6 @@ public:
         return !blas_download_pending && !serialized_blas.empty()
             && blas_mesh_revision == mesh.revision;
     }
-    size_t GetPersistentBytes() const {
-        return mesh.GetMemoryBytes() + serialized_blas.capacity();
-    }
 
 private:
     friend class GigaVoxelHostCache;

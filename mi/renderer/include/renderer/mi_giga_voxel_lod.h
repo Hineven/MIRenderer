@@ -104,8 +104,9 @@ FORCEINLINE uint32_t PackGigaVoxelLFCDirectColor(uint32_t r, uint32_t g, uint32_
 struct GigaVoxelLFCNodeDesc {
     // Parent-side topology summary: bit i marks geometric child i (X/Y/Z bit
     // layout, see kGigaVoxelLFCChildYBit) as possibly non-empty. A child whose
-    // bit is clear is definitively empty: the resolver neither visits, requests
-    // nor registers it, which keeps the sparse tree from materializing air.
+    // bit is clear is definitively empty: the coverage cut neither visits,
+    // requests nor registers it, which keeps the sparse tree from
+    // materializing air.
     // Valid bits are exactly GetGigaVoxelLFCFullChildMask(level). This describes
     // the CHILDREN; non_empty below describes this node's own content.
     uint32_t child_mask = 0;
@@ -121,7 +122,6 @@ struct GigaVoxelLFCNodeDesc {
 enum class GigaVoxelLFCRequestReasonFlagBits : uint32_t {
     kRaster = 1u << 0,
     kRT = 1u << 1,
-    kFallback = 1u << 2,
 };
 MAKE_FLAGS(GigaVoxelLFCRequestReason);
 
@@ -154,7 +154,6 @@ struct GigaVoxelLFCStreamingConfig {
     float rt_node_screen_size = 256.0f;
     float raster_hysteresis = 16.0f;
     float rt_hysteresis = 16.0f;
-    float residency_margin = 64.0f;
     size_t host_budget_bytes = 2ull * 1024 * 1024 * 1024;
     size_t device_budget_bytes = 2ull * 1024 * 1024 * 1024;
     size_t max_upload_bytes_per_frame = 32 * 1024 * 1024;
@@ -171,8 +170,6 @@ struct GigaVoxelLFCStreamingConfig {
     uint32_t max_cut_visits_per_frame = 1000;
     // Larger errors may publish incomplete children or parents immediately.
     uint32_t forced_lod_gap = 2;
-    uint32_t registration_grace_frames = 600;
-    uint32_t max_registration_removals_per_frame = 16;
 };
 
 struct GigaVoxelLFCStreamingStats {
@@ -189,13 +186,15 @@ struct GigaVoxelLFCStreamingStats {
     uint32_t ready_uploading_nodes {};
     uint32_t stale_uploading_nodes {};
     uint32_t required_uploading_nodes {};
+    // Cut nodes that the last tick draws (raster) or traces (RT).
     uint32_t raster_nodes {};
     uint32_t rt_nodes {};
-    uint32_t raster_fallback_nodes {};
-    uint32_t rt_fallback_nodes {};
+    // Cut nodes without a drawable version: the holes of a domain.
+    uint32_t raster_unresolved_nodes {};
+    uint32_t rt_unresolved_nodes {};
     uint32_t pending_requests {};
     uint64_t payload_requests_emitted {};
-    uint32_t raster_target_nodes {};
+    uint32_t raster_cut_nodes {};
     uint32_t raster_occlusion_queries {};
     uint32_t raster_occluded_nodes {};
     uint32_t raster_occlusion_unknown_nodes {};
@@ -211,44 +210,6 @@ struct GigaVoxelLFCStreamingStats {
     std::array<uint32_t, kGigaVoxelLFCMaxLevel + 1> rt_by_level {};
     std::array<uint32_t, kGigaVoxelLFCMaxLevel + 1> raster_unresolved_by_level {};
     std::array<uint32_t, kGigaVoxelLFCMaxLevel + 1> rt_unresolved_by_level {};
-};
-
-// Per-position state for a shared Raster/RT resolver array. The low three bit
-// pairs are inputs; a workspace reads one column selected by SetDomainState.
-enum GigaVoxelLFCNodeStateFlagBits : uint32_t {
-    kGigaVoxelLFCNodeRasterExact = 1u << 0,
-    kGigaVoxelLFCNodeRTExact = 1u << 1,
-    kGigaVoxelLFCNodeRasterReady = 1u << 2,
-    kGigaVoxelLFCNodeRTReady = 1u << 3,
-    kGigaVoxelLFCNodeRasterHasExact = 1u << 4,
-    kGigaVoxelLFCNodeRTHasExact = 1u << 5,
-};
-
-// Pure resolver input. The renderer converts its node records to this compact
-// view; logic tests can exercise coverage and hysteresis without a GPU.
-struct GigaVoxelLFCResolverNode {
-    GigaVoxelLFCNodeKey key {};
-    AABB local_aabb {};
-    // Same topology summary as GigaVoxelLFCNodeDesc::child_mask: bit i = child i
-    // possibly non-empty; mask-0 children are definitively empty and skipped.
-    uint32_t child_mask = 0;
-    bool non_empty = true;
-    bool ready = false;
-    // A ready exact VC/TFC leaf covers this L0 node for the current coverage set.
-    bool externally_covered = false;
-    // Ancestors refine around exact leaves instead of drawing over them.
-    bool has_external_coverage = false;
-    // A ready version can be a valid empty mesh. Such a version satisfies
-    // coverage without producing a draw.
-    bool drawable = true;
-    // Children that are registered as known empty. They satisfy a split of
-    // this node like mask-0 children do: the resolve does not visit them and
-    // its results do not list them. A node of the array with non_empty false
-    // counts as a known empty child of its parent as well.
-    uint32_t empty_child_mask = 0;
-    // Camera distance prepared by the streaming tick. Negative values ask the
-    // resolver to compute it from local_aabb, which keeps standalone users simple.
-    float distance_to_view = -1.0f;
 };
 
 struct GigaVoxelLFCDepthBoundsView {
@@ -275,8 +236,7 @@ struct GigaVoxelLFCView {
     float near_plane = 0.1f;
     float far_plane = 1000.0f;
     bool enable_frustum = false;
-    const GigaVoxelLFCOcclusionQuery * occlusion_query = nullptr;
-    // Prepared once per resolve instead of being rebuilt for every node.
+    // Prepared once per tick instead of being rebuilt for every node.
     glm::vec3 frustum_forward {0.0f, 0.0f, -1.0f};
     glm::vec3 frustum_right {1.0f, 0.0f, 0.0f};
     glm::vec3 frustum_up {0.0f, 1.0f, 0.0f};
@@ -285,179 +245,6 @@ struct GigaVoxelLFCView {
 
 GigaVoxelLFCView PrepareGigaVoxelLFCView(const GigaVoxelLFCView & view);
 bool IsGigaVoxelLFCAABBVisible(const AABB & box, const GigaVoxelLFCView & view);
-
-struct GigaVoxelLFCTargetPlan {
-    // The ideal LOD cut. Revisions, readiness and fallback are derived from the
-    // LOD tree rather than stored in the target.
-    std::vector<GigaVoxelLFCNodeKey> selection;
-};
-
-struct GigaVoxelLFCResolveResult {
-    std::vector<GigaVoxelLFCNodeKey> selected;
-    // Ready payloads needed to preserve the current split: visible descendants
-    // withheld by an incomplete sibling group, plus off-screen siblings whose
-    // readiness is still required even though they produce no draw this frame.
-    std::vector<GigaVoxelLFCNodeKey> retained;
-    // Ideal nodes that could not be covered by their own payload. The renderer
-    // turns these into host requests only when no current host data can satisfy them.
-    std::vector<GigaVoxelLFCNodeKey> unresolved;
-    // Exact L0 leaves withheld while a ready ancestor covers their whole sibling
-    // group. This keeps exact and LFC publication atomic without overlapping draws.
-    std::vector<GigaVoxelLFCNodeKey> suppressed_external;
-    // Every node state needed to prove the published coverage, including empty
-    // children and fully expanded ancestors that produce no draw or retained payload.
-    std::vector<GigaVoxelLFCNodeKey> dependencies;
-};
-
-GigaVoxelLFCTargetPlan ResolveGigaVoxelLFCTargetCoverage(
-    std::span<const GigaVoxelLFCResolverNode> nodes,
-    std::span<const GigaVoxelLFCNodeKey> previous_target,
-    const std::array<float, kGigaVoxelLFCMaxLevel + 1> & split_distances,
-    float hysteresis, const GigaVoxelLFCView & view);
-
-GigaVoxelLFCResolveResult ResolveGigaVoxelLFCPublishedCoverage(
-    const GigaVoxelLFCTargetPlan & target,
-    std::span<const GigaVoxelLFCResolverNode> nodes,
-    const GigaVoxelLFCView & view);
-
-GigaVoxelLFCResolveResult ResolveGigaVoxelLFCCoverage(
-    std::span<const GigaVoxelLFCResolverNode> nodes,
-    std::span<const GigaVoxelLFCNodeKey> previous_selection,
-    const std::array<float, kGigaVoxelLFCMaxLevel + 1> & split_distances,
-    float hysteresis, const GigaVoxelLFCView & view);
-
-// Outputs of one resolve over a node array, by position. `unresolved` holds
-// keys: a node of the ideal cut can be missing from the array. The children of
-// an array node that are known empty are left out; AppendKnownEmptyChildren
-// adds them for callers that need them listed.
-struct GigaVoxelLFCResolveOutput {
-    // ResolveTarget: the leaves of the ideal cut.
-    std::vector<uint32_t> target;
-    std::vector<GigaVoxelLFCNodeKey> target_unregistered;
-    // ResolveTarget: the nodes whose children the ideal cut descends into.
-    std::vector<uint32_t> refined;
-    // ResolvePublished. `selected` is in visit order; `unresolved_positions`
-    // holds the positions of the registered part of `unresolved`.
-    std::vector<uint32_t> selected;
-    std::vector<uint32_t> retained;
-    std::vector<uint32_t> dependencies;
-    std::vector<uint32_t> suppressed_external;
-    std::vector<uint32_t> unresolved_positions;
-    std::vector<GigaVoxelLFCNodeKey> unresolved;
-};
-
-// Position of a node that the indexed array lacks.
-inline constexpr uint32_t kInvalidGigaVoxelLFCPosition = UINT32_MAX;
-
-// Scratch of the LFC resolvers. The streaming tick resolves four times per
-// frame over one node array of about ten thousand nodes. A resolve with this
-// workspace allocates nothing, finds a node by its key in one probe and marks
-// nodes by position, where the key based functions above build a hash table
-// per set and per call.
-class GigaVoxelLFCResolverWorkspace {
-public:
-    // Indexes the keys of the array and links every node to the position of
-    // its parent. The array is read through the span until the next call.
-    void SetNodes(std::span<const GigaVoxelLFCResolverNode> nodes);
-    // Selects Raster or RT bits in a shared per-position state array. An empty
-    // span restores the bool fields of GigaVoxelLFCResolverNode.
-    void SetDomainState(std::span<const uint32_t> states, bool rt,
-        std::span<const uint32_t> exact_positions = {});
-    // Marks the positions of the previous target. A key that the array lacks
-    // is ignored.
-    void MarkPreviousTarget(std::span<const GigaVoxelLFCNodeKey> previous_target);
-    // Position form used when SetNodes found the same topology as the last tick.
-    void MarkPreviousTargetPositions(std::span<const uint32_t> previous_target);
-    bool TopologyChanged() const { return topology_changed_; }
-    // Marks by position, one byte per node. ResolveTarget reads them; a caller
-    // that keeps the marks itself writes them here.
-    std::span<uint8_t> GetPreviousTargetMarks() { return in_previous_target_; }
-    uint32_t Find(GigaVoxelLFCNodeKey key) const;
-    // The nearest node of the array strictly above `position`, or
-    // kInvalidGigaVoxelLFCPosition. Levels without a node are stepped over, as
-    // a walk by key does.
-    uint32_t GetAncestor(uint32_t position) const { return ancestors_[position]; }
-
-    // Both functions read `nodes`, which must list the keys of SetNodes in the
-    // same order. ResolveTarget fills the target of `output`.
-    void ResolveTarget(std::span<const GigaVoxelLFCResolverNode> nodes,
-        const std::array<float, kGigaVoxelLFCMaxLevel + 1> & split_distances,
-        float hysteresis, const GigaVoxelLFCView & view);
-    // Fills the published part of `output` for `target`, the positions of the
-    // ideal cut.
-    void ResolvePublished(std::span<const uint32_t> target,
-        std::span<const GigaVoxelLFCResolverNode> nodes, const GigaVoxelLFCView & view);
-    // Runs the same Target/Published logic in one tree walk. The output vectors
-    // have the same contents and visit order as the two separate calls.
-    void ResolveTargetAndPublished(std::span<const GigaVoxelLFCResolverNode> nodes,
-        const std::array<float, kGigaVoxelLFCMaxLevel + 1> & split_distances,
-        float hysteresis, const GigaVoxelLFCView & view, bool with_frustum = true);
-    // Appends to `positions` every node of the array that is known empty and
-    // whose parent the last resolves refined (`by_refinement` true) or
-    // expanded in the target (`by_refinement` false). The resolves skip these
-    // nodes; a caller that lists them calls this afterwards.
-    void AppendKnownEmptyChildren(std::vector<uint32_t> & positions, bool by_refinement) const;
-
-    // The results of the last calls. Swap it out to keep one resolve's results
-    // while the workspace runs the next.
-    GigaVoxelLFCResolveOutput output;
-
-private:
-    void ResolveTargetNode(uint32_t position, GigaVoxelLFCNodeKey key, bool required_by_parent);
-    bool ResolveTargetAndPublishedNode(uint32_t position, GigaVoxelLFCNodeKey key, bool required_by_parent);
-    bool PublishNode(uint32_t position, GigaVoxelLFCNodeKey key, bool required_by_parent);
-    uint32_t FindChild(uint32_t position, uint32_t child);
-    GigaVoxelLFCView PrepareResolveView(const GigaVoxelLFCView & view);
-    bool IsVisible(uint32_t position, GigaVoxelLFCNodeKey key);
-    bool IsReady(uint32_t position) const;
-    bool IsExternallyCovered(uint32_t position) const;
-    bool HasExternalCoverage(uint32_t position) const;
-    void AppendSuppressedExternal();
-
-    std::vector<GigaVoxelLFCNodeKey> indexed_keys_;
-    std::vector<GigaVoxelLFCNodeKey> table_keys_;
-    std::vector<uint32_t> table_positions_;
-    // The high byte of a slot's hash plus one; zero marks an empty slot.
-    std::vector<uint8_t> table_control_;
-    size_t table_mask_ = 0;
-    bool topology_changed_ = true;
-    // Position of the direct parent, when the array has it: a node without
-    // one is a root of the resolve.
-    std::vector<uint32_t> parents_;
-    std::vector<uint32_t> ancestors_;
-    std::vector<uint32_t> roots_;
-    // Child lookups are shared by Target/Published and Raster/RT resolves over
-    // the same key array. Cache hits and misses; SetNodes invalidates all of them.
-    std::vector<uint32_t> child_positions_;
-    std::vector<uint32_t> child_cache_mask_;
-    // Known empty children of a node, by geometric child index bit.
-    std::vector<uint32_t> empty_children_;
-    std::vector<uint8_t> in_previous_target_;
-    std::vector<uint8_t> expanded_before_;
-    std::vector<uint8_t> target_expanded_;
-    std::vector<uint8_t> selected_;
-    std::vector<uint8_t> refined_;
-    // Positions marked by the current domain. Clearing these lists avoids four
-    // full-array fills per combined resolve.
-    std::vector<uint32_t> expanded_before_marks_;
-    std::vector<uint32_t> target_expanded_marks_;
-    std::vector<uint32_t> selected_marks_;
-    std::vector<uint32_t> refined_marks_;
-    // Frustum results are shared by Target/Published and Raster/RT resolves.
-    std::vector<uint8_t> visibility_;
-    std::vector<uint8_t> visibility_cached_;
-    std::span<const uint32_t> domain_states_;
-    std::span<const uint32_t> domain_exact_positions_;
-    uint32_t domain_exact_mask_ = 0;
-    uint32_t domain_ready_mask_ = 0;
-    uint32_t domain_has_exact_mask_ = 0;
-    // Inputs of the resolve in progress.
-    std::span<const GigaVoxelLFCResolverNode> nodes_;
-    const std::array<float, kGigaVoxelLFCMaxLevel + 1> * split_distances_ = nullptr;
-    float hysteresis_ = 0.0f;
-    const GigaVoxelLFCView * view_ = nullptr;
-    bool published_without_frustum_ = false;
-};
 
 MI_NAMESPACE_END
 

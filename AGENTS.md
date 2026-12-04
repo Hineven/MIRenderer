@@ -42,7 +42,7 @@ MIRendererDev/
 ├── tests/                       # Unit tests (Google Test)
 ├── external/                    # Git submodules
 │   └── VulkanMemoryAllocator-Hpp/
-├── cmake/                       # CMake modules
+├── cmake/                       # CMake modules and the double precision Jolt overlay port
 └── cmake-build-*/              # Build directories (Debug, Release, etc.)
 ```
 
@@ -147,6 +147,12 @@ Platform abstraction implementation:
 ```bash
 vcpkg install glm imgui[glfw-binding] stb gtest cpptrace xxhash sqlite3 cgltf happly nlohmann-json glfw3 openvdb tinyexr vulkan-memory-allocator directx-dxc argparse cppzmq
 ```
+4. Jolt is not on that list: macromc needs it built with `JPH_DOUBLE_PRECISION`, and the stock port is single precision. From the vcpkg root:
+```bash
+vcpkg remove joltphysics:x64-windows
+vcpkg install joltphysics:x64-windows --overlay-ports=<repo>/cmake/vcpkg-overlay/joltphysics
+```
+This project uses vcpkg in classic mode, so CMake does not run installs, and a stock `vcpkg install joltphysics` silently puts the single precision library back. The configure step stops with these commands when it finds that library.
 
 ### Build Commands
 
@@ -212,6 +218,7 @@ The renderer uses a multi-threaded architecture with strict thread roles:
    - Host-side computation only
    - **MUST NOT** access RHI resources directly
    - **MUST NOT** call device update methods
+   - In macromc, **MUST NOT** read a resident chunk: chunks belong to the gameplay thread, which edits them in place. Work on a copy from `ChunkReadStage`, which the gameplay thread publishes once per tick.
 
 5. **Main Thread**:
    - Application logic

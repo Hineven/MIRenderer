@@ -10,6 +10,8 @@
 
 #include "macromc_app.h"
 
+#include <array>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -53,6 +55,61 @@ mi::CommandTokenSpec::FreeCompletionFn CompleteWords(std::vector<std::string> wo
 // The words the on/off arguments of the UI commands take.
 mi::CommandTokenSpec::FreeCompletionFn OnOffCompletion() {
     return CompleteWords({"toggle", "on", "off"});
+}
+
+// `text` quoted and escaped, as a JSON string.
+std::string JsonString(std::string_view text) {
+    std::string out = "\"";
+    for (const char c : text) {
+        if (c == '"' || c == '\\') out += '\\';
+        out += c;
+    }
+    return out + "\"";
+}
+
+// The three integer coordinates of a world edit command. Nullopt when one of
+// them is not a whole integer.
+std::optional<std::array<int, 3>> ParseBlockCoords(const mi::CommandMatchResult& match) {
+    std::array<int, 3> out {};
+    for (int i = 0; i < 3; ++i) {
+        const std::string& text = match.args[static_cast<size_t>(3 + i)];
+        size_t used = 0;
+        try {
+            out[static_cast<size_t>(i)] = std::stoi(text, &used);
+        } catch (const std::exception&) {
+            return std::nullopt;
+        }
+        if (used != text.size()) return std::nullopt;
+    }
+    return out;
+}
+
+// Body of mc.world.place and mc.world.break. The command runs on the gameplay
+// thread, which owns the world. Without coordinates the crosshair pick names
+// the block: the one in front of the picked block for a placement.
+mi::CommandExecuteResult RunWorldEdit(MacroMCApp& app, const mi::CommandMatchResult& match, bool place) {
+    glm::ivec3 block;
+    bool from_pick = false;
+    if (match.args[3] == "pick" && match.args[4] == "pick" && match.args[5] == "pick") {
+        const PlayerPickSnapshot pick = app.GetPickSnapshot();
+        if (!pick.has_hit) return {false, "no block within reach", {}};
+        block = place ? pick.hit.block + pick.hit.normal : pick.hit.block;
+        from_pick = true;
+    } else {
+        const auto coords = ParseBlockCoords(match);
+        if (!coords) {
+            return {false, place ? "usage: mc world place [x y z]" : "usage: mc world break [x y z]", {}};
+        }
+        block = glm::ivec3((*coords)[0], (*coords)[1], (*coords)[2]);
+    }
+    std::string reason;
+    const bool edited = app.EditBlock(block, place ? BuiltinBlocks::kGrassId : kAirBlockId, place, reason);
+    return {edited,
+            edited ? std::format("{} ({}, {}, {})", place ? "placed grass at" : "broke the block at",
+                                 block.x, block.y, block.z)
+                   : reason,
+            std::format(R"({{"ok":{},"block":[{},{},{}],"from_pick":{}}})",
+                        edited, block.x, block.y, block.z, from_pick)};
 }
 
 // The tab names of the debug window.
@@ -305,6 +362,65 @@ void RegisterMacroMCCommands(MacroMCApp& app) {
                     {}};
         },
         "Print the fly-camera player position and view angles.");
+
+    mi::CommandRegistry::Get().MakeAndRegisterWithResult(
+        "mc.player.pick",
+        {mi::CommandTokenSpec::KeywordSet({"mc"}),
+         mi::CommandTokenSpec::KeywordSet({"player"}),
+         mi::CommandTokenSpec::KeywordSet({"pick"})},
+        [&app](const mi::CommandMatchResult&) -> mi::CommandExecuteResult {
+            const PlayerPickSnapshot pick = app.GetPickSnapshot();
+            if (!pick.has_hit) {
+                return {true,
+                        std::format("no block within reach (collision chunks={}, bodies={})",
+                                    pick.physics_chunks, pick.physics_bodies),
+                        std::format(R"({{"hit":false,"physics_chunks":{},"physics_bodies":{}}})",
+                                    pick.physics_chunks, pick.physics_bodies)};
+            }
+            const VoxelPickHit& hit = pick.hit;
+            const BlockDefinition* def = GetGlobalBlockRegistry().GetDefinition(pick.block_id);
+            const std::string name = def ? def->name : std::string("unknown");
+            const glm::ivec3 place = hit.block + hit.normal;
+            const ChunkCoord chunk = BlockWorldToChunkCoord(hit.block);
+            return {true,
+                    std::format("pick=({}, {}, {}) {} dist={:.2f} normal=({}, {}, {}) class={} "
+                                "place=({}, {}, {})",
+                                hit.block.x, hit.block.y, hit.block.z, name, hit.distance,
+                                hit.normal.x, hit.normal.y, hit.normal.z, BlockClassName(hit.block_class),
+                                place.x, place.y, place.z),
+                    std::format(R"({{"hit":true,"block":[{},{},{}],"normal":[{},{},{}],"distance":{:.3f},)"
+                                R"("block_id":{},"block_name":{},"class":{},"place":[{},{},{}],"chunk":[{},{},{}],)"
+                                R"("physics_chunks":{},"physics_bodies":{}}})",
+                                hit.block.x, hit.block.y, hit.block.z, hit.normal.x, hit.normal.y,
+                                hit.normal.z, hit.distance, pick.block_id, JsonString(name),
+                                JsonString(BlockClassName(hit.block_class)), place.x, place.y, place.z,
+                                chunk.x, chunk.y, chunk.z, pick.physics_chunks, pick.physics_bodies)};
+        },
+        "Print the block the crosshair points at: block, face normal, distance, class and the\n"
+        "position a new block would take. Water is passed over.");
+
+    mi::CommandRegistry::Get().MakeAndRegisterWithResult(
+        "mc.world.place",
+        {mi::CommandTokenSpec::KeywordSet({"mc"}),
+         mi::CommandTokenSpec::KeywordSet({"world"}),
+         mi::CommandTokenSpec::KeywordSet({"place"}),
+         mi::CommandTokenSpec::Free("pick", "x"),
+         mi::CommandTokenSpec::Free("pick", "y"),
+         mi::CommandTokenSpec::Free("pick", "z")},
+        [&app](const mi::CommandMatchResult& match) { return RunWorldEdit(app, match, true); },
+        "Place a grass block: mc world place [x y z]. Without coordinates the block takes the\n"
+        "position in front of the one the crosshair points at. The target must be air.");
+    mi::CommandRegistry::Get().MakeAndRegisterWithResult(
+        "mc.world.break",
+        {mi::CommandTokenSpec::KeywordSet({"mc"}),
+         mi::CommandTokenSpec::KeywordSet({"world"}),
+         mi::CommandTokenSpec::KeywordSet({"break"}),
+         mi::CommandTokenSpec::Free("pick", "x"),
+         mi::CommandTokenSpec::Free("pick", "y"),
+         mi::CommandTokenSpec::Free("pick", "z")},
+        [&app](const mi::CommandMatchResult& match) { return RunWorldEdit(app, match, false); },
+        "Set a block to air: mc world break [x y z]. Without coordinates the block the crosshair\n"
+        "points at is broken.");
 
     mi::CommandRegistry::Get().MakeAndRegisterWithResult(
         "mc.player.tp",

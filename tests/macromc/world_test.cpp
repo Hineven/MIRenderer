@@ -9,6 +9,7 @@
 #include "world/block_data.h"
 #include "world/chunk_data.h"
 #include "world/chunk_codec.h"
+#include "world/chunk_read_stage.h"
 #include "world/shell_data.h"
 #include "world/world_data.h"
 #include "world/sub_chunk.h"
@@ -339,6 +340,57 @@ TEST_F(WorldTest, ChunkDataSetBlockWithState) {
     EXPECT_EQ(chunk->GetBlock(7, 40, 10).state, 0);
 }
 
+TEST_F(WorldTest, ChunkDataCloneIsIndependent) {
+    auto chunk = mi::Create<ChunkData>(ChunkCoord{3, 1, -2});
+    // An empty subchunk (y 0..15), a mixed one holding a single stone, and a
+    // uniform one (y 32..47).
+    chunk->SetBlock(16, 17, 16, BuiltinBlocks::kStoneId);
+    for (uint32_t y = 32; y < 48; ++y) {
+        for (uint32_t z = 0; z < 16; ++z) {
+            for (uint32_t x = 0; x < 16; ++x) {
+                chunk->SetBlock(x, y, z, BuiltinBlocks::kDirtId);
+            }
+        }
+    }
+    const auto state_is = [](const ChunkData& data, uint8_t subchunk, SubChunkState state) {
+        return data.GetSubChunk(subchunk).GetState() == state;
+    };
+    // Subchunk index: x + 2 * z + 4 * y in subchunk units.
+    ASSERT_TRUE(state_is(*chunk, 0, SubChunkState::kEmpty));
+    ASSERT_TRUE(state_is(*chunk, 7, SubChunkState::kMixed));
+    ASSERT_TRUE(state_is(*chunk, 8, SubChunkState::kUniform));
+
+    const mi::TRef<ChunkData> copy = chunk->Clone();
+    ASSERT_NE(copy.Raw(), chunk.Raw());
+    EXPECT_CHUNKCOORD_EQ(copy->GetCoord(), chunk->GetCoord());
+    for (uint32_t y = 0; y < 48; ++y) {
+        for (uint32_t z = 0; z < 16; ++z) {
+            for (uint32_t x = 0; x < 16; ++x) {
+                ASSERT_EQ(copy->GetBlock(x, y, z), chunk->GetBlock(x, y, z));
+            }
+        }
+    }
+
+    // Each edit on the copy changes the storage state of its subchunk. The
+    // original keeps its content and its states.
+    copy->SetBlock(16, 17, 16, kAirBlockId);
+    copy->SetBlock(5, 36, 5, BuiltinBlocks::kGrassId);
+    copy->SetBlock(1, 2, 3, BuiltinBlocks::kSandId);
+    EXPECT_EQ(copy->GetBlockId(16, 17, 16), kAirBlockId);
+    EXPECT_EQ(copy->GetBlockId(5, 36, 5), BuiltinBlocks::kGrassId);
+    EXPECT_EQ(copy->GetBlockId(1, 2, 3), BuiltinBlocks::kSandId);
+    EXPECT_EQ(chunk->GetBlockId(16, 17, 16), BuiltinBlocks::kStoneId);
+    EXPECT_EQ(chunk->GetBlockId(5, 36, 5), BuiltinBlocks::kDirtId);
+    EXPECT_EQ(chunk->GetBlockId(1, 2, 3), kAirBlockId);
+    EXPECT_TRUE(state_is(*chunk, 0, SubChunkState::kEmpty));
+    EXPECT_TRUE(state_is(*chunk, 7, SubChunkState::kMixed));
+    EXPECT_TRUE(state_is(*chunk, 8, SubChunkState::kUniform));
+
+    // And the other way round: an edit on the original leaves the copy alone.
+    chunk->SetBlock(16, 18, 16, BuiltinBlocks::kGrassId);
+    EXPECT_EQ(copy->GetBlockId(16, 18, 16), kAirBlockId);
+}
+
 TEST_F(WorldTest, ChunkDataSubChunkAccess) {
     auto chunk = mi::Create<ChunkData>(ChunkCoord{0, 0, 0});
 
@@ -641,6 +693,195 @@ TEST_F(WorldTest, EmptyWorldgen) {
     EXPECT_EQ(chunk->GetBlockId(0, 0, 0), kAirBlockId);
     EXPECT_EQ(chunk->GetBlockId(8, 63, 8), kAirBlockId);
     EXPECT_EQ(chunk->CountNonEmptySubChunks(), 0u);
+}
+
+TEST_F(WorldTest, ChunkDataContentVersionAdvancesWithWrites) {
+    auto chunk = mi::Create<ChunkData>(ChunkCoord{1, 2, 3});
+    const uint64_t start = chunk->GetContentVersion();
+    // Reading changes nothing.
+    chunk->GetBlock(1, 1, 1);
+    EXPECT_EQ(chunk->GetContentVersion(), start);
+
+    chunk->SetBlock(1, 1, 1, BuiltinBlocks::kStoneId);
+    EXPECT_EQ(chunk->GetContentVersion(), start + 1);
+    // Writing the block that is already there counts as well.
+    chunk->SetBlock(1, 1, 1, BuiltinBlocks::kStoneId);
+    EXPECT_EQ(chunk->GetContentVersion(), start + 2);
+    chunk->Fill(BuiltinBlocks::kDirtId);
+    EXPECT_EQ(chunk->GetContentVersion(), start + 3);
+
+    // A copy carries the version of its source. Writing either object leaves
+    // the other's version alone.
+    const mi::TRef<ChunkData> copy = chunk->Clone();
+    EXPECT_EQ(copy->GetContentVersion(), start + 3);
+    chunk->SetBlock(0, 0, 0, BuiltinBlocks::kGrassId);
+    EXPECT_EQ(copy->GetContentVersion(), start + 3);
+    EXPECT_EQ(chunk->GetContentVersion(), start + 4);
+    copy->SetBlock(0, 0, 0, BuiltinBlocks::kGrassId);
+    EXPECT_EQ(copy->GetContentVersion(), start + 4);
+    EXPECT_EQ(chunk->GetContentVersion(), start + 4);
+}
+
+// =============================================================================
+// ChunkReadStage Tests
+// =============================================================================
+
+// A map of resident chunks stands in for the shell that owns them.
+class ChunkReadStageTest : public ::testing::Test {
+protected:
+    std::unordered_map<ChunkCoord, mi::TRef<ChunkData>, ChunkCoordHash> world_;
+    mi::TRef<ChunkReadStage> stage_;
+
+    void SetUp() override {
+        GetGlobalBlockRegistry().RegisterBuiltinBlocks();
+        stage_ = mi::Create<ChunkReadStage>([this](const ChunkCoord& coord) -> mi::TRef<ChunkData> {
+            const auto it = world_.find(coord);
+            return it == world_.end() ? nullptr : it->second;
+        });
+    }
+
+    // A resident chunk at `coord` with a stone at (1, 1, 1).
+    mi::TRef<ChunkData> Install(ChunkCoord coord) {
+        const auto chunk = mi::Create<ChunkData>(coord);
+        chunk->SetBlock(1, 1, 1, BuiltinBlocks::kStoneId);
+        world_[coord] = chunk;
+        return chunk;
+    }
+};
+
+TEST_F(ChunkReadStageTest, RequestIsServedByTheNextPublish) {
+    const auto source = Install(ChunkCoord{2, 3, 4});
+    stage_->Request(ChunkCoord{2, 3, 4});
+    EXPECT_EQ(stage_->GetPendingCount(), 1u);
+    EXPECT_EQ(stage_->Acquire(ChunkCoord{2, 3, 4}).Raw(), nullptr);
+
+    EXPECT_EQ(stage_->Publish(glm::vec3(0.0f), 4), 1u);
+    EXPECT_EQ(stage_->GetPendingCount(), 0u);
+    const mi::TRef<ChunkData> copy = stage_->Acquire(ChunkCoord{2, 3, 4});
+    ASSERT_NE(copy.Raw(), nullptr);
+    EXPECT_NE(copy.Raw(), source.Raw());
+    EXPECT_CHUNKCOORD_EQ(copy->GetCoord(), source->GetCoord());
+    EXPECT_EQ(copy->GetBlockId(1, 1, 1), BuiltinBlocks::kStoneId);
+    EXPECT_EQ(copy->GetContentVersion(), source->GetContentVersion());
+
+    // Every reader gets the same copy, and nothing more is copied.
+    EXPECT_EQ(stage_->Acquire(ChunkCoord{2, 3, 4}).Raw(), copy.Raw());
+    EXPECT_EQ(stage_->Publish(glm::vec3(0.0f), 4), 0u);
+    EXPECT_EQ(stage_->GetPublishedTotal(), 1u);
+    EXPECT_EQ(stage_->GetSnapshotCount(), 1u);
+}
+
+TEST_F(ChunkReadStageTest, RepeatedRequestsShareOneCopy) {
+    Install(ChunkCoord{0, 0, 0});
+    stage_->Request(ChunkCoord{0, 0, 0});
+    stage_->Request(ChunkCoord{0, 0, 0});
+    EXPECT_EQ(stage_->Acquire(ChunkCoord{0, 0, 0}).Raw(), nullptr);
+    EXPECT_EQ(stage_->GetPendingCount(), 1u);
+    EXPECT_EQ(stage_->Publish(glm::vec3(0.0f), 4), 1u);
+    // A request for a chunk whose copy is current copies nothing.
+    stage_->Request(ChunkCoord{0, 0, 0});
+    EXPECT_EQ(stage_->GetPendingCount(), 0u);
+    EXPECT_EQ(stage_->Publish(glm::vec3(0.0f), 4), 0u);
+}
+
+TEST_F(ChunkReadStageTest, BudgetCopiesTheNearestChunksFirst) {
+    Install(ChunkCoord{20, 0, 0});
+    Install(ChunkCoord{5, 0, 0});
+    Install(ChunkCoord{0, 0, 0});
+    Install(ChunkCoord{0, 0, 30});
+    for (const auto& [coord, chunk] : world_) stage_->Request(coord);
+    // The camera is at the centre of the chunk at the origin.
+    EXPECT_EQ(stage_->Publish(glm::vec3(16.0f, 32.0f, 16.0f), 2), 2u);
+    EXPECT_NE(stage_->Acquire(ChunkCoord{0, 0, 0}).Raw(), nullptr);
+    EXPECT_NE(stage_->Acquire(ChunkCoord{5, 0, 0}).Raw(), nullptr);
+    // The two farther chunks were dropped; asking for them registers them again.
+    EXPECT_EQ(stage_->Acquire(ChunkCoord{20, 0, 0}).Raw(), nullptr);
+    EXPECT_EQ(stage_->Acquire(ChunkCoord{0, 0, 30}).Raw(), nullptr);
+    EXPECT_EQ(stage_->GetPendingCount(), 2u);
+    EXPECT_EQ(stage_->Publish(glm::vec3(16.0f, 32.0f, 16.0f), 4), 2u);
+    EXPECT_NE(stage_->Acquire(ChunkCoord{20, 0, 0}).Raw(), nullptr);
+    EXPECT_NE(stage_->Acquire(ChunkCoord{0, 0, 30}).Raw(), nullptr);
+}
+
+TEST_F(ChunkReadStageTest, EditMakesTheCopyStale) {
+    const auto source = Install(ChunkCoord{0, 0, 0});
+    stage_->Request(ChunkCoord{0, 0, 0});
+    stage_->Publish(glm::vec3(0.0f), 4);
+    const mi::TRef<ChunkData> before = stage_->Acquire(ChunkCoord{0, 0, 0});
+    ASSERT_NE(before.Raw(), nullptr);
+
+    source->SetBlock(1, 1, 1, BuiltinBlocks::kGrassId);
+    EXPECT_EQ(stage_->Acquire(ChunkCoord{0, 0, 0}).Raw(), nullptr);
+    EXPECT_EQ(stage_->GetPendingCount(), 1u);
+    // The reader that holds the old copy keeps the old blocks.
+    EXPECT_EQ(before->GetBlockId(1, 1, 1), BuiltinBlocks::kStoneId);
+
+    EXPECT_EQ(stage_->Publish(glm::vec3(0.0f), 4), 1u);
+    const mi::TRef<ChunkData> after = stage_->Acquire(ChunkCoord{0, 0, 0});
+    ASSERT_NE(after.Raw(), nullptr);
+    EXPECT_NE(after.Raw(), before.Raw());
+    EXPECT_EQ(after->GetBlockId(1, 1, 1), BuiltinBlocks::kGrassId);
+    EXPECT_EQ(after->GetContentVersion(), source->GetContentVersion());
+    // The stale copy was replaced, not added.
+    EXPECT_EQ(stage_->GetSnapshotCount(), 1u);
+}
+
+TEST_F(ChunkReadStageTest, ReloadedChunkIsNotTheCopiedOne) {
+    const auto first = Install(ChunkCoord{0, 0, 0});
+    const uint32_t held_by_owner = first->GetRefCount();
+    stage_->Request(ChunkCoord{0, 0, 0});
+    stage_->Publish(glm::vec3(0.0f), 4);
+    ASSERT_NE(stage_->Acquire(ChunkCoord{0, 0, 0}).Raw(), nullptr);
+    // The stage keeps the chunk while it holds the copy, so that no other
+    // chunk can take its address.
+    EXPECT_EQ(first->GetRefCount(), held_by_owner + 1);
+
+    // Unloaded without Forget, then loaded again: a new object at the same
+    // version. The old copy does not pass for it.
+    world_.clear();
+    const auto second = Install(ChunkCoord{0, 0, 0});
+    EXPECT_EQ(second->GetContentVersion(), first->GetContentVersion());
+    EXPECT_NE(second.Raw(), first.Raw());
+    EXPECT_EQ(stage_->Acquire(ChunkCoord{0, 0, 0}).Raw(), nullptr);
+
+    stage_->Forget(ChunkCoord{0, 0, 0});
+    EXPECT_EQ(stage_->GetSnapshotCount(), 0u);
+    // The first chunk is no longer in the map: this test holds it alone.
+    EXPECT_EQ(first->GetRefCount(), held_by_owner - 1);
+    EXPECT_EQ(second->GetRefCount(), held_by_owner);
+}
+
+TEST_F(ChunkReadStageTest, ChunkThatIsNotResidentIsNotCopied) {
+    stage_->Request(ChunkCoord{7, 0, 0});
+    EXPECT_EQ(stage_->Publish(glm::vec3(0.0f), 4), 0u);
+    EXPECT_EQ(stage_->GetPendingCount(), 0u);
+    EXPECT_EQ(stage_->GetSnapshotCount(), 0u);
+    // Once it is resident, the next request gets it.
+    Install(ChunkCoord{7, 0, 0});
+    EXPECT_EQ(stage_->Acquire(ChunkCoord{7, 0, 0}).Raw(), nullptr);
+    EXPECT_EQ(stage_->Publish(glm::vec3(0.0f), 4), 1u);
+}
+
+TEST_F(ChunkReadStageTest, ForgetDropsAPendingRequest) {
+    Install(ChunkCoord{0, 0, 0});
+    stage_->Request(ChunkCoord{0, 0, 0});
+    stage_->Forget(ChunkCoord{0, 0, 0});
+    EXPECT_EQ(stage_->GetPendingCount(), 0u);
+    // The chunk is still resident: a later request is served again.
+    stage_->Request(ChunkCoord{0, 0, 0});
+    EXPECT_EQ(stage_->Publish(glm::vec3(0.0f), 4), 1u);
+}
+
+TEST_F(ChunkReadStageTest, OldestCopiesGoWhenTheTableIsFull) {
+    // The table keeps at least 64 copies.
+    for (int x = 0; x < 65; ++x) {
+        Install(ChunkCoord{x, 0, 0});
+        stage_->Request(ChunkCoord{x, 0, 0});
+        ASSERT_EQ(stage_->Publish(glm::vec3(0.0f), 1), 1u);
+    }
+    EXPECT_EQ(stage_->GetSnapshotCount(), 64u);
+    EXPECT_EQ(stage_->Acquire(ChunkCoord{0, 0, 0}).Raw(), nullptr);
+    EXPECT_NE(stage_->Acquire(ChunkCoord{64, 0, 0}).Raw(), nullptr);
 }
 
 int main(int argc, char** argv) {

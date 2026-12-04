@@ -29,6 +29,7 @@
 #include "macromc/stream_work_queue.h"
 #include "render_command.h"
 #include "registry/block_registry.h"
+#include "world/chunk_read_stage.h"
 #include "world/chunk_registry.h"
 
 MACROMC_NAMESPACE_BEGIN
@@ -36,17 +37,14 @@ MACROMC_NAMESPACE_BEGIN
 // Samples a node directly at LOD scale into `out_data` (worker thread).
 using ProvisionalChunkGeneratorFn = std::function<void(LodNodeKey, ChunkData *)>;
 
-// Resident exact chunks of the registry. Mesh tasks read it as an immutable
-// snapshot owned by LFCGenerationService.
-using ExactChunkIndex = std::unordered_map<ChunkCoord, mi::TRef<ChunkData>, ChunkCoordHash>;
-
-// Face masks of resident exact chunks, filled by mesh tasks on worker threads
-// and pruned by the gameplay thread. An entry is keyed by coord and checked
-// against the ChunkData instance, so a reloaded chunk gets fresh masks.
+// Face masks of resident exact chunks, for the folds of the cross-LOD mesher.
+// The gameplay thread computes them, right before it launches a unit that
+// reads them, and drops the entry of a chunk that left. Workers only read. A
+// unit that does not find the mask of a chunk it reads is given up and planned
+// again: the fold does not guess, air would mesh faces that are not there.
 struct ExactFaceCache {
     std::mutex mutex;
-    std::unordered_map<ChunkCoord, std::pair<const ChunkData*, LodBoundaryAirMask>,
-                       ChunkCoordHash> entries;
+    std::unordered_map<ChunkCoord, LodBoundaryAirMask, ChunkCoordHash> entries;
 };
 
 // LoD Far Chunk (LFC) Generation Service. Gameplay-thread owner of LOD data for
@@ -82,7 +80,11 @@ struct ExactFaceCache {
 // released once its parent has been reduced.
 //
 // Threading: Tick and the notification entry points run on the gameplay thread
-// only. Workers receive owning snapshots and never touch the node table.
+// only. Workers receive owning snapshots and never touch the node table. Nor
+// do they read a resident chunk: that belongs to the gameplay thread, which
+// edits it in place. A leaf that takes over a resident chunk works on a copy
+// from ChunkReadStage, and the exact face masks a fold reads are put in the
+// cache by the gameplay thread.
 class LFCGenerationService : public mi::NonCopyable, public mi::NonMovable {
 public:
     struct Config {
@@ -91,6 +93,9 @@ public:
         // Increase when the generator or registry identities change so their new
         // exact truth can supersede records written under the old identity.
         uint64_t content_revision = 1;
+        // Copies resident chunks for the leaf that takes one over. Null makes
+        // every leaf generate its chunk. The caller runs the stage's Publish.
+        ChunkReadStage* chunk_reads = nullptr;
         // Generates L0 leaves outside the exact envelope. Null leaves final
         // nodes to exact chunks and archived data.
         const ChunkGeneratorFn* chunk_generator = nullptr;
@@ -148,6 +153,12 @@ public:
     // Revision identifies the payload version. Install and grace-unload notifications
     // for the same ChunkData instance and revision share one Archive write.
     void SaveExact(ChunkCoord coord, mi::TRef<ChunkData> chunk, uint64_t revision);
+    // An exact chunk changed by a block edit. It is written under a revision
+    // above every revision stored for the coord: the content revision, the
+    // revision of the archive record the chunk was loaded from, and the
+    // revision of its last edit save in this session. The archive accepts a
+    // payload only above the revision it has. Gameplay thread only.
+    void SaveExactEdit(ChunkCoord coord, const mi::TRef<ChunkData>& chunk);
     // Exact-chunk residency deltas from the registry install/remove sinks. They
     // maintain the exact coverage the cross-LOD mesher reads. Gameplay thread only.
     void NotifyExactInstall(ChunkCoord coord, const mi::TRef<ChunkData>& chunk);
@@ -333,6 +344,9 @@ private:
         // The mesh is the node's final one (see Node::mesh_final).
         bool final_mesh = false;
         bool leaf_from_registry = false;
+        // The unit built nothing: an exact chunk a contact reads had left
+        // since the launch. The gameplay thread plans the unit again.
+        bool retry = false;
     };
 
     struct WorkResultQueue {
@@ -401,7 +415,9 @@ private:
     // Drops the nodes whose task finished from running_. With a camera, the
     // priorities of the tasks still running follow it.
     void CompactRunning(const glm::vec3* camera);
-    void LaunchChunk(Node& node, StreamKey key, mi::TRef<ChunkData> registry_source);
+    // `resident_copy` is the leaf's copy of a resident exact chunk, or null
+    // to generate the chunk.
+    void LaunchChunk(Node& node, StreamKey key, mi::TRef<ChunkData> resident_copy);
     void LaunchReduce(Node& node, StreamKey key);
     void LaunchProvisional(Node& node, StreamKey key);
     void LaunchMesh(Node& node, StreamKey key);
@@ -425,6 +441,14 @@ private:
     void RefreshExactCoverage();
     void UpdateExactCoverage(const ChunkCoord& coord, int delta);
     bool HasReadyExactFaceCoverage(LodNodeKey region, uint32_t direction) const;
+    // Makes sure the cache holds its face masks of every exact chunk on face
+    // `direction` of `region`. False when a chunk of the face is not resident,
+    // or the tick's mask budget ran out before all of them; the unit that
+    // reads the face then waits and is launched on a tick when they are.
+    bool EnsureExactFaceMasks(LodNodeKey region, uint32_t direction);
+    // Replaces the cached masks of a resident exact chunk with those of its
+    // current content, after an edit.
+    void RefreshExactChunkMasks(const ChunkCoord& coord);
 
     // --- Contacts ---
     // Where a mesh reads the contact of one direction. Ground truth is the
@@ -456,17 +480,24 @@ private:
     // Reads the contact of every direction a mesh of `node` touches: its
     // kind, the data of the neighbour or of the children on the shared face,
     // and returns the directions whose contact is ground truth. Exact chunks
-    // are left to the task, which folds them (BuildContactMasks).
+    // are left to the task, which folds their cached masks (BuildContactMasks).
     uint8_t GatherContacts(const Node& node, std::array<Contact, 6>& contacts,
                            std::array<std::vector<LodNodeData>, 6>& sources) const;
+    // Makes sure the cache holds the masks of every exact face these contacts
+    // read, on the gameplay thread, before the unit that reads them is
+    // launched. False when the tick's mask budget ran out (see
+    // EnsureExactFaceMasks).
+    bool EnsureContactMasks(LodNodeKey key, const std::array<Contact, 6>& contacts);
     // Face d of the result holds the contact of direction d of `node_key`:
     // the mask of the neighbour in that direction, on its face toward the
     // node, where a source existed. Each contact also enters `neighbours` as
     // a node of the neighbour's key that carries that one mask, for the mesher.
-    static LodBoundaryAirMask BuildContactMasks(
+    // Nothing when the mask of an exact chunk a contact reads is not in the
+    // cache: the unit is then given up (WorkResult::retry).
+    static std::optional<LodBoundaryAirMask> BuildContactMasks(
         LodNodeKey node_key, const std::array<Contact, 6>& contacts,
         const std::array<std::vector<LodNodeData>, 6>& sources,
-        const ExactChunkIndex& exact, ExactFaceCache& cache, std::vector<LodNodeData>& neighbours);
+        ExactFaceCache& cache, std::vector<LodNodeData>& neighbours);
     // Decides whether the node needs a mesh now (see the definition).
     void PlanMesh(Node& node);
     // Examines the flagged directions against the masks the current mesh was
@@ -554,18 +585,31 @@ private:
     std::unordered_map<ChunkCoord, uint64_t, ChunkCoordHash> pending_external_loads_;
     std::unordered_set<ChunkCoord, ChunkCoordHash> archive_exact_installs_;
     std::unordered_map<ChunkCoord, std::pair<const ChunkData*, uint64_t>, ChunkCoordHash> exact_save_records_;
+    // The revision of the archive record an exact chunk was loaded from, and
+    // the revision of its last edit save in this session. Both are empty for a
+    // chunk that was generated here.
+    std::unordered_map<ChunkCoord, uint64_t, ChunkCoordHash> exact_archived_revisions_;
+    std::unordered_map<ChunkCoord, uint64_t, ChunkCoordHash> exact_edit_revisions_;
 
     // --- Exact coverage for the cross-LOD mesher ---
-    ExactChunkIndex installed_;
-    // Snapshot of installed_ the mesh tasks read. Replaced, never mutated,
-    // whenever installed_ changes.
-    std::shared_ptr<const ExactChunkIndex> exact_index_ = std::make_shared<ExactChunkIndex>();
-    std::shared_ptr<ExactFaceCache> exact_face_cache_ = std::make_shared<ExactFaceCache>();
-    std::vector<std::pair<ChunkCoord, mi::TRef<ChunkData>>> exact_pending_installs_;
+    // Resident exact chunks, with the object and content version the service
+    // last saw. The units read copies (Config::chunk_reads); this tells a
+    // resident chunk from one that has to be generated, and an edited chunk
+    // from an unchanged one.
+    struct ExactRecord {
+        const ChunkData* chunk = nullptr;
+        uint64_t version = 0;
+    };
+    std::unordered_map<ChunkCoord, ExactRecord, ChunkCoordHash> installed_;
+    std::vector<std::pair<ChunkCoord, ExactRecord>> exact_pending_installs_;
     std::vector<ChunkCoord> exact_pending_removals_;
     // Per region (any level): number of resident exact chunks on each face. A
     // face is fully covered when its count reaches the face's chunk count.
     std::unordered_map<LodNodeKey, std::array<uint32_t, 6>, LodNodeKeyHash> exact_face_counts_;
+    std::shared_ptr<ExactFaceCache> exact_face_cache_ = std::make_shared<ExactFaceCache>();
+    // Face masks computed in the current tick, against kFaceMaskBudget.
+    uint32_t face_masks_this_tick_ = 0;
+    ChunkReadStage* chunk_reads_ = nullptr;
 
     std::deque<SaveItem> pending_saves_;
     std::unordered_map<uint64_t, SaveItem> inflight_saves_;

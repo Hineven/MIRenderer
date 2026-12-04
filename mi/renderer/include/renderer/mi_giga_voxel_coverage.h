@@ -99,11 +99,6 @@ public:
     const GigaVoxelLFCCoverageFrameStats & GetFrameStats() const { return frame_stats_; }
 
     template<typename Fn>
-    void ForEachCut(Fn && fn) const {
-        for (const uint32_t id : cut_ids_) fn(nodes_[id].key);
-    }
-
-    template<typename Fn>
     void ForEachCutWithBinding(Fn && fn) const {
         for (const uint32_t id : cut_ids_) fn(nodes_[id].key, nodes_[id].binding);
     }

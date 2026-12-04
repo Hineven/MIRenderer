@@ -45,6 +45,7 @@ void ChunkData::SetBlock(uint32_t lx, uint32_t ly, uint32_t lz, BlockData block)
     // Set the palette index in the subchunk
     sub_chunks_[index].SetIndex(
         lx - origin.x, ly - origin.y, lz - origin.z, palette_index);
+    ++content_version_;
 }
 
 void ChunkData::Fill(BlockData block) {
@@ -53,6 +54,7 @@ void ChunkData::Fill(BlockData block) {
     for (size_t i = 0; i < kSubChunksPerChunk; ++i) {
         sub_chunks_[i].Fill(palette_index);
     }
+    ++content_version_;
 }
 
 SubChunk& ChunkData::GetSubChunk(uint8_t subchunk_index) {
@@ -73,6 +75,16 @@ size_t ChunkData::CountNonEmptySubChunks() const {
         }
     }
     return count;
+}
+
+mi::TRef<ChunkData> ChunkData::Clone() const {
+    auto copy = mi::TRef<ChunkData>(new ChunkData(coord_));
+    copy->palette_ = palette_;
+    for (size_t i = 0; i < kSubChunksPerChunk; ++i) {
+        copy->sub_chunks_[i] = sub_chunks_[i].Clone();
+    }
+    copy->content_version_ = content_version_;
+    return copy;
 }
 
 MACROMC_WORLD_NAMESPACE_END

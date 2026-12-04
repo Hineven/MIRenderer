@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <cassert>
+#include <utility>
 #include "core/common.h"
 #include "core/meta.h"
 #include "platform.h"
@@ -382,20 +383,22 @@ public:
         return IsValid();
     }
 
+    // The arguments are forwarded to the constructor as given: an lvalue is
+    // passed by reference, so it is neither copied nor required to be copyable.
     template<typename... Args>
-    FORCEINLINE TRef<ReferencedType> & CreateIfNull(Args...args)
+    FORCEINLINE TRef<ReferencedType> & CreateIfNull(Args&&...args)
     {
         if (!this->operator bool())
         {
-            *this = new ReferencedType(args...);
+            *this = new ReferencedType(std::forward<Args>(args)...);
         }
         return *this;
     }
 
     template<typename... Args>
-    FORCEINLINE TRef<ReferencedType> Recreate(Args...args)
+    FORCEINLINE TRef<ReferencedType> Recreate(Args&&...args)
     {
-        *this = new ReferencedType(args...);
+        *this = new ReferencedType(std::forward<Args>(args)...);
         return *this;
     }
 
@@ -445,10 +448,12 @@ concept CWeakReferenceCounted =
 //     int * weak_ref_count_ {};
 // };
 
-template<typename T>
-TRef<T> Create(auto...Args)
+// The arguments are forwarded to the constructor as given: an lvalue is
+// passed by reference, so it is neither copied nor required to be copyable.
+template<typename T, typename... Args>
+TRef<T> Create(Args&&...args)
 {
-    return TRef<T>(new T(Args...));
+    return TRef<T>(new T(std::forward<Args>(args)...));
 }
 
 MI_NAMESPACE_END

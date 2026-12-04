@@ -32,7 +32,7 @@ _hineven, 26.6.16_
 
 | 数据 | 归属粒度 | 内容 | 重建时机 |
 |---|---|---|---|
-| **Voxel**(ChunkData) | chunk | 方块 id + state,**权威** | S1 checkerboard 写,S2 读 |
+| **Voxel**(ChunkData) | chunk | 方块 id + state,**权威** | gameplay 线程在 S1 原地写；离开 gameplay 线程的读者在 S1b 拿副本，不读 chunk 本身 |
 | **Mesh**(CPU vertex buffer) | subchunk | greedy mesh 结果,GigaVoxel renderable | subchunk dirty 时 S2 重建 |
 | **VoxelShape**(collision) | chunk-slice(16³) | 自定义 Jolt Shape,内部持有 chunk-slice 的 voxel 索引;**跟 chunk 走**,shell 仅持有 body 分组 | dirty slice 时 S2 重建 |
 | **Shell body group** | shell | shell 的 Jolt body 集合(transform + VoxelShape 引用);shell 间碰撞靠 broadphase 在 body 层剪枝 | chunk 归属变时 S2 重组 |
@@ -52,6 +52,7 @@ _hineven, 26.6.16_
 |---|---|---|---|
 | **S0 Registry** | 单线程 | chunk load/unload、active-set 进出、安装异步生成完的 chunk、处理 shell 注册/反注册请求 | 稳定的 registry + shell 表 |
 | **S1 Simulation** | 并行 + checkerboard（2×2×2 着色） | gameplay 权威 voxel RW、消费上 tick event、发新 event、**tight physics 同步 flush**（ray/box overlap 查 committed VoxelShape） | dirty subchunk/slice 标记 + 新 event |
+| **S1b Chunk Reads** | 单线程（gameplay） | 方块编辑之后、派发之前：把脏集变成网格请求，登记可派发的网格要读的区块，`ChunkReadStage` 按到相机的距离由近到远复制驻留区块，每 tick 有预算（`r.stream.chunk_read_budget`） | worker 读的区块副本；本 tick 的 S2 派发和下一个 S0 的 LFC 单位取用 |
 | **S2 Derivation** | 并行,排干 dirty set | **mesh rebuild**(greedy mesh → GigaVoxel renderable)+ **VoxelShape rebuild**(dirty slice 重建 voxel 索引)+ **body group 重组**(断裂时 chunk 归属迁移) | committed mesh + committed VoxelShape + 稳定 body group |
 | **S3 Upload** | render 线程(分离后;单线程下与 gameplay 同线程) | drain gameplay→render 命令队列(UploadChunkMesh 等),在 render 线程创建 GPU 资源 + upload;清理已 unload chunk 的残留。当前(分离前)实现为轮询 GetResult 入 host pending-upload 队列 | GPU-visible mesh(render 阶段);分离前为 pending-upload 队列 |
 | **⊥ boundary** | — | VoxelShape working→committed swap;body group 原子提交 | physics 可读的 committed 快照 |
@@ -162,8 +163,9 @@ S4 是唯一越界的 runner,与 N+1 各 stage 在网格上逐行验证无写冲
 | **Streaming**(load/unload) | S0 | — | 单线程 registry 变更；`ChunkRegistry` 先尝试 Archive，miss 后恢复原 worldgen task |
 | **Archive / LFC service** | S0 | — | 收割数据库 completion 和 LOD worker 结果，合并 render 请求并投递渲染命令 |
 | **Gameplay**(tick) | S1 | — | checkerboard 并行,权威 voxel RW + event |
+| **Chunk reads**(`ChunkReadStage`) | S1b | — | 为 S2 的网格任务和下一个 S0 的 LFC 单位复制驻留区块；卸载时在 S0 `Forget` |
 | **Inventory**(gameplay) | S1 | — | owner 串行 tick + 跨 owner event,无物理 |
-| **Meshing**(greedy mesh) | S2 | S3(poll→pending) | 读 S1 稳定 voxel,产出 mesh;S3 轮询 GetResult 入 host pending-upload 队列(原始 VoxelMeshJobResult,延后转换)。GPU upload 留 GigaVoxel 阶段 |
+| **Meshing**(greedy mesh) | S2 | S1b(登记读请求)、S3(poll→pending) | 读 S1b 的副本,产出 mesh;副本不全时不派发;S3 轮询 GetResult 入 host pending-upload 队列(原始 VoxelMeshJobResult,延后转换)。GPU upload 留 GigaVoxel 阶段 |
 | **Physics — tight** | S1 末尾 | — | ray/box overlap 查 committed VoxelShape,同步 flush |
 | **Physics — loose** | S4(跨 tick) | — | 读 committed VoxelShape/body 跑 Jolt,产 event |
 | **Derivation**(VoxelShape/body) | S2 | — | 与 meshing 同 stage,共享 dirty 标记 |

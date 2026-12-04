@@ -10,6 +10,7 @@ add_library(macromc_world STATIC
     src/shell_data.cpp
     src/world_data.cpp
     src/chunk_registry.cpp
+    src/chunk_read_stage.cpp
     src/event_bus.cpp
 )
 

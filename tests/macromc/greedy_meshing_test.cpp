@@ -6,6 +6,7 @@
 
 #include <gtest/gtest.h>
 #include <algorithm>
+#include <cmath>
 #include <vector>
 #include <glm/glm.hpp>
 #include <glm/geometric.hpp>
@@ -44,7 +45,8 @@ protected:
 static uint32_t TriCount(const VoxelMesh& m) { return static_cast<uint32_t>(m.indices.size()) / 3; }
 
 // Validate the mesh's structural contracts: indices in range, the per-triangle
-// material table parallel to the index buffer, and no degenerate triangles.
+// material table parallel to the index buffer, no degenerate triangles, every
+// triangle in one class group, and the opaque flag in step with the groups.
 static void ValidateMesh(const VoxelMesh& m) {
     EXPECT_EQ(m.triangle_materials.size(), m.indices.size() / 3)
         << "material table must be one entry per triangle";
@@ -58,6 +60,30 @@ static void ValidateMesh(const VoxelMesh& m) {
         const glm::vec3 n = glm::cross(b - a, c - a);
         EXPECT_GT(glm::length(n), 1e-6f) << "degenerate triangle";
     }
+    uint32_t classed = 0;
+    for (uint32_t count : m.triangle_class_counts) {
+        classed += count;
+    }
+    EXPECT_EQ(classed, TriCount(m)) << "every triangle belongs to one class group";
+    EXPECT_EQ(m.opaque,
+              m.GetTriangleCount(BlockClass::kMaskedSolid) + m.GetTriangleCount(BlockClass::kLiquid) == 0);
+}
+
+// The block at a chunk-local position; air outside the chunk.
+static BlockId BlockIdAt(const ChunkData& chunk, const glm::vec3& p) {
+    const int x = static_cast<int>(std::floor(p.x));
+    const int y = static_cast<int>(std::floor(p.y));
+    const int z = static_cast<int>(std::floor(p.z));
+    if (x < 0 || x >= static_cast<int>(kChunkSizeX) || y < 0 || y >= static_cast<int>(kChunkSizeY)
+        || z < 0 || z >= static_cast<int>(kChunkSizeZ)) {
+        return kAirBlockId;
+    }
+    return chunk.GetBlockId(static_cast<uint32_t>(x), static_cast<uint32_t>(y), static_cast<uint32_t>(z));
+}
+
+// The class of the block at a chunk-local position.
+static BlockClass ClassOfBlockAt(const ChunkData& chunk, const glm::vec3& p) {
+    return GetGlobalBlockRegistry().GetDefinition(BlockIdAt(chunk, p))->block_class;
 }
 
 // Count triangles whose geometric normal points along `n` (axis-aligned faces).
@@ -234,23 +260,47 @@ protected:
         mi::TransferInfra(std::make_unique<mi::MyInfra>(true));
         mi::GetInfra().Init();
         mi::TaskGraph::InitializeSingleton(4, 0);
-        ctx_ = ChunkMeshingContext::Create(GetGlobalBlockRegistry());
+        // Mesh tasks read copies that the chunk read stage makes of `world_`.
+        reads_ = mi::Create<ChunkReadStage>(
+            [this](const ChunkCoord& coord) -> mi::TRef<ChunkData> {
+                auto it = world_.find(coord);
+                return it == world_.end() ? nullptr : it->second;
+            });
+        ctx_ = ChunkMeshingContext::Create(GetGlobalBlockRegistry(), reads_.Raw());
     }
     void TearDown() override {
         ctx_ = nullptr;
+        reads_ = nullptr;
         mi::TaskGraph::DestroySingleton();
         mi::GetInfra().Shutdown();
         mi::DestroyInfra();
+    }
+
+    // Puts a chunk in the world and registers it for meshing.
+    void Register(const ChunkCoord& coord, const mi::TRef<ChunkData>& chunk) {
+        world_[coord] = chunk;
+        ctx_->RegisterChunk(coord);
     }
 
     void RegisterMissingAirFaceNeighbors(ChunkCoord center) {
         for (const auto& offset : kFaceNeighborChunkOffsets) {
             const ChunkCoord coord{center.x + offset.x, center.y + offset.y, center.z + offset.z};
             if (coord.y < 0 || coord.y >= static_cast<int>(kWorldChunkCountY)) continue;
-            ctx_->RegisterChunk(coord, mi::Create<ChunkData>(coord));
+            if (world_.contains(coord)) continue;
+            Register(coord, mi::Create<ChunkData>(coord));
         }
     }
 
+    // The chunk read stage, as S1b runs it: registers the reads of every
+    // chunk in the world and copies them. Call after the last chunk entered
+    // the world and before the mesh requests that read it.
+    void Publish() {
+        for (const auto& [coord, chunk] : world_) ctx_->RequestChunkReads(coord);
+        reads_->Publish(glm::vec3(0.0f), 256);
+    }
+
+    std::unordered_map<ChunkCoord, mi::TRef<ChunkData>, ChunkCoordHash> world_;
+    mi::TRef<ChunkReadStage> reads_;
     mi::TRef<ChunkMeshingContext> ctx_;
 };
 
@@ -263,8 +313,9 @@ TEST_F(MeshingSchedulerTest, RequestMeshProducesResult) {
             for (int z = 0; z < 3; ++z)
                 chunk->SetBlock(x, y, z, BuiltinBlocks::kStoneId);
 
-    ctx_->RegisterChunk(ChunkCoord{0,0,0}, chunk);
+    Register(ChunkCoord{0,0,0}, chunk);
     RegisterMissingAirFaceNeighbors(ChunkCoord{0,0,0});
+    Publish();
     auto task = ctx_->RequestMesh(ChunkCoord{0,0,0}, ChunkCoord{0,0,0});
     ASSERT_NE(task, nullptr);
 
@@ -289,9 +340,10 @@ TEST_F(MeshingSchedulerTest, NeighborSharingCullsBoundaryFaces) {
             chunk_b->SetBlock(0, y, z, BuiltinBlocks::kStoneId);
         }
 
-    ctx_->RegisterChunk(ChunkCoord{0,0,0}, chunk_a);
-    ctx_->RegisterChunk(ChunkCoord{1,0,0}, chunk_b);
+    Register(ChunkCoord{0,0,0}, chunk_a);
+    Register(ChunkCoord{1,0,0}, chunk_b);
     RegisterMissingAirFaceNeighbors(ChunkCoord{0,0,0});
+    Publish();
 
     // Mesh A ALONE first (B registered but not yet meshed is fine -- B's data
     // is present in the context, so the seam face should be culled regardless).
@@ -317,9 +369,10 @@ TEST_F(MeshingSchedulerTest, VerticalNeighborSharingCullsBoundaryFaces) {
             upper->SetBlock(x, 0, z, BuiltinBlocks::kStoneId);
         }
 
-    ctx_->RegisterChunk(ChunkCoord{0,0,0}, lower);
-    ctx_->RegisterChunk(ChunkCoord{0,1,0}, upper);
+    Register(ChunkCoord{0,0,0}, lower);
+    Register(ChunkCoord{0,1,0}, upper);
     RegisterMissingAirFaceNeighbors(ChunkCoord{0,0,0});
+    Publish();
     auto task = ctx_->RequestMesh(ChunkCoord{0,0,0}, ChunkCoord{0,0,0});
     mi::TaskGraph::Get().WaitForTask(task);
 
@@ -333,18 +386,20 @@ TEST_F(MeshingSchedulerTest, VerticalNeighborSharingCullsBoundaryFaces) {
 
 TEST_F(MeshingSchedulerTest, RequestMeshWaitsForAllSixFaceNeighbors) {
     const ChunkCoord center{0, 1, 0};
-    ctx_->RegisterChunk(center, mi::Create<ChunkData>(center));
+    Register(center, mi::Create<ChunkData>(center));
+    // Without a copy of the chunks, a mesh waits too.
     EXPECT_EQ(ctx_->RequestMesh(center, center), nullptr);
 
     int registered_neighbors = 0;
     for (const auto& offset : kFaceNeighborChunkOffsets) {
         const ChunkCoord coord{center.x + offset.x, center.y + offset.y, center.z + offset.z};
-        ctx_->RegisterChunk(coord, mi::Create<ChunkData>(coord));
+        Register(coord, mi::Create<ChunkData>(coord));
         ++registered_neighbors;
         if (registered_neighbors < 6) {
             EXPECT_EQ(ctx_->RequestMesh(center, center), nullptr);
         }
     }
+    Publish();
 
     // No edge or corner neighbors are registered; the six face neighbors are
     // sufficient for every visibility query made by the greedy mesher.
@@ -358,14 +413,15 @@ TEST_F(MeshingSchedulerTest, SixSolidFaceNeighborsCullEveryChunkBoundary) {
     const ChunkCoord center{-1, 1, -1};
     auto center_chunk = mi::Create<ChunkData>(center);
     center_chunk->Fill(BuiltinBlocks::kStoneId);
-    ctx_->RegisterChunk(center, center_chunk);
+    Register(center, center_chunk);
 
     for (const auto& offset : kFaceNeighborChunkOffsets) {
         const ChunkCoord coord{center.x + offset.x, center.y + offset.y, center.z + offset.z};
         auto chunk = mi::Create<ChunkData>(coord);
         chunk->Fill(BuiltinBlocks::kStoneId);
-        ctx_->RegisterChunk(coord, chunk);
+        Register(coord, chunk);
     }
+    Publish();
 
     auto task = ctx_->RequestMesh(center, center);
     ASSERT_NE(task, nullptr);
@@ -387,12 +443,13 @@ TEST_F(MeshingSchedulerTest, DistancePriorityMeshesNearestFirst) {
     c1->SetBlock(0,0,0, BuiltinBlocks::kStoneId);
     c2->SetBlock(0,0,0, BuiltinBlocks::kStoneId);
 
-    ctx_->RegisterChunk(ChunkCoord{0,0,0}, c0);
-    ctx_->RegisterChunk(ChunkCoord{1,0,0}, c1);
-    ctx_->RegisterChunk(ChunkCoord{2,0,0}, c2);
+    Register(ChunkCoord{0,0,0}, c0);
+    Register(ChunkCoord{1,0,0}, c1);
+    Register(ChunkCoord{2,0,0}, c2);
     RegisterMissingAirFaceNeighbors(ChunkCoord{0,0,0});
     RegisterMissingAirFaceNeighbors(ChunkCoord{1,0,0});
     RegisterMissingAirFaceNeighbors(ChunkCoord{2,0,0});
+    Publish();
 
     // Camera at origin chunk (0,0,0).
     auto t0 = ctx_->RequestMesh(ChunkCoord{0,0,0}, ChunkCoord{0,0,0});
@@ -412,8 +469,9 @@ TEST_F(MeshingSchedulerTest, DistancePriorityMeshesNearestFirst) {
 
 TEST_F(MeshingSchedulerTest, RepeatedMeshConsumptionDoesNotExhaustTaskPool) {
     const ChunkCoord center{0, 1, 0};
-    ctx_->RegisterChunk(center, mi::Create<ChunkData>(center));
+    Register(center, mi::Create<ChunkData>(center));
     RegisterMissingAirFaceNeighbors(center);
+    Publish();
 
     // More iterations than the fixed TaskGraph capacity. Consuming each result
     // must release the completed task instead of retaining it per resident chunk.
@@ -593,6 +651,73 @@ TEST_F(GreedyMeshingTest, WaterKeepsTheFacesBetweenTwoWaterBlocks) {
     EXPECT_EQ(CountTrianglesWithNormal(mesh, glm::vec3(1, 0, 0)), 4u);
     EXPECT_EQ(CountTrianglesWithNormal(mesh, glm::vec3(-1, 0, 0)), 4u);
     EXPECT_FALSE(mesh.opaque);
+}
+
+// Stone, leaves and water, apart from each other. Every triangle belongs to
+// the class of its block, the triangles are grouped by class in enum order,
+// and the whole-chunk path groups the same way.
+TEST_F(GreedyMeshingTest, TrianglesAreGroupedByBlockClass) {
+    const ChunkCoord coord{0, 0, 0};
+    auto chunk = mi::Create<ChunkData>(coord);
+    chunk->SetBlock(0, 0, 0, BuiltinBlocks::kStoneId);
+    chunk->SetBlock(3, 0, 0, BuiltinBlocks::kOakLeavesId);
+    chunk->SetBlock(6, 0, 0, BuiltinBlocks::kWaterId);
+    SingleChunkVoxelSource source(*chunk, coord);
+
+    VoxelMesh subchunk, whole;
+    mesher_->MeshSubChunk(*chunk, coord, 0, source, subchunk);
+    mesher_->MeshChunk(*chunk, coord, source, whole);
+    for (const VoxelMesh* mesh : {&subchunk, &whole}) {
+        ValidateMesh(*mesh);
+        EXPECT_EQ(mesh->GetTriangleCount(BlockClass::kOpaque), 12u);
+        EXPECT_EQ(mesh->GetTriangleCount(BlockClass::kMaskedSolid), 12u);
+        EXPECT_EQ(mesh->GetTriangleCount(BlockClass::kLiquid), 12u);
+        EXPECT_FALSE(mesh->opaque);
+
+        // The block behind a triangle is of the triangle's group, and the
+        // block in front of it is air.
+        for (const BlockClass cls : {BlockClass::kOpaque, BlockClass::kMaskedSolid, BlockClass::kLiquid}) {
+            const uint32_t first = mesh->GetFirstTriangle(cls);
+            for (uint32_t t = 0; t < mesh->GetTriangleCount(cls); ++t) {
+                const uint32_t i = (first + t) * 3;
+                const glm::vec3& a = mesh->vertices[mesh->indices[i + 0]].position;
+                const glm::vec3& b = mesh->vertices[mesh->indices[i + 1]].position;
+                const glm::vec3& c = mesh->vertices[mesh->indices[i + 2]].position;
+                const glm::vec3 n = glm::normalize(glm::cross(b - a, c - a));
+                const glm::vec3 center = (a + b + c) / 3.0f;
+                EXPECT_EQ(ClassOfBlockAt(*chunk, center - n * 0.5f), cls)
+                    << "triangle " << first + t << " of class " << static_cast<int>(cls);
+                EXPECT_EQ(BlockIdAt(*chunk, center + n * 0.5f), kAirBlockId)
+                    << "air expected in front of triangle " << first + t;
+            }
+        }
+    }
+}
+
+// Rendered opaque, the leaves of an LFC node are meshed like stone: they join
+// the opaque class. Water keeps its own class, and it alone keeps the mesh
+// from being opaque.
+TEST_F(GreedyMeshingTest, OpaqueModeClassesLeavesAsOpaqueAndKeepsWaterLiquid) {
+    const ChunkCoord coord{0, 0, 0};
+    auto chunk = mi::Create<ChunkData>(coord);
+    chunk->SetBlock(0, 0, 0, BuiltinBlocks::kStoneId);
+    chunk->SetBlock(3, 0, 0, BuiltinBlocks::kOakLeavesId);
+    SingleChunkVoxelSource source(*chunk, coord);
+    GreedyMesher opaque_mesher(GetGlobalBlockRegistry(), GreedyMaskedBlockMode::kOpaque);
+
+    VoxelMesh dry, wet;
+    opaque_mesher.MeshSubChunk(*chunk, coord, 0, source, dry);
+    chunk->SetBlock(6, 0, 0, BuiltinBlocks::kWaterId);
+    opaque_mesher.MeshSubChunk(*chunk, coord, 0, source, wet);
+    for (const VoxelMesh* mesh : {&dry, &wet}) {
+        ValidateMesh(*mesh);
+        EXPECT_EQ(mesh->GetTriangleCount(BlockClass::kMaskedSolid), 0u);
+        EXPECT_EQ(mesh->GetTriangleCount(BlockClass::kOpaque), 24u);
+    }
+    EXPECT_EQ(dry.GetTriangleCount(BlockClass::kLiquid), 0u);
+    EXPECT_TRUE(dry.opaque);
+    EXPECT_EQ(wet.GetTriangleCount(BlockClass::kLiquid), 12u);
+    EXPECT_FALSE(wet.opaque);
 }
 
 int main(int argc, char** argv) {

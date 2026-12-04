@@ -205,10 +205,11 @@ public:
     // --- Queries (any stage reader; safe after sync-gate A) ---
 
     // Returns the chunk's non-owning pointer if presence == kReady, else nullptr.
-    // The registry does NOT own the chunk data (WorldShellData does); callers
-    // that need to keep the chunk alive (e.g. the meshing context's lock-free
-    // neighbour snapshots) must obtain an owning TRef lease from the owning
-    // container instead. This accessor is for short-lived, same-tick reads.
+    // The registry does NOT own the chunk data (WorldShellData does), and the
+    // object stays the same for the whole residency: the gameplay thread edits
+    // it in place. This accessor is for reads on the gameplay thread. A reader
+    // that leaves the gameplay thread works on a copy from ChunkReadStage and
+    // never keeps a reference to the chunk.
     ChunkData* Find(const ChunkCoord& coord) const;
     ChunkPresence GetPresence(const ChunkCoord& coord) const;
     ChunkSim GetSimState(const ChunkCoord& coord) const;

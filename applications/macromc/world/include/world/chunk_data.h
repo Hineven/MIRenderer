@@ -25,6 +25,13 @@ MACROMC_WORLD_NAMESPACE_BEGIN
 //   - Uniform SubChunks store a single index (no array allocated)
 //
 // Chunk dimensions: 32 x 64 x 32 = 65,536 blocks
+//
+// Writes: a resident chunk belongs to the gameplay thread, which edits it in
+// place through SetBlock / Fill. Every such write advances the content
+// version, so a reader that left the gameplay thread can tell whether the copy
+// it works on (Clone, see ChunkReadStage) still matches the chunk. The mutable
+// GetSubChunk / GetPalette are for filling a chunk before it is published; they
+// do not advance the version.
 class ChunkData : public mi::RefCounted<> {
 public:
     explicit ChunkData(ChunkCoord coord);
@@ -79,10 +86,20 @@ public:
     // Count the number of non-empty SubChunks.
     size_t CountNonEmptySubChunks() const;
 
+    // Advances with every SetBlock / Fill. Two states of a chunk with the same
+    // version have the same blocks.
+    uint64_t GetContentVersion() const { return content_version_; }
+
+    // An independent deep copy on a new object: the same palette, subchunk
+    // contents and content version. It is the copy asynchronous readers work
+    // on; they never read the chunk itself.
+    mi::TRef<ChunkData> Clone() const;
+
 private:
     ChunkCoord coord_;
     Palette palette_;
     SubChunk sub_chunks_[kSubChunksPerChunk];
+    uint64_t content_version_ = 0;
 
     // Initialize chunk-local Y section values.
     void InitSubChunks();

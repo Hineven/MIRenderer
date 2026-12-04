@@ -38,6 +38,8 @@ constexpr std::array<uint32_t, 6> kOppositeDirection {{1, 0, 3, 2, 5, 4}};
 constexpr uint64_t kCoverageFlushIntervalTicks = 8;
 constexpr uint64_t kRootRegistrationIntervalTicks = 60;
 constexpr uint64_t kStuckReplanIntervalTicks = 64;
+// Every direction of a node's contact (bit per direction).
+constexpr uint8_t kAllDirections = 0x3F;
 constexpr size_t kMaxKnownFinal = size_t {1} << 20;
 // Class offsets added to a unit's distance key (see kStreamKeyRange).
 constexpr StreamKey kCoverageKeyBase = 0;
@@ -187,8 +189,9 @@ void FinalizeLeaf(LodNodeData& leaf) {
     leaf.source_fingerprint = ComputeChunkPayloadHash(EncodeChunk(*leaf.chunk));
 }
 
-// Exact chunks adopted from the registry carry no masks yet. A reduction only
-// needs the masks, not the fingerprint.
+// Exact chunks taken over from the registry carry no masks yet: the leaf's
+// task finalizes generated chunks only. A reduction only needs the masks, not
+// the fingerprint.
 void EnsureBoundaryMasks(LodNodeData& node) {
     if (node.boundary_air.IsFaceValid(BlockFace::kPosX)) return;
     for (uint32_t face = 0; face < 6; ++face) {
@@ -196,48 +199,59 @@ void EnsureBoundaryMasks(LodNodeData& node) {
     }
 }
 
-// Face mask of one face of one exact chunk. The first worker that needs a
-// face computes it. The lock is held only for a lookup or a copy, never for
-// the computation: with every worker meshing against the same envelope,
-// computing under the lock would serialize the whole pool behind it.
-LodBoundaryAirMask ExactChunkFace(const ChunkCoord& coord, const ChunkData* chunk,
-                                  BlockFace face, ExactFaceCache& cache) {
-    {
-        std::lock_guard lock(cache.mutex);
-        const auto it = cache.entries.find(coord);
-        if (it != cache.entries.end() && it->second.first == chunk
-            && it->second.second.IsFaceValid(face)) {
-            // By value: the gameplay thread may prune the entry at any time.
-            return it->second.second;
-        }
-    }
-    LodBoundaryAirMask mask;
-    mask.SetFaceFromChunk(face, *chunk);
-    {
-        std::lock_guard lock(cache.mutex);
-        auto& entry = cache.entries[coord];
-        if (entry.first != chunk) entry = {chunk, LodBoundaryAirMask {}};
-        const uint32_t offset = LodBoundaryAirMask::GetFaceWordOffset(face);
-        for (uint32_t word = 0; word < LodBoundaryAirMask::GetFaceWordCount(face); ++word) {
-            entry.second.words[offset + word] = mask.words[offset + word];
-        }
-        entry.second.valid_faces |= mask.valid_faces;
-    }
-    return mask;
+// Face mask of one face of one exact chunk, as the gameplay thread put it in
+// the cache before the unit launched (LFCGenerationService::EnsureExactFaceMasks).
+// No entry: the chunk left since, or the face was never computed. The caller
+// then gives the unit up and it is planned again; folding air instead would
+// mesh faces that are not there.
+std::optional<LodBoundaryAirMask> CachedExactChunkFace(const ChunkCoord& coord, BlockFace face,
+                                                        ExactFaceCache& cache) {
+    std::lock_guard lock(cache.mutex);
+    const auto it = cache.entries.find(coord);
+    if (it == cache.entries.end() || !it->second.IsFaceValid(face)) return std::nullopt;
+    // By value: the gameplay thread may prune the entry at any time.
+    return it->second;
 }
 
 constexpr int32_t kAxisChunkSize[3] = {static_cast<int32_t>(kChunkSizeX),
                                        static_cast<int32_t>(kChunkSizeY),
                                        static_cast<int32_t>(kChunkSizeZ)};
 
+// The exact chunks on face `direction` of the level-`region.level` region:
+// the layer of the region along the face normal, the chunks
+// BuildExactRegionFace folds. That is ExactFaceChunkCount of them.
+template<typename Fn>
+void ForEachExactFaceChunk(LodNodeKey region, uint32_t direction, Fn&& fn) {
+    const uint32_t axis = direction / 2;
+    const uint32_t u_axis = axis == 0 ? 2u : 0u;
+    const uint32_t v_axis = axis == 1 ? 2u : 1u;
+    int32_t cells[3];
+    cells[0] = cells[2] = static_cast<int32_t>(LodHierarchy::GetLevelScale(region.level));
+    cells[1] = static_cast<int32_t>(LodHierarchy::GetLevelScale(
+        std::min<uint8_t>(region.level, kLodFullHeightLevel)));
+    int32_t coord[3] = {region.base_leaf_coord.x, region.base_leaf_coord.y, region.base_leaf_coord.z};
+    // The negative face is the region's first layer along the axis, the
+    // positive one its last.
+    if ((direction & 1u) == 0) coord[axis] += cells[axis] - 1;
+    const int32_t base_u = coord[u_axis];
+    const int32_t base_v = coord[v_axis];
+    for (int32_t v = 0; v < cells[v_axis]; ++v) {
+        coord[v_axis] = base_v + v;
+        for (int32_t u = 0; u < cells[u_axis]; ++u) {
+            coord[u_axis] = base_u + u;
+            fn(ChunkCoord{coord[0], coord[1], coord[2]});
+        }
+    }
+}
+
 // Contact mask of one face of `region`, folded from the exact chunks on that
 // face. A face cell counts as air unless every exact block on its contact
-// plane is resident and solid; missing chunks count as air, which keeps the
-// face and is the conservative choice. The mask bits of a chunk face are
-// tested a word at a time, so the cost is per cell row, not per block.
-LodNodeData BuildExactRegionFace(LodNodeKey region, uint32_t direction,
-                                 const ExactChunkIndex& exact, ExactFaceCache& cache,
-                                 std::unordered_map<ChunkCoord, LodBoundaryAirMask, ChunkCoordHash>& scratch) {
+// plane is solid. The mask bits of a chunk face are tested a word at a time,
+// so the cost is per cell row, not per block. A chunk whose mask is not in the
+// cache ends the fold with nothing: the unit is planned again.
+std::optional<LodNodeData> BuildExactRegionFace(
+    LodNodeKey region, uint32_t direction, ExactFaceCache& cache,
+    std::unordered_map<ChunkCoord, LodBoundaryAirMask, ChunkCoordHash>& scratch) {
     const BlockFace face = static_cast<BlockFace>(direction);
     const uint32_t axis = direction / 2;
     const uint32_t u_axis = axis == 0 ? 2u : 0u;
@@ -283,13 +297,9 @@ LodNodeData BuildExactRegionFace(LodNodeKey region, uint32_t direction,
                     const ChunkCoord coord = BlockWorldToChunkCoord(world);
                     auto masks = scratch.find(coord);
                     if (masks == scratch.end()) {
-                        const auto chunk = exact.find(coord);
-                        if (chunk == exact.end()) {
-                            contains_air = true;
-                            break;
-                        }
-                        masks = scratch.emplace(coord, ExactChunkFace(
-                            coord, chunk->second.Raw(), face, cache)).first;
+                        const auto mask = CachedExactChunkFace(coord, face, cache);
+                        if (!mask) return std::nullopt;
+                        masks = scratch.emplace(coord, *mask).first;
                     }
                     for (int32_t row = cv; row < row_end && !contains_air; ++row) {
                         const int32_t bit_row = (row - chunk_v * kAxisChunkSize[v_axis])
@@ -396,6 +406,7 @@ bool LFCGenerationService::Initialize(Config config, ChunkArchive* archive, Chun
     registry_ = registry;
     block_registry_ = block_registry;
     command_queue_ = command_queue;
+    chunk_reads_ = config_.chunk_reads;
     base_revision_ = std::max<uint64_t>(config_.content_revision, 1);
     // Both tables reach their cap within the first minute of a session. A
     // growth rehash at that size costs tens of milliseconds on the gameplay
@@ -1098,7 +1109,7 @@ void LFCGenerationService::FlushCoverageDirty() {
 
 void LFCGenerationService::NotifyExactInstall(ChunkCoord coord, const mi::TRef<ChunkData>& chunk) {
     if (!initialized_ || !chunk) return;
-    exact_pending_installs_.emplace_back(coord, chunk);
+    exact_pending_installs_.emplace_back(coord, ExactRecord {chunk.Raw(), chunk->GetContentVersion()});
 }
 
 void LFCGenerationService::NotifyExactUnload(const ChunkCoord& coord) {
@@ -1128,7 +1139,6 @@ void ForEachExactChunkFace(ChunkCoord coord, uint8_t max_level, Fn&& fn) {
 }
 
 void LFCGenerationService::RefreshExactCoverage() {
-    bool changed = false;
     auto forget_masks = [this](const ChunkCoord& coord) {
         std::lock_guard lock(exact_face_cache_->mutex);
         exact_face_cache_->entries.erase(coord);
@@ -1138,43 +1148,108 @@ void LFCGenerationService::RefreshExactCoverage() {
         UpdateExactCoverage(coord, -1);
         forget_masks(coord);
         exact_save_records_.erase(coord);
-        changed = true;
+        exact_archived_revisions_.erase(coord);
+        exact_edit_revisions_.erase(coord);
         // An L0 node shadowed by this chunk may have to stand in for it now.
         if (const auto leaf = nodes_.find(LodNodeKey {coord, 0}); leaf != nodes_.end()) {
             MarkDirty(leaf->second);
         }
     }
     exact_pending_removals_.clear();
-    for (const auto& [coord, chunk] : exact_pending_installs_) {
-        const auto [it, inserted] = installed_.try_emplace(coord, chunk);
+    for (const auto& [coord, record] : exact_pending_installs_) {
+        // Gone, or replaced by a newer object, since the notification.
+        if (registry_->Find(coord) != record.chunk) continue;
+        const auto [it, inserted] = installed_.try_emplace(coord, record);
         if (inserted) {
             UpdateExactCoverage(coord, +1);
-        } else if (it->second.Raw() != chunk.Raw()) {
-            // An edited chunk. The contact of every direction whose face it
-            // lies on is examined again; a mesh is rebuilt only if the fold
-            // of the face differs from the one it was built with.
+        } else if (it->second.chunk != record.chunk || it->second.version != record.version) {
+            // An edited chunk: the gameplay thread changed it in place. Its
+            // masks are brought up to date on the spot, so that a unit in
+            // flight reads the new content and not air. The contact of every
+            // direction whose face it lies on is examined again; a mesh is
+            // rebuilt only if the fold of the face differs from the one it
+            // was built with.
             //
             // TODO(block update): this branch covers meshes that read the
             // chunk as exact coverage. The chunk's own L0 node still holds the
-            // data it took from the registry at launch, and every final node
-            // of a higher level that contains the chunk still holds the data
-            // folded from that L0 node (a reduction releases the children).
-            // Both, and their archived LOD records, need to be re-reduced or
-            // invalidated when the edit arrives.
-            it->second = chunk;
-            forget_masks(coord);
+            // copy it took at launch, and every final node of a higher level
+            // that contains the chunk still holds the data folded from that L0
+            // node (a reduction releases the children). Both, and their
+            // archived LOD records, need to be re-reduced or invalidated when
+            // the edit arrives.
+            it->second = record;
+            RefreshExactChunkMasks(coord);
             ForEachExactChunkFace(coord, config_.root_level, [this](LodNodeKey region, uint32_t face) {
                 MarkFaceCoverageDirty(region, face);
             });
         } else {
             continue;
         }
-        changed = true;
     }
     exact_pending_installs_.clear();
-    if (!changed) return;
-    // Mesh tasks fold the exact chunks from the snapshot they started with.
-    exact_index_ = std::make_shared<ExactChunkIndex>(installed_);
+}
+
+// The six face masks of a resident exact chunk, as they are now.
+void LFCGenerationService::RefreshExactChunkMasks(const ChunkCoord& coord) {
+    const ChunkData* chunk = registry_->Find(coord);
+    if (!chunk) return;
+    LodBoundaryAirMask mask;
+    for (uint32_t face = 0; face < 6; ++face) {
+        mask.SetFaceFromChunk(static_cast<BlockFace>(face), *chunk);
+    }
+    std::lock_guard lock(exact_face_cache_->mutex);
+    exact_face_cache_->entries[coord] = mask;
+}
+
+// A tick computes at most this many exact face masks. One is one to five
+// microseconds on the gameplay thread, and they come in bursts when the
+// camera moves.
+constexpr uint32_t kFaceMaskBudget = 256;
+
+bool LFCGenerationService::EnsureExactFaceMasks(LodNodeKey region, uint32_t direction) {
+    const BlockFace face = static_cast<BlockFace>(direction);
+    bool ready = true;
+    ForEachExactFaceChunk(region, direction, [&](const ChunkCoord& coord) {
+        if (!ready) return;
+        {
+            std::lock_guard lock(exact_face_cache_->mutex);
+            const auto it = exact_face_cache_->entries.find(coord);
+            if (it != exact_face_cache_->entries.end() && it->second.IsFaceValid(face)) return;
+        }
+        const ChunkData* chunk = registry_->Find(coord);
+        // Without the chunk there is no mask, and the fold does not guess:
+        // the unit waits until the chunk is there.
+        if (!chunk) {
+            ready = false;
+            return;
+        }
+        if (face_masks_this_tick_ >= kFaceMaskBudget) {
+            ready = false;
+            return;
+        }
+        LodBoundaryAirMask mask;
+        mask.SetFaceFromChunk(face, *chunk);
+        ++face_masks_this_tick_;
+        ProfilingIncrement("lfc.exact_masks.computed", 1);
+        std::lock_guard lock(exact_face_cache_->mutex);
+        LodBoundaryAirMask& entry = exact_face_cache_->entries[coord];
+        const uint32_t offset = LodBoundaryAirMask::GetFaceWordOffset(face);
+        for (uint32_t word = 0; word < LodBoundaryAirMask::GetFaceWordCount(face); ++word) {
+            entry.words[offset + word] = mask.words[offset + word];
+        }
+        entry.valid_faces |= mask.valid_faces;
+    });
+    return ready;
+}
+
+bool LFCGenerationService::EnsureContactMasks(LodNodeKey key,
+                                              const std::array<Contact, 6>& contacts) {
+    auto scope = ProfilingScope("lfc.exact_masks");
+    for (uint32_t direction = 0; direction < 6; ++direction) {
+        if (contacts[direction] != Contact::kExact) continue;
+        if (!EnsureExactFaceMasks(GetNeighborKey(key, direction), direction)) return false;
+    }
+    return true;
 }
 
 void LFCGenerationService::UpdateExactCoverage(const ChunkCoord& coord, int delta) {
@@ -1371,7 +1446,10 @@ bool LFCGenerationService::RequestExactLoad(ChunkCoord coord, ShellCategory,
     const auto leaf = nodes_.find(leaf_key);
     if (leaf != nodes_.end() && leaf->second.data.chunk) {
         // A leaf this service holds satisfies the load without a round trip.
-        return registry_->CompleteExternalLoad(coord, load_generation, leaf->second.data.chunk);
+        // The registry gets a copy: the chunk it installs is the gameplay
+        // thread's to edit in place, which the leaf's data stays clear of.
+        ProfilingIncrement("lfc.chunk.handed_over", 1);
+        return registry_->CompleteExternalLoad(coord, load_generation, leaf->second.data.chunk->Clone());
     }
     if (leaf != nodes_.end() && leaf->second.task) {
         // The leaf is being produced. Hand it over when its result arrives.
@@ -1403,6 +1481,16 @@ void LFCGenerationService::SaveExact(ChunkCoord coord, mi::TRef<ChunkData> chunk
     node.source_kind = LodSourceKind::kChunkDerived;
     QueueSave(std::move(node), true, effective_revision);
     exact_save_records_[coord] = save_record;
+}
+
+void LFCGenerationService::SaveExactEdit(ChunkCoord coord, const mi::TRef<ChunkData>& chunk) {
+    if (!initialized_ || !chunk) return;
+    uint64_t& revision = exact_edit_revisions_[coord];
+    revision = std::max({revision, config_.content_revision, exact_archived_revisions_[coord]}) + 1;
+    // SaveExact skips a chunk it installed from the archive in this version,
+    // because the archive already holds it. After an edit it does not.
+    archive_exact_installs_.erase(coord);
+    SaveExact(coord, chunk, revision);
 }
 
 void LFCGenerationService::QueueSave(LodNodeData node, bool exact, uint64_t exact_revision) {
@@ -1454,6 +1542,8 @@ void LFCGenerationService::HarvestArchive() {
             if (closing_) return;
             if (completion.status == ArchiveStatus::kOk && completion.chunk) {
                 ++exact_hits_;
+                // A later edit of this chunk has to be saved above this revision.
+                exact_archived_revisions_[pending.coord] = completion.exact_metadata.revision;
                 archive_exact_installs_.insert(pending.coord);
                 if (!registry_->CompleteExternalLoad(pending.coord, pending.load_generation,
                                                      std::move(completion.chunk))) {
@@ -1563,15 +1653,17 @@ void LFCGenerationService::Fire(Node& node, StreamKey key, std::function<void()>
     if (running_.size() >= 2 * config_.max_outstanding_units) CompactRunning(nullptr);
 }
 
+// `resident_copy` is the leaf's copy of a resident exact chunk (see Admit);
+// null generates the chunk. The task reads the copy, never the chunk itself.
 void LFCGenerationService::LaunchChunk(Node& node, StreamKey key,
-                                       mi::TRef<ChunkData> registry_source) {
+                                       mi::TRef<ChunkData> resident_copy) {
     node.queued &= ~UnitBit(Unit::kChunk);
     const LodNodeKey leaf_key = node.key;
     const uint64_t revision = node.required_revision;
     const auto* generator = config_.chunk_generator;
-    const bool from_registry = registry_source != nullptr;
+    const bool from_registry = resident_copy != nullptr;
     ProfilingLevelIncrement(0, "lfc.unit.launch");
-    Fire(node, key, [leaf_key, revision, generator, source = std::move(registry_source),
+    Fire(node, key, [leaf_key, revision, generator, source = std::move(resident_copy),
                      from_registry, results = work_results_]() mutable {
         char metric[64];
         auto scope = ProfilingLevelScope(0, "lod.job.total", metric, sizeof(metric));
@@ -1605,36 +1697,49 @@ void LFCGenerationService::LaunchReduce(Node& node, StreamKey key) {
         MarkDirty(node);
         return;
     }
-    node.queued &= ~UnitBit(Unit::kReduce);
-    const LodNodeKey parent_key = node.key;
-    ProfilingLevelIncrement(parent_key.level, "lfc.unit.launch");
     // Which children a mesh of the parent can show depends on the air across
     // its sides, so the reduction reads the contacts of the moment.
     std::array<Contact, 6> contacts {};
     std::array<std::vector<LodNodeData>, 6> sources;
     const uint8_t truth = GatherContacts(node, contacts, sources);
+    if (!EnsureContactMasks(node.key, contacts)) {
+        // The exact faces of a contact are read on this thread (see
+        // EnsureExactFaceMasks). The unit waits for a tick with room.
+        node.queued &= ~UnitBit(Unit::kReduce);
+        MarkDirty(node);
+        return;
+    }
+    node.queued &= ~UnitBit(Unit::kReduce);
+    const LodNodeKey parent_key = node.key;
+    ProfilingLevelIncrement(parent_key.level, "lfc.unit.launch");
     // The task owns the children's data: copying the entries takes a reference
     // each, so a child dropped meanwhile stays valid for the reduction.
     Fire(node, key, [parent_key, children = std::move(children), contacts, sources = std::move(sources), truth,
-                     exact = exact_index_, cache = exact_face_cache_, results = work_results_]() mutable {
+                     cache = exact_face_cache_, results = work_results_]() mutable {
         char metric[64];
         auto scope = ProfilingLevelScope(parent_key.level, "lod.reduce", metric, sizeof(metric));
-        // Exact chunks adopted from the registry carry no masks yet.
+        // Exact chunks taken over from the registry carry no masks yet.
         for (auto& child : children) {
             if (child.key.level == 0) EnsureBoundaryMasks(child);
         }
         auto result = std::make_unique<WorkResult>();
         result->key = parent_key;
         result->unit = Unit::kReduce;
-        result->data = LodSimplifier::BuildParent(parent_key, children);
+        std::vector<LodNodeData> neighbours;
+        std::optional<LodBoundaryAirMask> masks;
         {
             auto contact_scope = ProfilingScope("lod.reduce.contacts");
-            std::vector<LodNodeData> neighbours;
-            const LodBoundaryAirMask masks =
-                BuildContactMasks(parent_key, contacts, sources, *exact, *cache, neighbours);
+            // Before the parent is built: an exact chunk of a contact that
+            // left since the launch ends the unit here, with nothing built.
+            masks = BuildContactMasks(parent_key, contacts, sources, *cache, neighbours);
+        }
+        if (masks) {
+            result->data = LodSimplifier::BuildParent(parent_key, children);
             result->data.child_mask = LodSimplifier::SelectMeshChildren(
                 parent_key, result->data.child_mask, result->data.solid_child_mask,
-                GroundTruthContacts(masks, truth));
+                GroundTruthContacts(*masks, truth));
+        } else {
+            result->retry = true;
         }
         std::lock_guard lock(results->mutex);
         results->results.push_back(std::move(result));
@@ -1699,10 +1804,10 @@ uint8_t LFCGenerationService::GatherContacts(const Node& node, std::array<Contac
     return truth;
 }
 
-LodBoundaryAirMask LFCGenerationService::BuildContactMasks(
+std::optional<LodBoundaryAirMask> LFCGenerationService::BuildContactMasks(
     LodNodeKey node_key, const std::array<Contact, 6>& contacts,
     const std::array<std::vector<LodNodeData>, 6>& sources,
-    const ExactChunkIndex& exact, ExactFaceCache& cache, std::vector<LodNodeData>& neighbours) {
+    ExactFaceCache& cache, std::vector<LodNodeData>& neighbours) {
     LodBoundaryAirMask masks;
     std::unordered_map<ChunkCoord, LodBoundaryAirMask, ChunkCoordHash> scratch;
     for (uint32_t direction = 0; direction < 6; ++direction) {
@@ -1710,10 +1815,12 @@ LodBoundaryAirMask LFCGenerationService::BuildContactMasks(
         LodNodeData contact;
         contact.key = GetNeighborKey(node_key, direction);
         switch (contacts[direction]) {
-            case Contact::kExact:
-                contact = BuildExactRegionFace(
-                    contact.key, direction, exact, cache, scratch);
+            case Contact::kExact: {
+                const auto face = BuildExactRegionFace(contact.key, direction, cache, scratch);
+                if (!face) return std::nullopt;
+                contact = std::move(*face);
                 break;
+            }
             case Contact::kChildren:
                 contact.boundary_air = LodSimplifier::FoldFace(
                     contact.key, static_cast<BlockFace>(direction), sources[direction]);
@@ -1739,6 +1846,16 @@ void LFCGenerationService::LaunchMesh(Node& node, StreamKey key) {
     std::array<Contact, 6> contacts {};
     std::array<std::vector<LodNodeData>, 6> sources;
     const uint8_t truth = GatherContacts(node, contacts, sources);
+    if (!EnsureContactMasks(node.key, contacts)) {
+        // The exact faces of a contact are read on this thread (see
+        // EnsureExactFaceMasks). The unit waits for a tick with room.
+        node.queued &= ~UnitBit(Unit::kMesh);
+        MarkDirty(node);
+        return;
+    }
+    node.queued &= ~UnitBit(Unit::kMesh);
+    node.mesh_dirty = false;
+    node.contact_dirty = 0;
     const bool final_mesh = IsFinal(node) && FinalContactsReady(node);
     const LodNodeKey node_key = node.key;
     const uint8_t level = node.key.level;
@@ -1746,7 +1863,7 @@ void LFCGenerationService::LaunchMesh(Node& node, StreamKey key) {
     ProfilingLevelIncrement(level, "lfc.unit.launch");
     ProfilingLevelIncrement(level, final_mesh ? "lfc.mesh.final" : "lfc.mesh.provisional");
     Fire(node, key, [center = node.data, contacts, sources = std::move(sources), truth, final_mesh,
-                     node_key, exact = exact_index_, cache = exact_face_cache_, level,
+                     node_key, cache = exact_face_cache_, level,
                      data_stamp = node.data_stamp, block_registry, results = work_results_]() mutable {
         char metric[64];
         auto scope = ProfilingLevelScope(level, "lod.mesh", metric, sizeof(metric));
@@ -1757,7 +1874,19 @@ void LFCGenerationService::LaunchMesh(Node& node, StreamKey key) {
         std::vector<LodNodeData> neighbours;
         {
             auto exact_scope = ProfilingScope("lfc.mesh.exact_masks");
-            masks = BuildContactMasks(node_key, contacts, sources, *exact, *cache, neighbours);
+            const auto built = BuildContactMasks(node_key, contacts, sources, *cache, neighbours);
+            if (!built) {
+                // An exact chunk of a contact left since the launch. No mesh is
+                // built; the gameplay thread plans the unit again.
+                auto result = std::make_unique<WorkResult>();
+                result->key = node_key;
+                result->unit = Unit::kMesh;
+                result->retry = true;
+                std::lock_guard lock(results->mutex);
+                results->results.push_back(std::move(result));
+                return;
+            }
+            masks = *built;
         }
         auto result = std::make_unique<WorkResult>();
         result->key = center.key;
@@ -1810,6 +1939,15 @@ void LFCGenerationService::HarvestWork() {
         if (it == nodes_.end()) continue;
         Node& node = it->second;
         node.task = nullptr;
+        if (result->retry) {
+            // The unit lacked an input (see BuildContactMasks) and built
+            // nothing. Planned again, it looks at its contacts afresh: every
+            // direction is flagged, so a mesh that is still wanted is queued.
+            ProfilingIncrement("lfc.unit.retried", 1);
+            if (result->unit == Unit::kMesh) node.contact_dirty = kAllDirections;
+            MarkDirty(node);
+            continue;
+        }
         switch (result->unit) {
             case Unit::kChunk: {
                 ++generated_chunks_;
@@ -1821,8 +1959,13 @@ void LFCGenerationService::HarvestWork() {
                     pending != pending_external_loads_.end()) {
                     const uint64_t generation = pending->second;
                     pending_external_loads_.erase(pending);
-                    registry_->CompleteExternalLoad(coord, generation, result->data.chunk);
+                    // The registry gets a copy of its own: the chunk it
+                    // installs is the gameplay thread's to edit in place,
+                    // which the leaf's data stays clear of.
+                    registry_->CompleteExternalLoad(coord, generation,
+                        result->data.chunk ? result->data.chunk->Clone() : nullptr);
                     result->leaf_from_registry = true;
+                    ProfilingIncrement("lfc.chunk.handed_over", 1);
                 }
                 if (config_.save_lod_source_chunks && !result->leaf_from_registry) {
                     QueueSave(result->data, true, node.required_revision);
@@ -1938,8 +2081,17 @@ void LFCGenerationService::Admit() {
                 if (!growth_open) return StreamVisit::kKeep;
                 const ChunkCoord coord = node.key.base_leaf_coord;
                 mi::TRef<ChunkData> source;
-                if (const auto installed = installed_.find(coord); installed != installed_.end()) {
-                    source = installed->second;
+                if (chunk_reads_ && installed_.contains(coord)) {
+                    // A resident exact chunk: the leaf takes a copy of it. The
+                    // copy is asked for in one tick's chunk read stage and
+                    // handed over in a later one. Units past the stage's
+                    // budget stay queued instead of adding to its requests.
+                    if (chunk_reads_->GetPendingCount() >= chunk_reads_->GetBudget()) {
+                        return StreamVisit::kKeep;
+                    }
+                    source = chunk_reads_->Acquire(coord);
+                    if (source) ProfilingIncrement("lfc.chunk.adopted", 1);
+                    if (!source) return StreamVisit::kKeep;
                 } else if (registry_->GetPresence(coord) == ChunkPresence::kLoading) {
                     // The registry is already producing this exact chunk.
                     return StreamVisit::kKeep;
@@ -2031,6 +2183,7 @@ void LFCGenerationService::Tick(const glm::vec3& camera,
     auto tick_scope = ProfilingScope("lfc.tick");
     ++tick_index_;
     camera_ = camera;
+    face_masks_this_tick_ = 0;
     {
         auto scope = ProfilingScope("lfc.tick.exact");
         RefreshExactCoverage();
@@ -2256,9 +2409,11 @@ void LFCGenerationService::Close() {
     pending_external_loads_.clear();
     archive_exact_installs_.clear();
     exact_save_records_.clear();
+    exact_archived_revisions_.clear();
+    exact_edit_revisions_.clear();
     installed_.clear();
-    exact_index_ = std::make_shared<ExactChunkIndex>();
     exact_face_cache_ = std::make_shared<ExactFaceCache>();
+    face_masks_this_tick_ = 0;
     exact_pending_installs_.clear();
     exact_pending_removals_.clear();
     exact_face_counts_.clear();

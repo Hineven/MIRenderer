@@ -50,8 +50,8 @@ RENDER_KEYS = [
     "deferred_uploads", "host_only_chunks", "uploading_chunks", "resident_chunks",
     "evicting_chunks", "resident_vc_chunks", "resident_tfc_chunks", "uploads_started",
     "uploads_published", "lfc_registered_nodes", "lfc_host_nodes", "lfc_uploading_nodes",
-    "lfc_resident_nodes", "lfc_raster_nodes", "lfc_rt_nodes", "lfc_raster_fallback_nodes",
-    "lfc_rt_fallback_nodes", "lfc_pending_requests",
+    "lfc_resident_nodes", "lfc_raster_nodes", "lfc_rt_nodes", "lfc_raster_unresolved_nodes",
+    "lfc_rt_unresolved_nodes", "lfc_pending_requests",
 ]
 
 
