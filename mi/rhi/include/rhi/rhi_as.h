@@ -15,6 +15,14 @@
 
 MI_NAMESPACE_BEGIN
 
+class RHIAccelerationStructureSerializationQuery : public RHIResource {
+public:
+    explicit RHIAccelerationStructureSerializationQuery(uint32_t count) : count_(count) {}
+    uint32_t GetCount() const { return count_; }
+private:
+    uint32_t count_;
+};
+
 class RHIAccelerationStructure : public RHIResource {
 public:
     RHIAccelerationStructure(RHIAccelerationStructureType type);

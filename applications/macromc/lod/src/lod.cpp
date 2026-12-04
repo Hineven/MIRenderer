@@ -97,6 +97,38 @@ glm::ivec3 GetLodCellSize(uint8_t level) {
     return {horizontal, vertical, horizontal};
 }
 
+// True when the chunk holds no air cell. A uniform subchunk is decided by its
+// palette index; a mixed one is scanned for an air index, since veins of other
+// blocks make mixed subchunks common inside solid rock.
+bool IsSolidThroughout(const ChunkData & chunk) {
+    // Air by palette index, resolved once instead of once per cell.
+    // Slot 0 is air by the palette's invariant.
+    const Palette & palette = chunk.GetPalette();
+    std::array<uint64_t, 4> air_by_index {};
+    for (uint32_t index = 0; index < palette.GetSize(); ++index) {
+        if (palette.GetEntries()[index].id == kAirBlockId) {
+            air_by_index[index >> 6] |= 1ull << (index & 63u);
+        }
+    }
+    const auto is_air = [&air_by_index](uint8_t index) {
+        return ((air_by_index[index >> 6] >> (index & 63u)) & 1u) != 0;
+    };
+    constexpr uint32_t cells_per_subchunk = kSubChunkSize * kSubChunkSize * kSubChunkSize;
+    for (uint32_t subchunk = 0; subchunk < kSubChunksPerChunk; ++subchunk) {
+        const SubChunk & sub = chunk.GetSubChunk(static_cast<uint8_t>(subchunk));
+        if (sub.IsEmpty()) return false;
+        if (sub.IsUniform()) {
+            if (is_air(sub.GetUniformIndex())) return false;
+            continue;
+        }
+        const uint8_t * indices = sub.GetIndices();
+        for (uint32_t cell = 0; cell < cells_per_subchunk; ++cell) {
+            if (is_air(indices[cell])) return false;
+        }
+    }
+    return true;
+}
+
 // Face `face` of `parent` from the masks of its children on that face. A cell
 // of the face holds air when any of the child cells it covers on the same
 // face does. A missing child counts as air. Only the children on the face are
@@ -480,6 +512,15 @@ LodNodeData LodSimplifier::BuildParent(LodNodeKey parent, std::span<const LodNod
     }
     if (result.source_revision != UINT64_MAX) ++result.source_revision;
 
+    // A child that is solid throughout has no face of its own. Whether a mesh
+    // shows anything of it depends on the air across the parent's sides, which
+    // SelectMeshChildren decides from the contacts of the moment.
+    for (uint32_t child_index = 0; child_index < kLodChildCount; ++child_index) {
+        if (nonempty[child_index] && IsSolidThroughout(*by_index[child_index]->chunk)) {
+            result.solid_child_mask |= 1u << child_index;
+        }
+    }
+
     // Each parent cell folds the child cells it covers inside its one owning
     // child: the child index bits select which half of the parent volume the
     // cell lies in, they are not offsets within a child. Horizontal resolution
@@ -555,6 +596,60 @@ LodBoundaryAirMask LodSimplifier::FoldFace(
     }
     LodBoundaryAirMask result;
     FoldFaceMask(parent, face, by_index, result);
+    return result;
+}
+
+uint32_t LodSimplifier::SelectMeshChildren(LodNodeKey parent, uint32_t child_mask, uint32_t solid_child_mask,
+                                            const std::array<const LodBoundaryAirMask *, 6> & contacts) {
+    // Every face has rows of kChunkSizeX cells, so a half row of a child sits
+    // inside one mask word.
+    constexpr uint32_t half = kChunkSizeX / 2;
+    static_assert(kChunkSizeX % 2 == 0 && kChunkSizeY % half == 0,
+                  "A child's half of a face must be whole rows of cells.");
+    const bool vertical_merge = parent.level <= kLodFullHeightLevel;
+    uint32_t result = child_mask;
+    for (uint32_t child = 0; child < kLodChildCount; ++child) {
+        const uint32_t bit = 1u << child;
+        if ((child_mask & bit) == 0 || (solid_child_mask & bit) == 0) continue;
+        bool keep = false;
+        for (uint32_t direction = 0; direction < 6 && !keep; ++direction) {
+            if (!LodHierarchy::HasContactDirection(parent.level, direction)) continue;
+            // An even direction is the negative side of its axis; child bit
+            // `axis` tells the side the child lies on.
+            const uint32_t axis = direction / 2;
+            if (((child >> axis) & 1u) != (direction & 1u)) continue;
+            const LodBoundaryAirMask * contact = contacts[direction];
+            const BlockFace face = static_cast<BlockFace>(direction);
+            if (contact == nullptr || !contact->IsFaceValid(face)) {
+                keep = true;
+                break;
+            }
+            const uint32_t u_axis = axis == 0 ? 2u : 0u;
+            const uint32_t v_axis = axis == 1 ? 2u : 1u;
+            // Along the face normal's tangential axes the child covers half
+            // the face, except for the height of a parent that no longer
+            // splits Y.
+            const uint32_t u0 = ((child >> u_axis) & 1u) * half;
+            uint32_t v0 = 0;
+            uint32_t v_count = 0;
+            if (v_axis == 1) {
+                v0 = vertical_merge ? ((child >> 1) & 1u) * (kChunkSizeY / 2) : 0;
+                v_count = vertical_merge ? kChunkSizeY / 2 : kChunkSizeY;
+            } else {
+                v0 = ((child >> 2) & 1u) * half;
+                v_count = half;
+            }
+            const uint32_t word_offset = LodBoundaryAirMask::GetFaceWordOffset(face);
+            for (uint32_t v = v0; v < v0 + v_count; ++v) {
+                const uint32_t first_bit = v * kChunkSizeX + u0;
+                if ((contact->words[word_offset + first_bit / 64] >> (first_bit % 64)) & ((1u << half) - 1u)) {
+                    keep = true;
+                    break;
+                }
+            }
+        }
+        if (!keep) result &= ~bit;
+    }
     return result;
 }
 

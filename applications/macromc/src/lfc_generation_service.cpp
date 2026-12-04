@@ -88,7 +88,7 @@ uint32_t UpdateFaceCount(uint32_t count, int delta) {
 
 // Below the full-height level nodes also touch vertically, so ±Y are meshed.
 bool HasMeshNeighborDirection(LodNodeKey key, uint32_t direction) {
-    return key.level < kLodFullHeightLevel || direction < 2 || direction > 3;
+    return LodHierarchy::HasContactDirection(key.level, direction);
 }
 
 LodNodeKey GetNeighborKey(LodNodeKey key, uint32_t direction) {
@@ -367,6 +367,17 @@ bool SameFaceWords(const LodBoundaryAirMask& a, const LodBoundaryAirMask& b, Blo
     const uint32_t count = LodBoundaryAirMask::GetFaceWordCount(face);
     return std::equal(a.words.begin() + offset, a.words.begin() + offset + count,
                       b.words.begin() + offset);
+}
+
+// The contact masks a child selection may trust: the ground-truth directions
+// of `masks`. Every other direction is null, which keeps the children of that
+// side.
+std::array<const LodBoundaryAirMask*, 6> GroundTruthContacts(const LodBoundaryAirMask& masks, uint8_t truth) {
+    std::array<const LodBoundaryAirMask*, 6> contacts {};
+    for (uint32_t direction = 0; direction < 6; ++direction) {
+        if ((truth & (1u << direction)) != 0) contacts[direction] = &masks;
+    }
+    return contacts;
 }
 
 } // namespace
@@ -1240,14 +1251,7 @@ void LFCGenerationService::UpdateSeeds(const glm::vec3& camera) {
         // Refresh root topology without creating a new mesh revision; a root
         // whose payload the renderer lost requests it through the normal path.
         if (refresh_registration && node.data.chunk) {
-            RegisterLFCNodeCmd cmd;
-            cmd.shell = config_.shell;
-            cmd.key = ToRendererKey(key);
-            cmd.desc.child_mask = node.data.child_mask;
-            cmd.desc.source_revision = node.data.source_revision;
-            cmd.desc.source_fingerprint = node.data.source_fingerprint;
-            cmd.desc.non_empty = !node.data.IsEmpty();
-            pending_commands_.emplace_back(std::move(cmd));
+            RegisterNode(node, !node.data.IsEmpty() || node.data.child_mask != 0);
         }
     }
 }
@@ -1288,11 +1292,26 @@ void LFCGenerationService::MergeRequest(const GigaVoxelLFCRequestEnvelope& envel
     MarkDirty(node);
 }
 
+// Refreshes the topology the renderer holds of a node whose payload it already
+// has. A seed root without a mesh revision goes through here as well.
+void LFCGenerationService::RegisterNode(const Node& node, bool non_empty) {
+    RegisterLFCNodeCmd cmd;
+    cmd.shell = config_.shell;
+    cmd.key = ToRendererKey(node.key);
+    cmd.desc.child_mask = node.data.child_mask;
+    cmd.desc.source_revision = node.data.source_revision;
+    cmd.desc.source_fingerprint = node.data.source_fingerprint;
+    cmd.desc.non_empty = non_empty;
+    pending_commands_.emplace_back(std::move(cmd));
+}
+
 bool LFCGenerationService::Publish(Node& node) {
     if (!WantsMesh(node)) return false;
     // Zero-reason and shadowed nodes keep their data. They become publication
     // candidates again when the renderer asks for them.
     if (!node.data.chunk || node.mesh_data_stamp != node.data_stamp) return false;
+    // A node shows its own faces, or what a mesh of one of its children shows.
+    const bool non_empty = !node.mesh.IsEmpty() || node.data.child_mask != 0;
     if (node.uploaded_data_stamp == node.data_stamp) {
         // The renderer holds a mesh of this very data.
         if (node.uploaded_source_fingerprint == node.data.source_fingerprint
@@ -1303,8 +1322,13 @@ bool LFCGenerationService::Publish(Node& node) {
         if (node.uploaded_mesh_hash == node.mesh_hash) {
             // A remesh that changed nothing. Every re-upload makes the renderer
             // discard the node's in-flight transfer, so only the recorded
-            // inputs move on.
+            // inputs move on. A child selection that moved is a topology
+            // change alone: the renderer keeps the payload.
             node.uploaded_contact_fingerprint = node.mesh_contact_fingerprint;
+            if (node.uploaded_child_mask != node.data.child_mask) {
+                node.uploaded_child_mask = node.data.child_mask;
+                RegisterNode(node, non_empty);
+            }
             ProfilingLevelIncrement(node.key.level, "lfc.publish.skipped");
             return false;
         }
@@ -1320,7 +1344,7 @@ bool LFCGenerationService::Publish(Node& node) {
     cmd.desc.child_mask = node.data.child_mask;
     cmd.desc.source_revision = node.data.source_revision;
     cmd.desc.source_fingerprint = node.data.source_fingerprint;
-    cmd.desc.non_empty = !node.data.IsEmpty();
+    cmd.desc.non_empty = non_empty;
     cmd.mesh = node.mesh;
     pending_commands_.emplace_back(std::move(cmd));
     ProfilingLevelIncrement(node.key.level, "lfc.publish");
@@ -1395,7 +1419,10 @@ void LFCGenerationService::QueueSave(LodNodeData node, bool exact, uint64_t exac
     metadata.source_fingerprint = node.source_fingerprint;
     metadata.identity = config_.identity;
     metadata.simplifier_version = kLodSimplifierVersion;
-    metadata.child_mask = node.child_mask;
+    // The selection of a save is the one its reduction or last mesh made. The
+    // solid children ride in the high byte of the same column: a loaded node
+    // selects again against the contacts of the session.
+    metadata.child_mask = (node.child_mask & 0xFFu) | ((node.solid_child_mask & 0xFFu) << 8);
     metadata.boundary_air_valid_faces = node.boundary_air.valid_faces;
     metadata.boundary_air = node.boundary_air.words;
     metadata.source_kind = static_cast<uint8_t>(node.source_kind);
@@ -1466,7 +1493,8 @@ void LFCGenerationService::HarvestArchive() {
             LodNodeData data;
             data.key = key;
             data.chunk = std::move(completion.chunk);
-            data.child_mask = metadata.child_mask;
+            data.child_mask = metadata.child_mask & 0xFFu;
+            data.solid_child_mask = (metadata.child_mask >> 8) & 0xFFu;
             data.source_kind = static_cast<LodSourceKind>(metadata.source_kind);
             data.source_revision = metadata.source_revision;
             data.source_fingerprint = metadata.source_fingerprint;
@@ -1580,9 +1608,15 @@ void LFCGenerationService::LaunchReduce(Node& node, StreamKey key) {
     node.queued &= ~UnitBit(Unit::kReduce);
     const LodNodeKey parent_key = node.key;
     ProfilingLevelIncrement(parent_key.level, "lfc.unit.launch");
+    // Which children a mesh of the parent can show depends on the air across
+    // its sides, so the reduction reads the contacts of the moment.
+    std::array<Contact, 6> contacts {};
+    std::array<std::vector<LodNodeData>, 6> sources;
+    const uint8_t truth = GatherContacts(node, contacts, sources);
     // The task owns the children's data: copying the entries takes a reference
     // each, so a child dropped meanwhile stays valid for the reduction.
-    Fire(node, key, [parent_key, children = std::move(children), results = work_results_]() mutable {
+    Fire(node, key, [parent_key, children = std::move(children), contacts, sources = std::move(sources), truth,
+                     exact = exact_index_, cache = exact_face_cache_, results = work_results_]() mutable {
         char metric[64];
         auto scope = ProfilingLevelScope(parent_key.level, "lod.reduce", metric, sizeof(metric));
         // Exact chunks adopted from the registry carry no masks yet.
@@ -1593,6 +1627,15 @@ void LFCGenerationService::LaunchReduce(Node& node, StreamKey key) {
         result->key = parent_key;
         result->unit = Unit::kReduce;
         result->data = LodSimplifier::BuildParent(parent_key, children);
+        {
+            auto contact_scope = ProfilingScope("lod.reduce.contacts");
+            std::vector<LodNodeData> neighbours;
+            const LodBoundaryAirMask masks =
+                BuildContactMasks(parent_key, contacts, sources, *exact, *cache, neighbours);
+            result->data.child_mask = LodSimplifier::SelectMeshChildren(
+                parent_key, result->data.child_mask, result->data.solid_child_mask,
+                GroundTruthContacts(masks, truth));
+        }
         std::lock_guard lock(results->mutex);
         results->results.push_back(std::move(result));
     });
@@ -1635,16 +1678,9 @@ void LFCGenerationService::LaunchProvisional(Node& node, StreamKey key) {
     });
 }
 
-// A mesh is built from the node's data and one contact mask per direction.
-// The sources are read from the node table here and copied for the task.
-void LFCGenerationService::LaunchMesh(Node& node, StreamKey key) {
-    node.queued &= ~UnitBit(Unit::kMesh);
-    node.mesh_dirty = false;
-    node.contact_dirty = 0;
-    std::array<Contact, 6> contacts {};
-    // Per direction, the neighbour's data, or the data of its children on the
-    // shared face.
-    std::array<std::vector<LodNodeData>, 6> sources;
+// The contact of every direction a mesh of `node` touches. See the header.
+uint8_t LFCGenerationService::GatherContacts(const Node& node, std::array<Contact, 6>& contacts,
+                                             std::array<std::vector<LodNodeData>, 6>& sources) const {
     uint8_t truth = 0;
     for (uint32_t direction = 0; direction < 6; ++direction) {
         if (!HasMeshNeighborDirection(node.key, direction)) continue;
@@ -1660,6 +1696,49 @@ void LFCGenerationService::LaunchMesh(Node& node, StreamKey key) {
             });
         }
     }
+    return truth;
+}
+
+LodBoundaryAirMask LFCGenerationService::BuildContactMasks(
+    LodNodeKey node_key, const std::array<Contact, 6>& contacts,
+    const std::array<std::vector<LodNodeData>, 6>& sources,
+    const ExactChunkIndex& exact, ExactFaceCache& cache, std::vector<LodNodeData>& neighbours) {
+    LodBoundaryAirMask masks;
+    std::unordered_map<ChunkCoord, LodBoundaryAirMask, ChunkCoordHash> scratch;
+    for (uint32_t direction = 0; direction < 6; ++direction) {
+        if (contacts[direction] == Contact::kNone) continue;
+        LodNodeData contact;
+        contact.key = GetNeighborKey(node_key, direction);
+        switch (contacts[direction]) {
+            case Contact::kExact:
+                contact = BuildExactRegionFace(
+                    contact.key, direction, exact, cache, scratch);
+                break;
+            case Contact::kChildren:
+                contact.boundary_air = LodSimplifier::FoldFace(
+                    contact.key, static_cast<BlockFace>(direction), sources[direction]);
+                break;
+            default:
+                contact.boundary_air = sources[direction][0].boundary_air;
+                break;
+        }
+        const BlockFace face = static_cast<BlockFace>(direction);
+        CopyFaceWords(contact.boundary_air, face, masks);
+        masks.valid_faces |= static_cast<uint32_t>(1u << direction);
+        neighbours.push_back(std::move(contact));
+    }
+    return masks;
+}
+
+// A mesh is built from the node's data and one contact mask per direction.
+// The sources are read from the node table here and copied for the task.
+void LFCGenerationService::LaunchMesh(Node& node, StreamKey key) {
+    node.queued &= ~UnitBit(Unit::kMesh);
+    node.mesh_dirty = false;
+    node.contact_dirty = 0;
+    std::array<Contact, 6> contacts {};
+    std::array<std::vector<LodNodeData>, 6> sources;
+    const uint8_t truth = GatherContacts(node, contacts, sources);
     const bool final_mesh = IsFinal(node) && FinalContactsReady(node);
     const LodNodeKey node_key = node.key;
     const uint8_t level = node.key.level;
@@ -1678,29 +1757,7 @@ void LFCGenerationService::LaunchMesh(Node& node, StreamKey key) {
         std::vector<LodNodeData> neighbours;
         {
             auto exact_scope = ProfilingScope("lfc.mesh.exact_masks");
-            std::unordered_map<ChunkCoord, LodBoundaryAirMask, ChunkCoordHash> scratch;
-            for (uint32_t direction = 0; direction < 6; ++direction) {
-                if (contacts[direction] == Contact::kNone) continue;
-                LodNodeData contact;
-                contact.key = GetNeighborKey(node_key, direction);
-                switch (contacts[direction]) {
-                    case Contact::kExact:
-                        contact = BuildExactRegionFace(
-                            contact.key, direction, *exact, *cache, scratch);
-                        break;
-                    case Contact::kChildren:
-                        contact.boundary_air = LodSimplifier::FoldFace(
-                            contact.key, static_cast<BlockFace>(direction), sources[direction]);
-                        break;
-                    default:
-                        contact.boundary_air = sources[direction][0].boundary_air;
-                        break;
-                }
-                const BlockFace face = static_cast<BlockFace>(direction);
-                CopyFaceWords(contact.boundary_air, face, masks);
-                masks.valid_faces |= static_cast<uint32_t>(1u << direction);
-                neighbours.push_back(std::move(contact));
-            }
+            masks = BuildContactMasks(node_key, contacts, sources, *exact, *cache, neighbours);
         }
         auto result = std::make_unique<WorkResult>();
         result->key = center.key;
@@ -1710,6 +1767,11 @@ void LFCGenerationService::LaunchMesh(Node& node, StreamKey key) {
         result->contact_fingerprint = ContactFingerprint(result->contact_masks);
         result->final_mesh = final_mesh;
         result->data_stamp = data_stamp;
+        // The children a mesh can show follow the contacts: a side that since
+        // reads ground truth may release its solid children, or keep them.
+        result->child_mask = LodSimplifier::SelectMeshChildren(
+            node_key, center.child_mask, center.solid_child_mask,
+            GroundTruthContacts(result->contact_masks, truth));
         result->mesh = MakeHostMesh(center, neighbours, *block_registry);
         result->mesh_hash = HashHostMesh(result->mesh);
         std::lock_guard lock(results->mutex);
@@ -1794,6 +1856,8 @@ void LFCGenerationService::HarvestWork() {
                 if (!node.contact_masks) node.contact_masks = std::make_unique<LodBoundaryAirMask>();
                 *node.contact_masks = std::move(result->contact_masks);
                 if (node.mesh_data_stamp == node.data_stamp) {
+                    // The selection belongs to the data the mesh was built from.
+                    node.data.child_mask = result->child_mask;
                     Publish(node);
                 }
                 break;

@@ -56,6 +56,12 @@ public:
 
     // Ray tracing commands
     virtual void RHIBuildAccelerationStructure(RHICommandQueueBase *cmd, RHICommandBuildAccelerationStructure *build_acceleration_structure) = 0;
+    virtual void RHIQueryAccelerationStructureSerializationSizes(
+        RHICommandQueueBase * cmd, RHICommandQueryAccelerationStructureSerializationSizes * query) = 0;
+    virtual void RHISerializeAccelerationStructures(
+        RHICommandQueueBase * cmd, RHICommandSerializeAccelerationStructures * serialize) = 0;
+    virtual void RHIDeserializeAccelerationStructures(
+        RHICommandQueueBase * cmd, RHICommandDeserializeAccelerationStructures * deserialize) = 0;
     virtual void RHIBuildPartitionedTLAS(RHICommandQueueBase *cmd, RHICommandBuildPartitionedTLAS *build_ptlas) = 0;
     virtual void RHIBindRayTracingPipeline(RHICommandQueueBase *cmd, RHICommandBindRayTracingPipeline *bind_ray_tracing_pipeline) = 0;
     virtual void RHIBindShaderBindingTable(RHICommandQueueBase *cmd, RHICommandBindShaderBindingTable *bind_shader_binding_table) = 0;

@@ -307,14 +307,28 @@ void ViewerZmqServer::AppendApplicationRpcHandlers(std::vector<RpcHandler>& tabl
                 const auto * gv = instance ? instance->GetGigaVoxel() : nullptr;
                 if (!gv || gv->GetLFCStreamingStats().registered_nodes == 0) continue;
                 const auto & stats = gv->GetLFCStreamingStats();
+                const auto & cache = gv->GetHostCacheStats();
                 assets.push_back({
                     {"registered_nodes", stats.registered_nodes}, {"host_nodes", stats.host_nodes},
                     {"uploading_nodes", stats.uploading_nodes}, {"resident_nodes", stats.resident_nodes},
                     {"raster_nodes", stats.raster_nodes}, {"rt_nodes", stats.rt_nodes},
                     {"raster_fallback_nodes", stats.raster_fallback_nodes},
                     {"rt_fallback_nodes", stats.rt_fallback_nodes}, {"pending_requests", stats.pending_requests},
+                    {"payload_requests_emitted", stats.payload_requests_emitted},
                     {"host_bytes", stats.host_bytes}, {"resident_bytes", stats.resident_bytes},
                     {"pending_bytes", stats.pending_bytes}, {"rt_instances_revision", stats.rt_instances_revision},
+                    {"host_cache", {
+                        {"entry_count", cache.entry_count}, {"geometry_bytes", cache.geometry_bytes},
+                        {"blas_bytes", cache.blas_bytes}, {"staging_bytes", cache.staging_bytes},
+                        {"evictions", cache.evictions}, {"invalidations", cache.invalidations},
+                        {"revision_invalidations", cache.revision_invalidations},
+                        {"geometry_cache_hits", cache.geometry_cache_hits},
+                        {"blas_downloads", cache.blas_downloads},
+                        {"blas_downloaded_bytes", cache.blas_downloaded_bytes},
+                        {"blas_restores", cache.blas_restores},
+                        {"blas_restored_bytes", cache.blas_restored_bytes},
+                        {"pending_downloads", cache.pending_downloads}
+                    }},
                     {"raster_selection", selection_to_json(gv->GetLFCRasterSelection())},
                     {"rt_selection", selection_to_json(gv->GetLFCRTSelection())}
                 });
@@ -341,8 +355,8 @@ void ViewerZmqServer::AppendApplicationRpcHandlers(std::vector<RpcHandler>& tabl
         }
     });
     table.push_back({
-        "set_gigavoxel_lfc_budgets", "Set LFC host / device budgets for forced eviction tests.",
-        "host_bytes?: int; device_bytes?: int",
+        "set_gigavoxel_lfc_budgets", "Set LFC host / device and unified host-cache budgets.",
+        "host_bytes?: int; device_bytes?: int; cache_enabled?: bool; cache_bytes?: int; cache_staging_bytes?: int",
         [this, no_viewer](const json& args) -> RpcOutcome {
             if (!viewer_ || !viewer_->scene_) return no_viewer();
             uint32_t updated = 0;
@@ -354,6 +368,13 @@ void ViewerZmqServer::AppendApplicationRpcHandlers(std::vector<RpcHandler>& tabl
                 if (args.contains("host_bytes")) config.host_budget_bytes = args["host_bytes"].get<size_t>();
                 if (args.contains("device_bytes")) config.device_budget_bytes = args["device_bytes"].get<size_t>();
                 gv->SetLFCStreamingConfig(config);
+                auto cache_config = gv->GetHostCacheConfig();
+                if (args.contains("cache_enabled")) cache_config.enabled = args["cache_enabled"].get<bool>();
+                if (args.contains("cache_bytes")) cache_config.budget_bytes = args["cache_bytes"].get<size_t>();
+                if (args.contains("cache_staging_bytes")) {
+                    cache_config.staging_budget_bytes = args["cache_staging_bytes"].get<size_t>();
+                }
+                gv->SetHostCacheConfig(cache_config);
                 ++updated;
             }
             return RpcOutcome::Ok({{"updated", updated}});

@@ -66,6 +66,9 @@ public:
     TRef<RHIAccelerationStructure> CreateAccelerationStructure(
         RHIAccelerationStructureType type, size_t size) override;
 
+    TRef<RHIAccelerationStructureSerializationQuery> CreateAccelerationStructureSerializationQuery(
+        uint32_t count) override;
+
     RHIPartitionedTLASBuildSizes GetPartitionedTLASBuildSizes(
         const RHIPartitionedTLASInstancesInput& input) const override;
 
@@ -78,6 +81,7 @@ public:
 
     std::vector<uint64_t> QueryTimestamps(std::span<RHITimestamp *> timestamps,
         RHITimestampQueryMode mode) override;
+    std::future<std::vector<uint64_t>> QueryTimestampsAsync(std::span<RHITimestamp *> timestamps) override;
 
     RHIShaderRef CreateShader(RHIShaderFrequencyFlagBits frequency, std::string_view entry_name,
                               RHIShaderIRType ir_type, std::span<const std::byte> ir) override;

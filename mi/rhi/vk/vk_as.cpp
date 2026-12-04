@@ -10,6 +10,18 @@
 
 MI_NAMESPACE_BEGIN
 
+VulkanAccelerationStructureSerializationQuery::VulkanAccelerationStructureSerializationQuery(uint32_t count)
+    : RHIAccelerationStructureSerializationQuery(count) {
+    auto device = GetVulkanRHI()->GetDevice();
+    query_pool_ = device.createQueryPool({
+        {}, vk::QueryType::eAccelerationStructureSerializationSizeKHR, count});
+    device.resetQueryPool(query_pool_, 0, count);
+}
+
+VulkanAccelerationStructureSerializationQuery::~VulkanAccelerationStructureSerializationQuery() {
+    if (query_pool_) GetVulkanRHI()->GetDevice().destroyQueryPool(query_pool_);
+}
+
 VulkanAccelerationStructure::VulkanAccelerationStructure(
     RHIAccelerationStructureType type, size_t size)
     : RHIAccelerationStructure(type), allocation_(nullptr) {

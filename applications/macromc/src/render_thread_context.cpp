@@ -295,10 +295,13 @@ void RenderThreadContext::TickRender() {
             previous_frame_sync_point_->Wait();
             previous_frame_sync_point_->Reset();
         }
+        // The frame-overlap waits end at the fence. The profiling readback and
+        // the frame bookkeeping below belong to the render thread's own work.
+        const auto finished = FrameClock::now();
         if (scene_rendered) {
-            ResolveFrameProfiling();
-            NoteFrameTiming(frame_start, wait_start, submitted, FrameClock::now(),
+            NoteFrameTiming(frame_start, wait_start, submitted, finished,
                             previous_tick_rendered_, command_drain_ms, render_callback_ms);
+            ResolveFrameProfiling();
         }
         timed = true;
     }
@@ -385,9 +388,16 @@ void RenderThreadContext::NoteFrameTiming(
     smooth(frame_timing_.work, work);
     smooth(frame_timing_.submit_wait, rhi_wait);
     smooth(frame_timing_.gpu_wait, gpu_wait);
-    // Keep every rendered scene frame. An isolated frame after a pause has no
-    // start-to-start interval, so its busy time stands in for the frame time.
-    const float sample_frame = interval > 0.0f ? interval : work + rhi_wait + gpu_wait;
+    // The start-to-start interval that just ended belongs to the previous frame.
+    if (interval > 0.0f && frame_sample_count_ > 0) {
+        RenderFrameSample & previous =
+            frame_samples_[(frame_sample_begin_ + frame_sample_count_ - 1) % kFrameSampleHistory];
+        if (previous.index + 1 == tick) previous.frame_ms = interval * 1000.0f;
+    }
+    // Keep every rendered scene frame. Its start-to-start interval is known only
+    // once the next frame starts, so the busy time stands in until then, which is
+    // also the frame time of an isolated frame after a pause.
+    const float sample_frame = work + rhi_wait + gpu_wait;
     if (frame_sample_count_ == kFrameSampleHistory) {
         frame_sample_begin_ = (frame_sample_begin_ + 1) % kFrameSampleHistory;
         --frame_sample_count_;
@@ -416,35 +426,40 @@ void RenderThreadContext::NoteSampleGpuTime(uint64_t tick, float gpu_ms) {
 }
 
 void RenderThreadContext::ResolveFrameProfiling() {
-    // The context of the frame before last: the frame-overlap wait has made
-    // sure that the GPU finished it. The context of the previous frame was
-    // recorded after that wait and waits here for the next one.
-    if (!previous_profiling_) {
-        previous_profiling_ = std::move(frame_profiling_);
-        previous_profiling_tick_ = frame_profiling_tick_;
-        return;
+    // Harvest the query issued last time. It was queued ahead of the frame-end
+    // task whose future the frame-overlap wait has already seen, so the RHI
+    // thread has run it and the readback does not wait on the host.
+    if (pending_profiling_) {
+        std::vector<mi::RDGTimePeriod> periods;
+        if (!pending_profiling_->FinishResolveTimestamps(periods, *rhi_)) return;
+        pending_profiling_.SafeRelease();
+        float total = 0.0f;
+        for (const auto & period : periods) total += period.duration;
+        // Building the sections copies strings, so it stays out of the lock.
+        std::vector<RenderGpuSection> sections;
+        if (++resolved_frame_count_ % kGpuSectionPeriod == 0) sections = SortGpuSections(periods);
+        last_gpu_periods_ = std::move(periods);
+        std::lock_guard lock(frame_timing_mutex_);
+        const float alpha = frame_timing_.frame > 0.0f
+            ? 1.0f - std::exp(-frame_timing_.frame / kFrameTimingTimeConstant) : 1.0f;
+        frame_timing_.gpu += (total - frame_timing_.gpu) * alpha;
+        NoteSampleGpuTime(pending_profiling_tick_, total * 1000.0f);
+        if (!sections.empty()) {
+            gpu_sections_ = std::make_shared<const std::vector<RenderGpuSection>>(
+                std::move(sections));
+        }
     }
-    std::vector<mi::RDGTimePeriod> periods;
-    if (!previous_profiling_->ResolveTimestampPeriods(
-            periods, *rhi_, mi::RHI::RHITimestampQueryMode::kNonBlocking)) return;
-    const uint64_t resolved_tick = previous_profiling_tick_;
-    previous_profiling_ = std::move(frame_profiling_);
+    if (!frame_profiling_) return;
+    // The GPU finished the frame of `previous_profiling_`: the sync point waited
+    // for above is the one its frame ended with. Its query is queued ahead of
+    // the frame end about to be submitted, which recycles its query slots.
+    if (previous_profiling_) {
+        previous_profiling_->BeginResolveTimestamps(*rhi_);
+        pending_profiling_tick_ = previous_profiling_tick_;
+        pending_profiling_ = std::move(previous_profiling_);
+    }
     previous_profiling_tick_ = frame_profiling_tick_;
-    float total = 0.0f;
-    for (const auto & period : periods) total += period.duration;
-    // Building the sections copies strings, so it stays out of the lock.
-    std::vector<RenderGpuSection> sections;
-    if (++resolved_frame_count_ % kGpuSectionPeriod == 0) sections = SortGpuSections(periods);
-    last_gpu_periods_ = std::move(periods);
-    std::lock_guard lock(frame_timing_mutex_);
-    const float alpha = frame_timing_.frame > 0.0f
-        ? 1.0f - std::exp(-frame_timing_.frame / kFrameTimingTimeConstant) : 1.0f;
-    frame_timing_.gpu += (total - frame_timing_.gpu) * alpha;
-    NoteSampleGpuTime(resolved_tick, total * 1000.0f);
-    if (!sections.empty()) {
-        gpu_sections_ = std::make_shared<const std::vector<RenderGpuSection>>(
-            std::move(sections));
-    }
+    previous_profiling_ = std::move(frame_profiling_);
 }
 
 MACROMC_NAMESPACE_END

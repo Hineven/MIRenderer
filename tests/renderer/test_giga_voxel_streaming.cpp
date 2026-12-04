@@ -115,6 +115,10 @@ bool ContainsLFCKey(const std::vector<GigaVoxelLFCNodeKey> & keys, GigaVoxelLFCN
     return std::find(keys.begin(), keys.end(), key) != keys.end();
 }
 
+bool SameBounds(const AABB & a, const AABB & b) {
+    return a.min == b.min && a.max == b.max;
+}
+
 // Camera anchors relative to the chunk at coord {0,0,0} (center (16,32,16)),
 // tuned against the streaming config below:
 //   near: distance 0  -> VC resident
@@ -127,8 +131,95 @@ constexpr glm::vec3 kCameraFar(16.0f, 32.0f, 528.0f);
 
 constexpr uint32_t kMaxWaitFrames = 96;
 
+TEST(GigaVoxelHostCacheTest, LRUSkipsPinnedEntries) {
+    GigaVoxelHostCache cache;
+    const auto fill = [&](GigaVoxelChunkId id) {
+        auto entry = cache.Acquire(GigaVoxelHostCacheKey::Exact(id));
+        entry->mesh.vertices.resize(1);
+        entry->mesh.indices.resize(3);
+        entry->mesh.triangle_materials.resize(1);
+        cache.RefreshAccounting(*entry);
+        return entry;
+    };
+    auto a = fill(1);
+    auto b = fill(2);
+    auto c = fill(3);
+    const size_t entry_bytes = a->mesh.GetSourceBytes();
+    auto config = cache.GetConfig();
+    config.budget_bytes = entry_bytes * 2;
+    cache.SetConfig(config);
+    b = {};
+    cache.TrimToBudget();
+    EXPECT_TRUE(cache.Find(GigaVoxelHostCacheKey::Exact(1)));
+    EXPECT_FALSE(cache.Find(GigaVoxelHostCacheKey::Exact(2)));
+    EXPECT_TRUE(cache.Find(GigaVoxelHostCacheKey::Exact(3)));
+
+    config.budget_bytes = entry_bytes;
+    cache.SetConfig(config);
+    c = {};
+    cache.TrimToBudget();
+    EXPECT_TRUE(cache.Find(GigaVoxelHostCacheKey::Exact(1)));
+    EXPECT_FALSE(cache.Find(GigaVoxelHostCacheKey::Exact(3)));
+}
+
+TEST(GigaVoxelHostCacheTest, InvalidatedPinnedEntryDoesNotPolluteAccounting) {
+    GigaVoxelHostCache cache;
+    const auto key = GigaVoxelHostCacheKey::Exact(7);
+    auto old = cache.Acquire(key);
+    old->mesh.vertices.resize(1);
+    old->mesh.indices.resize(3);
+    old->mesh.triangle_materials.resize(1);
+    cache.RefreshAccounting(*old);
+    cache.Invalidate(key);
+    EXPECT_EQ(cache.GetStats().geometry_bytes, 0u);
+
+    auto replacement = cache.Acquire(key);
+    replacement->mesh.vertices.resize(1);
+    replacement->mesh.indices.resize(3);
+    replacement->mesh.triangle_materials.resize(1);
+    cache.RefreshAccounting(*replacement);
+    const size_t replacement_bytes = replacement->mesh.GetSourceBytes();
+    old->mesh.vertices.resize(100);
+    cache.RefreshAccounting(*old);
+    EXPECT_EQ(cache.GetStats().geometry_bytes, replacement_bytes);
+}
+
+TEST(GigaVoxelHostCacheTest, RetainedCapacityAndEntryCountAreBounded) {
+    GigaVoxelHostCache cache;
+    auto config = cache.GetConfig();
+    config.max_entry_count = 1;
+    cache.SetConfig(config);
+
+    const auto first_key = GigaVoxelHostCacheKey::Exact(1);
+    auto first = cache.Acquire(first_key);
+    first->serialized_blas.resize(4096);
+    cache.RefreshAccounting(*first);
+    const size_t retained_bytes = first->serialized_blas.capacity();
+    first->serialized_blas.resize(1);
+    cache.RefreshAccounting(*first);
+    EXPECT_EQ(cache.GetStats().blas_bytes, retained_bytes);
+    first = {};
+
+    auto second = cache.Acquire(GigaVoxelHostCacheKey::Exact(2));
+    cache.TrimToBudget();
+    EXPECT_EQ(cache.GetStats().entry_count, 1u);
+    EXPECT_FALSE(cache.Find(first_key));
+    EXPECT_EQ(cache.GetStats().blas_bytes, 0u);
+
+    second = {};
+    second = cache.Acquire(GigaVoxelHostCacheKey::Exact(3));
+    EXPECT_EQ(cache.GetStats().entry_count, 1u);
+    second->serialized_blas.resize(32);
+    cache.RefreshAccounting(*second);
+    EXPECT_GT(cache.GetStats().blas_bytes, 0u);
+    config.enabled = false;
+    cache.SetConfig(config);
+    EXPECT_EQ(second->serialized_blas.capacity(), 0u);
+    EXPECT_EQ(cache.GetStats().entry_count, 0u);
+    EXPECT_EQ(cache.GetStats().blas_bytes, 0u);
+}
+
 // =============================================================================
-// Headless harness: RHI + renderer + allocator + scene + one GigaVoxel asset
 // and instance. Mirrors the init/teardown order of macromc_app (no window,
 // no swapchain, no task system).
 // =============================================================================
@@ -360,6 +451,12 @@ void RunStreamingScenario(bool force_transfer_queue_fallback) {
     }
 
     // ---- Camera far: TFC eviction to an empty resident set ----
+    ASSERT_TRUE(harness.PumpUntil(kMaxWaitFrames * 2, [&] {
+        const auto & cache_stats = asset.GetHostCacheStats();
+        return cache_stats.blas_downloads != 0 && cache_stats.pending_downloads == 0;
+    })) << "initial exact-chunk BLAS download never completed";
+    const auto blas_builds_before_restore = harness.view().cpu_profile_.giga_voxel_blas_build_count;
+    const auto blas_restores_before = asset.GetHostCacheStats().blas_restores;
     harness.view().camera_.position = kCameraFar;
     ASSERT_TRUE(harness.PumpUntil(kMaxWaitFrames, [&] {
         return !asset.GetChunkDebugInfo(kLifecycleChunk).device_valid;
@@ -382,7 +479,27 @@ void RunStreamingScenario(bool force_transfer_queue_fallback) {
         return is_resident(kLifecycleChunk);
     })) << "chunk was never restored";
     EXPECT_TRUE(asset.GetChunkDebugInfo(kLifecycleChunk).device_valid);
+    EXPECT_GT(asset.GetHostCacheStats().blas_restores, blas_restores_before);
+    EXPECT_EQ(harness.view().cpu_profile_.giga_voxel_blas_build_count, blas_builds_before_restore);
     harness.ExpectChunkVerticesMatch(kLifecycleChunk, original_mesh);
+
+    auto disabled_cache = asset.GetHostCacheConfig();
+    disabled_cache.enabled = false;
+    asset.SetHostCacheConfig(disabled_cache);
+    const auto builds_without_cache = harness.view().cpu_profile_.giga_voxel_blas_build_count;
+    const auto restores_without_cache = asset.GetHostCacheStats().blas_restores;
+    harness.view().camera_.position = kCameraFar;
+    ASSERT_TRUE(harness.PumpUntil(kMaxWaitFrames, [&] {
+        return !asset.GetChunkDebugInfo(kLifecycleChunk).device_valid;
+    }));
+    harness.view().camera_.position = kCameraNear;
+    ASSERT_TRUE(harness.PumpUntil(kMaxWaitFrames, [&] {
+        return is_resident(kLifecycleChunk);
+    })) << "chunk was never restored with the host cache disabled";
+    EXPECT_GT(harness.view().cpu_profile_.giga_voxel_blas_build_count, builds_without_cache);
+    EXPECT_EQ(asset.GetHostCacheStats().blas_restores, restores_without_cache);
+    disabled_cache.enabled = true;
+    asset.SetHostCacheConfig(disabled_cache);
 
     // ---- Whole-chunk replacement of a resident chunk ----
     ASSERT_EQ(GigaVoxelUpdateResult::kSuccess, asset.UploadChunk_Async(
@@ -538,8 +655,8 @@ void RunLFCScenario(bool force_transfer_queue_fallback) {
     };
     const auto * root_request = find_request(initial_requests, root);
     ASSERT_NE(root_request, nullptr);
-    EXPECT_EQ(root_request->reason_mask.flags & static_cast<uint32_t>(GigaVoxelLFCRequestReasonFlagBits::kRaster), 0u);
-    EXPECT_NE(root_request->reason_mask.flags & static_cast<uint32_t>(GigaVoxelLFCRequestReasonFlagBits::kFallback), 0u);
+    EXPECT_NE(root_request->reason_mask.flags & static_cast<uint32_t>(GigaVoxelLFCRequestReasonFlagBits::kRaster), 0u);
+    EXPECT_EQ(root_request->reason_mask.flags & static_cast<uint32_t>(GigaVoxelLFCRequestReasonFlagBits::kFallback), 0u);
     EXPECT_NE(root_request->reason_mask.flags & static_cast<uint32_t>(GigaVoxelLFCRequestReasonFlagBits::kRT), 0u);
     EXPECT_TRUE(root_request->needs_payload);
     for (const auto & child : children) {
@@ -563,7 +680,7 @@ void RunLFCScenario(bool force_transfer_queue_fallback) {
     })) << "LFC parent and off-axis nodes never became RT-ready";
     EXPECT_TRUE(ContainsLFCKey(asset.GetLFCRasterSelection(), root));
     EXPECT_TRUE(ContainsLFCKey(asset.GetLFCRTSelection(), negative));
-    EXPECT_EQ(asset.GetLFCStreamingStats().raster_fallback_nodes, 1u);
+    EXPECT_EQ(asset.GetLFCStreamingStats().raster_fallback_nodes, 0u);
     const auto root_id = asset.GetLFCChunkId(root);
     ASSERT_NE(root_id, kInvalidGigaVoxelChunkId);
     harness.ExpectChunkMaterialMode(root_id, GIGA_VOXEL_MATERIAL_MODE_DIRECT_RGB8);
@@ -652,17 +769,28 @@ void RunLFCScenario(bool force_transfer_queue_fallback) {
     })) << "LFC device payloads never recovered from the host meshes";
 
     asset.ConsumeLFCRequests();
+    ASSERT_TRUE(harness.PumpUntil(kMaxWaitFrames * 2, [&] {
+        const auto & cache_stats = asset.GetHostCacheStats();
+        return cache_stats.blas_downloads != 0 && cache_stats.pending_downloads == 0;
+    })) << "initial LFC BLAS downloads never completed";
+    const auto blas_builds_before_restore = harness.view().cpu_profile_.giga_voxel_blas_build_count;
     asset.EvictLFCHost(root);
     harness.StepFrame();
     const auto host_requests = asset.ConsumeLFCRequests();
     root_request = find_request(host_requests, root);
     ASSERT_NE(root_request, nullptr);
-    EXPECT_NE(root_request->reason_mask.flags & static_cast<uint32_t>(GigaVoxelLFCRequestReasonFlagBits::kRT), 0u);
     EXPECT_TRUE(root_request->needs_payload);
-    ASSERT_EQ(asset.UploadLFC_Async(root, root_mesh), GigaVoxelUpdateResult::kSuccess);
+    // Host eviction requests a replacement host copy but does not remove the
+    // device version that is already published.
+    EXPECT_TRUE(asset.GetChunkDebugInfo(root_id).device_valid);
+    EXPECT_TRUE(ContainsLFCKey(asset.GetLFCRTSelection(), root));
     ASSERT_TRUE(harness.PumpUntil(kMaxWaitFrames, [&] {
-        return harness.instance().GetPartitionedBLASInstances().size() == 3;
-    }));
+        const auto info = asset.GetChunkDebugInfo(root_id);
+        return info.device_valid && info.device_revision == info.host_revision
+            && asset.GetHostCacheStats().geometry_cache_hits != 0;
+    })) << "LFC host cache restore did not preserve the published payload";
+    EXPECT_EQ(harness.view().cpu_profile_.giga_voxel_blas_build_count, blas_builds_before_restore);
+    EXPECT_GE(asset.GetHostCacheStats().geometry_cache_hits, 1u);
 
     const auto stale_quad = MakeQuadChunk(10.0f, 0);
     const auto replacement_quad = MakeQuadChunk(20.0f, 0);
@@ -676,13 +804,15 @@ void RunLFCScenario(bool force_transfer_queue_fallback) {
     })) << "stale LFC upload never settled";
     const auto replacement_info = asset.GetChunkDebugInfo(root_id);
     EXPECT_EQ(replacement_info.device_revision, replacement_info.host_revision);
-    EXPECT_EQ(replacement_info.host_revision, 4u);
+    EXPECT_EQ(replacement_info.host_revision, 3u);
     harness.ExpectChunkVerticesMatch(root_id, replacement_quad);
 
     asset.ConsumeLFCRequests();
     root_desc.source_revision = 2;
     ASSERT_TRUE(asset.RegisterLFCNode(root, root_desc));
     harness.StepFrame();
+    EXPECT_TRUE(asset.GetChunkDebugInfo(root_id).device_valid);
+    EXPECT_TRUE(ContainsLFCKey(asset.GetLFCRTSelection(), root));
     const auto revision_requests = asset.ConsumeLFCRequests();
     root_request = find_request(revision_requests, root);
     ASSERT_NE(root_request, nullptr);
@@ -706,6 +836,350 @@ void RunLFCScenario(bool force_transfer_queue_fallback) {
     ASSERT_TRUE(harness.PumpUntil(kMaxWaitFrames, [&] {
         return harness.instance().GetPartitionedBLASInstances().size() == 3;
     }));
+}
+
+// Children a cut parent waits for keep uploading across later ticks when the
+// per-frame budget runs out, without any further host event.
+void RunLFCUploadBacklogScenario(bool force_transfer_queue_fallback) {
+    GigaVoxelStreamingHarness harness(force_transfer_queue_fallback);
+    ASSERT_TRUE(harness.IsValid()) << "harness initialization failed";
+    auto & asset = harness.asset();
+    GigaVoxelLFCStreamingConfig config;
+    config.raster_split_distances.fill(1000.0f);
+    config.raster_split_distances[0] = 0.0f;
+    config.rt_split_distances.fill(0.0f);
+    config.raster_node_screen_size = config.rt_node_screen_size = 0.0f;
+    config.raster_hysteresis = config.rt_hysteresis = 0.0f;
+    config.residency_margin = 0.0f;
+    config.host_budget_bytes = 4u << 20;
+    config.device_budget_bytes = 4u << 20;
+    config.max_uploads_per_frame = 1;
+    config.max_blas_builds_per_frame = 1;
+    asset.SetLFCStreamingConfig(config);
+    // The whole quad stays in the frustum, as in the lifecycle scenario.
+    harness.view().camera_.position = {16.0f, 64.0f, -200.0f};
+    harness.view().camera_.direction = {0.0f, 0.0f, 1.0f};
+    harness.view().camera_.far_plane = 10000.0f;
+    harness.view().film_width_ = 1920;
+    harness.view().film_height_ = 1080;
+
+    const GigaVoxelLFCNodeKey root {{0, 0, 0}, 1};
+    std::array<GigaVoxelLFCNodeKey, 4> children {
+        GetGigaVoxelLFCChildKey(root, 0), GetGigaVoxelLFCChildKey(root, 1),
+        GetGigaVoxelLFCChildKey(root, 2), GetGigaVoxelLFCChildKey(root, 3)
+    };
+    GigaVoxelLFCNodeDesc root_desc;
+    root_desc.child_mask = 0x0F;
+    root_desc.source_revision = 1;
+    GigaVoxelLFCNodeDesc leaf_desc;
+    leaf_desc.source_revision = 1;
+    ASSERT_TRUE(asset.RegisterLFCNode(root, root_desc));
+    for (const auto & child : children) ASSERT_TRUE(asset.RegisterLFCNode(child, leaf_desc));
+
+    // Every host version arrives in the same frame: five uploads behind a
+    // budget of one per frame.
+    ASSERT_EQ(asset.UploadLFC_Async(root, MakeLFCHostMesh(MakeQuadChunk(0.0f, 0), 0x804020)),
+        GigaVoxelUpdateResult::kSuccess);
+    for (size_t i = 0; i < children.size(); ++i) {
+        const auto mesh = MakeLFCHostMesh(MakeQuadChunk(float(i + 1), 0), 0x40C040 + uint32_t(i));
+        ASSERT_EQ(asset.UploadLFC_Async(children[i], mesh), GigaVoxelUpdateResult::kSuccess);
+    }
+
+    // The backlog never bypasses the budget: at most one upload starts a frame.
+    uint32_t max_starts_per_frame = 0;
+    ASSERT_TRUE(harness.PumpUntil(kMaxWaitFrames, [&] {
+        max_starts_per_frame = std::max(max_starts_per_frame,
+            asset.GetStreamingStats().uploads_started);
+        return std::ranges::all_of(children, [&](const auto & key) {
+            return ContainsLFCKey(asset.GetLFCRasterSelection(), key);
+        });
+    })) << "raster never refined into the backlogged children";
+    EXPECT_EQ(max_starts_per_frame, 1u);
+    EXPECT_FALSE(ContainsLFCKey(asset.GetLFCRasterSelection(), root));
+    for (const auto & child : children) {
+        EXPECT_TRUE(asset.GetChunkDebugInfo(asset.GetLFCChunkId(child)).device_valid);
+    }
+    ASSERT_TRUE(harness.PumpUntil(kMaxWaitFrames, [&] { return !asset.HasPendingLFCStreaming(); }))
+        << "backlogged uploads never settled";
+    EXPECT_EQ(asset.GetLFCStreamingStats().uploading_nodes, 0u);
+}
+
+// A request raised while a node is unregistered binds the residency of the
+// node once it registers, even when the ring does not revisit the parent in
+// the tick that first evaluates the new node.
+void RunLFCRequestBeforeRegistrationScenario(bool force_transfer_queue_fallback) {
+    GigaVoxelStreamingHarness harness(force_transfer_queue_fallback);
+    ASSERT_TRUE(harness.IsValid()) << "harness initialization failed";
+    auto & asset = harness.asset();
+    GigaVoxelLFCStreamingConfig config;
+    config.raster_split_distances.fill(1000.0f);
+    config.raster_split_distances[0] = 0.0f;
+    config.rt_split_distances.fill(0.0f);
+    config.raster_node_screen_size = config.rt_node_screen_size = 0.0f;
+    config.raster_hysteresis = config.rt_hysteresis = 0.0f;
+    config.residency_margin = 0.0f;
+    config.host_budget_bytes = 4u << 20;
+    config.device_budget_bytes = 4u << 20;
+    // One cut visit a frame: the parent visited in a tick is the one whose
+    // children are requested again, the other is not.
+    config.max_cut_visits_per_frame = 1;
+    config.max_uploads_per_frame = 8;
+    config.max_blas_builds_per_frame = 8;
+    asset.SetLFCStreamingConfig(config);
+    harness.view().camera_.position = {96.0f, 64.0f, -200.0f};
+    harness.view().camera_.direction = {0.0f, 0.0f, 1.0f};
+    harness.view().camera_.far_plane = 10000.0f;
+    harness.view().film_width_ = 1920;
+    harness.view().film_height_ = 1080;
+
+    const GigaVoxelLFCNodeKey west {{0, 0, 0}, 1};
+    const GigaVoxelLFCNodeKey east {{2, 0, 0}, 1};
+    const std::array<GigaVoxelLFCNodeKey, 2> parents {west, east};
+    std::array<std::array<GigaVoxelLFCNodeKey, 4>, 2> children {};
+    GigaVoxelLFCNodeDesc parent_desc;
+    parent_desc.child_mask = 0x0F;
+    parent_desc.source_revision = 1;
+    GigaVoxelLFCNodeDesc leaf_desc;
+    leaf_desc.source_revision = 1;
+    for (uint32_t p = 0; p < parents.size(); ++p) {
+        ASSERT_TRUE(asset.RegisterLFCNode(parents[p], parent_desc));
+        for (uint32_t c = 0; c < 4; ++c) children[p][c] = GetGigaVoxelLFCChildKey(parents[p], c);
+    }
+
+    // Both parents request their still unregistered children.
+    for (uint32_t frame = 0; frame < 4; ++frame) harness.StepFrame();
+    asset.ConsumeLFCRequests();
+    for (uint32_t p = 0; p < parents.size(); ++p) {
+        for (uint32_t c = 0; c < 4; ++c) {
+            const auto mesh = MakeLFCHostMesh(MakeQuadChunk(float(p * 4 + c + 1), 0), 0x40C040 + c);
+            ASSERT_EQ(asset.UploadLFC_Async(children[p][c], leaf_desc, mesh), GigaVoxelUpdateResult::kSuccess);
+        }
+    }
+
+    const auto all_children_selected = [&] {
+        for (const auto & group : children) {
+            for (const auto & child : group) {
+                if (!ContainsLFCKey(asset.GetLFCRasterSelection(), child)) return false;
+            }
+        }
+        return true;
+    };
+    ASSERT_TRUE(harness.PumpUntil(kMaxWaitFrames, all_children_selected))
+        << "a parent never refined into children requested before their registration";
+    for (const auto & parent : parents) {
+        EXPECT_FALSE(ContainsLFCKey(asset.GetLFCRasterSelection(), parent));
+    }
+}
+
+// Cut nodes are maintained by the ring visits, one per frame here. The view
+// turning changes at most one node a tick, every node is right again within
+// one round, and the statistics follow the visits exactly.
+void RunLFCRollingMaintenanceScenario(bool force_transfer_queue_fallback) {
+    GigaVoxelStreamingHarness harness(force_transfer_queue_fallback);
+    ASSERT_TRUE(harness.IsValid()) << "harness initialization failed";
+    auto & asset = harness.asset();
+    GigaVoxelLFCStreamingConfig config;
+    config.raster_split_distances.fill(0.0f);
+    config.rt_split_distances.fill(0.0f);
+    config.raster_node_screen_size = config.rt_node_screen_size = 0.0f;
+    config.max_cut_visits_per_frame = 1;
+    asset.SetLFCStreamingConfig(config);
+    harness.view().camera_.position = {-96.0f, 32.0f, 16.0f};
+    harness.view().camera_.direction = {1.0f, 0.0f, 0.0f};
+    harness.view().camera_.far_plane = 10000.0f;
+    harness.view().film_width_ = 1920;
+    harness.view().film_height_ = 1080;
+
+    // Three leaves in a row along z, each the root of its own tree.
+    std::array<GigaVoxelLFCNodeKey, 3> leaves {};
+    for (uint32_t i = 0; i < leaves.size(); ++i) leaves[i] = GigaVoxelLFCNodeKey {{0, 0, int32_t(i) * 8}, 0};
+    GigaVoxelLFCNodeDesc leaf_desc;
+    leaf_desc.source_revision = 1;
+    for (uint32_t i = 0; i < leaves.size(); ++i) {
+        const auto mesh = MakeLFCHostMesh(MakeQuadChunk(float(i), 0), 0x40C040 + i);
+        ASSERT_EQ(asset.UploadLFC_Async(leaves[i], leaf_desc, mesh), GigaVoxelUpdateResult::kSuccess);
+    }
+
+    const auto sum = [](const auto & by_level) {
+        uint32_t total = 0;
+        for (const auto count : by_level) total += count;
+        return total;
+    };
+    const auto stats_consistent = [&] {
+        const auto & stats = asset.GetLFCStreamingStats();
+        return stats.raster_nodes == asset.GetLFCRasterSelection().size()
+            && stats.rt_nodes == asset.GetLFCRTSelection().size()
+            && stats.raster_nodes == sum(stats.raster_by_level)
+            && stats.rt_nodes == sum(stats.rt_by_level)
+            && stats.raster_fallback_nodes == asset.GetLFCRasterUnresolved().size()
+            && stats.rt_fallback_nodes == asset.GetLFCRTUnresolved().size()
+            && stats.raster_fallback_nodes == sum(stats.raster_unresolved_by_level);
+    };
+    // The frustum test of the renderer decides what the selection has to hold.
+    // Both sides become one digit per leaf, in leaf order.
+    const auto expected_visible = [&] {
+        const auto & camera = harness.view().camera_;
+        GigaVoxelLFCView lfc_view;
+        lfc_view.position = camera.position;
+        lfc_view.forward = glm::vec3(camera.direction);
+        lfc_view.up = glm::vec3(camera.up);
+        lfc_view.tan_half_fov_y = static_cast<float>(std::tan(camera.fov_Y * 0.5));
+        lfc_view.aspect_ratio = float(harness.view().film_width_) / float(harness.view().film_height_);
+        lfc_view.near_plane = static_cast<float>(camera.near_plane);
+        lfc_view.far_plane = static_cast<float>(camera.far_plane);
+        lfc_view.enable_frustum = true;
+        lfc_view = PrepareGigaVoxelLFCView(lfc_view);
+        std::string result;
+        for (const auto & leaf : leaves) {
+            result.push_back(IsGigaVoxelLFCAABBVisible(GetGigaVoxelLFCNodeLocalAABB(leaf), lfc_view) ? '1' : '0');
+        }
+        return result;
+    };
+    const auto visible_now = [&] {
+        const auto & selection = asset.GetLFCRasterSelection();
+        std::string result;
+        for (const auto & leaf : leaves) result.push_back(ContainsLFCKey(selection, leaf) ? '1' : '0');
+        return result;
+    };
+
+    ASSERT_TRUE(harness.PumpUntil(kMaxWaitFrames, [&] {
+        return asset.GetStreamingStats().uploads_published >= leaves.size();
+    })) << "leaf uploads never published";
+    for (uint32_t frame = 0; frame < leaves.size(); ++frame) {
+        harness.StepFrame();
+        ASSERT_TRUE(stats_consistent()) << "inconsistent statistics at frame " << frame;
+    }
+    ASSERT_EQ(expected_visible(), "100") << "the initial view is expected to see the first leaf only";
+    EXPECT_EQ(visible_now(), expected_visible());
+
+    // The view turns to the far leaves.
+    harness.view().camera_.direction = glm::normalize(glm::dvec3(112.0, 0.0, 512.0));
+    const auto before = visible_now();
+    ASSERT_EQ(expected_visible(), "011") << "the turned view is expected to see the last two leaves";
+    harness.StepFrame();
+    ASSERT_TRUE(stats_consistent());
+    const auto first = visible_now();
+    size_t changed = 0;
+    for (size_t i = 0; i < leaves.size(); ++i) changed += first[i] != before[i];
+    EXPECT_LE(changed, 1u) << "more cut nodes were maintained than the ring budget allows";
+    // A round over the three cut nodes makes every node right.
+    for (uint32_t frame = 1; frame < leaves.size(); ++frame) {
+        harness.StepFrame();
+        ASSERT_TRUE(stats_consistent()) << "inconsistent statistics after the turn, frame " << frame;
+    }
+    EXPECT_EQ(visible_now(), "011");
+    EXPECT_EQ(asset.GetLFCStreamingStats().raster_nodes, 2u);
+}
+
+// A child that registered without content stays out of the cut when its
+// parent refines, and joins the cut by itself once content appears under the
+// refined parent, which no longer asks for it.
+void RunLFCKnownEmptyChildScenario(bool force_transfer_queue_fallback) {
+    GigaVoxelStreamingHarness harness(force_transfer_queue_fallback);
+    ASSERT_TRUE(harness.IsValid()) << "harness initialization failed";
+    auto & asset = harness.asset();
+    GigaVoxelLFCStreamingConfig config;
+    config.raster_split_distances.fill(1000.0f);
+    config.raster_split_distances[0] = 0.0f;
+    config.rt_split_distances.fill(0.0f);
+    config.raster_node_screen_size = config.rt_node_screen_size = 0.0f;
+    config.raster_hysteresis = config.rt_hysteresis = 0.0f;
+    config.residency_margin = 0.0f;
+    asset.SetLFCStreamingConfig(config);
+    harness.view().camera_.position = {16.0f, 64.0f, -200.0f};
+    harness.view().camera_.direction = {0.0f, 0.0f, 1.0f};
+    harness.view().camera_.far_plane = 10000.0f;
+    harness.view().film_width_ = 1920;
+    harness.view().film_height_ = 1080;
+
+    const GigaVoxelLFCNodeKey root {{0, 0, 0}, 1};
+    GigaVoxelLFCNodeDesc root_desc;
+    root_desc.child_mask = 0x3;
+    root_desc.source_revision = 1;
+    ASSERT_TRUE(asset.RegisterLFCNode(root, root_desc));
+    ASSERT_EQ(asset.UploadLFC_Async(root, MakeLFCHostMesh(MakeQuadChunk(0.0f, 0), 0x804020)),
+        GigaVoxelUpdateResult::kSuccess);
+    const GigaVoxelLFCNodeKey content = GetGigaVoxelLFCChildKey(root, 0);
+    const GigaVoxelLFCNodeKey known_empty = GetGigaVoxelLFCChildKey(root, 1);
+    GigaVoxelLFCNodeDesc leaf_desc;
+    leaf_desc.source_revision = 1;
+    ASSERT_EQ(asset.UploadLFC_Async(content, leaf_desc, MakeLFCHostMesh(MakeQuadChunk(1.0f, 0), 0x40C040)),
+        GigaVoxelUpdateResult::kSuccess);
+    auto empty_desc = leaf_desc;
+    empty_desc.non_empty = false;
+    ASSERT_TRUE(asset.RegisterLFCNode(known_empty, empty_desc));
+
+    ASSERT_TRUE(harness.PumpUntil(kMaxWaitFrames, [&] {
+        return ContainsLFCKey(asset.GetLFCRasterSelection(), content);
+    })) << "the parent never refined into its child with content";
+    EXPECT_EQ(asset.GetLFCRasterTargetSelection().size(), 1u);
+    EXPECT_FALSE(ContainsLFCKey(asset.GetLFCRasterSelection(), root));
+    EXPECT_FALSE(asset.GetChunkDebugInfo(asset.GetLFCChunkId(known_empty)).device_valid);
+
+    leaf_desc.non_empty = true;
+    ASSERT_EQ(asset.UploadLFC_Async(known_empty, leaf_desc, MakeLFCHostMesh(MakeQuadChunk(2.0f, 0), 0x40C0C0)),
+        GigaVoxelUpdateResult::kSuccess);
+    ASSERT_TRUE(harness.PumpUntil(kMaxWaitFrames, [&] {
+        return ContainsLFCKey(asset.GetLFCRasterSelection(), known_empty);
+    })) << "a child that gained content under a refined parent never joined the cut";
+    EXPECT_EQ(asset.GetLFCRasterTargetSelection().size(), 2u);
+    EXPECT_FALSE(ContainsLFCKey(asset.GetLFCRasterSelection(), root));
+}
+
+// A parent whose mesh is empty and whose listed children all registered empty
+// shows nothing at all. It leaves the cut under its refined parent, and the
+// whole line joins again when content appears below.
+void RunLFCEmptySubtreeScenario(bool force_transfer_queue_fallback) {
+    GigaVoxelStreamingHarness harness(force_transfer_queue_fallback);
+    ASSERT_TRUE(harness.IsValid()) << "harness initialization failed";
+    auto & asset = harness.asset();
+    GigaVoxelLFCStreamingConfig config;
+    config.raster_split_distances.fill(1000.0f);
+    config.raster_split_distances[0] = 0.0f;
+    config.rt_split_distances.fill(0.0f);
+    config.raster_node_screen_size = config.rt_node_screen_size = 0.0f;
+    config.raster_hysteresis = config.rt_hysteresis = 0.0f;
+    config.residency_margin = 0.0f;
+    asset.SetLFCStreamingConfig(config);
+    harness.view().camera_.position = {16.0f, 64.0f, -200.0f};
+    harness.view().camera_.direction = {0.0f, 0.0f, 1.0f};
+    harness.view().camera_.far_plane = 10000.0f;
+    harness.view().film_width_ = 1920;
+    harness.view().film_height_ = 1080;
+
+    const GigaVoxelLFCNodeKey root {{0, 0, 0}, 2};
+    GigaVoxelLFCNodeDesc root_desc;
+    root_desc.child_mask = 0x1;
+    root_desc.source_revision = 1;
+    ASSERT_TRUE(asset.RegisterLFCNode(root, root_desc));
+    ASSERT_EQ(asset.UploadLFC_Async(root, MakeLFCHostMesh(MakeQuadChunk(0.0f, 0), 0x804020)),
+        GigaVoxelUpdateResult::kSuccess);
+    // The middle node still lists both leaves, although they registered empty.
+    const GigaVoxelLFCNodeKey middle {{0, 0, 0}, 1};
+    GigaVoxelLFCNodeDesc middle_desc;
+    middle_desc.child_mask = 0x3;
+    middle_desc.source_revision = 1;
+    ASSERT_EQ(asset.UploadLFC_Async(middle, middle_desc, GigaVoxelHostMesh{}),
+        GigaVoxelUpdateResult::kSuccess);
+    const GigaVoxelLFCNodeKey content = GetGigaVoxelLFCChildKey(middle, 0);
+    const GigaVoxelLFCNodeKey other = GetGigaVoxelLFCChildKey(middle, 1);
+    GigaVoxelLFCNodeDesc leaf_desc;
+    leaf_desc.source_revision = 1;
+    leaf_desc.non_empty = false;
+    ASSERT_TRUE(asset.RegisterLFCNode(content, leaf_desc));
+    ASSERT_TRUE(asset.RegisterLFCNode(other, leaf_desc));
+
+    ASSERT_TRUE(harness.PumpUntil(kMaxWaitFrames, [&] { return asset.GetLFCRasterTargetSelection().empty(); }))
+        << "a parent without any content below itself never left the cut";
+
+    leaf_desc.non_empty = true;
+    ASSERT_EQ(asset.UploadLFC_Async(content, leaf_desc, MakeLFCHostMesh(MakeQuadChunk(1.0f, 0), 0x40C040)),
+        GigaVoxelUpdateResult::kSuccess);
+    ASSERT_TRUE(harness.PumpUntil(kMaxWaitFrames, [&] {
+        return ContainsLFCKey(asset.GetLFCRasterSelection(), content);
+    })) << "content below an empty line never brought the line back into the cut";
+    EXPECT_FALSE(ContainsLFCKey(asset.GetLFCRasterSelection(), root));
+    EXPECT_EQ(asset.GetLFCRasterTargetSelection().size(), 1u);
 }
 
 void RunLFCExactCoverageWithoutLeafScenario(bool force_transfer_queue_fallback) {
@@ -819,6 +1293,19 @@ void RunLFCEmptyVersionScenario(bool force_transfer_queue_fallback) {
     EXPECT_TRUE(latest.device_empty);
     EXPECT_EQ(latest.host_revision, before_stale.host_revision + 1);
     EXPECT_EQ(latest.device_revision, latest.host_revision);
+
+    const auto cache_hits_before = asset.GetHostCacheStats().geometry_cache_hits;
+    asset.RemoveLFCNode(leaf);
+    auto registered_empty_desc = desc;
+    registered_empty_desc.non_empty = false;
+    ASSERT_TRUE(asset.RegisterLFCNode(leaf, registered_empty_desc));
+    const auto restored_id = asset.GetLFCChunkId(leaf);
+    const auto restored = asset.GetChunkDebugInfo(restored_id);
+    EXPECT_TRUE(restored.host_valid);
+    EXPECT_TRUE(restored.device_valid);
+    EXPECT_TRUE(restored.device_empty);
+    EXPECT_EQ(restored.device_revision, latest.host_revision);
+    EXPECT_GT(asset.GetHostCacheStats().geometry_cache_hits, cache_hits_before);
 }
 
 void RunLFCDependencyRetentionScenario(bool force_transfer_queue_fallback) {
@@ -858,8 +1345,11 @@ void RunLFCDependencyRetentionScenario(bool force_transfer_queue_fallback) {
 
     EXPECT_EQ(asset.GetLFCStreamingStats().registered_nodes, 5u);
     EXPECT_EQ(asset.GetLFCStreamingStats().resident_nodes, 1u);
-    EXPECT_EQ(asset.GetLFCRasterTargetSelection().size(), 4u);
-    EXPECT_EQ(asset.GetLFCRTTargetSelection().size(), 4u);
+    // The parent is refined. Its child with content is the whole cut: the
+    // three registered empty children are satisfied without entering it.
+    EXPECT_EQ(asset.GetLFCRasterTargetSelection().size(), 1u);
+    EXPECT_EQ(asset.GetLFCRTTargetSelection().size(), 1u);
+    EXPECT_TRUE(ContainsLFCKey(asset.GetLFCRasterTargetSelection(), GetGigaVoxelLFCChildKey(root, 0)));
     EXPECT_TRUE(asset.GetLFCRasterSelection().empty());
     EXPECT_TRUE(asset.GetLFCRTSelection().empty());
     EXPECT_TRUE(asset.GetChunkDebugInfo(asset.GetLFCChunkId(root)).valid);
@@ -954,6 +1444,255 @@ void RunLFCRequestAfterRegistrationScenario(bool force_transfer_queue_fallback) 
     EXPECT_FALSE(uploaded->needs_payload);
 }
 
+// The device budget evicts from the list of evictable nodes, which every
+// change of a payload or of a residency maintains. A required upload makes
+// room for itself while the budget is full of payloads whose nodes are no
+// longer required, the per-frame count bounds the retirements, and a required
+// node never loses its payload.
+void RunLFCDeviceEvictionScenario(bool force_transfer_queue_fallback) {
+    GigaVoxelStreamingHarness harness(force_transfer_queue_fallback);
+    ASSERT_TRUE(harness.IsValid()) << "harness initialization failed";
+    auto & asset = harness.asset();
+    const GigaVoxelLFCStreamingConfig defaults;
+    GigaVoxelLFCStreamingConfig config;
+    config.raster_node_screen_size = config.rt_node_screen_size = 0.0f;
+    config.raster_hysteresis = config.rt_hysteresis = 0.0f;
+    config.residency_margin = 0.0f;
+    // A node splits while it is closer than the threshold of its level.
+    const auto apply_distances = [&](float distance) {
+        config.raster_split_distances.fill(distance);
+        config.rt_split_distances.fill(distance);
+        asset.SetLFCStreamingConfig(config);
+    };
+    apply_distances(10000.0f);
+    harness.view().camera_.position = {-96.0f, 32.0f, 16.0f};
+    harness.view().camera_.direction = {1.0f, 0.0f, 0.0f};
+    harness.view().camera_.far_plane = 10000.0f;
+    harness.view().film_width_ = 1920;
+    harness.view().film_height_ = 1080;
+
+    GigaVoxelLFCNodeDesc parent_desc;
+    parent_desc.child_mask = 0x3;
+    parent_desc.source_revision = 1;
+    GigaVoxelLFCNodeDesc leaf_desc;
+    leaf_desc.source_revision = 1;
+    // Every mesh has the same size, so payloads replace each other one to one.
+    const auto upload = [&](GigaVoxelLFCNodeKey key, const GigaVoxelLFCNodeDesc & desc, float bias) {
+        ASSERT_EQ(asset.UploadLFC_Async(key, desc, MakeLFCHostMesh(MakeQuadChunk(bias, 0), 0x40C040)),
+                  GigaVoxelUpdateResult::kSuccess);
+    };
+    const auto device_valid = [&](GigaVoxelLFCNodeKey key) {
+        return asset.GetChunkDebugInfo(asset.GetLFCChunkId(key)).device_valid;
+    };
+    const auto in_raster_cut = [&](GigaVoxelLFCNodeKey key) {
+        return ContainsLFCKey(asset.GetLFCRasterTargetSelection(), key);
+    };
+    const auto evictable = [&] { return asset.GetLFCStreamingStats().evictable_nodes; };
+    const auto consistent = [&] { return asset.CountLFCEvictableMismatches() == 0; };
+
+    // Two trees beside each other along z, each a level-1 root over two leaves.
+    const GigaVoxelLFCNodeKey junk {{0, 0, 0}, 1};
+    const GigaVoxelLFCNodeKey junk_a = GetGigaVoxelLFCChildKey(junk, 0);
+    const GigaVoxelLFCNodeKey junk_b = GetGigaVoxelLFCChildKey(junk, 1);
+    const GigaVoxelLFCNodeKey needy {{0, 0, 4}, 1};
+    const GigaVoxelLFCNodeKey needy_a = GetGigaVoxelLFCChildKey(needy, 0);
+    const GigaVoxelLFCNodeKey needy_b = GetGigaVoxelLFCChildKey(needy, 1);
+    upload(junk, parent_desc, 0.0f);
+    upload(junk_a, leaf_desc, 1.0f);
+    upload(junk_b, leaf_desc, 2.0f);
+    upload(needy, parent_desc, 3.0f);
+
+    // The junk parent refined: it holds a payload and is no longer required.
+    ASSERT_TRUE(harness.PumpUntil(kMaxWaitFrames, [&] {
+        return in_raster_cut(junk_a) && in_raster_cut(junk_b) && !in_raster_cut(junk);
+    })) << "the junk tree never refined";
+    EXPECT_TRUE(device_valid(junk));
+    EXPECT_EQ(evictable(), 1u);
+    ASSERT_TRUE(consistent()) << "the evictable list disagreed with the nodes after a split";
+
+    // Beyond the split distance the parent draws again and its children,
+    // payloads still resident, become the evictable ones.
+    apply_distances(0.0f);
+    ASSERT_TRUE(harness.PumpUntil(kMaxWaitFrames, [&] {
+        return in_raster_cut(junk) && !in_raster_cut(junk_a) && !in_raster_cut(junk_b);
+    })) << "the junk tree never merged";
+    EXPECT_EQ(evictable(), 2u);
+    ASSERT_TRUE(consistent()) << "the evictable list disagreed with the nodes after a merge";
+
+    // Over the limit, one retirement per tick while the count is capped at
+    // one. The cut nodes keep their payloads although the limit stays passed.
+    config.max_device_evictions_per_frame = 1;
+    config.device_budget_bytes = asset.GetLFCStreamingStats().resident_bytes / 2;
+    asset.SetLFCStreamingConfig(config);
+    harness.StepFrame();
+    EXPECT_EQ(asset.GetLFCStreamingStats().device_evictions, 1u) << "the per-frame count did not bound the retirements";
+    EXPECT_EQ(evictable(), 1u);
+    harness.StepFrame();
+    EXPECT_EQ(asset.GetLFCStreamingStats().device_evictions, 1u);
+    EXPECT_EQ(evictable(), 0u);
+    EXPECT_TRUE(device_valid(junk)) << "a cut node lost its payload over the limit";
+    EXPECT_TRUE(device_valid(needy)) << "a cut node lost its payload over the limit";
+    harness.StepFrame();
+    EXPECT_EQ(asset.GetLFCStreamingStats().device_evictions, 0u) << "nothing was evictable";
+    ASSERT_TRUE(consistent()) << "the evictable list disagreed with the nodes after evictions";
+
+    // With room the children stream back and the parent refines again.
+    config.max_device_evictions_per_frame = defaults.max_device_evictions_per_frame;
+    config.device_budget_bytes = defaults.device_budget_bytes;
+    apply_distances(10000.0f);
+    ASSERT_TRUE(harness.PumpUntil(kMaxWaitFrames, [&] {
+        return in_raster_cut(junk_a) && in_raster_cut(junk_b) && !in_raster_cut(junk)
+            && device_valid(junk_a) && device_valid(junk_b);
+    })) << "the junk tree never refined again";
+    EXPECT_EQ(evictable(), 1u);
+    ASSERT_TRUE(consistent());
+
+    // The budget is exactly full and the only evictable payload is the junk
+    // parent. A required child of the other tree makes room for itself.
+    config.device_budget_bytes = asset.GetLFCStreamingStats().resident_bytes;
+    asset.SetLFCStreamingConfig(config);
+    upload(needy_a, leaf_desc, 4.0f);
+    ASSERT_TRUE(harness.PumpUntil(kMaxWaitFrames, [&] { return device_valid(needy_a); }))
+        << "a required upload never made room for itself in a full budget";
+    EXPECT_FALSE(device_valid(junk)) << "an evictable payload stayed while a required upload waited";
+    EXPECT_EQ(evictable(), 0u);
+    ASSERT_TRUE(consistent());
+
+    // Full again, and every resident node is required now: the next child
+    // waits, and no required node loses its payload for it.
+    config.device_budget_bytes = asset.GetLFCStreamingStats().resident_bytes;
+    asset.SetLFCStreamingConfig(config);
+    upload(needy_b, leaf_desc, 5.0f);
+    for (uint32_t frame = 0; frame < 8; ++frame) harness.StepFrame();
+    EXPECT_FALSE(device_valid(needy_b)) << "an upload evicted a required node for its room";
+    EXPECT_TRUE(device_valid(junk_a) && device_valid(junk_b)) << "a cut node lost its payload";
+    EXPECT_TRUE(device_valid(needy) && device_valid(needy_a)) << "a cut node lost its payload";
+    EXPECT_EQ(asset.GetLFCStreamingStats().device_evictions, 0u);
+    ASSERT_TRUE(consistent());
+
+    // With room the child arrives, the needy parent refines and is evictable.
+    config.device_budget_bytes = defaults.device_budget_bytes;
+    asset.SetLFCStreamingConfig(config);
+    ASSERT_TRUE(harness.PumpUntil(kMaxWaitFrames, [&] {
+        return device_valid(needy_b) && !in_raster_cut(needy);
+    })) << "the needy tree never refined";
+    EXPECT_EQ(evictable(), 1u);
+    ASSERT_TRUE(consistent());
+
+    // Under the limit only the evictable payload leaves, though the limit
+    // stays passed.
+    config.device_budget_bytes = asset.GetLFCStreamingStats().resident_bytes / 2;
+    asset.SetLFCStreamingConfig(config);
+    harness.StepFrame();
+    EXPECT_FALSE(device_valid(needy)) << "the evictable payload stayed over the limit";
+    EXPECT_TRUE(device_valid(needy_a) && device_valid(needy_b)) << "a cut node lost its payload over the limit";
+    EXPECT_TRUE(device_valid(junk_a) && device_valid(junk_b)) << "a cut node lost its payload over the limit";
+    EXPECT_EQ(evictable(), 0u);
+    EXPECT_EQ(asset.GetLFCStreamingStats().device_evictions, 1u);
+    ASSERT_TRUE(consistent());
+
+    // A listed node leaves the list with its payload when it is removed.
+    config.device_budget_bytes = defaults.device_budget_bytes;
+    asset.SetLFCStreamingConfig(config);
+    GigaVoxelLFCNodeDesc single_desc = parent_desc;
+    single_desc.child_mask = 0x1;
+    const GigaVoxelLFCNodeKey lone {{0, 0, 8}, 1};
+    upload(lone, single_desc, 6.0f);
+    upload(GetGigaVoxelLFCChildKey(lone, 0), leaf_desc, 7.0f);
+    ASSERT_TRUE(harness.PumpUntil(kMaxWaitFrames, [&] { return !in_raster_cut(lone) && evictable() == 1; }))
+        << "the lone tree never refined";
+    ASSERT_TRUE(consistent());
+    asset.RemoveLFCNode(lone);
+    harness.StepFrame();
+    EXPECT_EQ(evictable(), 0u) << "a removed node stayed in the evictable list";
+    ASSERT_TRUE(consistent());
+}
+
+void RunPayloadBoundsScenario(bool force_transfer_queue_fallback) {
+    GigaVoxelStreamingHarness harness(force_transfer_queue_fallback);
+    ASSERT_TRUE(harness.IsValid()) << "harness initialization failed";
+    auto & asset = harness.asset();
+    GigaVoxelStreamingConfig chunk_config {};
+    chunk_config.enable_lod = true;
+    chunk_config.vc_distance = chunk_config.tfc_distance = 4096.0f;
+    chunk_config.max_upload_bytes_per_frame = 1u << 20;
+    chunk_config.max_uploads_per_frame = 4;
+    chunk_config.max_blas_builds_per_frame = 4;
+    asset.SetStreamingConfig(chunk_config);
+    GigaVoxelLFCStreamingConfig lfc_config;
+    lfc_config.raster_split_distances.fill(0.0f);
+    lfc_config.rt_split_distances.fill(0.0f);
+    lfc_config.raster_node_screen_size = lfc_config.rt_node_screen_size = 0.0f;
+    asset.SetLFCStreamingConfig(lfc_config);
+    harness.view().camera_.position = {16.0f, 16.0f, 16.0f};
+    harness.view().camera_.direction = {1.0f, 0.0f, 0.0f};
+    harness.view().camera_.far_plane = 10000.0f;
+
+    // A level-3 node and two exact chunks, none inside another.
+    const GigaVoxelLFCNodeKey node {{-8, 0, 8}, 3};
+    const GigaVoxelLFCNodeKey near_leaf {{0, 0, 0}, 0};
+    const GigaVoxelLFCNodeKey far_leaf {{40, 0, -40}, 0};
+    const GigaVoxelLFCNodeKey empty_leaf {{100, 0, 100}, 0};
+    GigaVoxelLFCNodeDesc desc;
+    desc.source_revision = 1;
+    ASSERT_TRUE(asset.RegisterLFCNode(node, desc));
+    ASSERT_TRUE(asset.RegisterLFCNode(empty_leaf, desc));
+
+    const auto union_of = [](std::initializer_list<GigaVoxelLFCNodeKey> keys) {
+        AABB bounds = AABB::Empty();
+        for (const auto key : keys) bounds.Encapsulate(GetGigaVoxelLFCNodeLocalAABB(key));
+        return bounds;
+    };
+    // The asset bounds change with the payload. The instance refreshes its
+    // culling bounds on its next update.
+    const auto expect_bounds = [&](const AABB & expected) {
+        EXPECT_TRUE(SameBounds(expected, asset.GetPayloadBounds()));
+        harness.StepFrame();
+        const auto world = harness.instance().GetWorldAABB();
+        EXPECT_EQ(glm::dvec3(expected.min), world.min);
+        EXPECT_EQ(glm::dvec3(expected.max), world.max);
+    };
+    const auto is_resident = [&](GigaVoxelChunkId id) {
+        return asset.GetChunkDebugInfo(id).stream_state == GigaVoxelDeviceStreamState::kResident;
+    };
+    const auto upload_chunk = [&](GigaVoxelChunkId id, GigaVoxelLFCNodeKey key) {
+        const auto mesh = MakeQuadChunk(0.0f, 0x11u);
+        return asset.UploadChunk_Async(id, key.base_leaf_coord, mesh.subchunk_vertex_offsets,
+            mesh.subchunk_index_offsets, mesh.subchunk_metadata, mesh.vertices, mesh.indices,
+            mesh.triangle_materials);
+    };
+
+    expect_bounds(AABB::Empty());
+    ASSERT_EQ(GigaVoxelUpdateResult::kSuccess, upload_chunk(100, near_leaf));
+    ASSERT_TRUE(harness.PumpUntil(kMaxWaitFrames, [&] { return is_resident(100); }));
+    expect_bounds(union_of({near_leaf}));
+
+    ASSERT_EQ(GigaVoxelUpdateResult::kSuccess, upload_chunk(200, far_leaf));
+    ASSERT_TRUE(harness.PumpUntil(kMaxWaitFrames, [&] { return is_resident(200); }));
+    expect_bounds(union_of({near_leaf, far_leaf}));
+
+    ASSERT_EQ(GigaVoxelUpdateResult::kSuccess,
+        asset.UploadLFC_Async(node, MakeLFCHostMesh(MakeQuadChunk(0.0f, 0), 0x804020)));
+    ASSERT_TRUE(harness.PumpUntil(kMaxWaitFrames, [&] {
+        return asset.GetLFCStreamingStats().resident_nodes == 1;
+    })) << "LFC node never became resident";
+    expect_bounds(union_of({node, near_leaf, far_leaf}));
+
+    // An empty version has no device payload and adds nothing.
+    ASSERT_EQ(GigaVoxelUpdateResult::kSuccess, asset.UploadLFC_Async(empty_leaf, GigaVoxelHostMesh {}));
+    ASSERT_TRUE(harness.PumpUntil(kMaxWaitFrames, [&] {
+        return asset.GetLFCStreamingStats().empty_nodes == 1;
+    })) << "LFC node never became empty";
+    expect_bounds(union_of({node, near_leaf, far_leaf}));
+
+    asset.RemoveChunk(200);
+    expect_bounds(union_of({node, near_leaf}));
+    asset.RemoveLFCNode(node);
+    expect_bounds(union_of({near_leaf}));
+    asset.RemoveChunk(100);
+    expect_bounds(AABB::Empty());
+}
+
 void RunRTInstanceLifecycleScenario(bool force_transfer_queue_fallback) {
     GigaVoxelStreamingHarness harness(force_transfer_queue_fallback);
     ASSERT_TRUE(harness.IsValid()) << "harness initialization failed";
@@ -1006,6 +1745,10 @@ void RunRTInstanceLifecycleScenario(bool force_transfer_queue_fallback) {
     ASSERT_EQ(2u, table.GetSlotStorageCount());
     EXPECT_TRUE(table.IsSlotPresent(first_slot));
     EXPECT_EQ(first_generation, table.GetSlotGeneration(first_slot));
+    const auto expected_second_aabb = WorldAABB(asset.GetChunkDebugInfo(second_id).local_aabb)
+        .Translated(glm::dvec3(GigaVoxelChunkWorldBase({1, 0, 0})));
+    EXPECT_EQ(expected_second_aabb.min, table.GetSlotDescriptor(1).explicit_aabb.min);
+    EXPECT_EQ(expected_second_aabb.max, table.GetSlotDescriptor(1).explicit_aabb.max);
     const auto addition = consume_build();
     EXPECT_FALSE(addition.recreate);
     EXPECT_FALSE(addition.rewrite_all);
@@ -1135,6 +1878,62 @@ TEST(RendererGigaVoxelStreamingTest, LFCRequestAfterRegistrationDedicatedTransfe
 
 TEST(RendererGigaVoxelStreamingTest, LFCRequestAfterRegistrationForcedTransferFallback) {
     RunLFCRequestAfterRegistrationScenario(true);
+}
+
+TEST(RendererGigaVoxelStreamingTest, LFCUploadBacklogDedicatedTransferQueue) {
+    RunLFCUploadBacklogScenario(false);
+}
+
+TEST(RendererGigaVoxelStreamingTest, LFCUploadBacklogForcedTransferFallback) {
+    RunLFCUploadBacklogScenario(true);
+}
+
+TEST(RendererGigaVoxelStreamingTest, LFCRequestBeforeRegistrationDedicatedTransferQueue) {
+    RunLFCRequestBeforeRegistrationScenario(false);
+}
+
+TEST(RendererGigaVoxelStreamingTest, LFCRequestBeforeRegistrationForcedTransferFallback) {
+    RunLFCRequestBeforeRegistrationScenario(true);
+}
+
+TEST(RendererGigaVoxelStreamingTest, LFCRollingMaintenanceDedicatedTransferQueue) {
+    RunLFCRollingMaintenanceScenario(false);
+}
+
+TEST(RendererGigaVoxelStreamingTest, LFCRollingMaintenanceForcedTransferFallback) {
+    RunLFCRollingMaintenanceScenario(true);
+}
+
+TEST(RendererGigaVoxelStreamingTest, LFCKnownEmptyChildDedicatedTransferQueue) {
+    RunLFCKnownEmptyChildScenario(false);
+}
+
+TEST(RendererGigaVoxelStreamingTest, LFCKnownEmptyChildForcedTransferFallback) {
+    RunLFCKnownEmptyChildScenario(true);
+}
+
+TEST(RendererGigaVoxelStreamingTest, LFCEmptySubtreeDedicatedTransferQueue) {
+    RunLFCEmptySubtreeScenario(false);
+}
+
+TEST(RendererGigaVoxelStreamingTest, LFCEmptySubtreeForcedTransferFallback) {
+    RunLFCEmptySubtreeScenario(true);
+}
+
+TEST(RendererGigaVoxelStreamingTest, PayloadBoundsDedicatedTransferQueue) {
+    RunPayloadBoundsScenario(false);
+}
+
+TEST(RendererGigaVoxelStreamingTest, PayloadBoundsForcedTransferFallback) {
+    RunPayloadBoundsScenario(true);
+}
+
+TEST(RendererGigaVoxelStreamingTest, LFCDeviceEvictionDedicatedTransferQueue) {
+    RunLFCDeviceEvictionScenario(false);
+}
+
+TEST(RendererGigaVoxelStreamingTest, LFCDeviceEvictionForcedTransferFallback) {
+    RunLFCDeviceEvictionScenario(true);
 }
 
 int main(int argc, char ** argv) {

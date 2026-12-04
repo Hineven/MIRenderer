@@ -184,16 +184,16 @@ void MacroMCZmqServer::AppendApplicationRpcHandlers(std::vector<RpcHandler>& tab
                         {"renderer_total_ms", cpu.renderer_total_ms},
                         {"renderable_update_ms", cpu.renderable_update_ms},
                         {"giga_voxel_chunk_streaming_ms", cpu.giga_voxel_chunk_streaming_ms},
+                        {"giga_voxel_chunk_stats_ms", cpu.giga_voxel_chunk_stats_ms},
                         {"giga_voxel_lfc_streaming_ms", cpu.giga_voxel_lfc_streaming_ms},
-                        {"giga_voxel_lfc_prepare_ms", cpu.giga_voxel_lfc_prepare_ms},
-                        {"giga_voxel_lfc_resolve_ms", cpu.giga_voxel_lfc_resolve_ms},
-                        {"giga_voxel_lfc_target_ms", cpu.giga_voxel_lfc_target_ms},
-                        {"giga_voxel_lfc_published_ms", cpu.giga_voxel_lfc_published_ms},
-                        {"giga_voxel_lfc_emit_ms", cpu.giga_voxel_lfc_emit_ms},
-                        {"giga_voxel_lfc_target_visits", cpu.giga_voxel_lfc_target_visits},
-                        {"giga_voxel_lfc_published_visits", cpu.giga_voxel_lfc_published_visits},
-                        {"giga_voxel_lfc_emitted_nodes", cpu.giga_voxel_lfc_emitted_nodes},
-                        {"giga_voxel_lfc_node_pass_ms", cpu.giga_voxel_lfc_node_pass_ms},
+                        {"giga_voxel_lfc_cut_update_ms", cpu.giga_voxel_lfc_cut_update_ms},
+                        {"giga_voxel_lfc_cut_visits", cpu.giga_voxel_lfc_cut_visits},
+                        {"giga_voxel_lfc_merge_candidates", cpu.giga_voxel_lfc_merge_candidates},
+                        {"giga_voxel_lfc_split_transactions", cpu.giga_voxel_lfc_split_transactions},
+                        {"giga_voxel_lfc_merge_transactions", cpu.giga_voxel_lfc_merge_transactions},
+                        {"giga_voxel_lfc_forced_split_transactions", cpu.giga_voxel_lfc_forced_split_transactions},
+                        {"giga_voxel_lfc_forced_merge_transactions", cpu.giga_voxel_lfc_forced_merge_transactions},
+                        {"giga_voxel_lfc_visibility_ms", cpu.giga_voxel_lfc_visibility_ms},
                         {"giga_voxel_lfc_upload_ms", cpu.giga_voxel_lfc_upload_ms},
                         {"giga_voxel_blas_build_ms", cpu.giga_voxel_blas_build_ms},
                         {"giga_voxel_blas_size_query_ms", cpu.giga_voxel_blas_size_query_ms},
@@ -202,6 +202,11 @@ void MacroMCZmqServer::AppendApplicationRpcHandlers(std::vector<RpcHandler>& tab
                         {"giga_voxel_blas_scratch_create_ms", cpu.giga_voxel_blas_scratch_create_ms},
                         {"giga_voxel_blas_command_record_ms", cpu.giga_voxel_blas_command_record_ms},
                         {"giga_voxel_blas_build_count", cpu.giga_voxel_blas_build_count},
+                        {"giga_voxel_blas_cache_ms", cpu.giga_voxel_blas_cache_ms},
+                        {"giga_voxel_blas_download_count", cpu.giga_voxel_blas_download_count},
+                        {"giga_voxel_blas_restore_count", cpu.giga_voxel_blas_restore_count},
+                        {"giga_voxel_blas_download_bytes", cpu.giga_voxel_blas_download_bytes},
+                        {"giga_voxel_blas_restore_bytes", cpu.giga_voxel_blas_restore_bytes},
                         {"giga_voxel_visible_aabb_ms", cpu.giga_voxel_visible_aabb_ms},
                         {"rt_instance_sync_ms", cpu.rt_instance_sync_ms},
                         {"ptlas_write_ms", cpu.ptlas_write_ms},
@@ -323,15 +328,18 @@ void MacroMCZmqServer::AppendApplicationRpcHandlers(std::vector<RpcHandler>& tab
                 const auto * gv = instance ? instance->GetGigaVoxel() : nullptr;
                 if (!gv || gv->GetLFCStreamingStats().registered_nodes == 0) continue;
                 const auto & stats = gv->GetLFCStreamingStats();
+                const auto & cache = gv->GetHostCacheStats();
                 assets.push_back({
                     {"registered_nodes", stats.registered_nodes}, {"host_nodes", stats.host_nodes},
                     {"uploading_nodes", stats.uploading_nodes}, {"resident_nodes", stats.resident_nodes},
+                    {"evictable_nodes", stats.evictable_nodes}, {"device_evictions", stats.device_evictions},
                     {"empty_nodes", stats.empty_nodes}, {"ready_uploading_nodes", stats.ready_uploading_nodes},
                     {"stale_uploading_nodes", stats.stale_uploading_nodes},
                     {"required_uploading_nodes", stats.required_uploading_nodes},
                     {"raster_nodes", stats.raster_nodes}, {"rt_nodes", stats.rt_nodes},
                     {"raster_fallback_nodes", stats.raster_fallback_nodes},
                     {"rt_fallback_nodes", stats.rt_fallback_nodes}, {"pending_requests", stats.pending_requests},
+                    {"payload_requests_emitted", stats.payload_requests_emitted},
                     {"raster_target_nodes", stats.raster_target_nodes},
                     {"raster_occlusion_queries", stats.raster_occlusion_queries},
                     {"raster_occluded_nodes", stats.raster_occluded_nodes},
@@ -340,6 +348,18 @@ void MacroMCZmqServer::AppendApplicationRpcHandlers(std::vector<RpcHandler>& tab
                     {"raster_depth_frame_age", stats.raster_depth_frame_age},
                     {"host_bytes", stats.host_bytes}, {"resident_bytes", stats.resident_bytes},
                     {"pending_bytes", stats.pending_bytes}, {"rt_instances_revision", stats.rt_instances_revision},
+                    {"host_cache", {
+                        {"entry_count", cache.entry_count}, {"geometry_bytes", cache.geometry_bytes},
+                        {"blas_bytes", cache.blas_bytes}, {"staging_bytes", cache.staging_bytes},
+                        {"evictions", cache.evictions}, {"invalidations", cache.invalidations},
+                        {"revision_invalidations", cache.revision_invalidations},
+                        {"geometry_cache_hits", cache.geometry_cache_hits},
+                        {"blas_downloads", cache.blas_downloads},
+                        {"blas_downloaded_bytes", cache.blas_downloaded_bytes},
+                        {"blas_restores", cache.blas_restores},
+                        {"blas_restored_bytes", cache.blas_restored_bytes},
+                        {"pending_downloads", cache.pending_downloads}
+                    }},
                     {"registered_by_level", stats.registered_by_level},
                     {"resident_by_level", stats.resident_by_level},
                     {"raster_by_level", stats.raster_by_level}, {"rt_by_level", stats.rt_by_level},
@@ -354,6 +374,61 @@ void MacroMCZmqServer::AppendApplicationRpcHandlers(std::vector<RpcHandler>& tab
                 });
             }
             return RpcOutcome::Ok({{"assets", std::move(assets)}});
+        }
+    });
+    table.push_back({
+        "set_gigavoxel_lfc_budgets", "Set LFC host and device budgets for streaming validation.",
+        "host_bytes?: int; device_bytes?: int; max_cut_visits?: int; max_device_evictions?: int",
+        [this](const json & args) -> RpcOutcome {
+            if (!app_->scene_) return RpcOutcome::Err("scene_not_ready", "scene_not_ready");
+            uint32_t updated = 0;
+            for (auto * renderable : app_->scene_->GetRenderables()) {
+                auto * instance = renderable ? renderable->As<mi::GigaVoxelInstance>() : nullptr;
+                auto * gv = instance ? instance->GetGigaVoxel() : nullptr;
+                if (!gv) continue;
+                auto config = gv->GetLFCStreamingConfig();
+                if (args.contains("host_bytes")) config.host_budget_bytes = args["host_bytes"].get<size_t>();
+                if (args.contains("device_bytes")) config.device_budget_bytes = args["device_bytes"].get<size_t>();
+                // Cut nodes each ring visits a frame; every visit also maintains the node.
+                if (args.contains("max_cut_visits")) {
+                    config.max_cut_visits_per_frame = args["max_cut_visits"].get<uint32_t>();
+                }
+                if (args.contains("max_device_evictions")) {
+                    config.max_device_evictions_per_frame = args["max_device_evictions"].get<uint32_t>();
+                }
+                gv->SetLFCStreamingConfig(config);
+                ++updated;
+            }
+            return RpcOutcome::Ok({{"updated", updated}});
+        }
+    });
+    table.push_back({
+        "set_gigavoxel_host_cache_config", "Configure the per-asset geometry and serialized BLAS host cache.",
+        "enabled?: bool; budget_bytes?: int; staging_budget_bytes?: int; "
+        "max_download_bytes_per_frame?: int; max_restore_bytes_per_frame?: int",
+        [this](const json & args) -> RpcOutcome {
+            if (!app_->scene_) return RpcOutcome::Err("scene_not_ready", "scene_not_ready");
+            uint32_t updated = 0;
+            for (auto * renderable : app_->scene_->GetRenderables()) {
+                auto * instance = renderable ? renderable->As<mi::GigaVoxelInstance>() : nullptr;
+                auto * gv = instance ? instance->GetGigaVoxel() : nullptr;
+                if (!gv) continue;
+                auto config = gv->GetHostCacheConfig();
+                if (args.contains("enabled")) config.enabled = args["enabled"].get<bool>();
+                if (args.contains("budget_bytes")) config.budget_bytes = args["budget_bytes"].get<size_t>();
+                if (args.contains("staging_budget_bytes")) {
+                    config.staging_budget_bytes = args["staging_budget_bytes"].get<size_t>();
+                }
+                if (args.contains("max_download_bytes_per_frame")) {
+                    config.max_download_bytes_per_frame = args["max_download_bytes_per_frame"].get<size_t>();
+                }
+                if (args.contains("max_restore_bytes_per_frame")) {
+                    config.max_restore_bytes_per_frame = args["max_restore_bytes_per_frame"].get<size_t>();
+                }
+                gv->SetHostCacheConfig(config);
+                ++updated;
+            }
+            return RpcOutcome::Ok({{"updated", updated}});
         }
     });
     table.push_back({
@@ -386,6 +461,7 @@ void MacroMCZmqServer::AppendApplicationRpcHandlers(std::vector<RpcHandler>& tab
                 const auto snapshot = app_->render_ctx_->GetDebugSnapshot();
                 const auto & s = snapshot.shells.streaming;
                 const auto & l = snapshot.shells.lfc;
+                const auto & c = snapshot.shells.host_cache;
                 render = {
                     {"deferred_uploads", snapshot.deferred_chunk_uploads},
                     {"vc_opaque_draws", snapshot.giga_voxel_opaque_draws},
@@ -402,7 +478,18 @@ void MacroMCZmqServer::AppendApplicationRpcHandlers(std::vector<RpcHandler>& tab
                     {"lfc_raster_nodes", l.raster_nodes}, {"lfc_rt_nodes", l.rt_nodes},
                     {"lfc_raster_fallback_nodes", l.raster_fallback_nodes},
                     {"lfc_rt_fallback_nodes", l.rt_fallback_nodes},
-                    {"lfc_pending_requests", l.pending_requests}
+                    {"lfc_pending_requests", l.pending_requests},
+                    {"lfc_payload_requests_emitted", l.payload_requests_emitted},
+                    {"cache_entries", c.entry_count}, {"cache_geometry_bytes", c.geometry_bytes},
+                    {"cache_blas_bytes", c.blas_bytes}, {"cache_staging_bytes", c.staging_bytes},
+                    {"cache_evictions", c.evictions}, {"cache_invalidations", c.invalidations},
+                    {"cache_revision_invalidations", c.revision_invalidations},
+                    {"cache_geometry_hits", c.geometry_cache_hits},
+                    {"cache_blas_downloads", c.blas_downloads},
+                    {"cache_blas_downloaded_bytes", c.blas_downloaded_bytes},
+                    {"cache_blas_restores", c.blas_restores},
+                    {"cache_blas_restored_bytes", c.blas_restored_bytes},
+                    {"cache_pending_downloads", c.pending_downloads}
                 };
             }
             return RpcOutcome::Ok({{"gameplay", std::move(gameplay)}, {"render", std::move(render)}});

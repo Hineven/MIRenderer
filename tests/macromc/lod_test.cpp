@@ -283,6 +283,95 @@ TEST_F(LodTest, FullHeightSimplificationMergesHorizontallyOnly) {
 }
 
 // ============================================================================
+// Topology of what a mesh can show: solid children and their selection.
+// ============================================================================
+
+TEST_F(LodTest, BuildParentMarksChildrenSolidThroughout) {
+    const LodNodeKey parent_key {ChunkCoord{0, 0, 0}, 1};
+    std::vector<LodNodeData> children;
+    // Child 0: one block type everywhere. Child 1: the same, with a single
+    // air block. Child 2: stone with a dirt vein, no air. Child 3: no blocks.
+    for (uint32_t index = 0; index < 4; ++index) {
+        children.push_back(MakeNode(LodHierarchy::GetChildKey(parent_key, index).base_leaf_coord, 0));
+    }
+    children[0].chunk->Fill(BuiltinBlocks::kStoneId);
+    children[1].chunk->Fill(BuiltinBlocks::kStoneId);
+    children[1].chunk->SetBlock(7, 20, 9, kAirBlockId);
+    children[2].chunk->Fill(BuiltinBlocks::kStoneId);
+    children[2].chunk->SetBlock(1, 2, 3, BuiltinBlocks::kDirtId);
+
+    const LodNodeData parent = LodSimplifier::BuildParent(parent_key, children);
+    EXPECT_EQ(parent.child_mask, (1u << 0) | (1u << 1) | (1u << 2));
+    EXPECT_EQ(parent.solid_child_mask, (1u << 0) | (1u << 2));
+}
+
+TEST_F(LodTest, SelectMeshChildrenFollowsTheAirAcrossTheParentsSides) {
+    const LodNodeKey parent_key {ChunkCoord{0, 0, 0}, 1};
+    constexpr uint32_t all = kLodAllChildrenMask;
+    // A mask with no air bit anywhere, on all six faces.
+    LodBoundaryAirMask solid;
+    solid.valid_faces = 0x3F;
+    std::array<const LodBoundaryAirMask *, 6> contacts {};
+
+    // Unknown contacts keep every child.
+    EXPECT_EQ(LodSimplifier::SelectMeshChildren(parent_key, all, all, contacts), all);
+    // A child holding air is never dropped.
+    for (uint32_t direction = 0; direction < 6; ++direction) contacts[direction] = &solid;
+    EXPECT_EQ(LodSimplifier::SelectMeshChildren(parent_key, all, 0, contacts), all);
+    // Solid children enclosed by solid ground have no face.
+    EXPECT_EQ(LodSimplifier::SelectMeshChildren(parent_key, all, all, contacts), 0u);
+    // A contact whose face is missing counts as unknown: the -X side stays.
+    LodBoundaryAirMask invalid;
+    contacts[0] = &invalid;
+    EXPECT_EQ(LodSimplifier::SelectMeshChildren(parent_key, all, all, contacts), 0x55u);
+
+    // Direction d reads face d of the neighbour in that direction, the face
+    // that looks back at the parent: air across +X at (y 40, z 20) lies in the
+    // (+X, +Y, +Z) child alone.
+    LodBoundaryAirMask air_pos_x = solid;
+    air_pos_x.SetContainsAir(BlockFace::kNegX, 0, 40, 20, true);
+    contacts[0] = &solid;
+    contacts[1] = &air_pos_x;
+    EXPECT_EQ(LodSimplifier::SelectMeshChildren(parent_key, all, all, contacts), 1u << 7);
+    // Air across -Y at (x 4, z 4) lies in the child at the origin alone.
+    LodBoundaryAirMask air_neg_y = solid;
+    air_neg_y.SetContainsAir(BlockFace::kPosY, 4, 63, 4, true);
+    contacts[1] = &solid;
+    contacts[2] = &air_neg_y;
+    EXPECT_EQ(LodSimplifier::SelectMeshChildren(parent_key, all, all, contacts), 1u << 0);
+    // Both sides: two children.
+    contacts[1] = &air_pos_x;
+    EXPECT_EQ(LodSimplifier::SelectMeshChildren(parent_key, all, all, contacts), (1u << 0) | (1u << 7));
+    // The selection never adds a child the occupancy left out.
+    EXPECT_EQ(LodSimplifier::SelectMeshChildren(parent_key, 1u << 7, all, contacts), 1u << 7);
+}
+
+TEST_F(LodTest, SelectMeshChildrenAboveFullHeightHasNoVerticalContact) {
+    const LodNodeKey parent_key {ChunkCoord{0, 0, 0}, 7};
+    constexpr uint32_t all = kLodHorizontalChildMask;
+    LodBoundaryAirMask solid;
+    solid.valid_faces = 0x3F;
+    std::array<const LodBoundaryAirMask *, 6> contacts {};
+    for (uint32_t direction = 0; direction < 6; ++direction) contacts[direction] = &solid;
+    EXPECT_EQ(LodSimplifier::SelectMeshChildren(parent_key, all, all, contacts), 0u);
+
+    // Air above the parent keeps nothing: the world column ends there.
+    LodBoundaryAirMask air_above = solid;
+    air_above.SetContainsAir(BlockFace::kPosY, 4, 63, 4, true);
+    contacts[3] = &air_above;
+    EXPECT_EQ(LodSimplifier::SelectMeshChildren(parent_key, all, all, contacts), 0u);
+    // Air across +Z keeps the child of that side whose x half holds it,
+    // wherever along the height it lies.
+    LodBoundaryAirMask air_pos_z = solid;
+    air_pos_z.SetContainsAir(BlockFace::kNegZ, 20, 50, 0, true);
+    contacts[3] = &solid;
+    contacts[5] = &air_pos_z;
+    EXPECT_EQ(LodSimplifier::SelectMeshChildren(parent_key, all, all, contacts), 1u << 5);
+    air_pos_z.SetContainsAir(BlockFace::kNegZ, 4, 0, 0, true);
+    EXPECT_EQ(LodSimplifier::SelectMeshChildren(parent_key, all, all, contacts), (1u << 4) | (1u << 5));
+}
+
+// ============================================================================
 // Codec roundtrip of simplified nodes.
 // ============================================================================
 

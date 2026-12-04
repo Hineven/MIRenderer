@@ -34,6 +34,7 @@ void GigaVoxelShellRegistry::HandleCommand(const CreateGigaVoxelShellCmd & cmd) 
     if (!gv) return;
     gv->SetStreamingConfig(exact_streaming_);
     gv->SetLFCStreamingConfig(lfc_streaming_);
+    gv->SetHostCacheConfig(host_cache_config_);
     // Assign a dense shell index (low 8 bits of instance customIndex).
     uint8_t idx;
     if (!shell_index_free_.empty()) {
@@ -170,10 +171,26 @@ GigaVoxelShellDebugStats GigaVoxelShellRegistry::GetDebugStats() const {
         total.lfc.raster_fallback_nodes += l.raster_fallback_nodes;
         total.lfc.rt_fallback_nodes += l.rt_fallback_nodes;
         total.lfc.pending_requests += l.pending_requests;
+        total.lfc.payload_requests_emitted += l.payload_requests_emitted;
         total.lfc.host_bytes += l.host_bytes;
         total.lfc.resident_bytes += l.resident_bytes;
         total.lfc.pending_bytes += l.pending_bytes;
         total.lfc.rt_instances_revision = std::max(total.lfc.rt_instances_revision, l.rt_instances_revision);
+
+        const auto & c = asset->GetHostCacheStats();
+        total.host_cache.entry_count += c.entry_count;
+        total.host_cache.geometry_bytes += c.geometry_bytes;
+        total.host_cache.blas_bytes += c.blas_bytes;
+        total.host_cache.staging_bytes += c.staging_bytes;
+        total.host_cache.evictions += c.evictions;
+        total.host_cache.invalidations += c.invalidations;
+        total.host_cache.revision_invalidations += c.revision_invalidations;
+        total.host_cache.geometry_cache_hits += c.geometry_cache_hits;
+        total.host_cache.blas_downloads += c.blas_downloads;
+        total.host_cache.blas_downloaded_bytes += c.blas_downloaded_bytes;
+        total.host_cache.blas_restores += c.blas_restores;
+        total.host_cache.blas_restored_bytes += c.blas_restored_bytes;
+        total.host_cache.pending_downloads += c.pending_downloads;
     }
     return total;
 }

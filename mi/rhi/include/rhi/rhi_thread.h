@@ -8,9 +8,13 @@
 #define MI_RHI_THREAD_H
 
 #include <atomic>
+#include <functional>
 #include <future>
+#include <memory>
 #include <span>
 #include <string>
+#include <type_traits>
+#include <utility>
 #include "rhi/rhi_common.h"
 #include "rhi/rhi_fwd.h"
 #include "rhi/rhi_types.h"
@@ -131,6 +135,16 @@ RHIQueueSubmission EnqueueRHICommandBufferSubmitTask (
 // Enqueue a task to the RHI thread for execution.
 // @return a future that will be ready when the task is completed on RHI thread.
 std::future<void> EnqueueRHIThreadTask (std::function<void()> && task) ;
+
+// Enqueue a task to the RHI thread and deliver its result through the future.
+template<typename F>
+auto EnqueueRHIThreadResultTask (F && task) -> std::future<std::invoke_result_t<F &>> {
+    using T = std::invoke_result_t<F &>;
+    auto promise = std::make_shared<std::promise<T>>();
+    auto future = promise->get_future();
+    EnqueueRHIThreadTask([promise, task = std::forward<F>(task)]() { promise->set_value(task()); });
+    return future;
+}
 
 // Submit all translated commands, present the back buffer. Called once per frame.
 RHIQueueSubmission EnqueueRHIFrameEndTask (

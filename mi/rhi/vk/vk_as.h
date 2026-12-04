@@ -19,6 +19,16 @@ MI_NAMESPACE_BEGIN
 RHIAccelerationStructureBuildSizesInfo VulkanQueryAccelerationStructureBuildSizes(
     const RHIAccelerationStructureBuildSizesQuery& query);
 
+class VulkanAccelerationStructureSerializationQuery final : public RHIAccelerationStructureSerializationQuery {
+public:
+    explicit VulkanAccelerationStructureSerializationQuery(uint32_t count);
+    ~VulkanAccelerationStructureSerializationQuery() override;
+    void * GetAPIHandle() const override { return (void *)query_pool_; }
+    vk::QueryPool GetQueryPool() const { return query_pool_; }
+private:
+    vk::QueryPool query_pool_ {};
+};
+
 class VulkanAccelerationStructure : public RHIAccelerationStructure {
 public:
     VulkanAccelerationStructure(RHIAccelerationStructureType type, size_t size);

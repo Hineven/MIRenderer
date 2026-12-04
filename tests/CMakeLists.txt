@@ -197,6 +197,16 @@ target_link_libraries(renderer_giga_voxel_partition_test PRIVATE renderer util $
 mi_apply_app_manifest(renderer_giga_voxel_partition_test)
 add_test(NAME renderer_giga_voxel_partition COMMAND renderer_giga_voxel_partition_test)
 
+add_executable(renderer_giga_voxel_coverage_test renderer/test_giga_voxel_coverage.cpp)
+target_link_libraries(renderer_giga_voxel_coverage_test PRIVATE renderer util GTest::gtest_main ${GTEST_LIBRARIES})
+mi_apply_app_manifest(renderer_giga_voxel_coverage_test)
+add_test(NAME renderer_giga_voxel_coverage COMMAND renderer_giga_voxel_coverage_test)
+
+add_executable(renderer_giga_voxel_bounds_tree_test renderer/test_giga_voxel_bounds_tree.cpp)
+target_link_libraries(renderer_giga_voxel_bounds_tree_test PRIVATE renderer util GTest::gtest_main ${GTEST_LIBRARIES})
+mi_apply_app_manifest(renderer_giga_voxel_bounds_tree_test)
+add_test(NAME renderer_giga_voxel_bounds_tree COMMAND renderer_giga_voxel_bounds_tree_test)
+
 # MacroMC - World (chunk / palette / subchunk / worldgen)
 add_executable(macromc_world_test macromc/world_test.cpp macromc/macro_terrain_test.cpp)
 target_link_libraries(macromc_world_test PRIVATE macromc_world macromc_worldgen macromc_registry core infra ${GTEST_LIBRARIES})

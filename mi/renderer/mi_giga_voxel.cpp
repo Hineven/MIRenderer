@@ -331,11 +331,13 @@ GigaVoxelUpdateResult GigaVoxel::UploadChunkInternal(GigaVoxelChunkId id,
     if (vertices.empty()) {
         auto [it, inserted] = chunk_records_.try_emplace(id);
         auto & record = it->second;
+        if (inserted) record.cache_entry = host_cache_.Acquire(GigaVoxelHostCacheKey::Exact(id));
         record.coord = coord;
         if (inserted || force_representation) record.target_representation = representation;
-        const uint64_t revision = record.host.revision + 1;
-        record.host = {};
-        record.host.revision = revision;
+        const uint64_t revision = record.NextHostRevision();
+        record.Host() = {};
+        record.Host().revision = revision;
+        OnHostMeshChanged(record);
         ++record.generation;
         record.residency_required = false;
         EvictDevice(id, record);
@@ -415,17 +417,22 @@ GigaVoxelUpdateResult GigaVoxel::UploadChunkInternal(GigaVoxelChunkId id,
     if (!hot) {
         auto [record_it, inserted] = chunk_records_.try_emplace(id);
         ChunkRecord & record = record_it->second;
+        if (inserted) {
+            record.cache_entry = host_cache_.Acquire(GigaVoxelHostCacheKey::Exact(id));
+            record.host_revision_counter = record.Host().revision;
+        }
         record.coord = coord;
         if (inserted || force_representation) record.target_representation = representation;
-        record.host.subchunk_vertex_offsets = subchunk_vertex_offsets;
-        record.host.subchunk_index_offsets = subchunk_index_offsets;
-        record.host.subchunk_metadata = in_subchunk_metadata;
-        record.host.vertices = vertices;
-        record.host.indices = indices;
-        record.host.triangle_materials = triangle_materials;
-        record.host.local_aabb = AABB::Empty();
-        for (const auto & v : vertices) record.host.local_aabb.Encapsulate(v.position);
-        ++record.host.revision;
+        record.Host().subchunk_vertex_offsets = subchunk_vertex_offsets;
+        record.Host().subchunk_index_offsets = subchunk_index_offsets;
+        record.Host().subchunk_metadata = in_subchunk_metadata;
+        record.Host().vertices = vertices;
+        record.Host().indices = indices;
+        record.Host().triangle_materials = triangle_materials;
+        record.Host().local_aabb = AABB::Empty();
+        for (const auto & v : vertices) record.Host().local_aabb.Encapsulate(v.position);
+        record.Host().revision = record.NextHostRevision();
+        OnHostMeshChanged(record);
         ++record.generation;
         record.residency_required = true;
         record.stream_state = record.pending ? GigaVoxelDeviceStreamState::kUploading
@@ -580,26 +587,31 @@ GigaVoxelUpdateResult GigaVoxel::UploadChunkInternal(GigaVoxelChunkId id,
     }
     auto [record_it, inserted] = chunk_records_.try_emplace(id);
     ChunkRecord & record = record_it->second;
+    if (inserted) {
+        record.cache_entry = host_cache_.Acquire(GigaVoxelHostCacheKey::Exact(id));
+        record.host_revision_counter = record.Host().revision;
+    }
     record.coord = coord;
     if (inserted || force_representation) record.target_representation = representation;
-    record.host.subchunk_vertex_offsets = subchunk_vertex_offsets;
-    record.host.subchunk_index_offsets = subchunk_index_offsets;
-    record.host.subchunk_metadata = in_subchunk_metadata;
-    record.host.vertices = vertices;
-    record.host.indices = indices;
-    record.host.triangle_materials = triangle_materials;
-    record.host.local_aabb = AABB::Empty();
-    for (const auto & v : vertices) record.host.local_aabb.Encapsulate(v.position);
-    ++record.host.revision;
+    record.Host().subchunk_vertex_offsets = subchunk_vertex_offsets;
+    record.Host().subchunk_index_offsets = subchunk_index_offsets;
+    record.Host().subchunk_metadata = in_subchunk_metadata;
+    record.Host().vertices = vertices;
+    record.Host().indices = indices;
+    record.Host().triangle_materials = triangle_materials;
+    record.Host().local_aabb = AABB::Empty();
+    for (const auto & v : vertices) record.Host().local_aabb.Encapsulate(v.position);
+    record.Host().revision = record.NextHostRevision();
+    OnHostMeshChanged(record);
     ++record.generation;
     record.residency_required = true;
 
     TRef<DevicePayload> payload(new DevicePayload());
     payload->handle = h;
     payload->subchunks = std::move(meta_list);
-    payload->local_aabb = record.host.local_aabb;
-    payload->revision = record.host.revision;
-    payload->source_bytes = record.host.GetSourceBytes();
+    payload->local_aabb = record.Host().local_aabb;
+    payload->revision = record.Host().revision;
+    payload->source_bytes = record.Host().GetSourceBytes();
     heap->UpdateChunkHeader(payload->handle, payload->subchunks.subchunks_device.Raw(),
                             payload->subchunks.materials_device.Raw(), &upload_queue);
     PublishDevicePayload(id, record, std::move(payload));
@@ -1112,6 +1124,7 @@ void GigaVoxel::RemoveChunk(GigaVoxelChunkId id) {
     RetireDevicePayload(id, it->second);
     it->second.pending = {};
     it->second.upload = {};
+    host_cache_.Invalidate(GigaVoxelHostCacheKey::Exact(id));
     chunk_records_.erase(it);
     aabb_dirty_ = true;
     BumpInstancesRevision();
@@ -1124,6 +1137,7 @@ void GigaVoxel::ClearAllChunks() {
         RetireDevicePayload(id, record);
         record.pending = {};
         record.upload = {};
+        host_cache_.Invalidate(GigaVoxelHostCacheKey::Exact(id));
     }
     chunk_records_.clear();
     chunk_handles_.clear();
@@ -1250,6 +1264,7 @@ void GigaVoxel::BuildDirtyChunkBLAS_Async(DeviceBindlessResourceAllocator * allo
                     RHIGPUAccessFlagBits::kAccelerationStructureWrite,
                     RHIGPUAccessFlagBits::kAccelerationStructureRW);
             }
+            QueueBLASDownload(*record, blas_slot.Raw());
             if (cpu_profile) {
                 ++cpu_profile->giga_voxel_blas_build_count;
                 cpu_profile->giga_voxel_blas_size_query_ms += size_query_ms;
@@ -1258,13 +1273,20 @@ void GigaVoxel::BuildDirtyChunkBLAS_Async(DeviceBindlessResourceAllocator * allo
                 cpu_profile->giga_voxel_blas_scratch_create_ms += scratch_create_ms;
                 cpu_profile->giga_voxel_blas_command_record_ms += command_record_ms;
             }
-            // The BLAS makes the node ready for the RT coverage. The next streaming tick resolves again.
-            ++lfc_plan_input_revision_;
+            // The BLAS makes the node ready for the RT coverage.
             MarkRTInstanceDirty(id);
             if (FindLFCNode(id)) {
-                ++lfc_streaming_version_;
+                lfc_debug_selection_dirty_ = true;
+                if (const auto key = lfc_id_to_key_.find(id); key != lfc_id_to_key_.end()) {
+                    SyncLFCNodeStats(key->second);
+                    // A node the RT cut publishes starts drawing now.
+                    if (lfc_coverage_[1].IsCut(key->second)) {
+                        MaintainLFCNode(key->second, *FindLFCNodeByKey(key->second), true);
+                    }
+                }
                 if (IsChunkRTVisible(id)) ++lfc_rt_instances_revision_;
             } else {
+                SyncExactLFCCoverage(id);
                 regular_rt_changed = true;
             }
         }
@@ -1326,7 +1348,7 @@ bool GigaVoxelInstance::BuildRTChunkInstance(GigaVoxelChunkId id,
     desc.instance_mask = 0xFF;
     desc.instance_contribution_to_hit_group_index = kClassRegistrator.GetClassIndex();
     desc.partition_index = partition->second.id;
-    desc.explicit_aabb = WorldAABB(local_aabb).Translated(origin).Transformed(chunk_transform);
+    desc.explicit_aabb = WorldAABB(local_aabb).Transformed(chunk_transform);
     group = partition->second.id;
     return true;
 }
@@ -1412,54 +1434,31 @@ void GigaVoxelInstance::SyncRTInstances() {
 }
 
 void GigaVoxelInstance::RebuildVisibleAABB() {
-    // Renderable::aabb_ stays in asset space: chunk origins are included, but
-    // Scene::UpdateAABB applies the instance transform exactly once. World culling
-    // uses the parallel double bound below instead of this legacy float bound.
-    AABB instance_local_aabb = AABB::Empty();
-    WorldAABB instance_world_aabb = WorldAABB::Empty();
+    // The asset aggregates the bounds of its device payloads on the LFC key tree
+    // whenever a payload is published or retired. Only the transform is left.
     if (!giga_voxel_) {
-        aabb_ = instance_local_aabb;
-        world_aabb_ = instance_world_aabb;
+        aabb_ = AABB::Empty();
+        world_aabb_ = WorldAABB::Empty();
         return;
     }
-    const Transform & instance_transform = GetTransform();
-    const auto append_chunk = [&](GigaVoxelChunkId id, const GigaVoxel::ChunkRecord & record,
-                                  bool rt_visible) {
-        if (!record.current) return;
-        const bool raster_visible = giga_voxel_->IsChunkRasterVisible(id);
-        if (!raster_visible && !rt_visible) return;
-        const glm::dvec3 origin = glm::dvec3(GigaVoxelChunkWorldBase(record.coord));
-        const AABB & local_aabb = record.current->local_aabb;
-        const AABB chunk_local_aabb(local_aabb.min + glm::vec3(origin), local_aabb.max + glm::vec3(origin));
-        instance_local_aabb.Encapsulate(chunk_local_aabb);
-        instance_world_aabb.Encapsulate(
-            WorldAABB(local_aabb).Translated(origin).Transformed(instance_transform));
-    };
-    for (const auto & [id, record] : giga_voxel_->chunk_records_) {
-        append_chunk(id, record, giga_voxel_->IsChunkRTVisible(id));
-    }
-    for (const auto & [key, node] : giga_voxel_->lfc_nodes_) {
-        append_chunk(node.id, node.stream, node.rt_visible);
-    }
+    const AABB asset_aabb = giga_voxel_->GetPayloadBounds();
+    giga_voxel_->lfc_payload_bounds_dirty_ = false;
     raster_draw_revision_seen_ = giga_voxel_->raster_draw_revision_;
-    aabb_ = instance_local_aabb;
-    world_aabb_ = instance_world_aabb;
+    const glm::dmat4x3 to_world = GetTransform().GetToWorldTransformMatrix();
+    aabb_ = asset_aabb;
+    world_aabb_ = asset_aabb.IsValid() ? WorldAABB(asset_aabb).Transformed(to_world) : WorldAABB::Empty();
 }
 
 void GigaVoxelInstance::Update([[maybe_unused]] RendererView * view, [[maybe_unused]] RenderGraphBuilder & builder) {
     aabb_ = giga_voxel_ ? giga_voxel_->GetAABB() : AABB::Empty();
 
-    // Build per-chunk BLAS for any dirty chunks. renderer touches RHI directly
-    // (the queue buffers commands in submission order from the render thread),
-    // so BLAS build commands land before the TLAS gather later this frame.
-    // This runs every frame: the asset is streamed (chunks are uploaded at any
-    // time via UploadChunk) and the instance has no way to know in advance which
-    // frame the asset changed. HasDirtyBLAS() short-circuits the common case so
-    // the per-frame cost is negligible.
+    // Build per-chunk BLAS for any dirty chunks.  BLAS build commands land before the TLAS gather later this frame.
+    // This runs every frame: the asset is streamed (chunks are uploaded at any time via UploadChunk) and the instance has no way to know in advance which
+    // frame the asset changed.
     auto * alloc = Renderer::Get().GetDeviceAllocator();
     if (giga_voxel_) {
         RendererViewCpuScope scope(view->cpu_profile_.giga_voxel_chunk_streaming_ms);
-        giga_voxel_->TickChunkStreaming(glm::vec3(view->camera_.position), GetTransform());
+        giga_voxel_->TickChunkStreaming(glm::vec3(view->camera_.position), GetTransform(), &view->cpu_profile_);
     }
     if (giga_voxel_) {
         RendererViewCpuScope scope(view->cpu_profile_.giga_voxel_lfc_streaming_ms);
@@ -1475,11 +1474,11 @@ void GigaVoxelInstance::Update([[maybe_unused]] RendererView * view, [[maybe_unu
         SetBLASUpdated(true);
     }
 
-    // Raster visibility changes refresh only the culling AABB. RT descriptors
-    // are synchronized independently through the chunk dirty protocol below.
+    // Payload publications and retirements refresh only the culling AABB. RT
+    // descriptors are synchronized independently through the chunk dirty
+    // protocol below.
     const bool refresh_visible_aabb = giga_voxel_
-        && (raster_draw_revision_seen_ != giga_voxel_->raster_draw_revision_
-            || IsTransformDirty());
+        && (giga_voxel_->lfc_payload_bounds_dirty_ || IsTransformDirty());
     if (refresh_visible_aabb) {
         RendererViewCpuScope scope(view->cpu_profile_.giga_voxel_visible_aabb_ms);
         RebuildVisibleAABB();
@@ -1507,10 +1506,8 @@ void GigaVoxelInstance::Update([[maybe_unused]] RendererView * view, [[maybe_unu
         SyncRTInstances();
     }
 
-    // Intentionally do NOT clear dirty_: the instance stays dirty every frame so
-    // Update runs unconditionally (see HasDirtyBLAS note above). The renderer's
-    // IsDirty() gate at the Update loop is what selects this; clearing it would
-    // break per-chunk BLAS builds after the first frame.
+    // Intentionally do NOT clear dirty_: the instance should be updated every frame.
+    // Update runs unconditionally.
 }
 
 std::span<const RenderableBLASInstance> GigaVoxelInstance::GetPartitionedBLASInstances() const {

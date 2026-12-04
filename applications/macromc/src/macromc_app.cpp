@@ -479,7 +479,8 @@ void MacroMCApp::Initialize(std::unique_ptr<MIInfraInterface> infra, const Macro
         mi::GigaVoxelLFCStreamingConfig lfc_streaming;
         lfc_streaming.max_uploads_per_frame = 128;
         lfc_streaming.max_blas_builds_per_frame = 128;
-        render_ctx_->ShellRegistry().SetStreamingConfigs(exact_streaming, lfc_streaming);
+        mi::GigaVoxelHostCacheConfig host_cache;
+        render_ctx_->ShellRegistry().SetStreamingConfigs(exact_streaming, lfc_streaming, host_cache);
     }
 
     // Publish the initial view for the render thread and the streaming position

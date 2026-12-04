@@ -168,6 +168,79 @@ uint32_t GetGigaVoxelLFCFullChildMask(uint8_t level) {
     return kGigaVoxelLFCHorizontalChildMask;
 }
 
+namespace {
+
+    FORCEINLINE bool SameBounds(const AABB & a, const AABB & b) {
+        return a.min == b.min && a.max == b.max;
+    }
+
+    FORCEINLINE bool Encloses(const AABB & outer, const AABB & inner) {
+        return glm::all(glm::greaterThanEqual(inner.min, outer.min))
+            && glm::all(glm::lessThanEqual(inner.max, outer.max));
+    }
+
+} // namespace
+
+void GigaVoxelLFCBoundsTree::Insert(GigaVoxelLFCNodeKey key) {
+    const AABB added = GetGigaVoxelLFCNodeLocalAABB(key);
+    ++member_count_;
+    // The first pass inserts the member itself. The later ones aggregate it.
+    for (bool member = true;; member = false) {
+        const auto [entry, created] = entries_.try_emplace(key);
+        if (created) {
+            if (key.level == kGigaVoxelLFCMaxLevel) roots_.push_back(key);
+        } else if (!member && Encloses(entry->second.bounds, added)) {
+            // An existing entry has its ancestors, and they enclose it in turn.
+            break;
+        }
+        entry->second.members += member;
+        entry->second.bounds.Encapsulate(added);
+        if (key.level >= kGigaVoxelLFCMaxLevel) break;
+        key = GetGigaVoxelLFCParentKey(key);
+    }
+}
+
+void GigaVoxelLFCBoundsTree::Remove(GigaVoxelLFCNodeKey key) {
+    auto entry = entries_.find(key);
+    mi_check(entry != entries_.end() && entry->second.members > 0,
+        "LFC bounds tree removes an absent member.");
+    if (entry == entries_.end() || entry->second.members == 0) return;
+    --member_count_;
+    // The other members of the key keep its bounds, so no ancestor changes.
+    if (--entry->second.members > 0) return;
+    for (;;) {
+        AABB bounds = entry->second.members > 0 ? GetGigaVoxelLFCNodeLocalAABB(key) : AABB::Empty();
+        ForEachGigaVoxelLFCChild(key.level, [&](uint32_t index) {
+            const auto child = entries_.find(GetGigaVoxelLFCChildKey(key, index));
+            if (child != entries_.end()) bounds.Encapsulate(child->second.bounds);
+        });
+        const bool same = SameBounds(bounds, entry->second.bounds);
+        if (bounds.IsValid()) {
+            entry->second.bounds = bounds;
+        } else {
+            if (key.level == kGigaVoxelLFCMaxLevel) std::erase(roots_, key);
+            entries_.erase(entry);
+        }
+        if (same || key.level >= kGigaVoxelLFCMaxLevel) break;
+        key = GetGigaVoxelLFCParentKey(key);
+        entry = entries_.find(key);
+        mi_check(entry != entries_.end(), "LFC bounds tree entry has no parent entry.");
+        if (entry == entries_.end()) break;
+    }
+}
+
+void GigaVoxelLFCBoundsTree::Clear() {
+    entries_.clear();
+    roots_.clear();
+    member_count_ = 0;
+}
+
+AABB GigaVoxelLFCBoundsTree::GetBounds() const {
+    AABB bounds = AABB::Empty();
+    for (const auto root : roots_) bounds.Encapsulate(entries_.at(root).bounds);
+    return bounds;
+}
+
 bool IsGigaVoxelLFCAABBFullyOccluded(
     const WorldAABB & world_aabb, const GigaVoxelLFCDepthBoundsView & depth) {
     if (!world_aabb.IsValid() || depth.dimensions.x == 0 || depth.dimensions.y == 0
@@ -320,7 +393,6 @@ void GigaVoxelLFCResolverWorkspace::SetNodes(std::span<const GigaVoxelLFCResolve
     refined_marks_.clear();
     visibility_.resize(nodes.size());
     visibility_cached_.assign(nodes.size(), 0);
-    visibility_view_valid_ = false;
     domain_states_ = {};
     domain_exact_positions_ = {};
 }
@@ -372,18 +444,7 @@ uint32_t GigaVoxelLFCResolverWorkspace::FindChild(uint32_t position, uint32_t ch
 GigaVoxelLFCView GigaVoxelLFCResolverWorkspace::PrepareResolveView(const GigaVoxelLFCView & view) {
     auto prepared = PrepareViewForResolve(view);
     if (prepared.enable_frustum && prepared.frustum_basis_valid) {
-        const bool same_view = visibility_view_valid_
-            && visibility_view_.position == prepared.position
-            && visibility_view_.frustum_forward == prepared.frustum_forward
-            && visibility_view_.frustum_right == prepared.frustum_right
-            && visibility_view_.frustum_up == prepared.frustum_up
-            && visibility_view_.tan_half_fov_y == prepared.tan_half_fov_y
-            && visibility_view_.aspect_ratio == prepared.aspect_ratio
-            && visibility_view_.near_plane == prepared.near_plane
-            && visibility_view_.far_plane == prepared.far_plane;
-        if (!same_view) std::fill(visibility_cached_.begin(), visibility_cached_.end(), 0);
-        visibility_view_ = prepared;
-        visibility_view_valid_ = true;
+        std::fill(visibility_cached_.begin(), visibility_cached_.end(), 0);
     }
     return prepared;
 }
@@ -760,6 +821,14 @@ void GigaVoxelLFCResolverWorkspace::AppendKnownEmptyChildren(
 // Key based interface
 // =============================================================================
 
+GigaVoxelLFCView PrepareGigaVoxelLFCView(const GigaVoxelLFCView & view) {
+    return PrepareViewForResolve(view);
+}
+
+bool IsGigaVoxelLFCAABBVisible(const AABB & box, const GigaVoxelLFCView & view) {
+    return IsAABBVisible(box, view);
+}
+
 GigaVoxelLFCTargetPlan ResolveGigaVoxelLFCTargetCoverage(
     std::span<const GigaVoxelLFCResolverNode> nodes,
     std::span<const GigaVoxelLFCNodeKey> previous_target,
@@ -845,483 +914,7 @@ GigaVoxelLFCResolveResult ResolveGigaVoxelLFCCoverage(
 }
 
 // =============================================================================
-// Incremental resolver
+// Full resolver workspace retained for reference and logic tests
 // =============================================================================
-
-uint32_t GigaVoxelLFCIncrementalResolver::FindNode(GigaVoxelLFCNodeKey key) const {
-    const auto it = lookup_.find(key);
-    return it == lookup_.end() ? kInvalidGigaVoxelLFCPosition : it->second;
-}
-
-uint32_t GigaVoxelLFCIncrementalResolver::FindOrCreateNode(GigaVoxelLFCNodeKey key) {
-    if (const uint32_t existing = FindNode(key); existing != kInvalidGigaVoxelLFCPosition) return existing;
-    const uint32_t id = static_cast<uint32_t>(nodes_.size());
-    auto & node = nodes_.emplace_back();
-    node.data.key = key;
-    node.data.local_aabb = GetGigaVoxelLFCNodeLocalAABB(key);
-    lookup_.emplace(key, id);
-    return id;
-}
-
-uint32_t GigaVoxelLFCIncrementalResolver::FindOrCreateChild(uint32_t parent, uint32_t child) {
-    const auto child_key = GetGigaVoxelLFCChildKey(nodes_[parent].data.key, child);
-    const uint32_t id = FindOrCreateNode(child_key);
-    auto & child_node = nodes_[id];
-    if (child_node.parent != parent) {
-        child_node.parent = parent;
-        nodes_[parent].children[child] = id;
-        for (uint32_t domain = 0; domain < 2; ++domain) {
-            const bool external = IsExternalForDomain(id, domain);
-            const uint32_t delta = child_node.external_descendants[domain] + (external ? 1u : 0u);
-            for (uint32_t ancestor = parent; ancestor != kInvalidGigaVoxelLFCPosition;
-                 ancestor = nodes_[ancestor].parent) {
-                nodes_[ancestor].external_descendants[domain] += delta;
-            }
-        }
-    }
-    return id;
-}
-
-void GigaVoxelLFCIncrementalResolver::SetNodes(
-    std::span<const GigaVoxelLFCResolverNode> nodes, std::span<const uint32_t> domain_states) {
-    ++serial_;
-    for (auto & cache : target_caches_) cache.valid = false;
-    domain_states_ = domain_states;
-    input_to_id_.swap(previous_input_to_id_);
-    input_to_id_.assign(nodes.size(), kInvalidGigaVoxelLFCPosition);
-    bool topology_same = previous_input_to_id_.size() == nodes.size();
-    for (uint32_t position = 0; position < nodes.size(); ++position) {
-        uint32_t id = kInvalidGigaVoxelLFCPosition;
-        if (position < previous_input_to_id_.size()) {
-            const uint32_t candidate = previous_input_to_id_[position];
-            if (candidate != kInvalidGigaVoxelLFCPosition && candidate < nodes_.size()
-                && nodes_[candidate].data.key == nodes[position].key) {
-                id = candidate;
-            }
-        }
-        if (id == kInvalidGigaVoxelLFCPosition) {
-            id = FindOrCreateNode(nodes[position].key);
-            topology_same = false;
-        }
-        auto & node = nodes_[id];
-        if (!node.registered) topology_same = false;
-        node.data = nodes[position];
-        node.input_position = position;
-        node.seen_serial = serial_;
-        node.registered = true;
-        input_to_id_[position] = id;
-    }
-    for (auto & node : nodes_) {
-        if (!node.registered || node.seen_serial == serial_) continue;
-        const auto key = node.data.key;
-        node.data = {};
-        node.data.key = key;
-        node.data.local_aabb = GetGigaVoxelLFCNodeLocalAABB(key);
-        node.input_position = kInvalidGigaVoxelLFCPosition;
-        node.registered = false;
-        topology_same = false;
-    }
-    if (!topology_same) {
-        RebuildTopology();
-        return;
-    }
-    for (uint32_t id = 0; id < nodes_.size(); ++id) {
-        auto & node = nodes_[id];
-        if (!node.registered) continue;
-        for (uint32_t domain = 0; domain < 2; ++domain) {
-            const bool external = IsExternalForDomain(id, domain);
-            if (external == node.exact_state[domain]) continue;
-            for (uint32_t ancestor = node.parent; ancestor != kInvalidGigaVoxelLFCPosition;
-                 ancestor = nodes_[ancestor].parent) {
-                auto & count = nodes_[ancestor].external_descendants[domain];
-                if (external) ++count;
-                else --count;
-            }
-            node.exact_state[domain] = external;
-        }
-    }
-}
-
-void GigaVoxelLFCIncrementalResolver::ResetTargets() {
-    for (auto & node : nodes_) {
-        for (auto & plan : node.domains) plan = {};
-    }
-    for (auto & cache : target_caches_) cache.valid = false;
-}
-
-void GigaVoxelLFCIncrementalResolver::RebuildTopology() {
-    for (auto & node : nodes_) {
-        node.parent = kInvalidGigaVoxelLFCPosition;
-        node.children.fill(kInvalidGigaVoxelLFCPosition);
-        node.external_descendants = {};
-    }
-    for (uint32_t id = 0; id < nodes_.size(); ++id) {
-        auto & node = nodes_[id];
-        if (!node.registered || node.data.key.level >= kGigaVoxelLFCMaxLevel) continue;
-        const uint32_t parent = FindNode(GetGigaVoxelLFCParentKey(node.data.key));
-        if (parent == kInvalidGigaVoxelLFCPosition || !nodes_[parent].registered) continue;
-        node.parent = parent;
-        nodes_[parent].children[GetGigaVoxelLFCChildIndex(nodes_[parent].data.key, node.data.key)] = id;
-    }
-    // Placeholders retain their plan links. They never become roots by themselves.
-    for (uint32_t id = 0; id < nodes_.size(); ++id) {
-        auto & node = nodes_[id];
-        if (node.registered || node.data.key.level >= kGigaVoxelLFCMaxLevel) continue;
-        const uint32_t parent = FindNode(GetGigaVoxelLFCParentKey(node.data.key));
-        if (parent == kInvalidGigaVoxelLFCPosition) continue;
-        node.parent = parent;
-        nodes_[parent].children[GetGigaVoxelLFCChildIndex(nodes_[parent].data.key, node.data.key)] = id;
-    }
-    roots_.clear();
-    for (uint32_t id = 0; id < nodes_.size(); ++id) {
-        if (nodes_[id].registered && nodes_[id].parent == kInvalidGigaVoxelLFCPosition) roots_.push_back(id);
-    }
-    std::sort(roots_.begin(), roots_.end(), [&](uint32_t a, uint32_t b) {
-        return nodes_[a].input_position < nodes_[b].input_position;
-    });
-    for (uint32_t id = 0; id < nodes_.size(); ++id) {
-        for (uint32_t domain = 0; domain < 2; ++domain) {
-            const auto & node = nodes_[id];
-            const bool external = IsExternalForDomain(id, domain);
-            nodes_[id].exact_state[domain] = external;
-            if (!external) continue;
-            for (uint32_t ancestor = node.parent; ancestor != kInvalidGigaVoxelLFCPosition;
-                 ancestor = nodes_[ancestor].parent) {
-                ++nodes_[ancestor].external_descendants[domain];
-            }
-        }
-    }
-}
-
-uint32_t GigaVoxelLFCIncrementalResolver::Find(GigaVoxelLFCNodeKey key) const {
-    const uint32_t id = FindNode(key);
-    return id == kInvalidGigaVoxelLFCPosition ? kInvalidGigaVoxelLFCPosition : nodes_[id].input_position;
-}
-
-uint32_t GigaVoxelLFCIncrementalResolver::GetAncestor(uint32_t input_position) const {
-    if (input_position >= input_to_id_.size()) return kInvalidGigaVoxelLFCPosition;
-    uint32_t ancestor = nodes_[input_to_id_[input_position]].parent;
-    while (ancestor != kInvalidGigaVoxelLFCPosition && !nodes_[ancestor].registered) {
-        ancestor = nodes_[ancestor].parent;
-    }
-    return ancestor == kInvalidGigaVoxelLFCPosition
-        ? kInvalidGigaVoxelLFCPosition : nodes_[ancestor].input_position;
-}
-
-bool GigaVoxelLFCIncrementalResolver::IsReady(uint32_t id) const {
-    const auto & node = nodes_[id];
-    if (!node.registered) return false;
-    if (domain_states_.empty()) return node.data.ready;
-    const uint32_t mask = rt_ ? kGigaVoxelLFCNodeRTReady : kGigaVoxelLFCNodeRasterReady;
-    return (domain_states_[node.input_position] & mask) != 0;
-}
-
-bool GigaVoxelLFCIncrementalResolver::IsExternal(uint32_t id) const {
-    return IsExternalForDomain(id, rt_ ? 1u : 0u);
-}
-
-bool GigaVoxelLFCIncrementalResolver::IsExternalForDomain(uint32_t id, uint32_t domain) const {
-    const auto & node = nodes_[id];
-    if (!node.registered) return false;
-    if (domain_states_.empty()) return node.data.externally_covered;
-    const uint32_t mask = domain ? kGigaVoxelLFCNodeRTExact : kGigaVoxelLFCNodeRasterExact;
-    return (domain_states_[node.input_position] & mask) != 0;
-}
-
-bool GigaVoxelLFCIncrementalResolver::HasExternal(uint32_t id) const {
-    if (nodes_[id].external_descendants[rt_ ? 1 : 0] != 0) return true;
-    return domain_states_.empty() && nodes_[id].data.has_external_coverage;
-}
-
-bool GigaVoxelLFCIncrementalResolver::IsVisible(uint32_t id) {
-    if (!prepared_view_.enable_frustum || !prepared_view_.frustum_basis_valid) return true;
-    auto & node = nodes_[id];
-    if (node.visibility_serial == visibility_serial_) return node.visible;
-    node.visibility_serial = visibility_serial_;
-    node.visible = IsAABBVisible(node.data.local_aabb, prepared_view_);
-    return node.visible;
-}
-
-void GigaVoxelLFCIncrementalResolver::AppendPosition(
-    std::vector<uint32_t> & positions, uint32_t id) const {
-    if (nodes_[id].input_position != kInvalidGigaVoxelLFCPosition) {
-        positions.push_back(nodes_[id].input_position);
-    }
-}
-
-void GigaVoxelLFCIncrementalResolver::ClearTargetSubtree(uint32_t id) {
-    auto & plan = nodes_[id].domains[rt_ ? 1 : 0];
-    // A leaf of the persistent Target has already detached its descendants.
-    // Do not walk the registered subtree below it again on every camera tick.
-    if (plan.target == TargetState::kNone) return;
-    const bool had_target_children = plan.target == TargetState::kRefined;
-    plan = {};
-    if (!had_target_children) return;
-    for (const uint32_t child : nodes_[id].children) {
-        if (child != kInvalidGigaVoxelLFCPosition) ClearTargetSubtree(child);
-    }
-}
-
-void GigaVoxelLFCIncrementalResolver::UpdateTarget(uint32_t id, bool root) {
-    ++target_visits;
-    auto & node = nodes_[id];
-    auto & plan = node.domains[rt_ ? 1 : 0];
-    // Only roots and nodes tested against the occlusion pyramid need Target
-    // visibility here. Published leaves query it during emission instead.
-    const bool needs_visibility = root || prepared_view_.occlusion_query != nullptr;
-    const bool visible = !needs_visibility || IsVisible(id);
-    if (root && !visible) {
-        ClearTargetSubtree(id);
-        return;
-    }
-    if (!node.registered && node.data.non_empty) {
-        if (plan.target == TargetState::kRefined) {
-            for (const uint32_t child : node.children) {
-                if (child != kInvalidGigaVoxelLFCPosition) ClearTargetSubtree(child);
-            }
-        }
-        plan.target = TargetState::kLeaf;
-        output.target_unregistered.push_back(node.data.key);
-        return;
-    }
-    if (IsExternal(id) || !node.data.non_empty) {
-        if (plan.target == TargetState::kRefined) {
-            for (const uint32_t child : node.children) {
-                if (child != kInvalidGigaVoxelLFCPosition) ClearTargetSubtree(child);
-            }
-        }
-        plan.target = TargetState::kLeaf;
-        if (node.data.non_empty) AppendPosition(output.target, id);
-        return;
-    }
-
-    if (node.distance_serial != distance_serial_) {
-        node.distance_serial = distance_serial_;
-        node.distance_squared = DistanceSquaredToAABB(node.data.local_aabb, prepared_view_.position);
-    }
-    const double distance_squared = node.distance_squared;
-    const float threshold = (*split_distances_)[node.data.key.level];
-    const bool has_external = HasExternal(id);
-    bool should_refine = node.data.key.level > 0 && (node.data.child_mask != 0 || has_external);
-    if (has_external) {
-        should_refine = node.data.key.level > 0;
-    } else if (should_refine) {
-        const float split_distance = plan.target == TargetState::kLeaf ? threshold - hysteresis_
-            : plan.target == TargetState::kRefined ? threshold + hysteresis_ : threshold;
-        const double split_distance_squared = double(split_distance) * double(split_distance);
-        should_refine = split_distance > 0.0f && distance_squared < split_distance_squared;
-    }
-    if (should_refine && visible && prepared_view_.enable_frustum && prepared_view_.occlusion_query
-        && !has_external && prepared_view_.occlusion_query->IsFullyOccluded(node.data.local_aabb)) {
-        should_refine = false;
-    }
-    if (!should_refine) {
-        if (plan.target == TargetState::kRefined) {
-            for (const uint32_t child : node.children) {
-                if (child != kInvalidGigaVoxelLFCPosition) ClearTargetSubtree(child);
-            }
-        }
-        plan.target = TargetState::kLeaf;
-        AppendPosition(output.target, id);
-        return;
-    }
-
-    plan.target = TargetState::kRefined;
-    AppendPosition(output.refined, id);
-    const auto key = node.data.key;
-    const uint32_t child_mask = node.data.child_mask;
-    const uint32_t empty_child_mask = node.data.empty_child_mask;
-    ForEachGigaVoxelLFCChild(key.level, [&](uint32_t child) {
-        const auto child_key = GetGigaVoxelLFCChildKey(key, child);
-        uint32_t child_id = nodes_[id].children[child];
-        if (child_id == kInvalidGigaVoxelLFCPosition) child_id = FindNode(child_key);
-        const bool known_empty = (empty_child_mask & (1u << child)) != 0
-            || (child_id != kInvalidGigaVoxelLFCPosition && nodes_[child_id].registered
-                && !nodes_[child_id].data.non_empty);
-        const bool external = child_id != kInvalidGigaVoxelLFCPosition && IsExternal(child_id);
-        if (!known_empty && (child_mask & (1u << child)) == 0 && !external) {
-            if (child_id != kInvalidGigaVoxelLFCPosition) ClearTargetSubtree(child_id);
-            return;
-        }
-        if (child_id == kInvalidGigaVoxelLFCPosition) {
-            if (known_empty) return;
-            child_id = FindOrCreateChild(id, child);
-        }
-        if (!nodes_[child_id].registered) nodes_[child_id].data.non_empty = !known_empty;
-        UpdateTarget(child_id, false);
-    });
-}
-
-bool GigaVoxelLFCIncrementalResolver::UpdatePublished(uint32_t id, bool published_root) {
-    ++published_visits;
-    auto & node = nodes_[id];
-    auto & plan = node.domains[rt_ ? 1 : 0];
-    plan.required_children = plan.satisfied_children = 0;
-    plan.complete = false;
-    if (IsExternal(id) || !node.data.non_empty) {
-        plan.ready = false;
-        plan.satisfied = true;
-        return true;
-    }
-    plan.ready = IsReady(id);
-    if (plan.target == TargetState::kNone) {
-        plan.satisfied = published_root && plan.ready;
-        return plan.satisfied;
-    }
-    if (plan.target == TargetState::kLeaf) {
-        plan.satisfied = plan.ready;
-        return plan.satisfied;
-    }
-    for (const uint32_t child : node.children) {
-        if (child == kInvalidGigaVoxelLFCPosition
-            || nodes_[child].domains[rt_ ? 1 : 0].target == TargetState::kNone) continue;
-        ++plan.required_children;
-        plan.satisfied_children += UpdatePublished(child, false) ? 1u : 0u;
-    }
-    plan.complete = plan.required_children == plan.satisfied_children;
-    plan.satisfied = plan.complete || plan.ready;
-    return plan.satisfied;
-}
-
-void GigaVoxelLFCIncrementalResolver::EmitPublished(
-    uint32_t id, bool blocked, bool selected_ancestor, bool published_root) {
-    ++emitted_nodes;
-    auto & node = nodes_[id];
-    auto & plan = node.domains[rt_ ? 1 : 0];
-    plan.selected = plan.retained = plan.dependency = plan.unresolved = plan.suppressed = false;
-    if (IsExternal(id)) {
-        if (selected_ancestor) {
-            plan.suppressed = true;
-            AppendPosition(output.suppressed_external, id);
-        }
-        return;
-    }
-    if (!node.data.non_empty) {
-        plan.dependency = true;
-        AppendPosition(output.dependencies, id);
-        return;
-    }
-    if (plan.target == TargetState::kNone && !published_root) return;
-    if (plan.target == TargetState::kRefined && plan.complete) {
-        for (const uint32_t child : node.children) {
-            if (child != kInvalidGigaVoxelLFCPosition
-                && nodes_[child].domains[rt_ ? 1 : 0].target != TargetState::kNone) {
-                EmitPublished(child, blocked, selected_ancestor, false);
-            }
-        }
-        plan.dependency = true;
-        AppendPosition(output.dependencies, id);
-        return;
-    }
-
-    const bool ready = plan.ready;
-    const bool visible = published_without_frustum_ || IsVisible(id);
-    const bool selects = ready && visible && node.data.drawable && !blocked;
-    if (plan.target == TargetState::kRefined) {
-        for (const uint32_t child : node.children) {
-            if (child != kInvalidGigaVoxelLFCPosition
-                && nodes_[child].domains[rt_ ? 1 : 0].target != TargetState::kNone) {
-                EmitPublished(child, true, selected_ancestor || selects, false);
-            }
-        }
-    }
-    if (ready) {
-        plan.dependency = true;
-        AppendPosition(output.dependencies, id);
-        if (visible && node.data.drawable) {
-            if (blocked) {
-                plan.retained = true;
-                AppendPosition(output.retained, id);
-            } else {
-                plan.selected = true;
-                AppendPosition(output.selected, id);
-            }
-        } else if (!visible) {
-            plan.retained = true;
-            AppendPosition(output.retained, id);
-        }
-        return;
-    }
-    plan.unresolved = true;
-    output.unresolved.push_back(node.data.key);
-    AppendPosition(output.unresolved_positions, id);
-}
-
-void GigaVoxelLFCIncrementalResolver::Resolve(
-    bool rt, const std::array<float, kGigaVoxelLFCMaxLevel + 1> & split_distances,
-    float hysteresis, const GigaVoxelLFCView & view, bool with_frustum) {
-    output.target.clear();
-    output.target_unregistered.clear();
-    output.refined.clear();
-    output.selected.clear();
-    output.retained.clear();
-    output.dependencies.clear();
-    output.suppressed_external.clear();
-    output.unresolved_positions.clear();
-    output.unresolved.clear();
-    rt_ = rt;
-    split_distances_ = &split_distances;
-    hysteresis_ = hysteresis;
-    view_ = &view;
-    prepared_view_ = PrepareViewForResolve(view);
-    published_without_frustum_ = !with_frustum;
-    if (published_without_frustum_) {
-        // RT coverage is view-independent: neither its Target cut nor its
-        // Published selection may collapse when a root leaves the frustum.
-        prepared_view_.enable_frustum = false;
-        prepared_view_.occlusion_query = nullptr;
-    }
-    ++visibility_serial_;
-    if (!distance_view_position_valid_ || distance_view_position_ != view.position) {
-        distance_view_position_ = view.position;
-        distance_view_position_valid_ = true;
-        ++distance_serial_;
-    }
-    target_visits = published_visits = emitted_nodes = 0;
-    const auto target_start = std::chrono::steady_clock::now();
-    auto & target_cache = target_caches_[rt ? 1 : 0];
-    bool reuse_target = target_cache.valid && prepared_view_.occlusion_query == nullptr
-        && target_cache.view_position == view.position
-        && target_cache.split_distances == split_distances
-        && target_cache.hysteresis == hysteresis
-        && target_cache.enable_frustum == prepared_view_.enable_frustum
-        && target_cache.root_visibility.size() == roots_.size();
-    if (reuse_target) {
-        for (size_t i = 0; i < roots_.size(); ++i) {
-            if (target_cache.root_visibility[i] != uint8_t{IsVisible(roots_[i])}) {
-                reuse_target = false;
-                break;
-            }
-        }
-    }
-    if (reuse_target) {
-        output.target = target_cache.target;
-        output.target_unregistered = target_cache.target_unregistered;
-        output.refined = target_cache.refined;
-    } else {
-        for (const uint32_t root : roots_) UpdateTarget(root, true);
-        target_cache.target = output.target;
-        target_cache.target_unregistered = output.target_unregistered;
-        target_cache.refined = output.refined;
-        target_cache.root_visibility.resize(roots_.size());
-        for (size_t i = 0; i < roots_.size(); ++i) {
-            target_cache.root_visibility[i] = uint8_t{IsVisible(roots_[i])};
-        }
-        target_cache.view_position = view.position;
-        target_cache.split_distances = split_distances;
-        target_cache.hysteresis = hysteresis;
-        target_cache.enable_frustum = prepared_view_.enable_frustum;
-        // Depth occlusion can change without changing any cache key.
-        target_cache.valid = prepared_view_.occlusion_query == nullptr;
-    }
-    const auto published_start = std::chrono::steady_clock::now();
-    for (const uint32_t root : roots_) UpdatePublished(root, published_without_frustum_);
-    const auto emit_start = std::chrono::steady_clock::now();
-    for (const uint32_t root : roots_) EmitPublished(root, false, false, published_without_frustum_);
-    const auto end = std::chrono::steady_clock::now();
-    target_ms = std::chrono::duration<float, std::milli>(published_start - target_start).count();
-    published_ms = std::chrono::duration<float, std::milli>(emit_start - published_start).count();
-    emit_ms = std::chrono::duration<float, std::milli>(end - emit_start).count();
-}
 
 MI_NAMESPACE_END

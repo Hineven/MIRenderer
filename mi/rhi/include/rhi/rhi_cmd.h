@@ -13,6 +13,7 @@
 #include <stack>
 #include <vector>
 #include <map>
+#include <ranges>
 
 #include "rhi_desc.h"
 #include "rhi_as_types.h"
@@ -1030,6 +1031,58 @@ public:
     RHIBufferSpan scratch_buffer_;
 };
 
+class RHICommandQueryAccelerationStructureSerializationSizes : public TRHICommand<RHICommandQueryAccelerationStructureSerializationSizes> {
+public:
+    RHICommandQueryAccelerationStructureSerializationSizes(
+        RHIAccelerationStructureSerializationQuery * query, uint32_t count,
+        RHIAccelerationStructure ** acceleration_structures, RHIBufferSpan destination)
+        : query_(query), count_(count), acceleration_structures_(acceleration_structures), destination_(destination) {}
+    void GetRetainedResources(std::vector<RHIResource *> & resources) override {
+        RHIAppendCommandResource(resources, query_);
+        RHIAppendCommandResource(resources, destination_);
+        for (uint32_t i = 0; i < count_; ++i) RHIAppendCommandResource(resources, acceleration_structures_[i]);
+    }
+    void Execute(RHICommandQueueBase & cmd) override;
+    RHIAccelerationStructureSerializationQuery * query_;
+    uint32_t count_;
+    RHIAccelerationStructure ** acceleration_structures_;
+    RHIBufferSpan destination_;
+};
+
+class RHICommandSerializeAccelerationStructures : public TRHICommand<RHICommandSerializeAccelerationStructures> {
+public:
+    RHICommandSerializeAccelerationStructures(uint32_t count,
+        RHIAccelerationStructure ** acceleration_structures, RHIBufferSpan * destinations)
+        : count_(count), acceleration_structures_(acceleration_structures), destinations_(destinations) {}
+    void GetRetainedResources(std::vector<RHIResource *> & resources) override {
+        for (uint32_t i = 0; i < count_; ++i) {
+            RHIAppendCommandResource(resources, acceleration_structures_[i]);
+            RHIAppendCommandResource(resources, destinations_[i]);
+        }
+    }
+    void Execute(RHICommandQueueBase & cmd) override;
+    uint32_t count_;
+    RHIAccelerationStructure ** acceleration_structures_;
+    RHIBufferSpan * destinations_;
+};
+
+class RHICommandDeserializeAccelerationStructures : public TRHICommand<RHICommandDeserializeAccelerationStructures> {
+public:
+    RHICommandDeserializeAccelerationStructures(uint32_t count,
+        RHIAccelerationStructure ** acceleration_structures, RHIBufferSpan * sources)
+        : count_(count), acceleration_structures_(acceleration_structures), sources_(sources) {}
+    void GetRetainedResources(std::vector<RHIResource *> & resources) override {
+        for (uint32_t i = 0; i < count_; ++i) {
+            RHIAppendCommandResource(resources, acceleration_structures_[i]);
+            RHIAppendCommandResource(resources, sources_[i]);
+        }
+    }
+    void Execute(RHICommandQueueBase & cmd) override;
+    uint32_t count_;
+    RHIAccelerationStructure ** acceleration_structures_;
+    RHIBufferSpan * sources_;
+};
+
 // Build / update a Partitioned TLAS (VK_NV_partitioned_acceleration_structure).
 // ops contains one entry per build operation; each op references already-uploaded
 // device data (arg_data = device address, arg_stride = element stride).
@@ -1505,6 +1558,49 @@ public:
         const RHIAccelerationStructureBuildGeometryInfo& build_info,
         RHIBufferSpan scratch_buffer) {
         AddCommand(AllocateCommand<RHICommandBuildAccelerationStructure>(build_info, scratch_buffer));
+    }
+
+    FORCEINLINE void QueryAccelerationStructureSerializationSizes(
+        RHIAccelerationStructureSerializationQuery * query,
+        std::span<RHIAccelerationStructure * const> acceleration_structures,
+        RHIBufferSpan destination) {
+        const auto count = static_cast<uint32_t>(acceleration_structures.size());
+        assert(query && query->GetCount() == count && destination.offset % sizeof(uint64_t) == 0
+            && destination.size >= count * sizeof(uint64_t));
+        auto * structures = Allocate<RHIAccelerationStructure * []>(count);
+        std::ranges::copy(acceleration_structures, structures);
+        AddCommand(AllocateCommand<RHICommandQueryAccelerationStructureSerializationSizes>(
+            query, count, structures, destination));
+    }
+
+    FORCEINLINE void SerializeAccelerationStructures(
+        std::span<RHIAccelerationStructure * const> acceleration_structures,
+        std::span<const RHIBufferSpan> destinations) {
+        const auto count = static_cast<uint32_t>(acceleration_structures.size());
+        assert(count == destinations.size());
+        auto * structures = Allocate<RHIAccelerationStructure * []>(count);
+        auto * spans = Allocate<RHIBufferSpan[]>(count);
+        std::ranges::copy(acceleration_structures, structures);
+        std::ranges::copy(destinations, spans);
+        for (uint32_t i = 0; i < count; ++i) {
+            assert(((spans[i].buffer->GetDeviceAddress() + spans[i].offset) & 255u) == 0);
+        }
+        AddCommand(AllocateCommand<RHICommandSerializeAccelerationStructures>(count, structures, spans));
+    }
+
+    FORCEINLINE void DeserializeAccelerationStructures(
+        std::span<RHIAccelerationStructure * const> acceleration_structures,
+        std::span<const RHIBufferSpan> sources) {
+        const auto count = static_cast<uint32_t>(acceleration_structures.size());
+        assert(count == sources.size());
+        auto * structures = Allocate<RHIAccelerationStructure * []>(count);
+        auto * spans = Allocate<RHIBufferSpan[]>(count);
+        std::ranges::copy(acceleration_structures, structures);
+        std::ranges::copy(sources, spans);
+        for (uint32_t i = 0; i < count; ++i) {
+            assert(((spans[i].buffer->GetDeviceAddress() + spans[i].offset) & 255u) == 0);
+        }
+        AddCommand(AllocateCommand<RHICommandDeserializeAccelerationStructures>(count, structures, spans));
     }
 
     // Build or update a Partitioned TLAS. Each op references already-uploaded device

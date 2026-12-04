@@ -327,6 +327,9 @@ private:
         // Data stamp a mesh was built from.
         uint32_t data_stamp = 0;
         uint64_t mesh_hash = 0;
+        // Children a mesh can show, selected from the contacts it was built
+        // with (LodSimplifier::SelectMeshChildren). A mesh result carries it.
+        uint32_t child_mask = 0;
         // The mesh is the node's final one (see Node::mesh_final).
         bool final_mesh = false;
         bool leaf_from_registry = false;
@@ -408,6 +411,9 @@ private:
     void UpdateSeeds(const glm::vec3& camera);
     void MergeRequest(const GigaVoxelLFCRequestEnvelope& envelope);
     bool Publish(Node& node);
+    // Refreshes the topology the renderer holds of a node whose payload it
+    // already has, or asks for the payload through the normal path.
+    void RegisterNode(const Node& node, bool non_empty);
     void FlushCommands();
 
     // --- Archive ---
@@ -447,6 +453,20 @@ private:
     // `out`. False for a source whose mask is block-level work (kExact).
     bool ReadContact(const Node& node, uint32_t direction, Contact contact,
                      LodBoundaryAirMask& out) const;
+    // Reads the contact of every direction a mesh of `node` touches: its
+    // kind, the data of the neighbour or of the children on the shared face,
+    // and returns the directions whose contact is ground truth. Exact chunks
+    // are left to the task, which folds them (BuildContactMasks).
+    uint8_t GatherContacts(const Node& node, std::array<Contact, 6>& contacts,
+                           std::array<std::vector<LodNodeData>, 6>& sources) const;
+    // Face d of the result holds the contact of direction d of `node_key`:
+    // the mask of the neighbour in that direction, on its face toward the
+    // node, where a source existed. Each contact also enters `neighbours` as
+    // a node of the neighbour's key that carries that one mask, for the mesher.
+    static LodBoundaryAirMask BuildContactMasks(
+        LodNodeKey node_key, const std::array<Contact, 6>& contacts,
+        const std::array<std::vector<LodNodeData>, 6>& sources,
+        const ExactChunkIndex& exact, ExactFaceCache& cache, std::vector<LodNodeData>& neighbours);
     // Decides whether the node needs a mesh now (see the definition).
     void PlanMesh(Node& node);
     // Examines the flagged directions against the masks the current mesh was

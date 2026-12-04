@@ -38,6 +38,7 @@ MACROMC_NAMESPACE_BEGIN
 struct GigaVoxelShellDebugStats {
     mi::GigaVoxelStreamingStats streaming {};
     mi::GigaVoxelLFCStreamingStats lfc {};
+    mi::GigaVoxelHostCacheStats host_cache {};
 };
 
 class GigaVoxelShellRegistry : public mi::NonCopyable, public mi::NonMovable {
@@ -64,9 +65,11 @@ public:
     // Streaming budgets applied to every shell created afterwards. Set before
     // the first CreateGigaVoxelShellCmd is applied.
     void SetStreamingConfigs(const mi::GigaVoxelStreamingConfig & exact,
-                             const mi::GigaVoxelLFCStreamingConfig & lfc) {
+                             const mi::GigaVoxelLFCStreamingConfig & lfc,
+                             const mi::GigaVoxelHostCacheConfig & host_cache) {
         exact_streaming_ = exact;
         lfc_streaming_ = lfc;
+        host_cache_config_ = host_cache;
     }
     GigaVoxelShellDebugStats GetDebugStats() const;
     void DumpDebugInfo() const;
@@ -76,6 +79,7 @@ private:
     std::unordered_map<ShellId, mi::TRef<mi::GigaVoxelInstance>> shells_;
     mi::GigaVoxelStreamingConfig exact_streaming_ {};
     mi::GigaVoxelLFCStreamingConfig lfc_streaming_ {};
+    mi::GigaVoxelHostCacheConfig host_cache_config_ {};
     // Dense shell index allocator (0..255, the low 8 bits of instance customIndex).
     // One per shell that has a GigaVoxel asset. Recycled on shell destroy.
     // Stored alongside the asset so HandleCommand(Create/Destroy) manages it.

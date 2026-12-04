@@ -308,6 +308,18 @@ void RHICommandBuildAccelerationStructure::Execute(RHICommandQueueBase &cmd) {
     RHI::Get().GetCommandExecutor()->RHIBuildAccelerationStructure(&cmd, this);
 }
 
+void RHICommandQueryAccelerationStructureSerializationSizes::Execute(RHICommandQueueBase & cmd) {
+    RHI::Get().GetCommandExecutor()->RHIQueryAccelerationStructureSerializationSizes(&cmd, this);
+}
+
+void RHICommandSerializeAccelerationStructures::Execute(RHICommandQueueBase & cmd) {
+    RHI::Get().GetCommandExecutor()->RHISerializeAccelerationStructures(&cmd, this);
+}
+
+void RHICommandDeserializeAccelerationStructures::Execute(RHICommandQueueBase & cmd) {
+    RHI::Get().GetCommandExecutor()->RHIDeserializeAccelerationStructures(&cmd, this);
+}
+
 void RHICommandBuildPartitionedTLAS::Execute(RHICommandQueueBase &cmd) {
     RHI::Get().GetCommandExecutor()->RHIBuildPartitionedTLAS(&cmd, this);
 }

@@ -14,6 +14,7 @@
 #include "rhi/rhi_param.h"
 #include "rhi/rhi_bindless.h"
 #include <algorithm>
+#include <cstring>
 
 static mi::RHIPipelineRootSignatureRef CreateRootSignatureFromShaders(std::initializer_list<mi::RHIShader*> shaders) {
     using namespace mi;
@@ -318,6 +319,51 @@ TEST(RHITest, RHIRayTracedTriangle) {
                 build_info.dst_acceleration_structure = blas.Raw();
                 queue.BuildAccelerationStructure(build_info, scratch->GetSpan());
                 queue.WaitForIdle();
+
+                auto serialization_query = RHI::Get().CreateAccelerationStructureSerializationQuery(1);
+                auto size_readback = RHI::Get().CreateBuffer(sizeof(uint64_t),
+                    RHIBufferUsageFlagBits::kReadback);
+                RHIAccelerationStructure * serialization_sources[] = {blas.Raw()};
+                queue.QueryAccelerationStructureSerializationSizes(serialization_query.Raw(),
+                    serialization_sources, size_readback->GetSpan());
+                queue.WaitForIdle();
+                const uint64_t serialization_size = *static_cast<const uint64_t *>(size_readback->Map());
+                size_readback->Unmap();
+                EXPECT_GT(serialization_size, 0u);
+
+                auto serialized_readback = RHI::Get().CreateBuffer({serialization_size,
+                    RHIBufferUsageFlagBits::kReadback | RHIBufferUsageFlagBits::kShaderDeviceAddress});
+                RHIBufferSpan serialized_spans[] = {serialized_readback->GetSpan()};
+                queue.AccelerationStructureBarrier(blas.Raw(),
+                    RHIPipelineStageFlagBits::kAccelerationStructureBuild,
+                    RHIPipelineStageFlagBits::kAccelerationStructureBuild,
+                    RHIGPUAccessFlagBits::kAccelerationStructureWrite,
+                    RHIGPUAccessFlagBits::kAccelerationStructureRead);
+                queue.SerializeAccelerationStructures(serialization_sources, serialized_spans);
+                queue.AccelerationStructureBarrier(blas.Raw(),
+                    RHIPipelineStageFlagBits::kAccelerationStructureBuild,
+                    RHIPipelineStageFlagBits::kRayTracing | RHIPipelineStageFlagBits::kAccelerationStructureBuild,
+                    RHIGPUAccessFlagBits::kAccelerationStructureRead,
+                    RHIGPUAccessFlagBits::kAccelerationStructureRW);
+                queue.WaitForIdle();
+
+                auto restored_blas = RHI::Get().CreateAccelerationStructure(
+                    RHIAccelerationStructureType::kBottomLevel, blas->GetSize());
+                auto deserialize_staging = RHI::Get().CreateBuffer({serialization_size,
+                    RHIBufferUsageFlagBits::kStaging | RHIBufferUsageFlagBits::kShaderDeviceAddress});
+                std::memcpy(deserialize_staging->Map(), serialized_readback->Map(), serialization_size);
+                deserialize_staging->Unmap();
+                serialized_readback->Unmap();
+                RHIAccelerationStructure * deserialize_destinations[] = {restored_blas.Raw()};
+                RHIBufferSpan deserialize_sources[] = {deserialize_staging->GetSpan()};
+                queue.DeserializeAccelerationStructures(deserialize_destinations, deserialize_sources);
+                queue.AccelerationStructureBarrier(restored_blas.Raw(),
+                    RHIPipelineStageFlagBits::kAccelerationStructureBuild,
+                    RHIPipelineStageFlagBits::kRayTracing | RHIPipelineStageFlagBits::kAccelerationStructureBuild,
+                    RHIGPUAccessFlagBits::kAccelerationStructureWrite,
+                    RHIGPUAccessFlagBits::kAccelerationStructureRW);
+                queue.WaitForIdle();
+                blas = std::move(restored_blas);
 
                 // TLAS
                 auto tlas_sizes = RHI::Get().GetAccelerationStructureBuildSizes({

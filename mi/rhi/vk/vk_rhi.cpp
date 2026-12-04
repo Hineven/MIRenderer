@@ -918,6 +918,13 @@ TRef<RHIAccelerationStructure> VulkanRHI::CreateAccelerationStructure(
     return TRef<RHIAccelerationStructure>(as);
 }
 
+TRef<RHIAccelerationStructureSerializationQuery> VulkanRHI::CreateAccelerationStructureSerializationQuery(
+    uint32_t count) {
+    if (count == 0) return {};
+    return TRef<RHIAccelerationStructureSerializationQuery>(
+        new VulkanAccelerationStructureSerializationQuery(count));
+}
+
 RHIPartitionedTLASBuildSizes VulkanRHI::GetPartitionedTLASBuildSizes(
     const RHIPartitionedTLASInstancesInput& input) const {
     return VulkanQueryPartitionedTLASBuildSizes(input);

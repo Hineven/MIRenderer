@@ -90,6 +90,8 @@ public:
     // Create an acceleration structure with its final storage size.
     virtual TRef<RHIAccelerationStructure> CreateAccelerationStructure (
         RHIAccelerationStructureType type, size_t size) = 0;
+    virtual TRef<RHIAccelerationStructureSerializationQuery> CreateAccelerationStructureSerializationQuery (
+        uint32_t count) = 0;
 
     // Stateless PTLAS build-size query.
     virtual RHIPartitionedTLASBuildSizes GetPartitionedTLASBuildSizes (
@@ -122,6 +124,11 @@ public:
     // Returns a value per timestamp. If kNonBlocking is used, any timestamp not yet available MUST be returned as UINT64_MAX.
     virtual std::vector<uint64_t> QueryTimestamps (std::span<RHITimestamp*> timestamps,
         RHITimestampQueryMode mode) = 0;
+
+    // Availability query served by the RHI thread: the future is ready once the
+    // tasks queued before the call have run. Timestamps that have not completed
+    // read as UINT64_MAX. The caller keeps the timestamps alive until then.
+    virtual std::future<std::vector<uint64_t>> QueryTimestampsAsync (std::span<RHITimestamp*> timestamps) = 0;
 
     // Convenience overload: blocking query.
     FORCEINLINE std::vector<uint64_t> QueryTimestamps(std::span<RHITimestamp*> timestamps) {
@@ -171,6 +178,9 @@ public:
     // @return A future that will be set when all HOST operations are done and the next frame
     // is ready to be rendered.
     virtual std::future<void> AdvanceFrame (RHISyncPoint * sync_point = nullptr) ;
+
+    // Reports completion of a frame that has already ended through AdvanceFrame.
+    bool IsGraphicsFrameComplete (size_t frame_index) const;
 
     // The frame index of the entire RHI system
     // it is never decreased, and is increased by 1 every time AdvanceFrame is called.
@@ -256,6 +266,12 @@ protected:
     // and assign it to this pointer. It should also be manually deleted.
     RHIBindlessManager * bindless_manager_ {};
     size_t frame_index_ {0};
+    struct GraphicsFrameCheckpoint {
+        size_t frame_index;
+        RHIQueueCheckpoint checkpoint;
+    };
+    std::vector<GraphicsFrameCheckpoint> graphics_frame_checkpoints_ {};
+    size_t last_completed_graphics_frame_ = SIZE_MAX;
 
     std::unique_ptr<std::thread> rhi_thread_ {};
 

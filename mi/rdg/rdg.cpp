@@ -3,6 +3,7 @@
  * Author:  hineven
  * See LICENSE for licensing.
  */
+#include <chrono>
 #include <ranges>
 //#include <corecrt_io.h>
 #include <map>
@@ -39,6 +40,47 @@ bool RDG_IsInRDGExecution () {
     return is_rdg_executing;
 }
 
+namespace {
+
+std::span<RHITimestamp *> MarkerTimestamps(std::vector<RHITimestampRef> & marker_timestamps) {
+    return std::span<RHITimestamp *>(
+        reinterpret_cast<RHITimestamp **>(marker_timestamps.data()), marker_timestamps.size());
+}
+
+// Converts consecutive timestamp ticks into periods. The device counter wraps
+// at its valid bit count.
+void BuildTimePeriods(const std::vector<uint64_t> & ticks,
+                      const std::vector<RDGTimePeriod> & marker_periods,
+                      RHI & rhi,
+                      std::vector<RDGTimePeriod> & out_periods) {
+    uint64_t prev_time_ticks = ticks[0];
+
+    auto valid_bits = std::min(rhi.GetDeviceProperties().timestamp_valid_bits, 64u);
+    const uint64_t wrap_mod = (valid_bits == 64u) ? 0ull : (1ull << valid_bits);
+    const float device_timestamp_tick_period = rhi.GetDeviceProperties().timestamp_period;
+
+    const size_t n = ticks.size();
+    out_periods.clear();
+    out_periods.reserve(n - 1);
+    for (size_t i = 0; i < n - 1; i++) {
+        uint64_t time_ticks = ticks[i + 1];
+        uint64_t delta;
+        if (wrap_mod != 0ull && time_ticks < prev_time_ticks) {
+            delta = (wrap_mod - prev_time_ticks) + time_ticks;
+        } else {
+            delta = time_ticks - prev_time_ticks;
+        }
+        double duration = double(delta) * double(device_timestamp_tick_period) * 1e-9; // ns -> seconds
+        prev_time_ticks = time_ticks;
+
+        auto period = marker_periods[i];
+        period.duration = (float)duration;
+        out_periods.emplace_back(std::move(period));
+    }
+}
+
+} // namespace
+
 bool RDGProfilingContext::ResolveTimestampPeriods(std::vector<RDGTimePeriod> & out_periods,
     RHI & rhi,
     RHI::RHITimestampQueryMode mode) {
@@ -49,10 +91,7 @@ bool RDGProfilingContext::ResolveTimestampPeriods(std::vector<RDGTimePeriod> & o
         return true;
     }
 
-    auto marker_timestamp_results = rhi.QueryTimestamps(
-        std::span<RHITimestamp*>(reinterpret_cast<RHITimestamp **>(marker_timestamps_.data()), marker_timestamps_.size()),
-        mode
-    );
+    auto marker_timestamp_results = rhi.QueryTimestamps(MarkerTimestamps(marker_timestamps_), mode);
 
     if (mode == RHI::RHITimestampQueryMode::kNonBlocking) {
         for (auto v : marker_timestamp_results) {
@@ -63,35 +102,53 @@ bool RDGProfilingContext::ResolveTimestampPeriods(std::vector<RDGTimePeriod> & o
         }
     }
 
-    uint64_t prev_time_ticks = marker_timestamp_results[0];
-
-    auto valid_bits = std::min(rhi.GetDeviceProperties().timestamp_valid_bits, 64u);
-    const uint64_t wrap_mod = (valid_bits == 64u) ? 0ull : (1ull << valid_bits);
-    const float device_timestamp_tick_period = rhi.GetDeviceProperties().timestamp_period;
-
-    const size_t n = marker_timestamps_.size();
-    out_periods.reserve(n - 1);
-    for (size_t i = 0; i < n - 1; i++) {
-        uint64_t time_ticks = marker_timestamp_results[i + 1];
-        uint64_t delta;
-        if (wrap_mod != 0ull && time_ticks < prev_time_ticks) {
-            delta = (wrap_mod - prev_time_ticks) + time_ticks;
-        } else {
-            delta = time_ticks - prev_time_ticks;
-        }
-        double duration = double(delta) * double(device_timestamp_tick_period) * 1e-9; // ns -> seconds
-        prev_time_ticks = time_ticks;
-
-        auto period = marker_periods_[i];
-        period.duration = (float)duration;
-        out_periods.emplace_back(std::move(period));
-    }
+    BuildTimePeriods(marker_timestamp_results, marker_periods_, rhi, out_periods);
 
     return true;
 #else
     (void)out_periods;
     (void)rhi;
     (void)mode;
+    return false;
+#endif
+}
+
+void RDGProfilingContext::BeginResolveTimestamps(RHI & rhi) {
+#if MI_ENABLE_TIMESTAMP
+    if (marker_timestamps_.size() < 2) {
+        return;
+    }
+    timestamp_query_ = rhi.QueryTimestampsAsync(MarkerTimestamps(marker_timestamps_));
+#else
+    (void)rhi;
+#endif
+}
+
+bool RDGProfilingContext::FinishResolveTimestamps(std::vector<RDGTimePeriod> & out_periods, RHI & rhi) {
+#if MI_ENABLE_TIMESTAMP
+    out_periods.clear();
+
+    if (marker_timestamps_.size() < 2) {
+        return true;
+    }
+
+    if (!timestamp_query_.valid()
+        || timestamp_query_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+        return false;
+    }
+    const auto marker_timestamp_results = timestamp_query_.get();
+    for (auto v : marker_timestamp_results) {
+        if (v == UINT64_MAX) {
+            // Not ready yet.
+            return false;
+        }
+    }
+
+    BuildTimePeriods(marker_timestamp_results, marker_periods_, rhi, out_periods);
+
+    return true;
+#else
+    (void)rhi;
     return false;
 #endif
 }

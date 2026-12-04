@@ -58,7 +58,17 @@ std::future<void> RHI::AdvanceFrame(RHISyncPoint * sync_point) {
     auto & queue = GetGraphicsCommandQueue();
 
     // Translate and submit all commands, present the backbuffer, step to the next frame.
-    queue.FrameEnd(sync_point);
+    auto submission = queue.FrameEnd(sync_point);
+    graphics_frame_checkpoints_.push_back({frame_index_, submission.checkpoint});
+    for (const auto & frame : graphics_frame_checkpoints_) {
+        if (IsRHIQueueCheckpointComplete(frame.checkpoint)) {
+            last_completed_graphics_frame_ = last_completed_graphics_frame_ == SIZE_MAX
+                ? frame.frame_index : std::max(last_completed_graphics_frame_, frame.frame_index);
+        }
+    }
+    std::erase_if(graphics_frame_checkpoints_, [](const GraphicsFrameCheckpoint & frame) {
+        return IsRHIQueueCheckpointComplete(frame.checkpoint);
+    });
     // Swap allocators after the termination of this frame. No new commands shall be allocated with the old allocators.
     // The swapped out memory will last for about 1 frame more and silently be recycled
     queue.SwapAllocators();
@@ -78,6 +88,16 @@ std::future<void> RHI::AdvanceFrame(RHISyncPoint * sync_point) {
     // This marks the end of the frame for render thread
     frame_index_ ++;
     return EnqueueRHIThreadTask(std::move(lambda));
+}
+
+bool RHI::IsGraphicsFrameComplete(size_t frame_index) const {
+    if (last_completed_graphics_frame_ != SIZE_MAX && frame_index <= last_completed_graphics_frame_) {
+        return true;
+    }
+    const auto it = std::ranges::find_if(graphics_frame_checkpoints_, [&](const GraphicsFrameCheckpoint & frame) {
+        return frame.frame_index == frame_index;
+    });
+    return it != graphics_frame_checkpoints_.end() && IsRHIQueueCheckpointComplete(it->checkpoint);
 }
 
 void RHI::RecycleRHIResourcesPendingForDeletion_RHIThread(bool force) {

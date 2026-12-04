@@ -237,7 +237,7 @@ void RendererWorkPlot(const char* id, const std::vector<DebugFrameSample>& frame
 
 enum class ActivityKind : uint8_t {
     kNone,
-    kLfcResolve,
+    kLfcCutUpdate,
     kBlasBuild,
     kBlasCache,
     kPtlas,
@@ -256,11 +256,14 @@ std::string ActivityText(const DebugFrameSample& sample, ActivityKind kind) {
     switch (kind) {
     case ActivityKind::kNone:
         return {};
-    case ActivityKind::kLfcResolve:
-        return std::format("{} target visits, {} published visits, {} emitted nodes",
-                           widgets::FormatCount(cpu.giga_voxel_lfc_target_visits),
-                           widgets::FormatCount(cpu.giga_voxel_lfc_published_visits),
-                           widgets::FormatCount(cpu.giga_voxel_lfc_emitted_nodes));
+    case ActivityKind::kLfcCutUpdate:
+        return std::format("{} cut visits, {} merge candidates, {} splits ({} forced), {} merges ({} forced)",
+                           widgets::FormatCount(cpu.giga_voxel_lfc_cut_visits),
+                           widgets::FormatCount(cpu.giga_voxel_lfc_merge_candidates),
+                           widgets::FormatCount(cpu.giga_voxel_lfc_split_transactions),
+                           widgets::FormatCount(cpu.giga_voxel_lfc_forced_split_transactions),
+                           widgets::FormatCount(cpu.giga_voxel_lfc_merge_transactions),
+                           widgets::FormatCount(cpu.giga_voxel_lfc_forced_merge_transactions));
     case ActivityKind::kBlasBuild:
         return std::format("{} BLAS builds", widgets::FormatCount(cpu.giga_voxel_blas_build_count));
     case ActivityKind::kBlasCache:
@@ -312,26 +315,12 @@ void DebugUi::DrawRendererThreadProfile() {
          "Serialized BLAS downloads and host-cache restores."},
         {"LFC streaming", 4, ReadCpu<&CpuProfile::giga_voxel_lfc_streaming_ms>,
          ActivityKind::kNone, "LFC streaming, including its nested sections."},
-        {"prepare", 5, ReadCpu<&CpuProfile::giga_voxel_lfc_prepare_ms>, ActivityKind::kNone,
-         "Build the resolver input and node flags."},
-        {"resolve", 5, ReadCpu<&CpuProfile::giga_voxel_lfc_resolve_ms>, ActivityKind::kLfcResolve,
-         "Raster and ray-tracing LOD resolution."},
-        {"target", 6, ReadCpu<&CpuProfile::giga_voxel_lfc_target_ms>, ActivityKind::kNone,
-         "Target coverage traversal, nested in resolve."},
-        {"published", 6, ReadCpu<&CpuProfile::giga_voxel_lfc_published_ms>, ActivityKind::kNone,
-         "Published coverage traversal, nested in resolve."},
-        {"emit", 6, ReadCpu<&CpuProfile::giga_voxel_lfc_emit_ms>, ActivityKind::kNone,
-         "Resolve-output emission, nested in resolve."},
-        {"node pass", 5, ReadCpu<&CpuProfile::giga_voxel_lfc_node_pass_ms>, ActivityKind::kNone,
-         "Selection marks and generation requests, including their nested sections."},
-        {"marks", 6, ReadCpu<&CpuProfile::giga_voxel_lfc_marks_ms>, ActivityKind::kNone,
-         "Node-position mark propagation, nested in node pass."},
-        {"requests", 6, ReadCpu<&CpuProfile::giga_voxel_lfc_requests_ms>, ActivityKind::kNone,
-         "Generation-request emission, nested in node pass."},
+        {"cut update", 5, ReadCpu<&CpuProfile::giga_voxel_lfc_cut_update_ms>, ActivityKind::kLfcCutUpdate,
+         "Bounded raster and ray-tracing cut visits plus merge candidates."},
+        {"visibility", 5, ReadCpu<&CpuProfile::giga_voxel_lfc_visibility_ms>, ActivityKind::kNone,
+         "Published-cut visibility, drawable projection and requested-node streaming."},
         {"upload / budgets", 5, ReadCpu<&CpuProfile::giga_voxel_lfc_upload_ms>,
          ActivityKind::kNone, "Budget enforcement, eviction and upload dispatch."},
-        {"stats", 5, ReadCpu<&CpuProfile::giga_voxel_lfc_stats_ms>, ActivityKind::kNone,
-         "LFC streaming-statistics refresh."},
         {"BLAS build", 4, ReadCpu<&CpuProfile::giga_voxel_blas_build_ms>, ActivityKind::kBlasBuild,
          "Dirty chunk BLAS construction, including the detailed operations below."},
         {"size query", 5, ReadCpu<&CpuProfile::giga_voxel_blas_size_query_ms>, ActivityKind::kNone,

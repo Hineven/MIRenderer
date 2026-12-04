@@ -19,7 +19,7 @@ MACROMC_NAMESPACE_BEGIN
 
 inline constexpr uint8_t kLodMaxLevel = 12;
 inline constexpr uint8_t kLodFullHeightLevel = 6;
-inline constexpr uint32_t kLodSimplifierVersion = 4; // Used for database fingerprinting.
+inline constexpr uint32_t kLodSimplifierVersion = 5; // Used for database fingerprinting.
 
 // Child index packs its octant as bit 0 = X, bit 1 = Y, bit 2 = Z; child_mask
 // holds one such bit per child. Above kLodFullHeightLevel a parent no longer
@@ -81,6 +81,12 @@ public:
     // Full set of geometric children a level may have, from the same Y-split rule
     // as GetChildKey. Use instead of hard-coding 0xFF / 0x33.
     static uint32_t GetFullChildMask(uint8_t level);
+    // Whether a node of `level` touches a neighbour in `direction` (0..5: -X,
+    // +X, -Y, +Y, -Z, +Z). From the full-height level on a node spans the whole
+    // world column and has none above or below.
+    static bool HasContactDirection(uint8_t level, uint32_t direction) {
+        return level < kLodFullHeightLevel || direction < 2 || direction > 3;
+    }
 };
 
 struct LodNodeData {
@@ -92,6 +98,12 @@ struct LodNodeData {
     // requesting or registering them. Valid bits: LodHierarchy::GetFullChildMask.
     // Provisional nodes conservatively set the full mask (no per-child occupancy).
     uint32_t child_mask = 0;
+    // Bit i marks child i of child_mask as solid throughout: it holds no air
+    // cell, so a mesh of the child shows nothing from inside it. Whether the
+    // child shows anything then depends on the air across the parent's side next
+    // to it (LodSimplifier::SelectMeshChildren). Set by BuildParent; 0 for
+    // provisional data.
+    uint32_t solid_child_mask = 0;
     LodSourceKind source_kind = LodSourceKind::kChunkDerived;
     uint64_t source_revision = 0;
     uint64_t source_fingerprint = 0;
@@ -113,6 +125,16 @@ public:
     // positive Y/Z/X corner. The current opaque-only merge gives every non-air
     // block equal opacity, so upper surface blocks win over buried blocks.
     static LodNodeData BuildParent(LodNodeKey parent, std::span<const LodNodeData> children);
+
+    // The children of `parent` that a mesh can show, as a subset of
+    // `child_mask`. A child that holds air has a face of its own. One that is
+    // solid throughout (solid_child_mask) has a face only where the region
+    // across the parent's side next to it holds air: `contacts[d]` is the
+    // boundary mask of the neighbour in direction d, on its face d, the one
+    // that looks back at the parent. A null entry, or one whose face is not
+    // valid, keeps every child of that side: the contact is unknown.
+    static uint32_t SelectMeshChildren(LodNodeKey parent, uint32_t child_mask, uint32_t solid_child_mask,
+                                        const std::array<const LodBoundaryAirMask *, 6> & contacts);
 
     // Face mask of the final `parent` on `face`, folded from the children that
     // lie on that face. This is the fold BuildParent applies, so the result

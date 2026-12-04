@@ -21,6 +21,14 @@
 * 2026-11-27 光栅请求的 final 限制在 4 km 内（`LFCGenerationService::Config::raster_final_distance`）。只有光栅原因的请求在 4 km 外拿 provisional 和存档里已有的 final；RT 请求不限距离。已经展开的子树在请求还在时跑完，因为只有归约出的 final 节点进存档，叶子块不进。相机把节点带进 4 km 时它会被重新规划。出生点一次热启动的读数：4 km 内光栅专属节点 3633 个全部是 final，4 km 外 956 个 provisional、159 个 final、264 个没有服务信息（没有查是什么）。
 * 2026-11-27 `Expand` 时子节点已经全部是 final 的，父节点会被标脏。原来这时没有任何路径去排 Reduce；请求在 60 tick 的退休宽限内来回变化时会卡住。这个缺口没有单独复现过。
 * 2026-11-27 修了 PTLAS 写入记录的 512 KB 暂存上限（原来取自 RDG builder 的线性分配器，每条 104 字节，最多 5041 个实例；现在放在渲染函数里的 vector）。超过 5041 个实例的机位没有重新跑过。
+* 2026-12-04 cut 规模和 cut 维护的每帧开销（未提交）。cut 指已发布的覆盖节点集。`slow_gigavoxel_visibility` 机位（1920×1080）改动前 raster cut 有 39,802 个节点，其中 26,893 个的网格是空的，RT cut 有 9,824 个。空网格节点来自 macromc 的判定：体素里有实体格子就登记为非空，而 `LodSimplifier` 会去掉内部面，地下实心节点因此网格为空又留在 cut 里。改动分两侧：
+  * macromc 侧，拓扑按可渲染几何算。`non_empty` 改为「自己有面」或「子掩码非空」。`BuildParent` 记录 `solid_child_mask`（内部没有空气格子的子节点）。`SelectMeshChildren` 用父节点六个方向的接触掩码判断全实体子节点在父节点边界上有没有面，没有面的不进 `child_mask`；接触至少是 `kNeighbour` 才算真值，provisional 节点保留完整子掩码。归约时判一次，每次网格任务再判一次。`solid_child_mask` 随 `child_mask` 的高字节存档，`kLodSimplifierVersion` 提到 5，旧的 LOD 归档记录会失效并重新生成。
+  * 渲染器侧，登记为空的子节点不进 cut；网格为空且列出的子节点全部登记为空的节点离开 cut，内容出现时从最上层带标记的祖先重新进 cut。cut 节点的驻留、视锥可见性和统计改到环形队列的访问和脏节点循环里维护，删掉了每帧对 raster 和 RT 两个 domain 的整表扫描。`max_cut_visits_per_frame` 是每个 domain 每帧访问 cut 节点的上限，实现时取 5000，同一天为了帧率更稳降到 1000；下面两组读数都是 5000 时取的，1000 下的帧时间没有重测。`set_gigavoxel_lfc_budgets` 的 `max_cut_visits` 可以改。顺带修了 `RegisterLFCNode` 的一处问题：节点在空和非空之间切换时会生成第二条记录，旧记录的状态留在原处。
+  * device 预算的驱逐改成增量列表（同一天）。可驱逐节点指有 device payload、既不在 cut 里也没被请求的节点，它们放在一个无序稠密数组里，位置记在节点记录上。payload 的出现和消失只经过 `PublishDevicePayload` 和 `RetireDevicePayload` 两处，LFC 节点的 `residency_required` 每次写入后都调一次 `SyncLFCEvictable`，列表靠这些点保持准确。必需的上传在预算下放不下时从这个列表驱逐，超预算时也从同一个列表驱逐，两条路径共用每帧上限 `max_device_evictions_per_frame`（默认 256，`set_gigavoxel_lfc_budgets` 的 `max_device_evictions` 可以改）。受害者取轮转样本（16 个）里离相机最远的一个，不再做全量扫描和排序。统计加了 `evictable_nodes` 和 `device_evictions`。回归用例 `LFCDeviceEviction*`：预算刚好满时上传自己腾位置、没有可驱逐节点时等待、每帧上限、超预算时必需节点不被驱逐、节点移除时离开列表，每一步用 `CountLFCEvictableMismatches` 对照全量扫描。
+  * 驱逐改动的实测（各一次运行，机器共享）。同一轮巡游后 `slow_gigavoxel_visibility` 在 17 到 24 s 收敛到空洞 0/0，驻留 2047.9 MB，贴着上限；改动前同一路径停在 13 个空洞。稳定后 240 帧里 `giga_voxel_lfc_upload_ms` 的 p99 是 0，驱逐和平时的列表维护不占帧时间；`frame_ms` 的 p50 约 20、p99 在 33 到 51 之间，改动前巡游后同一机位的一次读数是 p50 18.1、p99 22.7，两者的差异没有归因。把预算一次调低 300 MB 做压测：每帧驱逐约 256 个节点时，驱逐本身占 1.4 到 4.5 ms，这些帧的帧时间在 27 到 43 ms 之间。
+  * 一次运行（冷启动，稳定 401 s 后取 240 帧，机器共享）：raster cut 11,208（空网格 3,319，provisional 4,137），RT cut 4,174；可见节点 raster 1,743、RT 2,161，改动前是 1,755 和 2,077；空洞 0/0。`giga_voxel_lfc_cut_update_ms` mean 3.92 / p50 3.88 / p99 5.22 / max 5.75（每帧 9,174 次访问），`giga_voxel_lfc_visibility_ms` 0.003，`renderer_total_ms` mean 7.09 / p99 9.71，`frame_ms` mean 10.17 / p50 10.2 / p99 12.53 / max 13.06。改动前这个机位的耗时没有存下来。
+  * cut_update 的耗时随访问数线性增长：预算 2000 时 2.06 ms（4,000 次），50000 时 6.34 ms（15,382 次，等于整个 cut）。遮挡查询开关对这个耗时没有影响（每帧约 1,000 次查询，0 个被遮挡）。
+  * 回归用例：`lod_test` 三个（`solid_child_mask`、`SelectMeshChildren` 的侧面接触和全高以上的竖向接触），`test_giga_voxel_streaming` 的滚动维护（预算 1）、已知空子节点、空子树三个场景。
 * 待细想（2026-11-27）：BLAS 做成不透明的数据块，由渲染器交给 macromc 缓存。缓存职责在 macromc 侧，现在还没有内存内的缓存；原计划里 BLAS 在渲染器侧也有 cache。渲染器侧的 BLAS cache 和 async compute 构建排在这之后。
 * 未解决：
   * 原点的占位橡树在真实世界里看不到：原点地面在 y=464，水面到 y=500，树在水下约 36 m。真实存档在原点周围已经有 250 个精确区块，是加树之前生成的，生成器身份没有变，这些区块不会重新生成。要在原点看到树，得重新生成这些区块或者重置存档。
@@ -46,6 +54,11 @@
   * 修复后的冷启动生成量没有和带 bug 的基线（89 秒 218 万个叶子块）对比过；连续移动、传送时 4 km 边界两侧的表现没有验收。
   * 离原点约 10 km 以外出现疑似 SSRT 精度不足和几何接缝的问题（2026-11-27 观察，未定位）。之后调试限制在原点 5 km 以内，远机位不作为这轮渲染验收的机位。
   * 2026-11-27 的几项改动之后没有重测的条目：上文「热启动 2 秒时有 880 个 LOD 节点」和「前 12 秒仍生成 26.7 万个叶子块」两组数字。
+  * cut 里还剩 3,319 个空网格节点（2026-12-04，`slow_gigavoxel_visibility`，按层级：L1 887、L2 1,070、L3 167、L4 748、L5 447）。L4 和 L5 的那些是 provisional 节点，子掩码完整，判定不了为空。L1 和 L2 的那些是 final 节点，按之前的分析停在了「自己这一级为空、父节点还想细分、子节点没被请求」的状态，没有逐个核对过。
+  * host 预算的驱逐还是原来的写法：超过 `host_budget_bytes` 时每帧全量扫描 `lfc_host_payload_keys_` 并排序。device 侧改成增量列表时没有动它，它也没有「必需的 host 载入放不下」这个触发条件。这次的运行里 host 用量约 573 MB，离上限还远，没有触发过。
+  * 驱逐压测的第一次运行里出现过两帧 124 和 144 ms（预算一次调低 300 MB，当时上限是 1024），其中驱逐自身只占 7 ms；上限改成 128 和 1024 的后两次压测没有复现。来源没有定位。
+  * `slow_gigavoxel_visibility` 单独冷启动的那次运行里，`pending_requests` 从 350 s 到 397 s 一直是 1，没有伴随空洞。是哪个节点的请求、为什么挂着，没有查。
+  * 测量脚本每 2 s 轮询一次 `get_gigavoxel_lfc_stats`，各机位稳定后最近 120 帧里的最慢帧是 282 到 554 ms（`home` 322.9、`underground` 304.3、`bug_3` 287.0、`bug_far_camera` 554.3、`low_frame_rate` 442.3、`slow_gigavoxel_visibility` 281.6，各一次运行）。这些帧来自 RPC 处理还是机位切换，没有区分。
 
 ### RT 与光栅覆盖统一的开销（2026-11-27 分析，没有改产品代码）
 

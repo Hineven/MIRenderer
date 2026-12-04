@@ -7,6 +7,7 @@
 #ifndef RDG_H
 #define RDG_H
 
+#include <future>
 #include <map>
 #include "rdg_base.h"
 #include "rdg_resource.h"
@@ -38,6 +39,15 @@ public:
         RHI & rhi,
         RHI::RHITimestampQueryMode mode);
 
+    // Two-step non-blocking resolve. The query is served by the RHI thread after
+    // the tasks queued before the call, so a query issued at the end of a frame
+    // is complete after the next frame-overlap wait without a host-side wait.
+    // The context keeps its timestamps alive until FinishResolveTimestamps
+    // returns true.
+    void BeginResolveTimestamps(RHI & rhi);
+    // Returns false while the query is pending or a timestamp is not ready.
+    bool FinishResolveTimestamps(std::vector<RDGTimePeriod> & out_periods, RHI & rhi);
+
     FORCEINLINE bool IsValid() const { return !marker_timestamps_.empty(); }
 
 private:
@@ -45,6 +55,7 @@ private:
 
     std::vector<RHITimestampRef> marker_timestamps_;
     std::vector<RDGTimePeriod> marker_periods_;
+    std::future<std::vector<uint64_t>> timestamp_query_;
 };
 
 typedef TRef<RDGProfilingContext> RDGProfilingContextRef;

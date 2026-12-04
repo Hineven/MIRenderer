@@ -10,6 +10,9 @@ set(SOURCES
         mi_static_mesh.cpp
         mi_volume_grid.cpp
         mi_giga_voxel.cpp
+        mi_giga_voxel_cache.cpp
+        mi_giga_voxel_blas_cache.cpp
+        mi_giga_voxel_coverage.cpp
         mi_giga_voxel_streaming.cpp
         mi_giga_voxel_lod.cpp
         mi_giga_voxel_lod_streaming.cpp

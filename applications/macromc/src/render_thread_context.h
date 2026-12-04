@@ -94,8 +94,9 @@ struct RenderFrameTiming {
 };
 
 // One scene frame of the render loop, with its own times instead of averages,
-// for the frame-time plot of the debug UI. An isolated frame after a pause uses
-// its busy time as `frame_ms` because it has no start-to-start interval.
+// for the frame-time plot of the debug UI. `frame_ms` is the start-to-start
+// interval of the frame, which the next frame finalizes; until then, and for an
+// isolated frame after a pause, the busy time stands in.
 // `gpu_ms` stays negative until the GPU time is resolved after a later
 // frame-overlap wait.
 struct RenderFrameSample {
@@ -257,15 +258,18 @@ private:
     RenderFrameTiming frame_timing_;
     FrameClock::time_point last_scene_frame_start_ {};
     bool previous_tick_rendered_ = false;
-    // The timestamps of the frame just recorded, and those of the frame
-    // before it, which are read after the next frame-overlap wait.
+    // The timestamps of the frame just recorded; those of the frame before it,
+    // whose GPU work the next frame-overlap wait completes; and those whose
+    // query is in flight on the RHI thread, harvested one frame later.
     mi::TRef<mi::RDGProfilingContext> frame_profiling_;
     mi::TRef<mi::RDGProfilingContext> previous_profiling_;
+    mi::TRef<mi::RDGProfilingContext> pending_profiling_;
     // GPU time between consecutive timestamps of the last resolved graph.
     std::vector<mi::RDGTimePeriod> last_gpu_periods_;
     // The render tick (see render_tick_) each profiling context belongs to.
     uint64_t frame_profiling_tick_ = 0;
     uint64_t previous_profiling_tick_ = 0;
+    uint64_t pending_profiling_tick_ = 0;
     mi::RendererViewCpuProfile frame_renderer_cpu_ {};
     // Counts the calls of TickRender. It indexes the frame history.
     uint64_t render_tick_ = 0;

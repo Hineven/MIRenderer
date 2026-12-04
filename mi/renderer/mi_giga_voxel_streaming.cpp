@@ -40,23 +40,48 @@ private:
 
 } // namespace
 
-size_t GigaVoxelHostMesh::GetSourceBytes() const {
-    return subchunk_vertex_offsets.size() * sizeof(uint32_t)
-        + subchunk_index_offsets.size() * sizeof(uint32_t)
-        + subchunk_metadata.size() * sizeof(GigaVoxelSubchunkMetadata)
-        + vertices.size() * sizeof(GigaVoxelVertex)
-        + indices.size() * sizeof(uint32_t)
-        + triangle_materials.size() * sizeof(uint32_t);
-}
-
 bool GigaVoxel::HasPendingStreaming() const {
     for (const auto & [id, record] : chunk_records_) {
         if (record.pending) return true;
-        if (!record.host.IsEmpty() && record.residency_required
-            && (!record.current || record.current->revision != record.host.revision))
+        if (!record.Host().IsEmpty() && record.residency_required
+            && (!record.current || record.current->revision != record.Host().revision))
             return true;
     }
     return HasPendingLFCStreaming();
+}
+
+GigaVoxel::ChunkRecord & GigaVoxel::EmplaceChunkRecord(GigaVoxelChunkId id) {
+    auto [it, inserted] = chunk_records_.try_emplace(id);
+    if (inserted) {
+        it->second.cache_entry = host_cache_.Acquire(GigaVoxelHostCacheKey::Exact(id));
+        it->second.host_revision_counter = it->second.Host().revision;
+    }
+    return it->second;
+}
+
+void GigaVoxel::OnHostMeshChanged(ChunkRecord & record) {
+    auto & entry = *record.cache_entry;
+    entry.serialized_blas = std::vector<std::byte> {};
+    entry.blas_mesh_revision = 0;
+    entry.blas_storage_size = 0;
+    entry.blas_download_dirty = ray_traced_ && host_cache_.IsEnabled();
+    host_cache_.RefreshAccounting(entry);
+    host_cache_.Touch(entry);
+}
+
+void GigaVoxel::SetHostCacheConfig(const GigaVoxelHostCacheConfig & config) {
+    host_cache_.SetConfig(config);
+    if (!config.enabled) return;
+    const auto admit = [this](ChunkRecord & record) {
+        host_cache_.Admit(record.cache_entry);
+        if (ray_traced_ && record.cache_entry && !record.cache_entry->HasReadyBLAS()) {
+            record.cache_entry->blas_download_dirty = true;
+            if (record.current && record.current->blas) QueueBLASDownload(record, record.current->blas.Raw());
+        }
+    };
+    for (auto & [id, record] : chunk_records_) admit(record);
+    for (auto & [key, node] : lfc_nodes_) admit(node.stream);
+    for (auto & [key, node] : lfc_empty_nodes_) admit(node.stream);
 }
 
 GigaVoxel::ChunkRecord * GigaVoxel::FindChunkRecord(GigaVoxelChunkId id) {
@@ -111,17 +136,24 @@ std::pair<GigaVoxel::LFCNodeRecord &, bool> GigaVoxel::EmplaceLFCNode(GigaVoxelL
     auto & nodes = empty ? lfc_empty_nodes_ : lfc_nodes_;
     nodes.emplace_back();
     nodes.back().first = key;
+    nodes.back().second.stream.cache_entry = host_cache_.Acquire(GigaVoxelHostCacheKey::LFC(key));
+    nodes.back().second.stream.host_revision_counter = nodes.back().second.stream.Host().revision;
     positions.emplace(key, static_cast<uint32_t>(nodes.size() - 1));
     if (empty) ++lfc_empty_by_level_[key.level];
     return {nodes.back().second, true};
 }
 
 void GigaVoxel::EraseLFCNodeAt(LFCTable & nodes, LFCPositions & positions, uint32_t index) {
-    positions.erase(nodes[index].first);
+    const auto erased_key = nodes[index].first;
+    lfc_coverage_[0].ClearBinding(erased_key);
+    lfc_coverage_[1].ClearBinding(erased_key);
+    positions.erase(erased_key);
     const uint32_t last = static_cast<uint32_t>(nodes.size() - 1);
     if (index != last) {
         nodes[index] = std::move(nodes[last]);
         positions[nodes[index].first] = index;
+        lfc_coverage_[0].ClearBinding(nodes[index].first);
+        lfc_coverage_[1].ClearBinding(nodes[index].first);
     }
     nodes.pop_back();
 }
@@ -169,15 +201,8 @@ void GigaVoxel::RefreshParentEmptyChildMask(GigaVoxelLFCNodeKey key) {
 }
 
 void GigaVoxel::CancelLFCNodeRequest(LFCNodeRecord & node, GigaVoxelLFCNodeKey key) {
-    // The same change the streaming tick reports for a node that stops being listed.
-    const uint32_t sent_reasons = node.request_listed ? node.request_reasons.flags : 0u;
-    if (sent_reasons != 0u || node.request_payload_pending) {
-        lfc_request_outbox_[key] = GigaVoxelLFCRequest{key, node.request_revision, node.request_priority,
-            GigaVoxelLFCRequestReasonFlags {}, false};
-    }
-    node.request_listed = false;
-    node.request_reasons = {};
-    node.request_payload_pending = false;
+    SetCoverageRequest(key, false, false, 0.0f, &node, true);
+    SetCoverageRequest(key, true, false, 0.0f, &node, true);
 }
 
 int32_t GigaVoxel::GetLFCLevel(GigaVoxelChunkId id) const {
@@ -242,10 +267,10 @@ GigaVoxelChunkDebugInfo GigaVoxel::GetChunkDebugInfo(GigaVoxelChunkId id) const 
     info.device_empty = lfc_node && lfc_node->current_mesh_valid && lfc_node->current_mesh_empty;
     info.stream_state = record->stream_state;
     info.generation = record->generation;
-    info.host_revision = record->host.revision;
-    info.local_aabb = record->current ? record->current->local_aabb : record->host.local_aabb;
+    info.host_revision = record->Host().revision;
+    info.local_aabb = record->current ? record->current->local_aabb : record->Host().local_aabb;
     info.distance_to_camera = record->distance_to_camera;
-    info.host_valid = lfc_node ? lfc_node->host_mesh_valid : !record->host.IsEmpty();
+    info.host_valid = lfc_node ? lfc_node->host_mesh_valid : !record->Host().IsEmpty();
     info.residency_required = record->residency_required;
     info.representation = record->target_representation;
     if (const auto partition = chunk_partitions_.find(id); partition != chunk_partitions_.end()) {
@@ -263,11 +288,16 @@ GigaVoxelChunkDebugInfo GigaVoxel::GetChunkDebugInfo(GigaVoxelChunkId id) const 
     return info;
 }
 
-GigaVoxelUpdateResult GigaVoxel::StartChunkUpload(GigaVoxelChunkId, ChunkRecord & record) {
-    if (record.pending || record.host.IsEmpty()) return GigaVoxelUpdateResult::kStreamingBusy;
+GigaVoxelUpdateResult GigaVoxel::StartChunkUpload([[maybe_unused]] GigaVoxelChunkId id, ChunkRecord & record) {
+    if (record.pending || record.Host().IsEmpty()) return GigaVoxelUpdateResult::kStreamingBusy;
+    // A ready cache payload waits for the next restore budget instead of
+    // falling back to another BLAS build.
+    if (CheckBLASRestore(record) == BLASRestoreStatus::kDeferred) {
+        return GigaVoxelUpdateResult::kStreamingBusy;
+    }
     auto * allocator = Renderer::Get().GetDeviceAllocator();
     auto * heap = GetGlobalGeometryHeap();
-    const auto & host = record.host;
+    const auto & host = record.Host();
 
     TRef<DevicePayload> payload(new DevicePayload());
     payload->revision = host.revision;
@@ -373,10 +403,15 @@ GigaVoxelUpdateResult GigaVoxel::StartChunkUpload(GigaVoxelChunkId, ChunkRecord 
     }
     request->AddLifetimeGuard(payload.Raw());
     request->AddLifetimeGuard(TRef<RefCounted<>>(new StreamingUploadSession(allocator)));
+    TryRestoreBLAS(record, *payload);
     record.pending = std::move(payload);
     record.upload = std::move(request);
     record.pending_generation = record.generation;
     record.stream_state = GigaVoxelDeviceStreamState::kUploading;
+    if (FindLFCNode(id)) {
+        const auto key = lfc_id_to_key_.find(id);
+        if (key != lfc_id_to_key_.end()) SyncLFCNodeStats(key->second);
+    }
     ++streaming_stats_.uploads_started;
     return GigaVoxelUpdateResult::kSuccess;
 }
@@ -384,9 +419,8 @@ GigaVoxelUpdateResult GigaVoxel::StartChunkUpload(GigaVoxelChunkId, ChunkRecord 
 void GigaVoxel::RetireDevicePayload(GigaVoxelChunkId id, ChunkRecord & record) {
     auto * lfc_node = FindLFCNode(id);
     if (!record.current && (!lfc_node || !lfc_node->current_mesh_valid)) return;
-    ++lfc_plan_input_revision_;
     MarkRTInstanceDirty(id);
-    MarkRasterDrawDirty(id);
+    if (IsChunkRasterVisible(id) || IsChunkRTVisible(id)) MarkRasterDrawDirty(id);
     chunk_blas_dirty_.erase(id);
     // The handle leaving the index is hot only while its chunk is.
     {
@@ -406,9 +440,25 @@ void GigaVoxel::RetireDevicePayload(GigaVoxelChunkId id, ChunkRecord & record) {
     }
     record.stream_state = record.pending ? GigaVoxelDeviceStreamState::kEvicting
                                          : GigaVoxelDeviceStreamState::kHostOnly;
+    if (lfc_node) {
+        const auto key = lfc_id_to_key_.find(id);
+        if (key != lfc_id_to_key_.end()) {
+            lfc_device_payload_keys_.erase(key->second);
+            SyncLFCEvictable(key->second, *lfc_node);
+        }
+    }
     aabb_dirty_ = true;
-    if (!lfc_node) BumpInstancesRevision();
-    else if (IsChunkRTVisible(id)) ++lfc_rt_instances_revision_;
+    if (!lfc_node) {
+        SyncExactLFCCoverage(id);
+        BumpInstancesRevision();
+    } else {
+        lfc_debug_selection_dirty_ = true;
+        if (const auto key = lfc_id_to_key_.find(id); key != lfc_id_to_key_.end()) {
+            SyncLFCNodeStats(key->second);
+        }
+        if (IsChunkRTVisible(id)) ++lfc_rt_instances_revision_;
+    }
+    SyncPayloadBounds(id);
     SetDirty();
 }
 
@@ -441,14 +491,31 @@ void GigaVoxel::PublishDevicePayload(
     }
     record.stream_state = record.pending ? GigaVoxelDeviceStreamState::kUploading
                                          : GigaVoxelDeviceStreamState::kResident;
-    ++lfc_plan_input_revision_;
+    if (lfc_node) {
+        const auto key = lfc_id_to_key_.find(id);
+        if (key != lfc_id_to_key_.end()) {
+            lfc_device_payload_keys_.insert(key->second);
+            SyncLFCEvictable(key->second, *lfc_node);
+        }
+    }
     MarkRTInstanceDirty(id);
-    chunk_blas_dirty_.insert(id);
+    if (!record.current->blas) {
+        chunk_blas_dirty_.insert(id);
+    }
     aabb_dirty_ = true;
     ++streaming_stats_.uploads_published;
-    if (!lfc_node) BumpInstancesRevision();
-    else if (IsChunkRTVisible(id)) ++lfc_rt_instances_revision_;
-    MarkRasterDrawDirty(id);
+    if (!lfc_node) {
+        SyncExactLFCCoverage(id);
+        BumpInstancesRevision();
+    } else {
+        lfc_debug_selection_dirty_ = true;
+        if (const auto key = lfc_id_to_key_.find(id); key != lfc_id_to_key_.end()) {
+            SyncLFCNodeStats(key->second);
+        }
+        if (IsChunkRTVisible(id)) ++lfc_rt_instances_revision_;
+    }
+    if (IsChunkRasterVisible(id) || IsChunkRTVisible(id)) MarkRasterDrawDirty(id);
+    SyncPayloadBounds(id);
     SetDirty();
 }
 
@@ -476,7 +543,7 @@ void GigaVoxel::UpdateStreamingStats() {
     stats.resident_vc_chunks = stats.resident_tfc_chunks = 0;
     stats.host_bytes = stats.resident_bytes = stats.pending_bytes = 0;
     for (const auto & [id, record] : chunk_records_) {
-        stats.host_bytes += record.host.GetSourceBytes();
+        stats.host_bytes += record.Host().GetSourceBytes();
         switch (record.stream_state) {
             case GigaVoxelDeviceStreamState::kHostOnly: ++stats.host_only_chunks; break;
             case GigaVoxelDeviceStreamState::kUploading: ++stats.uploading_chunks; break;
@@ -499,24 +566,24 @@ void GigaVoxel::ReplaceHostSubchunk(
     const std::vector<uint32_t> & indices,
     const std::vector<uint32_t> & triangle_materials) {
     GigaVoxelHostMesh updated;
-    updated.revision = record.host.revision + 1;
+    updated.revision = record.NextHostRevision();
     updated.local_aabb = AABB::Empty();
     for (uint32_t index = 0; index < GIGA_VOXEL_MAX_SUBCHUNKS_PER_CHUNK; ++index) {
-        const auto old = std::find_if(record.host.subchunk_metadata.begin(),
-            record.host.subchunk_metadata.end(), [index](const auto & value) {
+        const auto old = std::find_if(record.Host().subchunk_metadata.begin(),
+            record.Host().subchunk_metadata.end(), [index](const auto & value) {
                 return value.subchunk_index == index;
             });
         const bool replace = index == subchunk_index;
-        if (!replace && old == record.host.subchunk_metadata.end()) continue;
+        if (!replace && old == record.Host().subchunk_metadata.end()) continue;
 
-        const uint32_t old_index = old == record.host.subchunk_metadata.end() ? 0
-            : static_cast<uint32_t>(old - record.host.subchunk_metadata.begin());
-        const uint32_t old_v_offset = replace ? 0 : record.host.subchunk_vertex_offsets[old_index];
-        const uint32_t old_i_offset = replace ? 0 : record.host.subchunk_index_offsets[old_index];
-        const uint32_t old_v_offset_end = replace ? 0 : old_index + 1 < record.host.subchunk_metadata.size()
-            ? record.host.subchunk_vertex_offsets[old_index + 1] : static_cast<uint32_t>(record.host.vertices.size());
-        const uint32_t old_i_offset_end = replace ? 0 : old_index + 1 < record.host.subchunk_metadata.size()
-            ? record.host.subchunk_index_offsets[old_index + 1] : static_cast<uint32_t>(record.host.indices.size());
+        const uint32_t old_index = old == record.Host().subchunk_metadata.end() ? 0
+            : static_cast<uint32_t>(old - record.Host().subchunk_metadata.begin());
+        const uint32_t old_v_offset = replace ? 0 : record.Host().subchunk_vertex_offsets[old_index];
+        const uint32_t old_i_offset = replace ? 0 : record.Host().subchunk_index_offsets[old_index];
+        const uint32_t old_v_offset_end = replace ? 0 : old_index + 1 < record.Host().subchunk_metadata.size()
+            ? record.Host().subchunk_vertex_offsets[old_index + 1] : static_cast<uint32_t>(record.Host().vertices.size());
+        const uint32_t old_i_offset_end = replace ? 0 : old_index + 1 < record.Host().subchunk_metadata.size()
+            ? record.Host().subchunk_index_offsets[old_index + 1] : static_cast<uint32_t>(record.Host().indices.size());
         const uint32_t v_count = replace ? static_cast<uint32_t>(vertices.size()) : old_v_offset_end - old_v_offset;
         const uint32_t i_count = replace ? static_cast<uint32_t>(indices.size()) : old_i_offset_end - old_i_offset;
 
@@ -529,34 +596,38 @@ void GigaVoxel::ReplaceHostSubchunk(
             updated.triangle_materials.insert(updated.triangle_materials.end(),
                 triangle_materials.begin(), triangle_materials.end());
         } else {
-            updated.vertices.insert(updated.vertices.end(), record.host.vertices.begin() + old_v_offset,
-                record.host.vertices.begin() + old_v_offset + v_count);
-            updated.indices.insert(updated.indices.end(), record.host.indices.begin() + old_i_offset,
-                record.host.indices.begin() + old_i_offset + i_count);
+            updated.vertices.insert(updated.vertices.end(), record.Host().vertices.begin() + old_v_offset,
+                record.Host().vertices.begin() + old_v_offset + v_count);
+            updated.indices.insert(updated.indices.end(), record.Host().indices.begin() + old_i_offset,
+                record.Host().indices.begin() + old_i_offset + i_count);
             updated.triangle_materials.insert(updated.triangle_materials.end(),
-                record.host.triangle_materials.begin() + old_i_offset / 3,
-                record.host.triangle_materials.begin() + old_i_offset / 3 + i_count / 3);
+                record.Host().triangle_materials.begin() + old_i_offset / 3,
+                record.Host().triangle_materials.begin() + old_i_offset / 3 + i_count / 3);
         }
         const uint32_t first = static_cast<uint32_t>(updated.vertices.size()) - v_count;
         for (uint32_t i = first; i < updated.vertices.size(); ++i)
             updated.local_aabb.Encapsulate(updated.vertices[i].position);
     }
-    record.host = std::move(updated);
+    record.Host() = std::move(updated);
+    OnHostMeshChanged(record);
     ++record.generation;
     if (record.current) {
-        record.current->revision = record.host.revision;
-        record.current->local_aabb = record.host.local_aabb;
+        record.current->revision = record.Host().revision;
+        record.current->local_aabb = record.Host().local_aabb;
     }
     aabb_dirty_ = true;
 }
 
-void GigaVoxel::TickChunkStreaming(const glm::vec3 & camera_position, const Transform & instance_transform) {
+void GigaVoxel::TickChunkStreaming(const glm::vec3 & camera_position, const Transform & instance_transform,
+                                   RendererViewCpuProfile * cpu_profile) {
     const uint64_t frame = RHI::Get().GetFrameIndex();
     if (last_streaming_tick_frame_ == frame) return;
     last_streaming_tick_frame_ = frame;
+    TickBLASCache(cpu_profile);
     streaming_stats_.uploads_started = 0;
     streaming_stats_.uploads_published = 0;
     streaming_stats_.chunks_evicted = 0;
+    host_cache_.TrimToBudget();
 
     const glm::vec3 half_chunk(kGigaVoxelChunkSizeX * 0.5f,
         kGigaVoxelChunkSizeY * 0.5f, kGigaVoxelChunkSizeZ * 0.5f);
@@ -580,7 +651,7 @@ void GigaVoxel::TickChunkStreaming(const glm::vec3 & camera_position, const Tran
                 record.target_representation = GigaVoxelChunkRepresentation::kVC;
             }
 
-            if (record.host.IsEmpty()) {
+            if (record.Host().IsEmpty()) {
                 record.residency_required = false;
             } else if (record.target_representation == GigaVoxelChunkRepresentation::kVC) {
                 record.residency_required = true;
@@ -591,7 +662,7 @@ void GigaVoxel::TickChunkStreaming(const glm::vec3 & camera_position, const Tran
                 record.residency_required = record.distance_to_camera <= streaming_config_.tfc_distance;
             }
         } else {
-            record.residency_required = !record.host.IsEmpty();
+            record.residency_required = !record.Host().IsEmpty();
         }
 
         if (record.current) {
@@ -613,7 +684,7 @@ void GigaVoxel::TickChunkStreaming(const glm::vec3 & camera_position, const Tran
             EvictDevice(id, record);
 
         // A finished upload publishes, up to the per-frame limit. A stale one is dropped.
-        if (record.pending && record.upload && record.upload->IsReady()) {
+        if (record.pending && IsChunkUploadComplete(record)) {
             if (record.pending_generation != record.generation || !record.residency_required) {
                 record.pending = {};
                 record.upload = {};
@@ -634,8 +705,8 @@ void GigaVoxel::TickChunkStreaming(const glm::vec3 & camera_position, const Tran
             tfc_bytes += record.pending->source_bytes;
 
         // An upload candidate: a required mesh whose device copy is missing or old.
-        if (record.residency_required && !record.pending && !record.host.IsEmpty()
-            && (!record.current || record.current->revision != record.host.revision))
+        if (record.residency_required && !record.pending && !record.Host().IsEmpty()
+            && (!record.current || record.current->revision != record.Host().revision))
             candidates.emplace_back(id, &record);
     }
 
@@ -672,7 +743,7 @@ void GigaVoxel::TickChunkStreaming(const glm::vec3 & camera_position, const Tran
             || uploads >= streaming_config_.max_uploads_per_frame
             || upload_bytes >= streaming_config_.max_upload_bytes_per_frame)
             break;
-        const size_t source_bytes = record->host.GetSourceBytes();
+        const size_t source_bytes = record->Host().GetSourceBytes();
         if (uploads > 0 && upload_bytes + source_bytes > streaming_config_.max_upload_bytes_per_frame)
             continue;
         if (record->target_representation == GigaVoxelChunkRepresentation::kTFC
@@ -690,7 +761,12 @@ void GigaVoxel::TickChunkStreaming(const glm::vec3 & camera_position, const Tran
     }
 
     if (aabb_dirty_) RecomputeAABB();
-    UpdateStreamingStats();
+    if (cpu_profile) {
+        RendererViewCpuScope scope(cpu_profile->giga_voxel_chunk_stats_ms);
+        UpdateStreamingStats();
+    } else {
+        UpdateStreamingStats();
+    }
 }
 
 void GigaVoxel::UpdateOnDevice(DeviceBindlessResourceAllocator * alloc) {
@@ -722,6 +798,10 @@ void GigaVoxel::UpdateOnDevice(DeviceBindlessResourceAllocator * alloc) {
         streamer.Tick();
     }
     force_lfc_residency_ = false;
+    for (auto & [key, node] : lfc_nodes_) {
+        node.stream.residency_required = false;
+        SyncLFCEvictable(key, node);
+    }
     streaming_config_ = saved_config;
     lfc_config_ = saved_lfc_config;
     auto & queue = RHI::Get().GetGraphicsCommandQueue();

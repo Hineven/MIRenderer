@@ -68,6 +68,32 @@ void ForEachGigaVoxelLFCChild(uint8_t level, Fn && fn) {
     }
 }
 
+// The union of the node bounds of a set of LFC keys, maintained on the key tree
+// instead of rescanned. An entry is the union of the bounds of the members at
+// its key and of its children's entries, and exists only while its subtree has
+// members. Inserting climbs to the nearest ancestor that already encloses the
+// bounds. Removing recomputes the ancestors until their bounds stop changing.
+// The level-12 tiles are the roots whose union GetBounds returns.
+class GigaVoxelLFCBoundsTree {
+public:
+    void Insert(GigaVoxelLFCNodeKey key);
+    void Remove(GigaVoxelLFCNodeKey key);
+    void Clear();
+    AABB GetBounds() const;
+    uint32_t GetMemberCount() const { return member_count_; }
+
+private:
+    struct Entry {
+        AABB bounds = AABB::Empty();
+        // Members at exactly this key. An exact chunk and an L0 node share one.
+        uint32_t members = 0;
+    };
+
+    std::unordered_map<GigaVoxelLFCNodeKey, Entry, GigaVoxelLFCNodeKeyHash> entries_;
+    std::vector<GigaVoxelLFCNodeKey> roots_;
+    uint32_t member_count_ = 0;
+};
+
 // RGB occupies bits 0..23 and bit 31 is the opaque flag. Atlas entries remain
 // unchanged for VC/TFC.
 FORCEINLINE uint32_t PackGigaVoxelLFCDirectColor(uint32_t r, uint32_t g, uint32_t b, bool opaque = true) {
@@ -135,6 +161,16 @@ struct GigaVoxelLFCStreamingConfig {
     uint32_t max_uploads_per_frame = 8;
     uint32_t max_blas_builds_per_frame = 4;
     uint32_t max_host_evictions_per_frame = 16;
+    // Bounds the payload retirements of one tick, for the budget limit and
+    // for the room an upload needs alike. A retirement costs several
+    // microseconds on the render thread.
+    uint32_t max_device_evictions_per_frame = 256;
+    // Each domain revisits a bounded deterministic ring of its published cut.
+    // The cut update costs about half a microsecond per visit, and one round
+    // over a cut takes its size divided by this many frames.
+    uint32_t max_cut_visits_per_frame = 1000;
+    // Larger errors may publish incomplete children or parents immediately.
+    uint32_t forced_lod_gap = 2;
     uint32_t registration_grace_frames = 600;
     uint32_t max_registration_removals_per_frame = 16;
 };
@@ -144,6 +180,10 @@ struct GigaVoxelLFCStreamingStats {
     uint32_t host_nodes {};
     uint32_t uploading_nodes {};
     uint32_t resident_nodes {};
+    // Resident nodes that are neither cut nor requested: the device budget
+    // evicts from them. device_evictions counts the last streaming tick.
+    uint32_t evictable_nodes {};
+    uint32_t device_evictions {};
     // Valid empty current versions satisfy coverage without device payloads.
     uint32_t empty_nodes {};
     uint32_t ready_uploading_nodes {};
@@ -154,6 +194,7 @@ struct GigaVoxelLFCStreamingStats {
     uint32_t raster_fallback_nodes {};
     uint32_t rt_fallback_nodes {};
     uint32_t pending_requests {};
+    uint64_t payload_requests_emitted {};
     uint32_t raster_target_nodes {};
     uint32_t raster_occlusion_queries {};
     uint32_t raster_occluded_nodes {};
@@ -241,6 +282,9 @@ struct GigaVoxelLFCView {
     glm::vec3 frustum_up {0.0f, 1.0f, 0.0f};
     bool frustum_basis_valid = false;
 };
+
+GigaVoxelLFCView PrepareGigaVoxelLFCView(const GigaVoxelLFCView & view);
+bool IsGigaVoxelLFCAABBVisible(const AABB & box, const GigaVoxelLFCView & view);
 
 struct GigaVoxelLFCTargetPlan {
     // The ideal LOD cut. Revisions, readiness and fallback are derived from the
@@ -402,8 +446,6 @@ private:
     // Frustum results are shared by Target/Published and Raster/RT resolves.
     std::vector<uint8_t> visibility_;
     std::vector<uint8_t> visibility_cached_;
-    GigaVoxelLFCView visibility_view_ {};
-    bool visibility_view_valid_ = false;
     std::span<const uint32_t> domain_states_;
     std::span<const uint32_t> domain_exact_positions_;
     uint32_t domain_exact_mask_ = 0;
@@ -414,110 +456,6 @@ private:
     const std::array<float, kGigaVoxelLFCMaxLevel + 1> * split_distances_ = nullptr;
     float hysteresis_ = 0.0f;
     const GigaVoxelLFCView * view_ = nullptr;
-    bool published_without_frustum_ = false;
-};
-
-// Persistent Target/Published plans over stable tree nodes. SetNodes refreshes
-// the payload view and current input positions; plan identity and hysteresis
-// survive vector reordering and unregistered placeholders.
-class GigaVoxelLFCIncrementalResolver {
-public:
-    void SetNodes(std::span<const GigaVoxelLFCResolverNode> nodes,
-        std::span<const uint32_t> domain_states = {});
-    void ResetTargets();
-    void Resolve(bool rt, const std::array<float, kGigaVoxelLFCMaxLevel + 1> & split_distances,
-        float hysteresis, const GigaVoxelLFCView & view, bool with_frustum);
-    uint32_t Find(GigaVoxelLFCNodeKey key) const;
-    uint32_t GetAncestor(uint32_t input_position) const;
-
-    GigaVoxelLFCResolveOutput output;
-    // Last resolve breakdown for render-thread telemetry and dirty-set tuning.
-    float target_ms = 0.0f;
-    float published_ms = 0.0f;
-    float emit_ms = 0.0f;
-    uint32_t target_visits = 0;
-    uint32_t published_visits = 0;
-    uint32_t emitted_nodes = 0;
-
-private:
-    enum class TargetState : uint8_t { kNone, kLeaf, kRefined };
-    struct DomainPlan {
-        TargetState target = TargetState::kNone;
-        bool ready = false;
-        bool satisfied = false;
-        bool complete = false;
-        bool selected = false;
-        bool retained = false;
-        bool dependency = false;
-        bool unresolved = false;
-        bool suppressed = false;
-        uint32_t required_children = 0;
-        uint32_t satisfied_children = 0;
-    };
-    struct TargetCache {
-        std::vector<uint32_t> target;
-        std::vector<GigaVoxelLFCNodeKey> target_unregistered;
-        std::vector<uint32_t> refined;
-        std::vector<uint8_t> root_visibility;
-        std::array<float, kGigaVoxelLFCMaxLevel + 1> split_distances {};
-        glm::dvec3 view_position {0.0};
-        float hysteresis = 0.0f;
-        bool enable_frustum = false;
-        bool valid = false;
-    };
-    struct Node {
-        GigaVoxelLFCResolverNode data;
-        uint32_t parent = kInvalidGigaVoxelLFCPosition;
-        std::array<uint32_t, kGigaVoxelLFCChildCount> children {
-            kInvalidGigaVoxelLFCPosition, kInvalidGigaVoxelLFCPosition,
-            kInvalidGigaVoxelLFCPosition, kInvalidGigaVoxelLFCPosition,
-            kInvalidGigaVoxelLFCPosition, kInvalidGigaVoxelLFCPosition,
-            kInvalidGigaVoxelLFCPosition, kInvalidGigaVoxelLFCPosition
-        };
-        std::array<DomainPlan, 2> domains {};
-        std::array<uint32_t, 2> external_descendants {};
-        std::array<bool, 2> exact_state {};
-        uint32_t input_position = kInvalidGigaVoxelLFCPosition;
-        uint32_t seen_serial = 0;
-        uint32_t visibility_serial = 0;
-        uint32_t distance_serial = 0;
-        double distance_squared = 0.0;
-        bool visible = false;
-        bool registered = false;
-    };
-
-    uint32_t FindNode(GigaVoxelLFCNodeKey key) const;
-    uint32_t FindOrCreateNode(GigaVoxelLFCNodeKey key);
-    uint32_t FindOrCreateChild(uint32_t parent, uint32_t child);
-    void RebuildTopology();
-    void UpdateTarget(uint32_t id, bool root);
-    void ClearTargetSubtree(uint32_t id);
-    bool UpdatePublished(uint32_t id, bool published_root);
-    void EmitPublished(uint32_t id, bool blocked, bool selected_ancestor, bool published_root);
-    bool IsReady(uint32_t id) const;
-    bool IsExternal(uint32_t id) const;
-    bool IsExternalForDomain(uint32_t id, uint32_t domain) const;
-    bool HasExternal(uint32_t id) const;
-    bool IsVisible(uint32_t id);
-    void AppendPosition(std::vector<uint32_t> & positions, uint32_t id) const;
-
-    std::vector<Node> nodes_;
-    std::unordered_map<GigaVoxelLFCNodeKey, uint32_t, GigaVoxelLFCNodeKeyHash> lookup_;
-    std::vector<uint32_t> roots_;
-    std::array<TargetCache, 2> target_caches_ {};
-    std::vector<uint32_t> input_to_id_;
-    std::vector<uint32_t> previous_input_to_id_;
-    std::span<const uint32_t> domain_states_;
-    const std::array<float, kGigaVoxelLFCMaxLevel + 1> * split_distances_ = nullptr;
-    const GigaVoxelLFCView * view_ = nullptr;
-    GigaVoxelLFCView prepared_view_ {};
-    uint32_t serial_ = 0;
-    uint32_t visibility_serial_ = 0;
-    uint32_t distance_serial_ = 0;
-    glm::dvec3 distance_view_position_ {0.0};
-    bool distance_view_position_valid_ = false;
-    float hysteresis_ = 0.0f;
-    bool rt_ = false;
     bool published_without_frustum_ = false;
 };
 

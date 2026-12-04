@@ -79,6 +79,12 @@ public:
 
     // Ray tracing commands
     void RHIBuildAccelerationStructure(RHICommandQueueBase *cmd, RHICommandBuildAccelerationStructure *build_acceleration_structure) override;
+    void RHIQueryAccelerationStructureSerializationSizes(
+        RHICommandQueueBase * cmd, RHICommandQueryAccelerationStructureSerializationSizes * query) override;
+    void RHISerializeAccelerationStructures(
+        RHICommandQueueBase * cmd, RHICommandSerializeAccelerationStructures * serialize) override;
+    void RHIDeserializeAccelerationStructures(
+        RHICommandQueueBase * cmd, RHICommandDeserializeAccelerationStructures * deserialize) override;
     void RHIBuildPartitionedTLAS(RHICommandQueueBase *cmd, RHICommandBuildPartitionedTLAS *build_ptlas) override;
     void RHIBindRayTracingPipeline(RHICommandQueueBase *cmd, RHICommandBindRayTracingPipeline *bind_ray_tracing_pipeline) override;
     void RHIBindShaderBindingTable(RHICommandQueueBase *cmd, RHICommandBindShaderBindingTable *bind_shader_binding_table) override;

@@ -180,6 +180,56 @@ void VulkanCommandExecutor::RHIBuildAccelerationStructure(RHICommandQueueBase *c
     cmdb.buildAccelerationStructuresKHR(1, &vk_build_info, &range_infos);
 }
 
+void VulkanCommandExecutor::RHIQueryAccelerationStructureSerializationSizes(
+    RHICommandQueueBase * cmd, RHICommandQueryAccelerationStructureSerializationSizes * query) {
+    CHECK_RHI_THREAD();
+    auto & state = state_chains_[(uint32_t)cmd->GetCommandQueueType()].Current();
+    auto & cmdb = state.cmd;
+    auto * vk_query = static_cast<VulkanAccelerationStructureSerializationQuery *>(query->query_);
+    auto * structures = state.Allocate<vk::AccelerationStructureKHR[]>(query->count_);
+    for (uint32_t i = 0; i < query->count_; ++i) {
+        structures[i] = static_cast<VulkanAccelerationStructure *>(query->acceleration_structures_[i])
+            ->GetAccelerationStructure();
+    }
+    cmdb.writeAccelerationStructuresPropertiesKHR(query->count_, structures,
+        vk::QueryType::eAccelerationStructureSerializationSizeKHR, vk_query->GetQueryPool(), 0);
+
+    auto * destination = static_cast<VulkanBuffer *>(query->destination_.buffer);
+    cmdb.copyQueryPoolResults(vk_query->GetQueryPool(), 0, query->count_, destination->GetBuffer(),
+        query->destination_.offset, sizeof(uint64_t),
+        vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWait);
+}
+
+void VulkanCommandExecutor::RHISerializeAccelerationStructures(
+    RHICommandQueueBase * cmd, RHICommandSerializeAccelerationStructures * serialize) {
+    CHECK_RHI_THREAD();
+    auto & state = state_chains_[(uint32_t)cmd->GetCommandQueueType()].Current();
+    for (uint32_t i = 0; i < serialize->count_; ++i) {
+        auto * source = static_cast<VulkanAccelerationStructure *>(serialize->acceleration_structures_[i]);
+        auto * destination = static_cast<VulkanBuffer *>(serialize->destinations_[i].buffer);
+        vk::CopyAccelerationStructureToMemoryInfoKHR info {};
+        info.src = source->GetAccelerationStructure();
+        info.dst.deviceAddress = destination->GetDeviceAddress() + serialize->destinations_[i].offset;
+        info.mode = vk::CopyAccelerationStructureModeKHR::eSerialize;
+        state.cmd.copyAccelerationStructureToMemoryKHR(info);
+    }
+}
+
+void VulkanCommandExecutor::RHIDeserializeAccelerationStructures(
+    RHICommandQueueBase * cmd, RHICommandDeserializeAccelerationStructures * deserialize) {
+    CHECK_RHI_THREAD();
+    auto & state = state_chains_[(uint32_t)cmd->GetCommandQueueType()].Current();
+    for (uint32_t i = 0; i < deserialize->count_; ++i) {
+        auto * destination = static_cast<VulkanAccelerationStructure *>(deserialize->acceleration_structures_[i]);
+        auto * source = static_cast<VulkanBuffer *>(deserialize->sources_[i].buffer);
+        vk::CopyMemoryToAccelerationStructureInfoKHR info {};
+        info.src.deviceAddress = source->GetDeviceAddress() + deserialize->sources_[i].offset;
+        info.dst = destination->GetAccelerationStructure();
+        info.mode = vk::CopyAccelerationStructureModeKHR::eDeserialize;
+        state.cmd.copyMemoryToAccelerationStructureKHR(info);
+    }
+}
+
 void VulkanCommandExecutor::RHIBuildPartitionedTLAS(RHICommandQueueBase *cmd, RHICommandBuildPartitionedTLAS *build_ptlas) {
     CHECK_RHI_THREAD();
     auto & state = state_chains_[(uint32_t)cmd->GetCommandQueueType()].Current();
