@@ -9,6 +9,7 @@
 
 #include <gtest/gtest.h>
 
+#include "gameplay/hand_selector.h"
 #include "gameplay/player_entity.h"
 
 using namespace macromc;
@@ -134,6 +135,62 @@ TEST(PlayerEntityTest, LargeDtIsClamped) {
     player.ApplyIntent(MoveIntent(0.0f, 1.0f), 1.0f);
     const double clamped = player.GetConfig().fly_speed * 0.1f;
     EXPECT_NEAR(std::abs(player.GetPosition().z), clamped, 1e-4f);
+}
+
+// The hand holds one block of a list. The first one is held, a block joins by
+// name through Select, and a block outside the list is refused.
+TEST(HandSelectorTest, HoldsOneBlockOfItsList) {
+    HandSelector hand({3u, 11u});
+    EXPECT_EQ(hand.Current(), 3u);
+    EXPECT_EQ(hand.Index(), 0u);
+    EXPECT_TRUE(hand.Select(11u));
+    EXPECT_EQ(hand.Current(), 11u);
+    EXPECT_EQ(hand.Index(), 1u);
+    EXPECT_FALSE(hand.Select(1u));
+    EXPECT_EQ(hand.Current(), 11u);
+}
+
+// Stepping wraps around at both ends.
+TEST(HandSelectorTest, StepWrapsAround) {
+    HandSelector hand({3u, 11u, 1u});
+    hand.Step(1);
+    EXPECT_EQ(hand.Current(), 11u);
+    hand.Step(-2);
+    EXPECT_EQ(hand.Current(), 1u);
+    hand.Step(7);
+    EXPECT_EQ(hand.Current(), 3u);
+}
+
+// A wheel notch steps once. A fraction of a notch waits for the rest, and a
+// notch back undoes a notch forward.
+TEST(HandSelectorTest, ScrollStepsOncePerNotch) {
+    HandSelector hand({3u, 11u, 1u});
+    hand.Scroll(0.5f);
+    EXPECT_EQ(hand.Current(), 3u);
+    hand.Scroll(0.25f);
+    EXPECT_EQ(hand.Current(), 3u);
+    hand.Scroll(0.25f);
+    EXPECT_EQ(hand.Current(), 11u);
+    hand.Scroll(-1.0f);
+    EXPECT_EQ(hand.Current(), 3u);
+    hand.Scroll(2.5f);
+    EXPECT_EQ(hand.Current(), 1u);
+    hand.Scroll(0.5f);
+    EXPECT_EQ(hand.Current(), 3u);
+}
+
+// An empty list holds nothing: the hand reads as air, which a placement
+// refuses, and neither the wheel nor a step changes anything.
+TEST(HandSelectorTest, AnEmptyListHoldsNothing) {
+    HandSelector hand;
+    EXPECT_EQ(hand.Current(), 0u);
+    hand.Scroll(3.0f);
+    hand.Step(1);
+    EXPECT_EQ(hand.Current(), 0u);
+    hand.SetBlocks({5u});
+    EXPECT_EQ(hand.Current(), 5u);
+    hand.Step(1);
+    EXPECT_EQ(hand.Current(), 5u);
 }
 
 int main(int argc, char** argv) {

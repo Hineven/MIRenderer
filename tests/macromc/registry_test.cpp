@@ -4,8 +4,10 @@
  * See LICENSE for licensing.
  */
 
+#include <array>
 #include <gtest/gtest.h>
 #include "registry/atlas_tiles.h"
+#include "registry/block_model.h"
 #include "registry/block_registry.h"
 
 using namespace macromc;
@@ -93,12 +95,12 @@ TEST_F(BlockRegistryTest, SandstoneTopSideBottomMapping) {
     EXPECT_EQ(def->GetFaceTexture(BlockFace::kNegZ), AtlasTiles::kSandstoneSide);
 
     // Appended ids keep the legacy slots stable and grow the builtin count
-    // (the oak log and leaves tiles took 13 to 15).
+    // (the oak log and leaves tiles took 13 to 15, oak planks took 16).
     EXPECT_EQ(AtlasTiles::kSandstone, 9);
     EXPECT_EQ(AtlasTiles::kSandstoneTop, 10);
     EXPECT_EQ(AtlasTiles::kSandstoneSide, 11);
     EXPECT_EQ(AtlasTiles::kSandstoneBottom, 12);
-    EXPECT_EQ(AtlasTiles::kBuiltinTileCount, 16);
+    EXPECT_EQ(AtlasTiles::kBuiltinTileCount, 17);
 }
 
 // A log picks its tile by the axis in its state: end grain on the two faces
@@ -150,6 +152,140 @@ TEST_F(BlockRegistryTest, BuiltinBlocksDeclareTheirClass) {
     EXPECT_TRUE(BlocksMovement(BlockClass::kMaskedSolid));
     EXPECT_FALSE(BlocksMovement(BlockClass::kLiquid));
     EXPECT_EQ(kSolidBlockClassMask, MakeBlockClassMask(BlockClass::kOpaque) | MakeBlockClassMask(BlockClass::kMaskedSolid));
+}
+
+// The oak fence is a block with a shape set. No face of its cell is solid, it
+// merges with nothing, it is drawn opaque, and it dampens no light. A unit
+// cube has no model.
+TEST_F(BlockRegistryTest, OakFenceIsAModelThatHidesNoFace) {
+    auto& reg = GetGlobalBlockRegistry();
+    const auto* fence = reg.GetDefinition(BuiltinBlocks::kOakFenceId);
+    ASSERT_NE(fence, nullptr);
+    EXPECT_EQ(reg.GetBlockId(std::string("oak_fence")), BuiltinBlocks::kOakFenceId);
+    EXPECT_NE(fence->shape_set, kNoBlockShapeSet);
+    EXPECT_TRUE(reg.IsModelled(BuiltinBlocks::kOakFenceId));
+    EXPECT_TRUE(reg.HasModelledBlocks());
+    EXPECT_FALSE(reg.IsModelled(BuiltinBlocks::kStoneId));
+    EXPECT_EQ(fence->block_class, BlockClass::kOpaque);
+    EXPECT_FALSE(fence->mergeable);
+    EXPECT_EQ(fence->GetFaceTexture(BlockFace::kPosY), AtlasTiles::kOakPlanks);
+    for (int face = 0; face < static_cast<int>(BlockFace::kCount); ++face) {
+        EXPECT_FALSE(fence->IsFaceSolid(static_cast<BlockFace>(face)));
+        EXPECT_TRUE(fence->IsFaceRendered(static_cast<BlockFace>(face)));
+    }
+    EXPECT_EQ(reg.GetBlockModel(BuiltinBlocks::kStoneId, 0), nullptr);
+    EXPECT_NE(reg.GetBlockModel(BuiltinBlocks::kOakFenceId, 0), nullptr);
+}
+
+// The rank in an LFC fold is the light a block dampens, with leaves counted as
+// opaque: a block that fills its cell ranks 15, water 1, a fence 0. Air and an
+// unknown block rank nothing.
+TEST_F(BlockRegistryTest, LodOpacityIsTheDampenedLight) {
+    auto& reg = GetGlobalBlockRegistry();
+    for (const BlockId full : {BuiltinBlocks::kStoneId, BuiltinBlocks::kDirtId, BuiltinBlocks::kGrassId,
+                               BuiltinBlocks::kBedrockId, BuiltinBlocks::kSandId, BuiltinBlocks::kSnowId,
+                               BuiltinBlocks::kSandstoneId, BuiltinBlocks::kOakLogId,
+                               BuiltinBlocks::kOakLeavesId}) {
+        EXPECT_EQ(reg.GetLodOpacity(full), kLodOpacityFull) << "block " << full;
+    }
+    EXPECT_EQ(reg.GetLodOpacity(BuiltinBlocks::kWaterId), 1);
+    EXPECT_EQ(reg.GetLodOpacity(BuiltinBlocks::kOakFenceId), 0);
+    EXPECT_EQ(reg.GetLodOpacity(BuiltinBlocks::kAirId), 0);
+    EXPECT_EQ(reg.GetLodOpacity(static_cast<BlockId>(9999)), 0);
+}
+
+// A fence attaches to its own kind and to a neighbour whose face towards it is
+// solid. It attaches to nothing else, and a block without a connection group
+// attaches to nothing.
+TEST_F(BlockRegistryTest, AFenceAttachesToItsKindAndToSolidFaces) {
+    auto& reg = GetGlobalBlockRegistry();
+    const BlockId fence = BuiltinBlocks::kOakFenceId;
+    EXPECT_TRUE(reg.Connects(fence, fence, BlockFace::kNegZ));
+    EXPECT_TRUE(reg.Connects(fence, BuiltinBlocks::kStoneId, BlockFace::kPosX));
+    EXPECT_TRUE(reg.Connects(fence, BuiltinBlocks::kOakLogId, BlockFace::kPosZ));
+    EXPECT_FALSE(reg.Connects(fence, BuiltinBlocks::kOakLeavesId, BlockFace::kPosZ));
+    EXPECT_FALSE(reg.Connects(fence, BuiltinBlocks::kWaterId, BlockFace::kNegX));
+    EXPECT_FALSE(reg.Connects(fence, BuiltinBlocks::kAirId, BlockFace::kNegZ));
+    EXPECT_FALSE(reg.Connects(BuiltinBlocks::kStoneId, BuiltinBlocks::kStoneId, BlockFace::kNegZ));
+}
+
+// The shape key of a fence has one bit per neighbour it attaches to: north 1,
+// east 2, south 4, west 8. A block without a shape set always keys 0.
+TEST_F(BlockRegistryTest, ShapeKeyHasOneBitPerAttachedNeighbour) {
+    auto& reg = GetGlobalBlockRegistry();
+    const BlockId fence = BuiltinBlocks::kOakFenceId;
+    const BlockId air = BuiltinBlocks::kAirId;
+    const BlockId stone = BuiltinBlocks::kStoneId;
+    const BlockId leaves = BuiltinBlocks::kOakLeavesId;
+    EXPECT_EQ(reg.ComputeShapeKey(fence, air, air, air, air), 0);
+    EXPECT_EQ(reg.ComputeShapeKey(fence, stone, air, air, air), kConnectNorth);
+    EXPECT_EQ(reg.ComputeShapeKey(fence, air, fence, air, air), kConnectEast);
+    EXPECT_EQ(reg.ComputeShapeKey(fence, air, air, stone, air), kConnectSouth);
+    EXPECT_EQ(reg.ComputeShapeKey(fence, air, air, air, fence), kConnectWest);
+    EXPECT_EQ(reg.ComputeShapeKey(fence, leaves, fence, stone, fence), kConnectEast | kConnectSouth | kConnectWest);
+    EXPECT_EQ(reg.ComputeShapeKey(stone, stone, stone, stone, stone), 0);
+}
+
+// The shapes of the cross collision family: a post and, towards each attached
+// direction, two bars. The end of a bar buried in the post is left out, so a
+// direction adds ten faces however many directions are attached. Every quad
+// runs counterclockwise seen from its front and stays inside the cell; the
+// bars of a direction end on the cell boundary facing that direction.
+TEST_F(BlockRegistryTest, CrossCollisionShapesDropTheFacesBuriedInThePost) {
+    auto& reg = GetGlobalBlockRegistry();
+    const BlockId fence = BuiltinBlocks::kOakFenceId;
+    EXPECT_EQ(reg.GetBlockModel(fence, 0)->quads.size(), 6u);
+    for (const uint8_t key : {uint8_t(kConnectNorth), uint8_t(kConnectNorth | kConnectEast),
+                              uint8_t(kConnectNorth | kConnectSouth), uint8_t(kConnectEast | kConnectWest)}) {
+        const int arms = (key & 1 ? 1 : 0) + (key & 2 ? 1 : 0) + (key & 4 ? 1 : 0) + (key & 8 ? 1 : 0);
+        EXPECT_EQ(reg.GetBlockModel(fence, key)->quads.size(), 6u + 10u * arms)
+            << "key " << static_cast<int>(key);
+    }
+    EXPECT_EQ(reg.GetBlockModel(fence, 15)->quads.size(), 46u);
+
+    const auto difference = [](const std::array<uint8_t, 3>& p, const std::array<uint8_t, 3>& q) {
+        return std::array<int, 3> {static_cast<int>(p[0]) - static_cast<int>(q[0]),
+                                   static_cast<int>(p[1]) - static_cast<int>(q[1]),
+                                   static_cast<int>(p[2]) - static_cast<int>(q[2])};
+    };
+    // Towards the north alone, the bars end inside the post: no face looks
+    // south from z = 9.
+    for (const BlockModelQuad& quad : reg.GetBlockModel(fence, kConnectNorth)->quads) {
+        EXPECT_FALSE(quad.face == BlockFace::kPosZ && quad.corners[0][2] == 9);
+    }
+    for (int key = 0; key < kHorizontalConnectionKeyCount; ++key) {
+        const BlockModel* model = reg.GetBlockModel(fence, static_cast<uint8_t>(key));
+        ASSERT_NE(model, nullptr);
+        // Faces on the cell boundary, per direction.
+        int boundary[6] {};
+        for (const BlockModelQuad& quad : model->quads) {
+            EXPECT_EQ(quad.texture, AtlasTiles::kOakPlanks);
+            for (const std::array<uint8_t, 3>& corner : quad.corners) {
+                for (int c = 0; c < 3; ++c) EXPECT_LE(corner[c], kBlockModelUnits);
+            }
+            // The triangle (0, 1, 2) looks towards the face of the quad.
+            const std::array<int, 3> e1 = difference(quad.corners[1], quad.corners[0]);
+            const std::array<int, 3> e2 = difference(quad.corners[2], quad.corners[0]);
+            const int normal[3] = {e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2],
+                                   e1[0] * e2[1] - e1[1] * e2[0]};
+            const int axis = static_cast<int>(quad.face) / 2;
+            const int sign = (static_cast<int>(quad.face) & 1) ? -1 : 1;
+            for (int c = 0; c < 3; ++c) {
+                if (c == axis) EXPECT_EQ(normal[c] > 0, sign > 0);
+                else EXPECT_EQ(normal[c], 0);
+            }
+            const uint8_t plane = quad.corners[0][axis];
+            if (plane == 0 || plane == kBlockModelUnits) ++boundary[static_cast<int>(quad.face)];
+        }
+        // Each direction has two bars, each with its end on the boundary.
+        EXPECT_EQ(boundary[static_cast<int>(BlockFace::kNegZ)], (key & kConnectNorth) ? 2 : 0);
+        EXPECT_EQ(boundary[static_cast<int>(BlockFace::kPosX)], (key & kConnectEast) ? 2 : 0);
+        EXPECT_EQ(boundary[static_cast<int>(BlockFace::kPosZ)], (key & kConnectSouth) ? 2 : 0);
+        EXPECT_EQ(boundary[static_cast<int>(BlockFace::kNegX)], (key & kConnectWest) ? 2 : 0);
+        // The ends of the post lie on the boundary too.
+        EXPECT_EQ(boundary[static_cast<int>(BlockFace::kPosY)], 1);
+        EXPECT_EQ(boundary[static_cast<int>(BlockFace::kNegY)], 1);
+    }
 }
 
 int main(int argc, char** argv) {

@@ -547,9 +547,12 @@ LodNodeData LodSimplifier::BuildParent(LodNodeKey parent, std::span<const LodNod
                     const uint32_t sz = fold_z + ((fold >> 2) & 1u);
                     const BlockData candidate = child_chunk.GetBlock(sx, sy, sz);
                     if (candidate.id == kAirBlockId) continue;
-                    // Voxy's mip rule: opacity first, then the +Y/+Z/+X corner.
-                    // All non-air blocks are opaque in the current merge model.
-                    const uint32_t score = (fold & 1u) | ((fold & 4u) >> 1) | ((fold & 2u) << 1);
+                    // The rank of the block first, then the +Y/+Z/+X corner.
+                    // Air takes no part, so a fold of nothing but low-ranked
+                    // blocks keeps one of them.
+                    const uint32_t corner = (fold & 1u) | ((fold & 4u) >> 1) | ((fold & 2u) << 1);
+                    const uint32_t score =
+                        (GetGlobalBlockRegistry().GetLodOpacity(candidate.id) << 3) | corner;
                     if (!have_candidate || score > selected_score) {
                         selected = candidate;
                         selected_score = score;
@@ -656,8 +659,14 @@ uint32_t LodSimplifier::SelectMeshChildren(LodNodeKey parent, uint32_t child_mas
 // GreedyMesher stores a registry reference, so it is constructed from a raw
 // pointer (mi::Create would copy the non-copyable registry into its arg pack).
 // An LFC node draws every block opaque, blocks with an alpha mask included.
+// The cells of a level 0 node are still single blocks, so a block with a shape
+// set keeps its shape there. A folded level kept the block of a cell and
+// dropped its shape: there the block is a cube.
 LodMesher::LodMesher(const BlockRegistry & registry)
-    : mesher_(new GreedyMesher(registry, GreedyMaskedBlockMode::kOpaque)) {}
+    : exact_mesher_(new GreedyMesher(registry, GreedyMaskedBlockMode::kOpaque,
+                                     GreedyModelMode::kModel)),
+      folded_mesher_(new GreedyMesher(registry, GreedyMaskedBlockMode::kOpaque,
+                                      GreedyModelMode::kUnitCube)) {}
 
 VoxelMeshJobResult LodMesher::Mesh(
     const LodNodeData & node, std::span<const LodNodeData> neighbors) const {
@@ -669,9 +678,10 @@ VoxelMeshJobResult LodMesher::Mesh(
     storage.push_back(node);
     storage.insert(storage.end(), neighbors.begin(), neighbors.end());
     LodVoxelSource source(storage.front(), storage);
+    const GreedyMesher & mesher = node.key.level == 0 ? *exact_mesher_ : *folded_mesher_;
     for (uint8_t subchunk = 0; subchunk < kSubChunksPerChunk; ++subchunk) {
         if (node.chunk->GetSubChunk(subchunk).IsEmpty()) continue;
-        mesher_->MeshSubChunk(*node.chunk, node.chunk->GetCoord(), subchunk, source,
+        mesher.MeshSubChunk(*node.chunk, node.chunk->GetCoord(), subchunk, source,
             result.subchunk_meshes[subchunk]);
     }
     // LOD cells are meshed as unit blocks; scale vertex positions to meters.

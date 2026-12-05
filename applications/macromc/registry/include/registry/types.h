@@ -38,6 +38,13 @@ enum class BlockFace : uint8_t {
     kCount = 6
 };
 
+// The shape set of a unit cube block (see BlockDefinition::shape_set).
+static constexpr uint16_t kNoBlockShapeSet = 0;
+
+// The rank of a block that fills its cell when LFC cells fold into coarser
+// ones (see BlockDefinition::lod_opacity).
+static constexpr uint8_t kLodOpacityFull = 15;
+
 // The class of a block: how the mesher groups its faces, whether it blocks
 // movement, and which ray queries reach it. Every block declares one (see
 // BlockDefinition::block_class). The classes that block movement come first.

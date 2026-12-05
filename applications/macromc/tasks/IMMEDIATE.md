@@ -12,7 +12,7 @@
    * b. macromc 端向渲染器增加自定义 forward pass，或者加 forward geometry，用来渲染当前鼠标选中的方块或物体的高亮框。
    * c. 用 Jolt 的 CPU 端射线追踪确定鼠标选中的方块。只依赖物理 shape 选取，不考虑半透明等情况。
    2026-12-04 实现了最小版本：只放草方块，没有 UI，状态见下面的「方块放置和破坏」。c 已随 Jolt 接入完成；a 的近处更新走整块重新网格化，LOD 的异步更新没有做；b 是选中框，2026-12-05 完成，见下面的「选中框」。
-3. 加入栅栏。它依赖「非 1m×1m×1m 方块」和「复杂变体方块」两项支持。需要增加 BlockState 来标记一个方块的不同状态；Meshing 时对这类方块做特殊处理，LOD 里也要特别处理。
+3. 加入栅栏。它依赖「非 1m×1m×1m 方块」和「复杂变体方块」两项支持。需要增加 BlockState 来标记一个方块的不同状态；Meshing 时对这类方块做特殊处理，LOD 里也要特别处理。2026-12-05 实现第一步：橡木栅栏和它背后的通用方块模型机制。连接关系没有存进 `BlockData.state`，meshing 时从邻居派生；state 留给以后推不出来的属性（栅栏门的开关和朝向）。见下面的「方块模型与栅栏」。
 4. 改进 GI：
    * a. 无限平行光的阴影仍然走通用的直接光照降噪通路，这条通路会产生较严重的拖影，需要拆分出去。2026-12-05 完成，只针对 shadow map 通路，见下面的「太阳阴影降噪通道」。
    * a1. 近距离 RT 的无限平行光没有考虑太阳的角大小，需要按太阳角大小采样方向，并走独立的降噪通道。按太阳角大小采样已在 shadow map 通路里实现（`r.sun_shadow.angular_radius`）；独立降噪通道 2026-12-05 完成，见「太阳阴影降噪通道」。
@@ -40,7 +40,7 @@ Jolt 接入（路线图第 1 条，2026-12-04 实现。新增目录 `application
   * 广相优化的时机（8,192 个或 5 秒）是经验值，没有按帧时间分布调过。
 * 没有做：按子块更新碰撞几何（区块重新网格化后是对整个区块再次 `SetChunkMesh`，重建它全部的 body，改一个方块的代价是整块）；点名液体的查询在游戏逻辑里的使用。放置和破坏见下一节。独立基准的数字移到了 HISTORICAL_LESSONS.md。
 
-方块放置和破坏（路线图第 2 条，2026-12-04 实现最小版本。只放草方块，没有方块选择和 UI）：
+方块放置和破坏（路线图第 2 条，2026-12-04 实现最小版本；2026-12-05 加了滚轮切换的手持方块列表）：
 * 写入模型：gameplay 线程对驻留区块有读写权，`EditBlock` 原地 `SetBlock`，区块对象在驻留期间身份不变。离开 gameplay 线程的读者读副本，副本由 tick 里的区块读阶段统一产出。
   * 内容版本：`ChunkData::GetContentVersion()`，`SetBlock` 和 `Fill` 每次加一，`Clone()` 带上。副本按「来源对象加内容版本」判断是否仍然有效。
   * `ChunkReadStage`（`world/chunk_read_stage.h`，gameplay 线程专用）：`Request` 登记，下一次 `Publish` 服务；`Acquire` 返回当前副本，没有就登记并返回空；`Refresh` 丢掉副本并重新登记，副本不齐的读者用它把整套再要一遍；`Publish(budget)` 按登记顺序复制，每 tick 最多 budget 个区块，同 tick 的所有派发共用一份；卸载时 `Forget`。区块不驻留或超出预算的请求直接丢掉，读者下次再要。表里最多留 4 倍预算的副本（至少 64 个），超出时丢最早发布的。副本持有来源的 `TRef`，来源的地址不会被别的区块占用。
@@ -57,7 +57,7 @@ Jolt 接入（路线图第 1 条，2026-12-04 实现。新增目录 `application
 * 一个 tick 内的合并：`tick_edited_chunks_` 是坐标集合，S1 末尾 `CommitBlockEdits()` 对每个编辑过的区块通知 LFC 和存档各一次。脏标记在编辑时插进 `dirty_set_`，重复插入不累计。控制台指令在 gameplay 线程上直接调用 `EditBlock`，和左右键走同一条路径。
 * 重新网格化：整块。`ChunkStreamer::MarkBlockEdited` 把方块所在区块插进 `dirty_set_`；方块落在区块面上时，再插那个方向上已就绪的面邻区块。之后是现有的 S2 请求、网格、上传、渲染器同 id 整块替换、S4 重建碰撞。
 * 存档：`LFCGenerationService::SaveExactEdit` 用比已有版本高的版本号保存（`content_revision`、从存档装入的版本、本会话上次编辑保存的版本三者取最大再加一），并从 `archive_exact_installs_` 去掉该坐标，绕过「本版本从存档装入，不用再存」的跳过分支。
-* 操作：右键在准星方块的前面放草方块，目标必须是空气；左键把准星方块设成空气。准星取上一个 tick S4 的拾取结果。指令 `mc world place [x y z]`、`mc world break [x y z]` 在 gameplay 线程执行，不带坐标时用准星。ZMQ 上的回复只有 queued，结果读 `get_streaming_stats` 的 gameplay 段：`block_edits_applied`、`block_edits_rejected`、`block_edit_commits`、`last_block_edit`、`last_block_edit_tick`、`last_block_edit_reject`。拒绝的理由有四种：超出世界高度、区块没有加载、目标不是空气、方块已经是目标方块。
+* 操作：右键在准星方块的前面放手持方块，目标必须是空气；左键把准星方块设成空气。准星取上一个 tick S4 的拾取结果。手持方块是一个固定列表里的一项（`macromc_app.cpp` 的 `kHandBlockNames`，现在是 `grass`、`oak_fence`），滚轮每滚一格走一步，循环，状态栏有 `hand` 一项。指令 `mc world place [x y z] [block]`、`mc world break [x y z]` 在 gameplay 线程执行，不带坐标时用准星，不带方块名时放手持方块。`mc player hand [next|prev|block]` 也在 gameplay 线程执行，不带参数时打印手持方块，和滚轮走同一个 `HandSelector`。ZMQ 上的回复只有 queued，结果读 `get_streaming_stats` 的 gameplay 段：`block_edits_applied`、`block_edits_rejected`、`block_edit_commits`、`last_block_edit`、`last_block_edit_tick`、`last_block_edit_reject`、`held_block`。拒绝的理由有四种：超出世界高度、区块没有加载、目标不是空气、方块已经是目标方块。
 * 脚本要注意的三件事：app 启动时菜单是打开的，gameplay 输入关闭，用鼠标之前先 `mc menu off`；`mc player face` 要下一个 tick 才作用到拾取结果，紧跟着读的 `mc player pick` 是旧视角的；gameplay 线程指令的结果只在日志里。
 * 测试：`world_test` 的 `ChunkDataContentVersionAdvancesWithWrites` 和 `ChunkReadStageTest` 的 10 个用例；`streaming_test` 的 `BlockEditMarksTheChunkAndTheTouchedFaceNeighbourDirty`、`EditedChunkRemeshesFromTheEditedChunk`（原地编辑：注册表指针不变、新网格含新方块、编辑前取的副本内容不变）；`greedy_meshing_test` 的夹具带阶段，另有两条派发停滞的回归用例（见上）。`macromc_lfc_headless` 多一个可选参数 `[exact_radius_chunks]`：给出时在开跑 10 拍后通过注册表一次性加载相机周围的精确区块，走到采纳驻留区块、把叶子交给注册表、gameplay 线程填掩码这三条路径；不给时和以前的运行可比。这些路径在 profiler 里有计数器：`lfc.chunk.adopted`、`lfc.chunk.handed_over`、`lfc.exact_masks.computed`、作废重试 `lfc.unit.retried`，计时器 `lfc.exact_masks`。
 * app 里的测量（`%TEMP%\mi_edit_smoke.py` 三次启动，`mi_edit_visual.py` 多视角；每个数字来自一次运行，机器共享）。下面的数字测于写入模型改造之前，当时编辑还是写时复制；改造后没有在 app 里重测，只跑了 headless 的 LFC 回归（冷启动所有可见节点 38.3 秒到位，改造前 41.3 秒；`lfc.unit.retried` 为 0），编辑由人工验证：
@@ -71,7 +71,7 @@ Jolt 接入（路线图第 1 条，2026-12-04 实现。新增目录 `application
 * 没有做：
   * 每次编辑重新网格化并重传整个区块（32×64×32），面邻区块跟着重传；Jolt 那边同样重建该区块的全部 body。子块级的渲染更新（`UpdateSubchunk_Async`，热区块）留给后续。
   * 被编辑区块自己的 L0 节点和包含它的上级 final 节点不会重新归并，存档里的 LOD 记录也不更新（`lfc_generation_service.cpp` 的 `TODO(block update)`），远处的 LOD 保持改动前的形状。
-  * 方块选择、UI。放置只要求目标是空气，没有和玩家体积的检查，没有保护规则和撤销。
+  * 方块选择只有滚轮切换的手持列表，没有物品栏和 UI；选中框还是整个格子，不跟模型形状。放置只要求目标是空气，没有和玩家体积的检查，没有保护规则和撤销。
   * 网格任务的副本是整块的。mesher 只读面邻区块贴着公共面的一层，邻区块可以只复制这一层；LFC 的采纳同理。先看预算 128 下 S1b 的耗时，有必要再做。
 * 未解决：
   * 新方块的阴影要过一会儿才出现。斜视图里放置后按固定间隔取帧，阴影区变暗量占最终变暗量的比例：0.06 秒 0.01，0.46 秒 0.28，0.84 秒 0.55，1.24 秒 0.76，1.61 秒 0.88，2.5 秒 0.98。破坏后阴影消失得快：0.45 秒剩 0.21，0.85 秒剩 0.06。几何、准星和碰撞都是几十毫秒内更新的，只有阴影滞后。这是 denoiser 的问题，暂时不处理。
@@ -83,6 +83,32 @@ Jolt 接入（路线图第 1 条，2026-12-04 实现。新增目录 `application
 * 接入：`InitRenderer` 里登记一个 pass，`r.selection.outline`（默认开）打开且拾取有命中才画。盒子是 `hit.block` 到 `hit.block + 1`，每侧外扩 0.002 m；黑色，alpha 0.4；宽 `max(1, round(2 × 短边 / 1080))` 像素，1080p 下是 2。
 * 导出图（`%TEMP%\mi_selection_smoke.py`、`mi_selection_turn.py`，只传送和转视角，每个姿态开关 cvar 各导出一帧）：框套在 `mc player pick` 报告的方块上，地形挡住的边不显示；转 10°、30°、−30°、60° 后框跟到新的方块；朝天空和关闭 cvar 时没有框。`color`、`backbuffer` 和 `overlay` 三个通道里都有框，`overlay` 里只有 alpha 变化。贴近地面 0.15 m 向下 45° 看时，顶面的两条近边在画面顶部呈「Λ」，位置和按相机位姿算的投影一致。
 * 没有做：拾取在 gameplay tick 的 S4 里算，框落后相机最多一个 tick，快速转视角时晚一拍换格；没有准星；只有盒子，没有通用的线段或调试绘制列表。
+
+方块模型与栅栏（路线图第 3 条第一步，2026-12-05 实现。新文件 `registry/include/registry/block_model.h`、`registry/src/block_model.cpp`、`gameplay/include/gameplay/hand_selector.h`）：
+* 机制（通用，不针对栅栏）：`BlockDefinition::shape_set` 非 0 的方块有模型。模型是一组轴对齐的盒子（`BlockModelBox`，1/16 格）。生成器去掉被同模型其他盒子挡住的面，得到 `BlockModel`：一组 `BlockModelQuad`，角点从正面看逆时针。一个形状集（`BlockShapeSet`）有多种变体，由形状键选：`kSingle` 一种；`kHorizontalConnections` 是 4 位连接键（北 1、东 2、南 4、西 8）。`MakeCrossCollisionShapes` 是十字连接这一族的参数化生成器（一根柱子，加上每个连通方向的一组横杆），栅栏、墙、玻璃板共用。
+* 连接关系：`BlockDefinition::connection_group`（同组相连）和 `connects_to_solid_faces`（也连接到朝向它的面实心的邻居）。`BlockRegistry::Connects(block, neighbour, face)` 是规则本身，`ComputeShapeKey(block, north, east, south, west)` 由四个水平邻居算键。格子里不存任何东西。编辑的传播用现有机制：`MarkBlockEdited` 把被编辑方块触碰到的边界邻区块一并标脏，重网格是整块的，邻居格子的形状随重网格更新。`streaming_test` 原有的 `BlockEditMarksTheChunkAndTheTouchedFaceNeighbourDirty` 覆盖了这条规则。
+* Meshing：`GreedyMesher` 多一个构造参数 `GreedyModelMode`。
+  * `kModel`（默认；精确区块和 LFC 的 L0 节点）：立方体扫描跳过有模型的格子，`MeshBlockModels` 按形状键取出四边形，以块内的小数坐标发出，不焊接。落在格子边界面上的面被邻居挡住时不发，等价于原版的 `cullface`（柱子的上下两面、横杆的外端面）。
+  * `kUnitCube`（LFC 的 L1 以上）：有模型的方块按实心整格走立方体路径。
+  * 子区块的调色板里没有模型方块时整段跳过。
+  * 着色器没有改：法线由三角形绕序算，UV 由块内坐标算，原版栅栏模型的 UV 也是按世界坐标取的。
+* 橡木栅栏：`oak_fence`，id 11。柱子 [6,0,6]–[10,16,10]，每个连通方向两根横杆 [7,12,0]–[9,15,9] 和 [7,6,0]–[9,9,9]，是原版 26.4 的坐标。不透明类，`face_solid` 全 false（不遮挡邻居的面），`mergeable=false`。三角形数：孤立 12，每个连通方向加 20。贴图是 `AtlasTiles::kOakPlanks`（槽 16，`oak_planks.png` 取自原版资源）。碰撞体就是网格，高 1 格；原版是 1.5 格，现在没有玩家物理。
+* LOD：`BlockDefinition::lod_opacity` 是 LFC 折叠的优先级，数值照 Voxy（`Mapper.StateEntry`）：实心整格 15，树叶 15，水 1，栅栏 0。`LodSimplifier::BuildParent` 在非空气的候选里取 `(lod_opacity << 3) | 角点分` 的最大值。空气不参与，所以只含栅栏的折叠保留栅栏。`LodMesher` 持有两个 mesher：L1 以上把栅栏画成不透明整格，L0 节点是没折叠过的精确数据，画真实形状。边界掩码和 `IsSolidThroughout` 都只认 `id == air`，和「按不透明整格存储」一致，没有改。`kLodSimplifierVersion` 5 到 6。
+  * 行为变化：水和实心方块落在同一个折叠里时实心方块胜出，以前是平局按角点定。海岸线一带的 L1 以上更实。
+  * 栅栏线在 LFC 接管处（约 500 m 外）变成不透明的格子，格子边长随距离从几米涨到十几米，和其它单格薄结构一样。
+* 测试：`registry_test` 加 5 条（栅栏的定义、`lod_opacity`、连接规则、形状键、生成器的面数和朝向）；`greedy_meshing_test` 加 6 条（孤立的柱子、被实心邻居挡住的面、跨区块相邻的两根栅栏互相连接、不连树叶和水、整子区块的栅栏不被提前返回跳过、单位立方体模式）；`lod_test` 加 3 条（折叠先比 rank、只含低 rank 方块的折叠、L0 节点画模型而 L1 画立方体）；`player_entity_test` 加 4 条（`HandSelector`）。
+* 实机记录（`%TEMP%\mi_fence_visual.py`，一次运行，开着验证层。app 从 `%TEMP%\zcode_scratch\fence_run\work` 启动：世界存档和配置都相对当前目录，所以是一次性世界，没有碰真实存档；ZMQ 端点是 25978）：
+  * 一次性世界从头生成宏观地形。连上 RPC 后 225 秒流送排空（`stream_age_ms` 8,002 时队列静默 2 秒），物理区块 1,089 个。
+  * 出生点上方搭了 16×12 的石头平台，上面摆了栅栏线、L 形、孤立柱子（上面压一块石头）、两块石头之间的栅栏、贴着树叶的栅栏和贴着原木的栅栏。平台的 192 次和场景的 21 次放置全部生效，没有拒绝。
+  * 导出图四张（`fence_run\fence_*.png`）。柱子和两根横杆的形状正确；L 形拐角的格子向两个方向伸臂；贴着实心方块和原木的栅栏伸臂，臂的端面被剔除；贴着树叶的只有柱子；石头下面的柱子和压在柱子上的石头正常；阴影是细柱和横杆的形状。选中框还是整个格子。
+  * 手持：启动时 `held_block` 是 `grass`，`mc player hand next` 后是 `oak_fence`，再执行一次回到 `grass`；`mc player hand stone` 被拒绝，保持不变；`mc player hand oak_fence` 选中。准星对着平台，不带方块名的 `mc world place` 放下的是 `oak_fence`；`mc world place pick pick pick stone` 放下石头。
+  * 没有确认的：状态栏的 `hand` 一项只确认了数据来源（`held_block`），导出图里没有 UI，没有截图；真实的滚轮事件脚本注入不了，只验证了它调用的 `HandSelector::Scroll`（单元测试）和同一个 `Step`。
+  * 验证层：10 条错误全部是 `VUID-VkRayTracingPipelineCreateInfoKHR-layout-07990`，见「其他」；都在启动时，放置栅栏之后（带模型几何的 BLAS 构建）没有验证错误。
+  * `mc quit` 后 2.8 秒正常退出，退出码 0。
+* 没有做：栅栏门、含水、1.5 格碰撞、按模型画选中框、Voxy 那种按方向烘焙模型贴图的做法、世界生成；编辑传不到远处 LFC 的已有缺口。
+* 未解决：
+  * L0 LFC 节点边缘的栅栏会朝未加载的邻居伸出臂：`LodVoxelSource` 对缺失的接触按石头算。只在精确区块没覆盖、L0 节点被直接画出来时出现。
+  * 塞满栅栏的子区块是 356,352 个三角形、712,704 个顶点，单元测试里网格化约 20 ms。栅栏线不受影响（每个格子 52 个三角形）。
 
 ### 地形生成管线（qoduck-develop 分支）
 设计见 `applications/macromc/planning/TERRAIN_PIPELINE_DESIGN.md`，代码在 `worldgen/`。
@@ -98,7 +124,7 @@ Jolt 接入（路线图第 1 条，2026-12-04 实现。新增目录 `application
   * 存档 payload 按层光栅顺序做游程（codec 版本 1），全量测量见 CHUNK_ARCHIVE_DESIGN.md 第 3 节。
   * VC/TFC 里含非 opaque 三角形的子块走带图集 alpha 测试的管线，不剔除背面；LFC 全 opaque。说明见 gigavoxel_transparent_materials.md 第 10 节。
   * 只有光栅原因的 LFC 请求在 4 km 内拿 final（`LFCGenerationService::Config::raster_final_distance`），RT 请求不限距离。已经展开的子树在请求还在时跑完，因为只有归约出的 final 节点进存档。
-  * 每个 domain 维护一个已发布的 coverage cut（`GigaVoxelLFCCoverage`）。只有 cut 节点经环形队列维护，每帧每个 domain 最多访问 1000 个（`max_cut_visits_per_frame`）。macromc 侧拓扑按可渲染几何算：`non_empty` 是自己有面或子掩码非空，`SelectMeshChildren` 去掉没有面的全实体子节点，`kLodSimplifierVersion` 是 5，旧的 LOD 归档记录会失效并重新生成。
+  * 每个 domain 维护一个已发布的 coverage cut（`GigaVoxelLFCCoverage`）。只有 cut 节点经环形队列维护，每帧每个 domain 最多访问 1000 个（`max_cut_visits_per_frame`）。macromc 侧拓扑按可渲染几何算：`non_empty` 是自己有面或子掩码非空，`SelectMeshChildren` 去掉没有面的全实体子节点，`kLodSimplifierVersion` 是 6（2026-12-05 起，折叠先比 `lod_opacity`），旧的 LOD 归档记录会失效并重新生成。
   * device 预算的驱逐走增量维护的可驱逐节点列表，每帧最多 256 次（`max_device_evictions_per_frame`）。渲染器侧有 host cache，存 LFC 几何和 BLAS 数据，由 macromc 通过 `GigaVoxelHostCacheConfig` 配置。
   * `set_gigavoxel_lfc_budgets` 可以在运行时改 `max_cut_visits` 和 `max_device_evictions`。
 * 基线，各一次运行，机器共享：`slow_gigavoxel_visibility` 冷启动、访问预算 5000 时，raster cut 11,208（空网格 3,319，provisional 4,137），RT cut 4,174，可见节点 raster 1,743、RT 2,161，空洞 0/0；`giga_voxel_lfc_cut_update_ms` mean 3.92 / p50 3.88 / p99 5.22 / max 5.75（每帧 9,174 次访问），`renderer_total_ms` mean 7.09 / p99 9.71，`frame_ms` mean 10.17 / p50 10.2 / p99 12.53 / max 13.06。六机位巡游后这个机位在 17 到 24 s 收敛到空洞 0/0，驻留贴着 2 GiB 上限。访问预算降到 1000 之后的帧时间没有重测。过程和测量陷阱见 HISTORICAL_LESSONS.md 的 2026-12-04 两条。
@@ -204,6 +230,7 @@ Jolt 接入（路线图第 1 条，2026-12-04 实现。新增目录 `application
 * 待讨论：VC/TFC 共存、LOD 选择、renderer streaming 和 MacroMC 命令契约。
 * 待做：方块编辑的后续（子块级渲染更新、被编辑区块的 LOD 重新归并，见上面的「方块放置和破坏」）；VC 区块光栅迁移到 mesh shader（大规模 GPU-driven culling 的前置）；动态天空盒渲染。
 * 未解决（2026-12-04 发现，没有改）：`core_task` 测试有竞态。`mi/core/task.cpp` 的 `Task::Execute` 先 `promise_.set_value()` 再写 `state_ = kFinished`，测试在 `WaitForTask` 之后读状态会读到 `kRunning`。`TaskExceptionHandling`、`CancellationTokenCooperative`、`TaskPriority` 都出现过；一次会话末尾统计的 33 次运行里失败 3 次，成簇出现。把状态写入挪到 `set_value()` 之前可以消除这个窗口。
+* 未解决（2026-12-05 在 macromc 上开着验证层看到的，没有改）：启动建立光追管线时报 10 次 `VUID-VkRayTracingPipelineCreateInfoKHR-layout-07990`。着色器（例如 `VisualizeRayTracingSceneRaygen`）把 `PTLAS` 声明成普通加速结构，管线布局里绑的是 `VK_DESCRIPTOR_TYPE_PARTITIONED_ACCELERATION_STRUCTURE_NV`。发生在任何区块几何上传之前，放置带模型的方块之后没有新的验证错误。同一轮还有 20 条警告（`VkDescriptorSetAllocateInfo-descriptorCount`、`Undefined-Value-StorageImage-FormatMismatch-ImageView`），没有逐条看。
 * 阴影改造配套：主光栅和阴影共用持久 draw slot。subchunk 删除先写 0 index/0 instance 的 tombstone，采用稳定 slot allocator 和延迟回收，空项积累后集中压缩并原子交换；不为每次删除即时压缩。通用 culling 之后单独讨论。
 * 通用 culling 前置计划已写在 [GENERAL_CULLING_PLAN.md](../planning/gigavoxel/GENERAL_CULLING_PLAN.md)：renderer 级 DrawRegistry，DrawItem 可表示 GigaVoxel LOD Node，DrawRange 表示 subchunk/geometry，CullView 跨帧保存 History HiZ 和视图状态。先固定容量稀疏输出，暂不做历史可见列表和 GPU count。
 * `mi/renderer/shaders/Sky.hlsl` 的 aerial perspective 透射率修复（c65b854）只在 StaticMesh light room 的 legacy 和 registry CPU 两条路径上验证过。ReferencePathTracer 与 MacroMC 没有针对这项共享 shader 修改重跑。

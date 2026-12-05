@@ -45,6 +45,7 @@
 #include "input/gameplay_action.h"
 #include "gameplay/player_entity.h"
 #include "gameplay/player_intent.h"
+#include "gameplay/hand_selector.h"
 #include "macromc/fixed_step_accumulator.h"
 #include "macromc/stream_work_queue.h"
 #include "macromc/thread_command_queue.h"
@@ -165,6 +166,14 @@ public:
     // Tells the LFC service and the archive about this tick's edited chunks.
     // Runs at the end of S1.
     void CommitBlockEdits();
+    // --- Block in hand. Gameplay thread only; the console command reaches it
+    // through the gameplay command queue. ---
+    // The block a placement puts, chosen from a fixed list with the wheel.
+    BlockId HeldBlock() const { return hand_.Current(); }
+    // Moves the hand through its list, as a wheel notch does. Wraps around.
+    void StepHand(int steps) { hand_.Step(steps); }
+    // Holds the block of `name`. False when the hand does not carry it.
+    bool SelectHand(const std::string& name);
     // Schedule diagnostics on the threads that own the streamed and render data.
     // A positive delay counts down on gameplay ticks before scheduling both dumps.
     void RequestDebugDump(uint32_t delay_ticks = 0);
@@ -349,6 +358,8 @@ private:
         uint64_t last_block_edit_tick = 0;
         std::string last_block_edit;
         std::string last_block_edit_reject;
+        // The name of the block in hand.
+        std::string held_block;
         // Chunk copies: made in the last chunk read stage, waiting to be made,
         // and made since startup.
         uint64_t chunk_snapshots_published = 0;
@@ -489,6 +500,9 @@ private:
     uint64_t last_block_edit_tick_ = 0;
     std::string last_block_edit_;
     std::string last_block_edit_reject_;
+    // The block the player places. The wheel steps through its list in S1.
+    // Gameplay thread only.
+    gameplay::HandSelector hand_;
 
     // The block registry is a global singleton; we hold a convenience pointer.
     BlockRegistry* block_registry_ = nullptr;

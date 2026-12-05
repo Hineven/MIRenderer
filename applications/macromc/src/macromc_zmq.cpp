@@ -464,6 +464,7 @@ void MacroMCZmqServer::AppendApplicationRpcHandlers(std::vector<RpcHandler>& tab
                 {"block_edit_commits", g.block_edit_commits},
                 {"last_block_edit_tick", g.last_block_edit_tick}, {"last_block_edit", g.last_block_edit},
                 {"last_block_edit_reject", g.last_block_edit_reject},
+                {"held_block", g.held_block},
                 {"chunk_snapshots_published", g.chunk_snapshots_published},
                 {"chunk_snapshots_pending", g.chunk_snapshots_pending},
                 {"chunk_snapshots_total", g.chunk_snapshots_total}

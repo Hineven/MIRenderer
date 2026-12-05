@@ -19,7 +19,7 @@ MACROMC_NAMESPACE_BEGIN
 
 inline constexpr uint8_t kLodMaxLevel = 12;
 inline constexpr uint8_t kLodFullHeightLevel = 6;
-inline constexpr uint32_t kLodSimplifierVersion = 5; // Used for database fingerprinting.
+inline constexpr uint32_t kLodSimplifierVersion = 6; // Used for database fingerprinting.
 
 // Child index packs its octant as bit 0 = X, bit 1 = Y, bit 2 = Z; child_mask
 // holds one such bit per child. Above kLodFullHeightLevel a parent no longer
@@ -121,9 +121,10 @@ public:
     // spans the full world height beyond it). Each parent cell folds the
     // 2x2x2 (or 2x1x2 above full height) child cells it covers inside its one
     // owning child. Selection is deterministic: among the folded non-air
-    // cells, selection follows Voxy's mip rule: highest opacity first, then the
-    // positive Y/Z/X corner. The current opaque-only merge gives every non-air
-    // block equal opacity, so upper surface blocks win over buried blocks.
+    // cells, the block of the highest rank wins (BlockDefinition::lod_opacity),
+    // and equal ranks go to the positive Y/Z/X corner. Air takes no part: a
+    // fold of nothing but low-ranked blocks, such as fences, keeps one of
+    // them, a cell that the mesh of a folded level draws as a cube.
     static LodNodeData BuildParent(LodNodeKey parent, std::span<const LodNodeData> children);
 
     // The children of `parent` that a mesh can show, as a subset of
@@ -157,12 +158,15 @@ public:
     // exact-region and LFC coverage is merged so air in one representation does
     // not hide solid contact in another. Neighbor chunks are optional when their
     // boundary masks carry the required occupancy. Blocks with an alpha mask
-    // are drawn as solid cubes.
+    // are drawn as solid cubes. So is a block with a shape set on a folded
+    // level, which kept the block and dropped its shape; on level 0, whose
+    // cells are still single blocks, it keeps its shape.
     VoxelMeshJobResult Mesh(const LodNodeData & node,
                             std::span<const LodNodeData> neighbors) const;
 
 private:
-    TRef<GreedyMesher> mesher_;
+    TRef<GreedyMesher> exact_mesher_;
+    TRef<GreedyMesher> folded_mesher_;
 };
 
 MACROMC_NAMESPACE_END

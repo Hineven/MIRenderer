@@ -458,6 +458,9 @@ void DebugUi::DrawStatus(const DebugSnapshot& snapshot, bool interactive) {
     ImGui::SameLine();
     std::snprintf(text, sizeof text, "%u", snapshot.streaming.meshes_in_flight);
     StatusMetric("meshes ", text, palette.text, "Chunk meshes that a worker thread is building.");
+    ImGui::SameLine();
+    StatusMetric("hand ", snapshot.streaming.held_block.c_str(), palette.text,
+                 "The block a placement puts. The mouse wheel steps through the blocks in hand.");
 
     ImGui::SameLine();
     ImGui::TextDisabled("|");

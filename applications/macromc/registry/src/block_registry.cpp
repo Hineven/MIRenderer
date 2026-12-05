@@ -22,7 +22,10 @@ BlockRegistry::BlockRegistry() {
     for (int i = 0; i < static_cast<int>(BlockFace::kCount); ++i) {
         definitions_[0].face_solid[i] = false;
     }
+    definitions_[0].lod_opacity = 0;
     name_to_id_["air"] = BuiltinBlocks::kAirId;
+    // Shape set 0 is the one of a unit cube and holds no shapes.
+    shape_sets_.emplace_back();
 }
 
 BlockRegistry::~BlockRegistry() = default;
@@ -34,6 +37,7 @@ BlockId BlockRegistry::RegisterBlock(const std::string& name, BlockDefinition de
     
     BlockId id = next_id_++;
     def.id = id;
+    has_modelled_blocks_ |= def.shape_set != kNoBlockShapeSet;
     
     if (definitions_.size() <= id) {
         definitions_.resize(id + 1);
@@ -42,6 +46,52 @@ BlockId BlockRegistry::RegisterBlock(const std::string& name, BlockDefinition de
     name_to_id_[name] = id;
     
     return id;
+}
+
+uint16_t BlockRegistry::RegisterShapeSet(BlockShapeSet shapes) {
+    shape_sets_.push_back(std::move(shapes));
+    return static_cast<uint16_t>(shape_sets_.size() - 1);
+}
+
+bool BlockRegistry::IsModelled(BlockId id) const {
+    const BlockDefinition* def = GetDefinition(id);
+    return def && def->shape_set != kNoBlockShapeSet;
+}
+
+const BlockModel* BlockRegistry::GetBlockModel(BlockId id, uint8_t shape_key) const {
+    const BlockDefinition* def = GetDefinition(id);
+    if (!def || def->shape_set >= shape_sets_.size()) return nullptr;
+    const BlockShapeSet& shapes = shape_sets_[def->shape_set];
+    if (shapes.variants.empty()) return nullptr;
+    return &shapes.variants[shape_key % shapes.variants.size()];
+}
+
+bool BlockRegistry::Connects(BlockId block, BlockId neighbour, BlockFace face) const {
+    const BlockDefinition* def = GetDefinition(block);
+    const BlockDefinition* front = GetDefinition(neighbour);
+    if (!def || !front) return false;
+    if (def->connection_group != 0 && front->connection_group == def->connection_group) return true;
+    // BlockFace lists each positive face before its negative one.
+    const BlockFace front_face = static_cast<BlockFace>(static_cast<uint8_t>(face) ^ 1u);
+    return def->connects_to_solid_faces && front->IsFaceSolid(front_face);
+}
+
+uint8_t BlockRegistry::ComputeShapeKey(BlockId block, BlockId north, BlockId east, BlockId south,
+                                        BlockId west) const {
+    const BlockDefinition* def = GetDefinition(block);
+    if (!def || def->shape_set >= shape_sets_.size()) return 0;
+    if (shape_sets_[def->shape_set].key_kind != BlockShapeKeyKind::kHorizontalConnections) return 0;
+    uint8_t key = 0;
+    if (Connects(block, north, BlockFace::kNegZ)) key |= kConnectNorth;
+    if (Connects(block, east, BlockFace::kPosX)) key |= kConnectEast;
+    if (Connects(block, south, BlockFace::kPosZ)) key |= kConnectSouth;
+    if (Connects(block, west, BlockFace::kNegX)) key |= kConnectWest;
+    return key;
+}
+
+uint8_t BlockRegistry::GetLodOpacity(BlockId id) const {
+    const BlockDefinition* def = GetDefinition(id);
+    return def ? def->lod_opacity : 0;
 }
 
 const BlockDefinition* BlockRegistry::GetDefinition(BlockId id) const {
@@ -152,6 +202,8 @@ void BlockRegistry::RegisterBuiltinBlocks() {
         water.face_solid[i] = false;
         water.face_render[i] = true;
     }
+    // Water dampens light by one step.
+    water.lod_opacity = 1;
     RegisterBlock("water", water);
 
     // Snow: permanent cover on cold / high terrain.
@@ -207,6 +259,38 @@ void BlockRegistry::RegisterBuiltinBlocks() {
         oak_leaves.face_render[i] = true;
     }
     RegisterBlock("oak_leaves", oak_leaves);
+
+    // Oak fence: a post with two bars towards each neighbour it attaches to,
+    // its own kind and any block whose face towards it is solid. The shape
+    // follows the neighbours when the cell is meshed. Nothing of a fence
+    // covers a face of its cell, so it hides no face of a neighbour. It
+    // dampens no light, so it loses an LFC fold against any block that does.
+    if (GetBlockId("oak_fence") == kInvalidBlockId) {
+        BlockDefinition oak_fence;
+        oak_fence.id = BuiltinBlocks::kOakFenceId;
+        oak_fence.name = "oak_fence";
+        oak_fence.solid = false;
+        oak_fence.transparent = false;
+        oak_fence.render = true;
+        oak_fence.SetUniformTexture(AtlasTiles::kOakPlanks);
+        oak_fence.mergeable = false;
+        oak_fence.connection_group = BuiltinConnectionGroups::kWoodFence;
+        oak_fence.connects_to_solid_faces = true;
+        oak_fence.lod_opacity = 0;
+        for (int i = 0; i < static_cast<int>(BlockFace::kCount); ++i) {
+            oak_fence.face_solid[i] = false;
+            oak_fence.face_render[i] = true;
+        }
+        CrossCollisionShape fence_shape;
+        fence_shape.texture = AtlasTiles::kOakPlanks;
+        fence_shape.post = BlockModelBox {{6, 0, 6}, {10, 16, 10}};
+        fence_shape.bars = {
+            BlockModelBox {{7, 12, 0}, {9, 15, 9}},  // upper bar
+            BlockModelBox {{7, 6, 0}, {9, 9, 9}},    // lower bar
+        };
+        oak_fence.shape_set = RegisterShapeSet(MakeCrossCollisionShapes(fence_shape));
+        RegisterBlock("oak_fence", oak_fence);
+    }
 }
 
 // Global registry singleton

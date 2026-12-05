@@ -37,8 +37,9 @@ BlockId SingleChunkVoxelSource::GetBlockIdAtWorld(int32_t bx, int32_t by, int32_
 // GreedyMesher
 // ============================================================================
 
-GreedyMesher::GreedyMesher(const BlockRegistry& registry, GreedyMaskedBlockMode masked_blocks)
-    : registry_(registry), masked_blocks_(masked_blocks) {}
+GreedyMesher::GreedyMesher(const BlockRegistry& registry, GreedyMaskedBlockMode masked_blocks,
+                           GreedyModelMode model_blocks)
+    : registry_(registry), masked_blocks_(masked_blocks), model_blocks_(model_blocks) {}
 
 uint32_t GreedyMesher::GetTextureIndex(BlockId block_id, uint16_t state, BlockFace face) const {
     const BlockDefinition* def = registry_.GetDefinition(block_id);
@@ -50,6 +51,9 @@ bool GreedyMesher::IsFaceSolid(BlockId block_id, BlockFace face, bool masked_opa
     const BlockDefinition* def = registry_.GetDefinition(block_id);
     if (!def) return false; // unknown => not solid => keep neighbor's face (conservative)
     if (masked_opaque && def->alpha_mask) return def->IsFaceRendered(face);
+    if (model_blocks_ == GreedyModelMode::kUnitCube && def->shape_set != kNoBlockShapeSet) {
+        return def->IsFaceRendered(face);
+    }
     return def->IsFaceSolid(face);
 }
 
@@ -91,6 +95,16 @@ FORCEINLINE uint32_t PackWeldKey(const glm::ivec3 & p) {
     return (static_cast<uint32_t>(p.y) << 12)
          | (static_cast<uint32_t>(p.x) << 6)
          |  static_cast<uint32_t>(p.z);
+}
+
+// The step from a cell to the neighbor it looks at through `face`.
+inline glm::ivec3 FaceStep(BlockFace face) {
+    // BlockFace lists the positive face of an axis before its negative one.
+    static constexpr int kAxis[static_cast<int>(BlockFace::kCount)] = {0, 0, 1, 1, 2, 2};
+    glm::ivec3 step(0);
+    const int index = static_cast<int>(face);
+    step[kAxis[index]] = (index & 1) ? -1 : 1;
+    return step;
 }
 } // namespace
 
@@ -192,6 +206,7 @@ void GreedyMesher::MeshSubChunk(const ChunkData& chunk,
 
     std::unordered_map<uint32_t, uint32_t> weld_map;
     MeshSink sink {out_mesh, {}};
+    MeshBlockModels(chunk, source, subchunk_origin, glm::ivec3(kUnit, kUnit, kUnit), masked_opaque, sink);
     for (const auto& ax : kAxes) {
         MeshFaceDirection(chunk, source, ax.d, ax.u, ax.v,
                           subchunk_origin[ax.u], kUnit,
@@ -233,6 +248,8 @@ void GreedyMesher::MeshChunk(const ChunkData& chunk,
         if (axis == 1) return static_cast<int>(kChunkSizeY);
         return static_cast<int>(kChunkSizeZ);
     };
+    MeshBlockModels(chunk, source, glm::ivec3(0),
+                    glm::ivec3(axis_count(0), axis_count(1), axis_count(2)), masked_opaque, sink);
     for (const auto& ax : kAxes) {
         MeshFaceDirection(chunk, source, ax.d, ax.u, ax.v,
                           0, axis_count(ax.u), 0, axis_count(ax.v), 0, axis_count(ax.d),
@@ -340,6 +357,9 @@ void GreedyMesher::MeshFaceDirection(const ChunkData& chunk,
                 if (!IsRenderable(owner.id)) continue;
                 const BlockDefinition* odef = registry_.GetDefinition(owner.id);
                 if (!odef || !odef->IsFaceRendered(owner_face)) continue;
+                // In the model mode a block with a shape set is drawn by
+                // MeshBlockModels instead.
+                if (model_blocks_ == GreedyModelMode::kModel && odef->shape_set != kNoBlockShapeSet) continue;
 
                 glm::ivec3 nlp = local;
                 nlp[d] += normal_sign;
@@ -441,6 +461,80 @@ void GreedyMesher::MeshFaceDirection(const ChunkData& chunk,
                 } else {
                     emit(i00, i11, i10);
                     emit(i00, i01, i11);
+                }
+            }
+        }
+    }
+}
+
+void GreedyMesher::MeshBlockModels(const ChunkData& chunk, const VoxelSource& source,
+                                   const glm::ivec3& origin, const glm::ivec3& size,
+                                   bool masked_opaque, MeshSink& sink) const {
+    if (model_blocks_ != GreedyModelMode::kModel || !registry_.HasModelledBlocks()) return;
+    // Only a chunk whose palette holds a block with a shape set holds one.
+    const Palette& palette = chunk.GetPalette();
+    bool holds_modelled = false;
+    for (uint32_t i = 0; i < palette.GetSize() && !holds_modelled; ++i) {
+        holds_modelled = registry_.IsModelled(palette.GetEntries()[i].id);
+    }
+    if (!holds_modelled) return;
+
+    const glm::ivec3 chunk_size(static_cast<int>(kChunkSizeX), static_cast<int>(kChunkSizeY),
+                                static_cast<int>(kChunkSizeZ));
+    const glm::ivec3 chunk_origin = ChunkCoordToBlockOrigin(chunk.GetCoord());
+    // The block of the cell `local`, which may lie outside of the chunk.
+    const auto neighbor = [&](const glm::ivec3& local) -> BlockId {
+        const bool inside = local.x >= 0 && local.x < chunk_size.x && local.y >= 0
+                            && local.y < chunk_size.y && local.z >= 0 && local.z < chunk_size.z;
+        if (inside) {
+            return chunk.GetBlockId(static_cast<uint32_t>(local.x), static_cast<uint32_t>(local.y),
+                                    static_cast<uint32_t>(local.z));
+        }
+        const glm::ivec3 world = chunk_origin + local;
+        return source.GetBlockIdAtWorld(world.x, world.y, world.z);
+    };
+
+    for (int x = origin.x; x < origin.x + size.x; ++x) {
+        for (int y = origin.y; y < origin.y + size.y; ++y) {
+            for (int z = origin.z; z < origin.z + size.z; ++z) {
+                const glm::ivec3 local(x, y, z);
+                const BlockId block = chunk.GetBlockId(static_cast<uint32_t>(x),
+                                                       static_cast<uint32_t>(y),
+                                                       static_cast<uint32_t>(z));
+                if (!registry_.IsModelled(block)) continue;
+                const uint8_t shape_key = registry_.ComputeShapeKey(block,
+                    neighbor(local + FaceStep(BlockFace::kNegZ)),
+                    neighbor(local + FaceStep(BlockFace::kPosX)),
+                    neighbor(local + FaceStep(BlockFace::kPosZ)),
+                    neighbor(local + FaceStep(BlockFace::kNegX)));
+                const BlockModel* model = registry_.GetBlockModel(block, shape_key);
+                if (!model) continue;
+                const uint8_t mesh_class = static_cast<uint8_t>(GetMeshClass(block, masked_opaque));
+                for (const BlockModelQuad& quad : model->quads) {
+                    // A face on the cell boundary looks at the neighbor in
+                    // front of it, which may hide it.
+                    const int axis = static_cast<int>(quad.face) / 2;
+                    const uint8_t plane = quad.corners[0][axis];
+                    if (plane == 0 || plane == static_cast<uint8_t>(kBlockModelUnits)) {
+                        const BlockId front = neighbor(local + FaceStep(quad.face));
+                        if (HidesFace(block, front, OppositeFace(quad.face), masked_opaque)) continue;
+                    }
+                    // One quad is four vertices of its own: nothing welds them.
+                    const uint32_t base = static_cast<uint32_t>(sink.mesh.vertices.size());
+                    for (const std::array<uint8_t, 3>& corner : quad.corners) {
+                        glm::vec3 position(local);
+                        for (int c = 0; c < 3; ++c) {
+                            position[c] += corner[c] / float(kBlockModelUnits);
+                        }
+                        sink.mesh.vertices.emplace_back(position);
+                    }
+                    for (const uint32_t index : {base, base + 1, base + 2, base, base + 2, base + 3}) {
+                        sink.mesh.indices.push_back(index);
+                    }
+                    sink.mesh.triangle_materials.push_back(quad.texture);
+                    sink.mesh.triangle_materials.push_back(quad.texture);
+                    sink.triangle_classes.push_back(mesh_class);
+                    sink.triangle_classes.push_back(mesh_class);
                 }
             }
         }

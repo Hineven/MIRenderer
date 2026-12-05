@@ -86,7 +86,8 @@ std::optional<std::array<int, 3>> ParseBlockCoords(const mi::CommandMatchResult&
 
 // Body of mc.world.place and mc.world.break. The command runs on the gameplay
 // thread, which owns the world. Without coordinates the crosshair pick names
-// the block: the one in front of the picked block for a placement.
+// the block: the one in front of the picked block for a placement. Without a
+// block name a placement puts the block in hand.
 mi::CommandExecuteResult RunWorldEdit(MacroMCApp& app, const mi::CommandMatchResult& match, bool place) {
     glm::ivec3 block;
     bool from_pick = false;
@@ -98,18 +99,51 @@ mi::CommandExecuteResult RunWorldEdit(MacroMCApp& app, const mi::CommandMatchRes
     } else {
         const auto coords = ParseBlockCoords(match);
         if (!coords) {
-            return {false, place ? "usage: mc world place [x y z]" : "usage: mc world break [x y z]", {}};
+            return {false, place ? "usage: mc world place [x y z] [block]" : "usage: mc world break [x y z]", {}};
         }
         block = glm::ivec3((*coords)[0], (*coords)[1], (*coords)[2]);
     }
+    // What a placement puts: the block in hand, or the one the command names.
+    BlockId block_id = kAirBlockId;
+    if (place) {
+        const std::string& wanted = match.args[6];
+        const BlockDefinition* named = wanted == "hand"
+            ? GetGlobalBlockRegistry().GetDefinition(app.HeldBlock())
+            : GetGlobalBlockRegistry().GetDefinition(wanted);
+        if (!named) {
+            return {false, std::format("unknown block {}. usage: mc world place [x y z] [block]", wanted), {}};
+        }
+        block_id = named->id;
+    }
     std::string reason;
-    const bool edited = app.EditBlock(block, place ? BuiltinBlocks::kGrassId : kAirBlockId, place, reason);
+    const bool edited = app.EditBlock(block, block_id, place, reason);
+    const BlockDefinition* def = GetGlobalBlockRegistry().GetDefinition(block_id);
+    const std::string name = def ? def->name : std::format("block {}", static_cast<int>(block_id));
     return {edited,
-            edited ? std::format("{} ({}, {}, {})", place ? "placed grass at" : "broke the block at",
+            edited ? std::format("{} {} at ({}, {}, {})", place ? "placed" : "broke", name,
                                  block.x, block.y, block.z)
                    : reason,
-            std::format(R"({{"ok":{},"block":[{},{},{}],"from_pick":{}}})",
-                        edited, block.x, block.y, block.z, from_pick)};
+            std::format(R"({{"ok":{},"block":[{},{},{}],"from_pick":{},"block_id":{},"block_name":{}}})",
+                        edited, block.x, block.y, block.z, from_pick, block_id, JsonString(name))};
+}
+
+// Body of mc.player.hand. Without an argument it reports the block in hand.
+// next and prev step through the list as the wheel does; a block name holds
+// that block.
+mi::CommandExecuteResult RunHand(MacroMCApp& app, const mi::CommandMatchResult& match) {
+    const std::string& word = match.args[3];
+    if (word == "next") {
+        app.StepHand(1);
+    } else if (word == "prev") {
+        app.StepHand(-1);
+    } else if (word != "show" && !app.SelectHand(word)) {
+        return {false, std::format("the hand does not carry {}. usage: mc player hand [next|prev|block]", word), {}};
+    }
+    const BlockDefinition* def = GetGlobalBlockRegistry().GetDefinition(app.HeldBlock());
+    const std::string name = def ? def->name : std::string("none");
+    return {true,
+            std::format("in hand: {}", name),
+            std::format(R"({{"block_id":{},"block_name":{}}})", app.HeldBlock(), JsonString(name))};
 }
 
 // The tab names of the debug window.
@@ -406,10 +440,12 @@ void RegisterMacroMCCommands(MacroMCApp& app) {
          mi::CommandTokenSpec::KeywordSet({"place"}),
          mi::CommandTokenSpec::Free("pick", "x"),
          mi::CommandTokenSpec::Free("pick", "y"),
-         mi::CommandTokenSpec::Free("pick", "z")},
+         mi::CommandTokenSpec::Free("pick", "z"),
+         mi::CommandTokenSpec::Free("hand", "block")},
         [&app](const mi::CommandMatchResult& match) { return RunWorldEdit(app, match, true); },
-        "Place a grass block: mc world place [x y z]. Without coordinates the block takes the\n"
-        "position in front of the one the crosshair points at. The target must be air.");
+        "Place a block: mc world place [x y z] [block]. The block is the one in hand unless the\n"
+        "command names one. Without coordinates the block takes the position in front of the one\n"
+        "the crosshair points at. The target must be air.");
     mi::CommandRegistry::Get().MakeAndRegisterWithResult(
         "mc.world.break",
         {mi::CommandTokenSpec::KeywordSet({"mc"}),
@@ -421,6 +457,16 @@ void RegisterMacroMCCommands(MacroMCApp& app) {
         [&app](const mi::CommandMatchResult& match) { return RunWorldEdit(app, match, false); },
         "Set a block to air: mc world break [x y z]. Without coordinates the block the crosshair\n"
         "points at is broken.");
+
+    mi::CommandRegistry::Get().MakeAndRegisterWithResult(
+        "mc.player.hand",
+        {mi::CommandTokenSpec::KeywordSet({"mc"}),
+         mi::CommandTokenSpec::KeywordSet({"player"}),
+         mi::CommandTokenSpec::KeywordSet({"hand"}),
+         mi::CommandTokenSpec::Free("show", "name")},
+        [&app](const mi::CommandMatchResult& match) { return RunHand(app, match); },
+        "The block a placement puts: mc player hand [next|prev|block]. Without an argument print\n"
+        "the block in hand. The wheel steps through the same list.");
 
     mi::CommandRegistry::Get().MakeAndRegisterWithResult(
         "mc.player.tp",

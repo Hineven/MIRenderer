@@ -71,6 +71,17 @@ enum class GreedyMaskedBlockMode : uint8_t {
     kOpaque,
 };
 
+// How the mesher draws a block with a shape set (BlockDefinition::shape_set).
+enum class GreedyModelMode : uint8_t {
+    // Model: the block takes the shape its shape key selects, and the cell
+    // is no cube.
+    kModel,
+    // Unit cube: the block is a cube that fills its cell and hides faces like
+    // a solid one. For an LFC node of a folded level: the fold kept the block
+    // and dropped its shape.
+    kUnitCube,
+};
+
 // GreedyMesher: stateless greedy meshing over a 16x16x16 subchunk or a whole
 // chunk.
 //
@@ -92,15 +103,23 @@ enum class GreedyMaskedBlockMode : uint8_t {
 //     independent of how quads were merged.
 //   - A triangle belongs to the class of the block it meshes. The triangles
 //     of a mesh are grouped by class in BlockClass enum order (see VoxelMesh).
+//   - A block with a shape set is no cube. In the model mode, MeshBlockModels
+//     emits the faces of the shape its neighbours select, at fractional
+//     positions and unwelded. A face on the cell boundary is left out when
+//     the neighbor in front of it hides it. In the unit cube mode the block
+//     takes the cube path like a solid block.
 //
 // The mesher is constructed with the BlockRegistry (to resolve per-face
 // solid/render flags and texture indices, also by block state) and reused
 // across many subchunks. The masked block mode is that of the representation
 // the mesh is for: cutout for the exact chunks (VC and TFC), opaque for LFC.
+// The model mode is the model mode everywhere but the LFC nodes of folded
+// levels.
 class GreedyMesher : public mi::RefCounted<> {
 public:
     explicit GreedyMesher(const MACROMC_REGISTRY_NAMESPACE::BlockRegistry& registry,
-                          GreedyMaskedBlockMode masked_blocks = GreedyMaskedBlockMode::kCutout);
+                          GreedyMaskedBlockMode masked_blocks = GreedyMaskedBlockMode::kCutout,
+                          GreedyModelMode model_blocks = GreedyModelMode::kModel);
 
     // Mesh one subchunk of `chunk` into `out_mesh`.
     //   chunk_coord : (shell) world-space chunk coordinate of `chunk` (for neighbor lookup).
@@ -130,6 +149,7 @@ private:
 
     const MACROMC_REGISTRY_NAMESPACE::BlockRegistry& registry_;
     GreedyMaskedBlockMode masked_blocks_;
+    GreedyModelMode model_blocks_;
 
     // Resolve the atlas tile index for a face of a block in `state`. Air returns 0.
     uint32_t GetTextureIndex(MACROMC_REGISTRY_NAMESPACE::BlockId block_id,
@@ -137,7 +157,8 @@ private:
                              MACROMC_WORLD_NAMESPACE::BlockFace face) const;
 
     // Is `block_id`'s `face` solid (culls the neighbor's opposing face)? A
-    // block with an alpha mask is solid while `masked_opaque` holds.
+    // block with an alpha mask is solid while `masked_opaque` holds, and so
+    // is a block with a shape set in the unit cube mode.
     bool IsFaceSolid(MACROMC_REGISTRY_NAMESPACE::BlockId block_id,
                      MACROMC_WORLD_NAMESPACE::BlockFace face,
                      bool masked_opaque) const;
@@ -180,6 +201,18 @@ private:
                            bool masked_opaque,
                            std::unordered_map<uint32_t, uint32_t>& weld_map,
                            MeshSink& sink) const;
+
+    // Emits the blocks with a shape set in the block range [origin, origin +
+    // size) of the chunk, chunk-local. The shape of a cell follows its four
+    // horizontal neighbors: read from the chunk, or through the source
+    // outside of it. Nothing is emitted when the palette of the chunk holds
+    // no such block, and the call is skipped in the unit cube mode.
+    void MeshBlockModels(const ChunkData& chunk,
+                         const VoxelSource& source,
+                         const glm::ivec3& origin,
+                         const glm::ivec3& size,
+                         bool masked_opaque,
+                         MeshSink& sink) const;
 
     // The class of the triangles a face of the block becomes. Rendered opaque
     // (`masked_opaque`), a masked solid block is meshed like an opaque one.

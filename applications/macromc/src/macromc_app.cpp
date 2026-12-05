@@ -98,6 +98,10 @@ size_t MeshReadBudget(size_t chunk_read_budget) {
 // How far the crosshair reaches, in meters.
 constexpr float kPickReach = 5.0f;
 
+// The blocks the wheel steps through, in order; the first one is in hand at
+// startup. A block joins the hand by its registry name here.
+constexpr const char* kHandBlockNames[] = {"grass", "oak_fence"};
+
 class MacroMCSuspendedDisplayShader : public RDGShader {
     DECLARE_SHADER()
 public:
@@ -274,6 +278,19 @@ void MacroMCApp::InitWorldSubsystems() {
     // Block registry (global singleton).
     block_registry_ = &GetGlobalBlockRegistry();
     block_registry_->RegisterBuiltinBlocks();
+
+    // The blocks the wheel steps through. A name the registry does not know
+    // is skipped, so the list stays valid.
+    std::vector<uint16_t> hand_blocks;
+    for (const char* name : kHandBlockNames) {
+        const BlockId id = block_registry_->GetBlockId(name);
+        if (id == kInvalidBlockId) {
+            MI_WARN("MacroMC: the hand lists a block the registry does not know: {}", name);
+            continue;
+        }
+        hand_blocks.push_back(id);
+    }
+    hand_.SetBlocks(std::move(hand_blocks));
 
     // World save: open the archive before anything that persists into it. Macro
     // terrain and exact/LOD chunks all live in this one database per world.
@@ -836,6 +853,10 @@ void MacroMCApp::TickGameplay(float physics_dt) {
     snapshot.last_block_edit_tick = last_block_edit_tick_;
     snapshot.last_block_edit = last_block_edit_;
     snapshot.last_block_edit_reject = last_block_edit_reject_;
+    {
+        const BlockDefinition* held = GetGlobalBlockRegistry().GetDefinition(hand_.Current());
+        snapshot.held_block = held ? held->name : std::string("none");
+    }
     if (chunk_reads_) {
         snapshot.chunk_snapshots_published = chunk_snapshots_last_;
         snapshot.chunk_snapshots_pending = chunk_reads_->GetPendingCount();
@@ -959,8 +980,11 @@ void MacroMCApp::StageS1_Simulation() {
     // The local player's pose is frame-thread-owned; never integrate movement
     // here.
     // The player's block edits. They aim with the pick of the previous tick's
-    // S4, the newest one there is when the press is read. The voxel writes of
-    // the tick happen here, before the chunk read stage copies the chunks.
+    // S4, the newest one there is when the press is read. The voxel writes of the
+    // tick happen here, before the chunk read stage copies the chunks.
+    // The wheel picks the block in hand first, so a scroll of this tick counts
+    // for a placement of the same tick.
+    hand_.Scroll(tick_player_actions_.scroll.y);
     if (tick_player_actions_.use_pressed || tick_player_actions_.attack_pressed) {
         ApplyPlayerBlockEdits();
     }
@@ -989,8 +1013,15 @@ void MacroMCApp::ApplyPlayerBlockEdits() {
     // Breaking first lets both buttons of one press replace the block aimed at.
     if (tick_player_actions_.attack_pressed) EditBlock(pick.hit.block, kAirBlockId, false, reason);
     if (tick_player_actions_.use_pressed) {
-        EditBlock(pick.hit.block + pick.hit.normal, BuiltinBlocks::kGrassId, true, reason);
+        // An empty hand places nothing: air would break the block in front.
+        const BlockId held = hand_.Current();
+        if (held != kAirBlockId) EditBlock(pick.hit.block + pick.hit.normal, held, true, reason);
     }
+}
+
+bool MacroMCApp::SelectHand(const std::string& name) {
+    const BlockDefinition* def = GetGlobalBlockRegistry().GetDefinition(name);
+    return def && hand_.Select(def->id);
 }
 
 bool MacroMCApp::EditBlock(const glm::ivec3& block, BlockId new_id, bool require_air, std::string& reason) {
@@ -1910,10 +1941,15 @@ mi::CommandExecuteResult MacroMCApp::ExecuteConsoleCommand(const mi::CommandMatc
     const bool on_gameplay = GetCurrentThreadType() == ThreadType::kGameplayThread;
     const bool on_render = GetCurrentThreadType() == ThreadType::kRenderThread;
     const std::string_view name = match.command->GetName();
-    const bool main_command = name.starts_with("mc.player.") || name.starts_with("mc.ui.")
-        || name.starts_with("mc.camera.") || name.starts_with("mc.map.") || name == "mc.menu";
+    // The block in hand is chosen by the wheel and placed on the gameplay
+    // thread, so its command runs there too.
+    const bool hand_command = name == "mc.player.hand";
+    const bool main_command = !hand_command
+        && (name.starts_with("mc.player.") || name.starts_with("mc.ui.")
+            || name.starts_with("mc.camera.") || name.starts_with("mc.map.") || name == "mc.menu");
     // Block edits change the world, which the gameplay thread owns.
-    const bool gameplay_command = name.starts_with("mc.profiler.") || name.starts_with("mc.world.");
+    const bool gameplay_command = hand_command || name.starts_with("mc.profiler.")
+                                  || name.starts_with("mc.world.");
     // These read state that any thread may read, or only ask for a stop.
     const bool thread_safe_command = name == "mc.debug.dump" || name == "mc.quit" ||
                                      name == "mc.map.sample" || name == "mc.player.pick";
@@ -2071,6 +2107,7 @@ ui::DebugSnapshot MacroMCApp::MakeDebugSnapshot() {
         out.lfc_exact_hits = s.lfc_exact_hits;
         out.lfc_exact_misses = s.lfc_exact_misses;
         out.lfc_lod_hits = s.lfc_lod_hits;
+        out.held_block = s.held_block;
         result.metrics = debug_metrics_;
         result.terrain = debug_macro_terrain_;
     }

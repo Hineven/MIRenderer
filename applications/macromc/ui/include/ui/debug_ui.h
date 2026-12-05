@@ -114,6 +114,8 @@ struct DebugStreamingSnapshot {
     uint64_t lfc_exact_hits = 0;
     uint64_t lfc_exact_misses = 0;
     uint64_t lfc_lod_hits = 0;
+    // The name of the block a placement puts.
+    std::string held_block;
 };
 
 // Counters of the render thread's GigaVoxel shell: the exact chunks (VC/TFC)

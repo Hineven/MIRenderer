@@ -427,6 +427,8 @@ mi::TRef<mi::Texture> BuildBlockAtlas() {
     bake_direct(reg::AtlasTiles::kSandstoneBottom, "sandstone_bottom.png");
     bake_direct(reg::AtlasTiles::kOakLog, "oak_log.png");
     bake_direct(reg::AtlasTiles::kOakLogTop, "oak_log_top.png");
+    // The oak fence is made of planks.
+    bake_direct(reg::AtlasTiles::kOakPlanks, "oak_planks.png");
 
     // Oak leaves: grayscale cutout texture with the plains foliage tint. The
     // per-texel alpha is kept; the VC raster pass and the RT any-hit shaders

@@ -84,12 +84,12 @@ MacroMC 的 LFC 也应持久化简化后的 LOD block／体素数据，而不是
 
 ### 简化规则必须确定且保留结构
 
-Voxy 的 `common/world/other/Mipper.java` 先读取 `Mapper.getBlockStateOpacity`，opacity 相同时用折叠位置作为次级排序键。其次级顺序优先 +Y，再优先 +Z 和 +X，因此普通 opaque 地形会保留上层地表方块，避免内部石材仅因连接更紧密而取代草顶。它不统计 26 邻域占用数，也不做材质多数投票。
+Voxy 的 `common/world/other/Mipper.java` 的 `mip` 只在非空气的子体素里比较，取 `(getBlockStateOpacity << 4) | xyz` 的最大值，八个全是空气才得空气；位序是 +X 最高、其次 +Y、再次 +Z。MacroMC 的角点顺序不同，是 +Y、+Z、+X，因此普通 opaque 地形会保留上层地表方块，避免内部石材因位置而取代草顶。两者都不统计 26 邻域占用数，也不做材质多数投票。
 
 MacroMC 可以从以下基线开始实验：
 
 - 全空才生成空气，避免薄结构被多数空气吞掉。
-- 当前 opaque 合并采用与 Voxy 相同的角点顺序；以后引入透明类别时再接入真实 opacity，不能把透明方块的 ID 或颜色当作 opacity。
+- 当前 opaque 合并的角点顺序是 +Y、+Z、+X，与 Voxy 不同（见上）。2026-12-05 接入了真实的 opacity：`BlockDefinition::lod_opacity`，数值照 Voxy 的 `Mapper.StateEntry`，取方块的挡光程度并把树叶按整格算（实心整格 15，水 1，栅栏 0）。折叠先比它，相同再比角点；空气不参与，所以只含栅栏的折叠保留栅栏。不能把透明方块的 ID 或颜色当作 opacity。
 - 水、透明和特殊模型保留类别信息，不能只用颜色平均掩盖差异。
 - 非对称 LFC 合并按实际子体素组执行，不照搬 Voxy 的各向同性 2×2×2。
 

@@ -56,6 +56,27 @@ struct BlockDefinition {
     bool face_solid[static_cast<int>(BlockFace::kCount)] = {true, true, true, true, true, true};
     bool face_render[static_cast<int>(BlockFace::kCount)] = {true, true, true, true, true, true};
 
+    // A block that is not a unit cube. The mesher emits the shape of its shape
+    // set instead of a cube; kNoBlockShapeSet is a unit cube. The shape of a
+    // cell follows its shape key (see BlockRegistry::ComputeShapeKey), so a
+    // cell stores nothing about it. face_solid still says which faces of the
+    // cell it covers: a fence covers none, so no face of the block in front
+    // of it is culled.
+    uint16_t shape_set = kNoBlockShapeSet;
+
+    // How a block of a shape set with connection keys attaches to its
+    // horizontal neighbours. Blocks of one connection group attach to each
+    // other. A block that connects to solid faces also attaches to a
+    // neighbour whose face towards it is solid.
+    uint16_t connection_group = 0;
+    bool connects_to_solid_faces = false;
+
+    // The rank of the block when LFC cells fold into coarser ones: the highest
+    // rank wins, air takes no part. It is the light the block dampens, with
+    // leaves counted as opaque, as Voxy does: a block that fills its cell is
+    // kLodOpacityFull, water 1, a fence 0.
+    uint8_t lod_opacity = kLodOpacityFull;
+
     // Texture index of a face of the block in `state`.
     uint16_t GetFaceTexture(BlockFace face, uint16_t state = 0) const {
         if (axis_oriented) {
@@ -108,9 +129,6 @@ struct BlockDefinition {
         axis_side_texture = side;
     }
 
-    // Future extensions:
-    // - Model definition (AABB elements) for non-cube blocks
-    // - State parser for connected blocks (fences, walls)
 };
 
 // Builtin block IDs (Phase 1). IDs must match the registration order in
@@ -127,6 +145,12 @@ namespace BuiltinBlocks {
     static constexpr BlockId kSandstoneId = 8;
     static constexpr BlockId kOakLogId = 9;
     static constexpr BlockId kOakLeavesId = 10;
+    static constexpr BlockId kOakFenceId = 11;
+}
+
+// The connection groups of the builtin blocks (BlockDefinition::connection_group).
+namespace BuiltinConnectionGroups {
+    static constexpr uint16_t kWoodFence = 1;
 }
 
 MACROMC_REGISTRY_NAMESPACE_END

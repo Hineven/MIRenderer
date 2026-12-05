@@ -711,3 +711,94 @@ TEST_F(LodTest, FoldFaceMatchesTheFaceOfTheBuiltParent) {
             << "face " << face;
     }
 }
+
+// ============================================================================
+// The fold ranks the block before the corner. A block with a shape set in a
+// node.
+// ============================================================================
+
+// A level 1 parent over the level 0 children, all empty.
+static std::vector<LodNodeData> MakeEmptyChildren(const LodNodeKey& parent_key) {
+    std::vector<LodNodeData> children;
+    for (uint32_t index = 0; index < kLodChildCount; ++index) {
+        children.push_back(MakeNode(LodHierarchy::GetChildKey(parent_key, index).base_leaf_coord, 0));
+    }
+    return children;
+}
+
+// A fold keeps the block of the highest rank whatever corner it lies on: a
+// fence or water at the favoured corner loses to a solid block. Equal ranks
+// still go to the positive corner.
+TEST_F(LodTest, FoldRanksTheBlockBeforeTheCorner) {
+    const LodNodeKey parent_key {ChunkCoord{0, 0, 0}, 1};
+    std::vector<LodNodeData> children = MakeEmptyChildren(parent_key);
+    ChunkData& child = *children[0].chunk;
+    // In child 0, the cells (x, x, x) and (x + 1, x + 1, x + 1) share a fold.
+    child.SetBlock(0, 0, 0, BuiltinBlocks::kStoneId);
+    child.SetBlock(1, 1, 1, BuiltinBlocks::kOakFenceId);  // folds into (0, 0, 0)
+    child.SetBlock(2, 2, 2, BuiltinBlocks::kStoneId);
+    child.SetBlock(3, 3, 3, BuiltinBlocks::kWaterId);     // folds into (1, 1, 1)
+    child.SetBlock(4, 4, 4, BuiltinBlocks::kDirtId);
+    child.SetBlock(5, 5, 5, BuiltinBlocks::kGrassId);     // folds into (2, 2, 2)
+    child.SetBlock(8, 8, 8, BuiltinBlocks::kOakFenceId);
+    child.SetBlock(9, 9, 9, BuiltinBlocks::kWaterId);     // folds into (4, 4, 4)
+
+    const LodNodeData parent = LodSimplifier::BuildParent(parent_key, children);
+    EXPECT_EQ(parent.chunk->GetBlockId(0, 0, 0), BuiltinBlocks::kStoneId);
+    EXPECT_EQ(parent.chunk->GetBlockId(1, 1, 1), BuiltinBlocks::kStoneId);
+    EXPECT_EQ(parent.chunk->GetBlockId(2, 2, 2), BuiltinBlocks::kGrassId);
+    EXPECT_EQ(parent.chunk->GetBlockId(4, 4, 4), BuiltinBlocks::kWaterId);
+    EXPECT_EQ(parent.chunk->GetBlockId(3, 3, 3), kAirBlockId);
+}
+
+// Air takes no part in a fold. A fold of nothing but fences keeps a fence and
+// one of nothing but water keeps the water: both stay cells of their block.
+TEST_F(LodTest, AFoldOfLowRankedBlocksAloneKeepsTheBlock) {
+    const LodNodeKey parent_key {ChunkCoord{0, 0, 0}, 1};
+    std::vector<LodNodeData> children = MakeEmptyChildren(parent_key);
+    children[0].chunk->SetBlock(0, 0, 0, BuiltinBlocks::kOakFenceId);
+    children[0].chunk->SetBlock(5, 9, 2, BuiltinBlocks::kWaterId);
+
+    const LodNodeData parent = LodSimplifier::BuildParent(parent_key, children);
+    EXPECT_EQ(parent.chunk->GetBlockId(0, 0, 0), BuiltinBlocks::kOakFenceId);
+    EXPECT_EQ(parent.chunk->GetBlockId(2, 4, 1), BuiltinBlocks::kWaterId);
+    EXPECT_FALSE(parent.IsEmpty());
+    EXPECT_EQ(parent.solid_child_mask, 0u);
+}
+
+// Do all vertices of the meshes lie on integer coordinates, each a multiple of
+// `multiple`?
+static bool VerticesLieOnLattice(const VoxelMeshJobResult& result, uint32_t multiple) {
+    for (const auto& subchunk : result.subchunk_meshes) {
+        for (const auto& vertex : subchunk.vertices) {
+            for (int axis = 0; axis < 3; ++axis) {
+                const float units = vertex.position[axis] / static_cast<float>(multiple);
+                if (std::abs(units - std::round(units)) > 1e-5f) return false;
+            }
+        }
+    }
+    return true;
+}
+
+// The cells of a level 0 node are single blocks: a fence keeps its shape and
+// two of them attach to each other. A folded level kept the block of a cell
+// and dropped its shape: there a fence is a cube of the cell size.
+TEST_F(LodTest, Level0NodeKeepsTheFenceShapeAndAFoldedLevelDrawsACube) {
+    LodMesher mesher(GetGlobalBlockRegistry());
+
+    LodNodeData exact = MakeNode(ChunkCoord{0, 0, 0}, 0);
+    exact.chunk->SetBlock(3, 3, 3, BuiltinBlocks::kOakFenceId);
+    exact.chunk->SetBlock(4, 3, 3, BuiltinBlocks::kOakFenceId);
+    const VoxelMeshJobResult exact_result = mesher.Mesh(exact, {});
+    // Two posts and one arm of two bars each, the ends of the bars included.
+    EXPECT_EQ(exact_result.GetTotalTriangleCount(), 64u);
+    EXPECT_FALSE(VerticesLieOnLattice(exact_result, 1));
+
+    LodNodeData folded = MakeNode(ChunkCoord{0, 0, 0}, 1);
+    folded.chunk->SetBlock(3, 3, 3, BuiltinBlocks::kOakFenceId);
+    folded.chunk->SetBlock(4, 3, 3, BuiltinBlocks::kOakFenceId);
+    const VoxelMeshJobResult folded_result = mesher.Mesh(folded, {});
+    // The two cells of 2 m are cubes that merge into one box of 4 x 2 x 2 m.
+    EXPECT_EQ(folded_result.GetTotalTriangleCount(), 12u);
+    EXPECT_TRUE(VerticesLieOnLattice(folded_result, 2));
+}

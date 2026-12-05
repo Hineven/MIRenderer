@@ -2,6 +2,7 @@
 cmake_minimum_required(VERSION 3.27)
 
 add_library(macromc_registry STATIC
+    src/block_model.cpp
     src/block_registry.cpp
 )
 

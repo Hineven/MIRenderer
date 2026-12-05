@@ -824,6 +824,226 @@ TEST_F(GreedyMeshingTest, OpaqueModeClassesLeavesAsOpaqueAndKeepsWaterLiquid) {
     EXPECT_FALSE(wet.opaque);
 }
 
+// ============================================================================
+// Blocks with a shape set: the oak fence. Its shape follows its neighbours.
+// ============================================================================
+
+// A voxel source over the chunks given to it; air outside of them.
+class ListedChunksVoxelSource : public VoxelSource {
+public:
+    void Add(const ChunkData& chunk) { chunks_.push_back(&chunk); }
+    BlockId GetBlockIdAtWorld(int32_t bx, int32_t by, int32_t bz) const override {
+        for (const ChunkData* chunk : chunks_) {
+            const glm::ivec3 local = glm::ivec3(bx, by, bz) - ChunkCoordToBlockOrigin(chunk->GetCoord());
+            if (local.x < 0 || local.x >= static_cast<int32_t>(kChunkSizeX)
+                || local.y < 0 || local.y >= static_cast<int32_t>(kChunkSizeY)
+                || local.z < 0 || local.z >= static_cast<int32_t>(kChunkSizeZ)) {
+                continue;
+            }
+            return chunk->GetBlockId(static_cast<uint32_t>(local.x), static_cast<uint32_t>(local.y),
+                                     static_cast<uint32_t>(local.z));
+        }
+        return kAirBlockId;
+    }
+
+private:
+    std::vector<const ChunkData*> chunks_;
+};
+
+// Triangles with the axis-aligned normal `normal` whose vertices all lie on
+// the plane `axis == plane`.
+static uint32_t CountTrianglesOnPlane(const VoxelMesh& m, const glm::vec3& normal, int axis, float plane) {
+    uint32_t count = 0;
+    for (size_t i = 0; i + 2 < m.indices.size(); i += 3) {
+        const glm::vec3& a = m.vertices[m.indices[i + 0]].position;
+        const glm::vec3& b = m.vertices[m.indices[i + 1]].position;
+        const glm::vec3& c = m.vertices[m.indices[i + 2]].position;
+        const glm::vec3 tri_n = glm::cross(b - a, c - a);
+        const float len = glm::length(tri_n);
+        if (len <= 1e-6f || glm::dot(tri_n, normal) <= 0.5f * len) continue;
+        if (std::abs(a[axis] - plane) < 1e-6f && std::abs(b[axis] - plane) < 1e-6f
+            && std::abs(c[axis] - plane) < 1e-6f) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+// A fence with nothing around it is its post alone: 4/16 wide in the centre of
+// the cell, floor to ceiling, six faces that each point away from the post.
+// The whole-chunk path gives the same.
+TEST_F(GreedyMeshingTest, AFenceAloneShowsItsPost) {
+    const ChunkCoord coord{0, 0, 0};
+    auto chunk = mi::Create<ChunkData>(coord);
+    chunk->SetBlock(3, 3, 3, BuiltinBlocks::kOakFenceId);
+    SingleChunkVoxelSource source(*chunk, coord);
+
+    VoxelMesh mesh, whole;
+    mesher_->MeshSubChunk(*chunk, coord, 0, source, mesh);
+    mesher_->MeshChunk(*chunk, coord, source, whole);
+    const glm::vec3 cell(3.0f, 3.0f, 3.0f);
+    for (const VoxelMesh* m : {&mesh, &whole}) {
+        ValidateMesh(*m);
+        EXPECT_EQ(TriCount(*m), 12u);
+        EXPECT_TRUE(m->opaque);
+        EXPECT_EQ(m->GetTriangleCount(BlockClass::kOpaque), 12u);
+        for (uint32_t material : m->triangle_materials) EXPECT_EQ(material, AtlasTiles::kOakPlanks);
+        for (const VoxelVertex& vertex : m->vertices) {
+            const glm::vec3 p = vertex.position - cell;
+            EXPECT_TRUE(std::abs(p.x - 0.375f) < 1e-6f || std::abs(p.x - 0.625f) < 1e-6f) << p.x;
+            EXPECT_TRUE(std::abs(p.z - 0.375f) < 1e-6f || std::abs(p.z - 0.625f) < 1e-6f) << p.z;
+            EXPECT_TRUE(std::abs(p.y) < 1e-6f || std::abs(p.y - 1.0f) < 1e-6f) << p.y;
+        }
+        for (int axis = 0; axis < 3; ++axis) {
+            for (const float sign : {1.0f, -1.0f}) {
+                glm::vec3 n(0.0f);
+                n[axis] = sign;
+                EXPECT_EQ(CountTrianglesWithNormal(*m, n), 2u);
+            }
+        }
+    }
+}
+
+// A fence on solid ground loses the bottom of its post. A fence against a
+// solid block attaches to it and loses the ends of its bars. The solid blocks
+// keep the faces they turn to the fence: a fence hides no face.
+TEST_F(GreedyMeshingTest, AFenceLosesTheFacesASolidNeighbourHides) {
+    const ChunkCoord coord{0, 0, 0};
+    auto chunk = mi::Create<ChunkData>(coord);
+    chunk->SetBlock(3, 3, 3, BuiltinBlocks::kOakFenceId);
+    chunk->SetBlock(3, 2, 3, BuiltinBlocks::kStoneId);
+    chunk->SetBlock(4, 3, 3, BuiltinBlocks::kStoneId);
+    SingleChunkVoxelSource source(*chunk, coord);
+
+    VoxelMesh mesh;
+    mesher_->MeshSubChunk(*chunk, coord, 0, source, mesh);
+    ValidateMesh(mesh);
+    // Two stone cubes, then the fence: the post without its bottom (10
+    // triangles) and one arm of two bars without their ends (16).
+    EXPECT_EQ(TriCount(mesh), 24u + 26u);
+    // The bottom of the post, on top of the stone below, is gone: what looks
+    // down is the bottom of the two stone cubes and of the two bars, at 6/16
+    // and 12/16 of the cell. The ends of the bars, on the west face of the
+    // stone beside, are gone too.
+    EXPECT_EQ(CountTrianglesWithNormal(mesh, glm::vec3(0, -1, 0)), 2u + 2u + 2u + 2u);
+    EXPECT_EQ(CountTrianglesOnPlane(mesh, glm::vec3(0, -1, 0), 1, 3.0f + 6.0f / 16.0f), 2u);
+    EXPECT_EQ(CountTrianglesOnPlane(mesh, glm::vec3(0, -1, 0), 1, 3.0f + 12.0f / 16.0f), 2u);
+    // On the plane x = 4, the stone below has its east face. The ends of the
+    // bars, which would lie there too, are gone.
+    EXPECT_EQ(CountTrianglesOnPlane(mesh, glm::vec3(1, 0, 0), 0, 4.0f), 2u);
+}
+
+// Two fences attach to each other. The bars reach the neighbour, so their ends
+// stay. The neighbour is read through the voxel source when it lies in the
+// chunk next door: a fence on the east border of a chunk attaches to one on
+// the west border of the chunk east of it.
+TEST_F(GreedyMeshingTest, NeighbouringFencesAttachToEachOtherAcrossAChunkBorder) {
+    const ChunkCoord coord_a{0, 0, 0};
+    const ChunkCoord coord_b{1, 0, 0};
+    auto chunk_a = mi::Create<ChunkData>(coord_a);
+    auto chunk_b = mi::Create<ChunkData>(coord_b);
+    chunk_a->SetBlock(31, 3, 3, BuiltinBlocks::kOakFenceId);
+    chunk_b->SetBlock(0, 3, 3, BuiltinBlocks::kOakFenceId);
+    const uint8_t subchunk_a = ChunkLocalToSubChunkIndex(31u, 3u, 3u);
+    const uint8_t subchunk_b = ChunkLocalToSubChunkIndex(0u, 3u, 3u);
+
+    ListedChunksVoxelSource both;
+    both.Add(*chunk_a);
+    both.Add(*chunk_b);
+    VoxelMesh mesh_a, mesh_b;
+    mesher_->MeshSubChunk(*chunk_a, coord_a, subchunk_a, both, mesh_a);
+    mesher_->MeshSubChunk(*chunk_b, coord_b, subchunk_b, both, mesh_b);
+    // A post and one arm of two bars, the ends of the bars included.
+    for (const VoxelMesh* m : {&mesh_a, &mesh_b}) {
+        ValidateMesh(*m);
+        EXPECT_EQ(TriCount(*m), 32u);
+    }
+    EXPECT_EQ(CountTrianglesWithNormal(mesh_a, glm::vec3(1, 0, 0)), 2u + 2u + 2u);
+    EXPECT_EQ(CountTrianglesWithNormal(mesh_b, glm::vec3(-1, 0, 0)), 2u + 2u + 2u);
+
+    ListedChunksVoxelSource alone;
+    alone.Add(*chunk_a);
+    VoxelMesh lone;
+    mesher_->MeshSubChunk(*chunk_a, coord_a, subchunk_a, alone, lone);
+    EXPECT_EQ(TriCount(lone), 12u);
+}
+
+// A fence attaches to its own kind and to solid faces: neither leaves nor
+// water has a solid face towards it.
+TEST_F(GreedyMeshingTest, AFenceAttachesNeitherToLeavesNorToWater) {
+    const ChunkCoord coord{0, 0, 0};
+    auto chunk = mi::Create<ChunkData>(coord);
+    chunk->SetBlock(3, 3, 3, BuiltinBlocks::kOakFenceId);
+    chunk->SetBlock(4, 3, 3, BuiltinBlocks::kOakLeavesId);
+    chunk->SetBlock(3, 3, 4, BuiltinBlocks::kWaterId);
+    SingleChunkVoxelSource source(*chunk, coord);
+
+    VoxelMesh mesh;
+    mesher_->MeshSubChunk(*chunk, coord, 0, source, mesh);
+    ValidateMesh(mesh);
+    // A post for the fence, a cube each for the leaves and the water.
+    EXPECT_EQ(TriCount(mesh), 36u);
+    EXPECT_EQ(mesh.GetTriangleCount(BlockClass::kOpaque), 12u);
+    EXPECT_EQ(mesh.GetTriangleCount(BlockClass::kMaskedSolid), 12u);
+    EXPECT_EQ(mesh.GetTriangleCount(BlockClass::kLiquid), 12u);
+}
+
+// A subchunk full of fences is uniform and hides nothing: the early-out for
+// uniform subchunks must not skip it. Every cell attaches to the fences
+// around it, four inside the subchunk, three on its sides and two at its
+// vertical edges.
+TEST_F(GreedyMeshingTest, AUniformSubchunkOfFencesIsMeshed) {
+    const ChunkCoord coord{0, 0, 0};
+    auto chunk = mi::Create<ChunkData>(coord);
+    for (int y = 0; y < 16; ++y)
+        for (int z = 0; z < 16; ++z)
+            for (int x = 0; x < 16; ++x) chunk->SetBlock(x, y, z, BuiltinBlocks::kOakFenceId);
+    SingleChunkVoxelSource source(*chunk, coord);
+    VoxelMesh mesh;
+    mesher_->MeshSubChunk(*chunk, coord, 0, source, mesh);
+    ValidateMesh(mesh);
+    // 3136 cells inside attach four ways, 896 on the sides three, 64 on the
+    // vertical edges two: (6 + 4 * 10), (6 + 3 * 10) and (6 + 2 * 10) quads,
+    // four vertices and two triangles each. This is the densest a subchunk of
+    // fences gets.
+    EXPECT_EQ(mesh.vertices.size(), (3136u * 46u + 896u * 36u + 64u * 26u) * 4u);
+    EXPECT_EQ(TriCount(mesh), (3136u * 46u + 896u * 36u + 64u * 26u) * 2u);
+    EXPECT_TRUE(mesh.opaque);
+}
+
+// In the unit cube mode a block with a shape set is a cube that hides faces
+// like a solid one, the faces between two of them included.
+TEST_F(GreedyMeshingTest, UnitCubeModeDrawsAModelledBlockAsACube) {
+    const ChunkCoord coord{0, 0, 0};
+    auto chunk = mi::Create<ChunkData>(coord);
+    chunk->SetBlock(3, 3, 3, BuiltinBlocks::kOakFenceId);
+    chunk->SetBlock(4, 3, 3, BuiltinBlocks::kOakFenceId);
+    chunk->SetBlock(3, 4, 3, BuiltinBlocks::kStoneId);
+    SingleChunkVoxelSource source(*chunk, coord);
+    GreedyMesher cube_mesher(GetGlobalBlockRegistry(), GreedyMaskedBlockMode::kCutout,
+                             GreedyModelMode::kUnitCube);
+
+    VoxelMesh mesh;
+    cube_mesher.MeshSubChunk(*chunk, coord, 0, source, mesh);
+    ValidateMesh(mesh);
+    // The two fences merge into one box of two cells. The stone above the
+    // first hides half of its top: the rest is twelve triangles. The stone
+    // keeps the five faces it does not turn to a fence.
+    EXPECT_EQ(TriCount(mesh), 12u + 10u);
+    for (const VoxelVertex& vertex : mesh.vertices) {
+        for (int axis = 0; axis < 3; ++axis) {
+            EXPECT_EQ(vertex.position[axis], std::floor(vertex.position[axis]));
+        }
+    }
+
+    for (int y = 0; y < 16; ++y)
+        for (int z = 0; z < 16; ++z)
+            for (int x = 0; x < 16; ++x) chunk->SetBlock(x, y, z, BuiltinBlocks::kOakFenceId);
+    VoxelMesh solid;
+    cube_mesher.MeshSubChunk(*chunk, coord, 0, source, solid);
+    EXPECT_EQ(TriCount(solid), 12u);
+}
+
 int main(int argc, char** argv) {
     testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
