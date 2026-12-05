@@ -13,6 +13,8 @@
 #include "r_cloud.h"
 #include "r_specular_indirect_lighting.h"
 #include "r_specular_denoiser.h"
+#include "r_sun_shadow_denoiser.h"
+#include "r_sun_shadow_lighting.h"
 #include "rdg/rdg_shader.h"
 #include "rdg/rdg_builder.h"
 #include "rdg/rdg_cmd.h"
@@ -116,6 +118,7 @@ public:
         SHADER_UNIFORM_BUFFER(ViewCommonShaderParameters, View)
         SHADER_UNIFORM_BUFFER(LightingCompositionUB, UB)
         SHADER_RESOURCE_PARAMETER(Texture2D, DiffuseDirectLightingTexture)
+        SHADER_RESOURCE_PARAMETER(Texture2D, SunDirectLightingTexture)
         SHADER_RESOURCE_PARAMETER(Texture2D, DiffuseIndirectLightingTexture)
         SHADER_RESOURCE_PARAMETER(Texture2D, SpecularIndirectLightingTexture)
         SHADER_RESOURCE_PARAMETER(Texture2D, VolumeDirectLightingTexture)
@@ -189,6 +192,11 @@ void Renderer::Render_LightingComposition(RendererView *view, RenderGraphBuilder
         params->DiffuseIndirectLightingTexture = view->diffuse_indirect_lighting_->radiance.Raw();
         params->VolumeIndirectLightingTexture = nullptr;
     }
+    // The sun lighting has its own denoiser and follows the choice made for the diffuse direct
+    // lighting. It is not allocated on the path that samples the sun with the other lights.
+    params->SunDirectLightingTexture = !view->sun_shadow_denoiser_ ? nullptr
+        : CVar_UseDenoisedDirectLighting.Get() ? view->sun_shadow_denoiser_->denoised_radiance.Raw()
+        : view->sun_shadow_lighting_->radiance.Raw();
     params->SpecularIndirectLightingTexture = CVar_UseDenoisedSpecularIndirect.Get()
         ? view->specular_denoiser_->denoised_radiance.Raw()
         : view->specular_indirect_lighting_->radiance.Raw();

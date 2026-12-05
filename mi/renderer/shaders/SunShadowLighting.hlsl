@@ -18,6 +18,10 @@ struct HybridTracingUB {
 };
 ConstantBuffer<HybridTracingUB> HybridTracing_UB;
 
+// Reversed Z tolerance for "the ray reached the surface of the hit pixel inside
+// that pixel". It only absorbs the float error of the crossing point.
+static const float kSunShadowSSRTHitEntryTolerance = 1.0e-7f;
+
 Texture2D<float> G_DepthTexture;
 Texture2D<float4> G_NormalTexture;
 Texture2D<uint> G_GeometryNormal;
@@ -57,8 +61,6 @@ StructuredBuffer<SunShadowLevelShaderParameters> SunShadowLevels;
 [[vk::image_format("rgba16f")]] RWTexture2D<float4> RWSunDirectLightingTexture;
 [[vk::image_format("rg16f")]] RWTexture2D<float2> RWSunShadowReferenceVisibility;
 [[vk::image_format("rgba16f")]] RWTexture2D<float4> RWSunDirectReferenceTexture;
-Texture2D<float4> SunDirectLightingTexture;
-[[vk::image_format("rgba16f")]] RWTexture2D<float4> RWDiffuseDirectLightingTexture;
 
 [numthreads(8, 8, 1)]
 void SpawnSunShadowRays(uint2 GroupID : SV_GroupID, uint2 LocalID : SV_GroupThreadID) {
@@ -154,6 +156,16 @@ void ScreenSpaceTraceSunShadowRays(uint DispatchID : SV_DispatchThreadID) {
         const float3 HitRenderPosition = RecoverRenderPositionNDC2(View.Camera,
             UVToNDC2(HitUVZ.xy), ReversedZDepthToLinearDepth(View.Camera, HitUVZ.z));
         HitDistance = min(length(HitRenderPosition - Origin), TraceTMax);
+        if (Hit) {
+            // The ray is only trusted when it reached the surface shown in the hit
+            // pixel inside that pixel, which leaves HitTileZ equal to HitUVZ.z. A ray
+            // that is already behind that surface when it enters the pixel crossed a
+            // silhouette from behind. It may pass beside the occluder within the
+            // thickness band, and accepting it draws speckles of false shadow along
+            // lit shadow edges. Such rays are left to the hardware continuation, which
+            // restarts from the origin and decides exactly.
+            if (HitTileZ - HitUVZ.z > kSunShadowSSRTHitEntryTolerance) Hit = false;
+        }
         if (Hit) {
             const uint PixelIndex1 = RWSunShadowRayPixelIndexBuffer[RayIndex];
             const uint2 PixelIndex = uint2(PixelIndex1 % View.Camera.FilmDimensions.x,
@@ -258,13 +270,4 @@ void CombineSunShadowRays(uint DispatchID : SV_DispatchThreadID) {
         RWSunDirectReferenceTexture[PixelIndex] = float4(
             SunShadow_UB.Irradiance * (NoL * FullRTVisibility), 1.0f);
     }
-}
-
-[numthreads(8, 8, 1)]
-void AccumulateSunDirectLighting(uint2 GroupID : SV_GroupID, uint2 LocalID : SV_GroupThreadID) {
-    const uint2 PixelIndex = GroupID * 8 + LocalID;
-    if (any(PixelIndex >= View.Camera.FilmDimensions)) return;
-    const float4 Base = RWDiffuseDirectLightingTexture[PixelIndex];
-    const float3 Sun = SunDirectLightingTexture.Load(uint3(PixelIndex, 0)).rgb;
-    RWDiffuseDirectLightingTexture[PixelIndex] = float4(Base.rgb + Sun, Base.a);
 }

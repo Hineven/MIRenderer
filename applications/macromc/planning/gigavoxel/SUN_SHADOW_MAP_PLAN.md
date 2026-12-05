@@ -56,7 +56,7 @@
 unified_sun_irradiance / N × Σ saturate(dot(normal, sun_direction_i)) × sun_visibility_i
 ```
 
-这里不乘 albedo，也不额外乘太阳立体角。基础 RIS pass 负责其他光源并清除输出一次，太阳 pass 随后累加到现有 `DiffuseDirectLightingTexture`，继续交给现有 diffuse denoiser 和 composition。
+这里不乘 albedo，也不额外乘太阳立体角。基础 RIS pass 负责其他光源并清除输出一次。太阳 pass 的输出走自己的降噪通道，由 composition 和 diffuse direct lighting 相加（2026-12-05 之前是累加进 `DiffuseDirectLightingTexture`，交给通用 diffuse denoiser）。
 
 ### 2.2 近场复用二值 RT Shadow 基础
 
@@ -258,7 +258,7 @@ V_i = distance(P, camera) < 128m
 1. 基础直接光 RIS 保留环境和其他光源，但排除太阳候选。
 2. 独立太阳 pass 按 unified 当前光照参数生成圆盘样本。
 3. 每个样本按接收点的相机距离选择近场 SSRT + HWRT visibility 或从 0 开始的 array march visibility。
-4. 太阳贡献累加到现有 diffuse direct lighting 纹理，再进入原有降噪和 composition。
+4. 太阳贡献走独立的太阳降噪通道，composition 把它和 diffuse direct lighting 相加。2026-12-05 之前是累加到 diffuse direct lighting 纹理，再进通用降噪器。
 5. GI 和体积光照继续使用原有方向光采样。
 
 以下情况均不触发 RIS 回退：
@@ -313,7 +313,7 @@ V_i = distance(P, camera) < 128m
 
 ### 阶段 4：正式切换 diffuse direct 太阳路径（已完成）
 
-- 表面直接光 RIS 排除太阳，独立太阳 pass 累加。
+- 表面直接光 RIS 排除太阳，独立太阳 pass 输出自己的通道。起初累加进 diffuse direct lighting，2026-12-05 起独立降噪，在 composition 相加。
 - 接入 unified 当前辐照度和圆盘角半径。
 - 输出独立 near/far visibility 与未乘 albedo 的太阳 radiance 通道。
 - 保持 GI、Volume Grid direct lighting 和其他体积光照原路径。

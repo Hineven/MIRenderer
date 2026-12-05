@@ -30,6 +30,7 @@
 #include "renderer/r_cloud.h"
 #include "renderer/r_diffuse_direct_lighting.h"
 #include "renderer/r_sun_shadow_lighting.h"
+#include "renderer/r_sun_shadow_denoiser.h"
 #include "renderer/r_diffuse_indirect_lighting.h"
 #include "renderer/r_specular_indirect_lighting.h"
 #include "renderer/r_specular_denoiser.h"
@@ -471,6 +472,8 @@ void RendererViewPersistentData::FinalUpdate(RendererView *view) {
         denoiser_persistent_data_->FinalUpdate(view);
     if (specular_denoiser_persistent_data_)
         specular_denoiser_persistent_data_->FinalUpdate(view);
+    if (sun_shadow_denoiser_persistent_data_)
+        sun_shadow_denoiser_persistent_data_->FinalUpdate(view);
     if (diffuse_indirect_lighting_persistent_data_)
         diffuse_indirect_lighting_persistent_data_->FinalUpdate(view);
     if (light_structure_persistent_data_)

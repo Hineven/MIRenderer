@@ -26,6 +26,9 @@ struct LightingCompositionUB {
 ConstantBuffer<LightingCompositionUB> UB;
 
 Texture2D<float4> DiffuseDirectLightingTexture;
+// Sun lighting of the independent sun-light path: irradiance * NdotL * visibility, before the
+// diffuse BRDF. Black on the path that samples the sun with the other lights.
+Texture2D<float4> SunDirectLightingTexture;
 Texture2D<float4> DiffuseIndirectLightingTexture;
 // Outgoing radiance of the specular indirect lighting (reflections), BRDF premultiplied
 Texture2D<float4> SpecularIndirectLightingTexture;
@@ -92,8 +95,10 @@ void LightingComposition(uint2 DispatchID : SV_DispatchThreadID)
     }
 
     // Diffuse direct
-    float3 VisualizeDiffuseDirectLighting = UB.EnableDiffuseDirect != 0 ? DiffuseDirectLightingTexture.SampleLevel(PointEdgeSampler, UV, 0).rgb : 0;
-    float3 DiffuseDirectLighting = DiffuseDirectLightingTexture.SampleLevel(PointEdgeSampler, UV, 0).rgb;
+    float3 SunDirectLighting = SunDirectLightingTexture.SampleLevel(PointEdgeSampler, UV, 0).rgb;
+    float3 VisualizeDiffuseDirectLighting = UB.EnableDiffuseDirect != 0
+        ? DiffuseDirectLightingTexture.SampleLevel(PointEdgeSampler, UV, 0).rgb + SunDirectLighting : 0;
+    float3 DiffuseDirectLighting = DiffuseDirectLightingTexture.SampleLevel(PointEdgeSampler, UV, 0).rgb + SunDirectLighting;
     // Diffuse indirect
     float3 VisualizeDiffuseIndirectLighting = UB.EnableDiffuseIndirect != 0 ? DiffuseIndirectLightingTexture.SampleLevel(PointEdgeSampler, UV, 0).rgb : 0;
     float3 DiffuseIndirectLighting = DiffuseIndirectLightingTexture.SampleLevel(PointEdgeSampler, UV, 0).rgb;

@@ -91,6 +91,7 @@ const std::vector<ViewerFrameExportBinding>& GetViewerFrameExportBindings() {
         {"diffuse_direct", "diffuse_direct", nullptr, PixelFormatType::kUnknown, false},
         {"sun_shadow_visibility", "sun_shadow_visibility", nullptr, PixelFormatType::kUnknown, false},
         {"sun_direct", "sun_direct", nullptr, PixelFormatType::kUnknown, false},
+        {"denoised_sun_direct", "denoised_sun_direct", nullptr, PixelFormatType::kUnknown, false},
         {"sun_shadow_reference_visibility", "sun_shadow_reference_visibility", nullptr, PixelFormatType::kUnknown, false},
         {"sun_direct_reference", "sun_direct_reference", nullptr, PixelFormatType::kUnknown, false},
         {"diffuse_indirect", "diffuse_indirect", nullptr, PixelFormatType::kUnknown, false},

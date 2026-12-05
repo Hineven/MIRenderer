@@ -49,6 +49,8 @@ struct SecondaryHitRayBatch;
 struct SpecularIndirectLightingData;
 struct SpecularDenoiserData;
 struct SpecularDenoiserPersistentData;
+struct SunShadowDenoiserData;
+struct SunShadowDenoiserPersistentData;
 
 struct RendererViewPersistentData;
 struct RendererView;

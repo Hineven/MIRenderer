@@ -32,6 +32,7 @@
 #include "renderer/r_denoiser.h"
 #include "renderer/r_diffuse_direct_lighting.h"
 #include "renderer/r_sun_shadow_lighting.h"
+#include "renderer/r_sun_shadow_denoiser.h"
 #include "renderer/r_diffuse_indirect_lighting.h"
 #include "renderer/r_specular_indirect_lighting.h"
 #include "renderer/r_specular_denoiser.h"
@@ -641,6 +642,8 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
     // Diffuse direct
     Render_ComputeDiffuseDirectLighting(view, builder);
     Render_SunShadowLighting(view, builder);
+    // Denoising of the sun lighting (the composition adds it to the diffuse direct lighting)
+    Render_DenoiseSunShadow(view, builder);
 
     // Volume grid direct
     if (should_render_volume_lighting)
@@ -685,6 +688,9 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
             exports->RegisterResource("sun_direct_reference",
                 view->sun_shadow_lighting_->reference_radiance.Raw());
         }
+    }
+    if (view->sun_shadow_denoiser_) {
+        exports->RegisterResource("denoised_sun_direct", view->sun_shadow_denoiser_->denoised_radiance.Raw());
     }
     if (view->diffuse_indirect_lighting_) {
         exports->RegisterResource("diffuse_indirect", view->diffuse_indirect_lighting_->radiance.Raw());
@@ -753,6 +759,14 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
         // Noisy specular reflection of the frame (one sample per pixel), tone mapped like the composed output
         Render_DrawToOutput(view, builder,
             view->specular_indirect_lighting_->radiance.Raw(), DrawToOutputMappingType::eRadianceToSRGB, flags);
+    } else if (type == 12 && view->sun_shadow_denoiser_) {
+        // Denoised sun lighting of the frame, tone mapped like the composed output
+        Render_DrawToOutput(view, builder,
+            view->sun_shadow_denoiser_->denoised_radiance.Raw(), DrawToOutputMappingType::eRadianceToSRGB, flags);
+    } else if (type == 13 && view->sun_shadow_lighting_) {
+        // Raw sun lighting of the frame (one sample per pixel), tone mapped like the composed output
+        Render_DrawToOutput(view, builder,
+            view->sun_shadow_lighting_->radiance.Raw(), DrawToOutputMappingType::eRadianceToSRGB, flags);
     } else Render_DrawToOutput(view, builder, view->debug_output_.Raw(), {}, flags);
 
     // Clear overlay

@@ -173,6 +173,7 @@ struct RendererViewPersistentData {
     TRef<DenoiserPersistentData> denoiser_persistent_data_;
     TRef<DiffuseIndirectLightingPersistentData> diffuse_indirect_lighting_persistent_data_;
     TRef<SpecularDenoiserPersistentData> specular_denoiser_persistent_data_;
+    TRef<SunShadowDenoiserPersistentData> sun_shadow_denoiser_persistent_data_;
     TRef<LightStructurePersistentData> light_structure_persistent_data_;
     TRef<HashGridPersistentData> hash_grid_persistent_data_;
 

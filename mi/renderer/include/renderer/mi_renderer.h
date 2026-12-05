@@ -189,6 +189,10 @@ protected:
     void Render_SunShadowLighting (
         RendererView * view, RenderGraphBuilder & builder
     );
+    // Temporal accumulation and spatial filtering of the sun lighting
+    void Render_DenoiseSunShadow (
+        RendererView * view, RenderGraphBuilder & builder
+    );
 
     void Render_ComputeHiZBuffer (
         RendererView * view, RenderGraphBuilder & builder

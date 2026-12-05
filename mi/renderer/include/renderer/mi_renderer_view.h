@@ -235,6 +235,8 @@ struct RendererView {
     TRef<DiffuseDirectLightingData> diffuse_direct_lighting_;
     // Independent near/far sun visibility and unshaded solar contribution.
     TRef<SunShadowLightingData> sun_shadow_lighting_;
+    // Shared data from the denoiser of the sun lighting
+    TRef<SunShadowDenoiserData> sun_shadow_denoiser_;
     // Shared data from volume grid direct lighting
     TRef<VolumeGridDirectLightingData> volume_grid_direct_lighting_;
     // Shared data from the procedural cloud ray march (independent channel so a

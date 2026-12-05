@@ -31,7 +31,12 @@ MI_NAMESPACE_BEGIN
 //   "volume_sample_linear_depth" - Volume primitive linear depth (R32_FLOAT)
 //   "volume_density"        - Volume density grid (R32_FLOAT)
 //   "volume_color"          - Volume color grid (R8G8B8A8_UNORM)
-//   "diffuse_direct"        - Diffuse direct lighting (R16G16B16A16_FLOAT)
+//   "diffuse_direct"        - Diffuse direct lighting of the sampled lights (R16G16B16A16_FLOAT).
+//                             The sun joins on the path that samples it with the other lights.
+//   "sun_direct"            - Sun lighting of the independent sun-light path, one sample per
+//                             pixel (R16G16B16A16_FLOAT): rgb = irradiance * NdotL * visibility
+//   "denoised_sun_direct"   - The same after the sun shadow denoiser (R16G16B16A16_FLOAT;
+//                             A = luminance second moment, internal to the denoiser)
 //   "diffuse_indirect"      - Diffuse indirect lighting (R16G16B16A16_FLOAT)
 //   "volume_direct"         - Volume direct lighting (R16G16B16A16_FLOAT)
 //   "volume_indirect"       - Volume indirect lighting (R16G16B16A16_FLOAT)

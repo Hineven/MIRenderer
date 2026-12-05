@@ -19,7 +19,6 @@
 
 #include "r_directional_light.h"
 #include "r_direct_lighting.h"
-#include "r_diffuse_direct_lighting.h"
 #include "r_persistent.h"
 #include "r_view_common.h"
 #include "shaders/shared/SharedSunShadow.hlsl"
@@ -81,23 +80,23 @@ void SunShadowLightingData::Allocate(RenderGraphBuilder & builder, RendererView 
     visibility = builder.CreateTexture2D(view->film_width_, view->film_height_,
         PixelFormatType::kR16G16_FLOAT,
         RHITextureUsageFlagBits::kUnorderedAccess | RHITextureUsageFlagBits::kShaderResource
-        | RHITextureUsageFlagBits::kTransferSrc);
+        | RHITextureUsageFlagBits::kTransfer);
     visibility->SetName("SunShadowVisibility");
     radiance = builder.CreateTexture2D(view->film_width_, view->film_height_,
         PixelFormatType::kR16G16B16A16_FLOAT,
         RHITextureUsageFlagBits::kUnorderedAccess | RHITextureUsageFlagBits::kShaderResource
-        | RHITextureUsageFlagBits::kTransferSrc);
+        | RHITextureUsageFlagBits::kTransfer);
     radiance->SetName("SunDirectLightingTexture");
     if (CVar_SunShadowDebugDualRT.Get()) {
         reference_visibility = builder.CreateTexture2D(view->film_width_, view->film_height_,
             PixelFormatType::kR16G16_FLOAT,
             RHITextureUsageFlagBits::kUnorderedAccess | RHITextureUsageFlagBits::kShaderResource
-            | RHITextureUsageFlagBits::kTransferSrc);
+            | RHITextureUsageFlagBits::kTransfer);
         reference_visibility->SetName("SunShadowReferenceVisibility");
         reference_radiance = builder.CreateTexture2D(view->film_width_, view->film_height_,
             PixelFormatType::kR16G16B16A16_FLOAT,
             RHITextureUsageFlagBits::kUnorderedAccess | RHITextureUsageFlagBits::kShaderResource
-            | RHITextureUsageFlagBits::kTransferSrc);
+            | RHITextureUsageFlagBits::kTransfer);
         reference_radiance->SetName("SunDirectReferenceTexture");
     } else {
         reference_visibility = nullptr;
@@ -145,8 +144,6 @@ BEGIN_SHADER_PARAMETERS(SunShadowLightingPassParameters)
     SHADER_RESOURCE_PARAMETER(RWTexture2D, RWSunDirectLightingTexture)
     SHADER_RESOURCE_PARAMETER(RWTexture2D, RWSunShadowReferenceVisibility)
     SHADER_RESOURCE_PARAMETER(RWTexture2D, RWSunDirectReferenceTexture)
-    SHADER_RESOURCE_PARAMETER(Texture2D, SunDirectLightingTexture)
-    SHADER_RESOURCE_PARAMETER(RWTexture2D, RWDiffuseDirectLightingTexture)
 END_SHADER_PARAMETERS()
 
 IMPLEMENT_SHADER_PARAMETERS(SunShadowLightingPassParameters)
@@ -180,26 +177,21 @@ public:
 IMPLEMENT_RDG_COMPUTE_SHADER_SHADER_SHARED_PARAMETER(CombineSunShadowRaysShader,
     "mi/renderer/shaders/SunShadowLighting.hlsl", "CombineSunShadowRays");
 
-class AccumulateSunDirectLightingShader : public SunShadowLightingShader {
-public:
-    RDG_SHADER_USE_PARAMETERS(SunShadowLightingPassParameters)
-    DECLARE_SHADER(SunShadowLightingShader)
-};
-IMPLEMENT_RDG_COMPUTE_SHADER_SHADER_SHARED_PARAMETER(AccumulateSunDirectLightingShader,
-    "mi/renderer/shaders/SunShadowLighting.hlsl", "AccumulateSunDirectLighting");
-
 void Renderer::Render_SunShadowLighting(RendererView * view, RenderGraphBuilder & builder) {
-    if (!view->sun_shadow_lighting_ || !CVar_SunShadowEnable.Get()
-        || CVar_DirectLightingEnableSunSampling.Get() || !CVar_DrawRegistryEnable.Get()) return;
-    const auto * clipmap = view->persistent_data_->sun_shadow_clipmap_.Raw();
-    if (!clipmap->IsReady()) return;
+    if (!view->sun_shadow_lighting_) return;
 
     RDGSectionGuard section(builder, "Render_SunShadowLighting");
     auto * output = view->sun_shadow_lighting_.Raw();
+    // The denoiser consumes the outputs on every frame: leave them defined when the rest is skipped
     Helpers::Clear(builder, output->visibility.Raw());
     Helpers::Clear(builder, output->radiance.Raw());
     if (output->reference_visibility) Helpers::Clear(builder, output->reference_visibility.Raw());
     if (output->reference_radiance) Helpers::Clear(builder, output->reference_radiance.Raw());
+    if (!CVar_SunShadowEnable.Get() || CVar_DirectLightingEnableSunSampling.Get()
+        || !CVar_DrawRegistryEnable.Get()) return;
+    const auto * clipmap = view->persistent_data_->sun_shadow_clipmap_.Raw();
+    if (!clipmap->IsReady()) return;
+
     DirectionalLightUniform light {};
     FillUniformBufferForDirectionalLight(view, &light);
     if (!light.Enabled) return;
@@ -306,8 +298,6 @@ void Renderer::Render_SunShadowLighting(RendererView * view, RenderGraphBuilder 
     params->RWSunDirectLightingTexture = output->radiance.Raw();
     params->RWSunShadowReferenceVisibility = output->reference_visibility.Raw();
     params->RWSunDirectReferenceTexture = output->reference_radiance.Raw();
-    params->SunDirectLightingTexture = output->radiance.Raw();
-    params->RWDiffuseDirectLightingTexture = view->diffuse_direct_lighting_->radiance.Raw();
     mi_assert(params->SunShadowLevels, "Published sun-shadow parameters are missing.");
     if (!params->SunShadowLevels) return;
 
@@ -341,11 +331,6 @@ void Renderer::Render_SunShadowLighting(RendererView * view, RenderGraphBuilder 
         auto shader = lib.GetShader<CombineSunShadowRaysShader>();
         Helpers::AddComputeIndirectPass<CombineSunShadowRaysShader>(
             builder, shader, params, combine_command.Raw());
-    }
-    {
-        auto shader = lib.GetShader<AccumulateSunDirectLightingShader>();
-        Helpers::AddComputePass<AccumulateSunDirectLightingShader>(builder, shader, params,
-            DivideAndRoundUp(view->film_width_, 8u), DivideAndRoundUp(view->film_height_, 8u));
     }
 }
 

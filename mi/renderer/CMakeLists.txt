@@ -44,6 +44,7 @@ set(SOURCES
         renderer/r_shadow_map.cpp
         renderer/r_sun_shadow.cpp
         renderer/r_sun_shadow_lighting.cpp
+        renderer/r_sun_shadow_denoiser.cpp
         renderer/r_hzb.cpp
         renderer/r_hwrt.cpp
         renderer/r_direct_lighting.cpp

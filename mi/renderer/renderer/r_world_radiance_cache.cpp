@@ -15,6 +15,7 @@
 #include "r_denoiser.h"
 #include "r_diffuse_direct_lighting.h"
 #include "r_sun_shadow_lighting.h"
+#include "r_sun_shadow_denoiser.h"
 #include "r_diffuse_indirect_lighting.h"
 #include "r_specular_indirect_lighting.h"
 #include "r_specular_denoiser.h"
@@ -107,8 +108,10 @@ void RendererView::CreateSharedResources(RenderGraphBuilder & builder, bool shou
     if (CVar_SunShadowEnable.Get() && !CVar_DirectLightingEnableSunSampling.Get()
         && CVar_DrawRegistryEnable.Get()) {
         sun_shadow_lighting_.Recreate()->Allocate(builder, this);
+        sun_shadow_denoiser_.Recreate()->Allocate(builder, this);
     } else {
         sun_shadow_lighting_ = nullptr;
+        sun_shadow_denoiser_ = nullptr;
     }
     diffuse_indirect_lighting_.Recreate()->Allocate(builder, this);
     specular_indirect_lighting_.Recreate()->Allocate(builder, this);
@@ -121,6 +124,8 @@ void RendererView::MakeSurePersistentDataExists(RenderGraphBuilder &builder) {
     persistent_data_->g_buffer_data_.CreateIfNull()->MakeSureExists(this, builder);
     persistent_data_->denoiser_persistent_data_.CreateIfNull()->MakeSureExists(this, builder);
     persistent_data_->specular_denoiser_persistent_data_.CreateIfNull()->MakeSureExists(this, builder);
+    // The persistent data of the sun shadow denoiser is created where it is used: its creation is
+    // what resets the history on the first frame.
     persistent_data_->light_structure_persistent_data_.CreateIfNull()->MakeSureExists(this, builder);
     persistent_data_->hash_grid_persistent_data_.CreateIfNull()->MakeSureExists(this, builder);
     persistent_data_->debug_persistent_data_.CreateIfNull()->MakeSureExists(this, builder);
