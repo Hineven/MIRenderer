@@ -392,14 +392,12 @@ public:
     void RemoveChunk(GigaVoxelChunkId id);
 
     // TODO add batched update commands for UploadChunk & UpdateChunk & RemoveChunk
-    // AABB maintenance can be faster.
     // TODO accept BatchedUploadContext as a parameter for these functions
     // batch memory uploads. Making the entire process faster when there're tons of chunks
     // waiting for upload.
 
     FORCEINLINE DeviceGigaVoxel * GetDeviceGigaVoxel() const { return device_giga_voxel_.Raw(); }
     FORCEINLINE bool IsEmpty() const { return chunk_records_.empty() && lfc_nodes_.empty(); }
-    FORCEINLINE AABB GetAABB() const { return aabb_; }
 
     // Read-only access to the chunk id->handle map. Used by the renderer to
     // build per-chunk raster draw commands (each handle carries the chunk's
@@ -798,7 +796,6 @@ protected:
     void UnregisterRTInstance(GigaVoxelInstance * instance);
     void MarkRTInstanceDirty(GigaVoxelChunkId id);
     void EvictDevice(GigaVoxelChunkId id, ChunkRecord & record);
-    void RecomputeAABB();
     void UpdateStreamingStats();
     void ReplaceHostSubchunk(ChunkRecord & record, uint32_t subchunk_index, bool opaque,
                              const std::vector<GigaVoxelVertex> & vertices,
@@ -840,7 +837,6 @@ protected:
     // refused chunk therefore leads the attempts of its own streaming tick and
     // keeps the other tick from starting uploads, until its upload started.
     GigaVoxelChunkId streaming_growth_waiter_ = kInvalidGigaVoxelChunkId;
-    bool aabb_dirty_ {true};
     TRef<DeviceGigaVoxel> device_giga_voxel_;
 
     // chunk id -> currently visible handle. Host records and pending payloads
@@ -979,9 +975,6 @@ protected:
     // the RHI singleton). Access via GetGlobalGeometryHeap()/GetGlobalAtlasBindlessIndex(),
     // which delegate to Renderer::Get().GetDeviceAllocator().
 
-    // Asset-space AABB (union of chunk-local bounds translated by chunk origins).
-    // GigaVoxelInstance exposes this as its renderable-local bound.
-    AABB aabb_ {};
     bool dirty_ {true};
     bool ray_traced_ {true};
     DirtyTracker<GigaVoxel> * tracker_ {};

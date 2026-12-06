@@ -1126,7 +1126,6 @@ void GigaVoxel::RemoveChunk(GigaVoxelChunkId id) {
     it->second.upload = {};
     host_cache_.Invalidate(GigaVoxelHostCacheKey::Exact(id));
     chunk_records_.erase(it);
-    aabb_dirty_ = true;
     BumpInstancesRevision();
     SetDirty();
 }
@@ -1429,8 +1428,6 @@ void GigaVoxelInstance::RebuildVisibleAABB() {
 }
 
 void GigaVoxelInstance::Update([[maybe_unused]] RendererView * view, [[maybe_unused]] RenderGraphBuilder & builder) {
-    aabb_ = giga_voxel_ ? giga_voxel_->GetAABB() : AABB::Empty();
-
     // Build per-chunk BLAS for any dirty chunks.  BLAS build commands land before the TLAS gather later this frame.
     // This runs every frame: the asset is streamed (chunks are uploaded at any time via UploadChunk) and the instance has no way to know in advance which
     // frame the asset changed.

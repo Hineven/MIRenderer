@@ -414,7 +414,6 @@ void GigaVoxel::RetireDevicePayload(GigaVoxelChunkId id, ChunkRecord & record) {
         const auto key = lfc_id_to_key_.find(id);
         if (key != lfc_id_to_key_.end()) SyncLFCEvictable(key->second, *lfc_node);
     }
-    aabb_dirty_ = true;
     if (!lfc_node) {
         SyncExactLFCCoverage(id);
         BumpInstancesRevision();
@@ -466,7 +465,6 @@ void GigaVoxel::PublishDevicePayload(
     if (!record.current->blas) {
         chunk_blas_dirty_.insert(id);
     }
-    aabb_dirty_ = true;
     ++streaming_stats_.uploads_published;
     if (!lfc_node) {
         SyncExactLFCCoverage(id);
@@ -481,24 +479,6 @@ void GigaVoxel::PublishDevicePayload(
     if (IsChunkRasterVisible(id) || IsChunkRTVisible(id)) MarkRasterDrawDirty(id);
     SyncPayloadBounds(id);
     SetDirty();
-}
-
-void GigaVoxel::RecomputeAABB() {
-    aabb_ = AABB::Empty();
-    for (const auto & [id, record] : chunk_records_) {
-        if (!record.current) continue;
-        const glm::vec3 origin = GigaVoxelChunkWorldOrigin(record.coord);
-        aabb_.Encapsulate(AABB(record.current->local_aabb.min + origin,
-                               record.current->local_aabb.max + origin));
-    }
-    for (const auto & [key, node] : lfc_nodes_) {
-        const auto & record = node.stream;
-        if (!record.current) continue;
-        const glm::vec3 origin = GigaVoxelChunkWorldOrigin(record.coord);
-        aabb_.Encapsulate(AABB(record.current->local_aabb.min + origin,
-                               record.current->local_aabb.max + origin));
-    }
-    aabb_dirty_ = false;
 }
 
 void GigaVoxel::UpdateStreamingStats() {
@@ -579,7 +559,6 @@ void GigaVoxel::ReplaceHostSubchunk(
         record.current->revision = record.Host().revision;
         record.current->local_aabb = record.Host().local_aabb;
     }
-    aabb_dirty_ = true;
 }
 
 void GigaVoxel::TickChunkStreaming(const glm::vec3 & camera_position, const Transform & instance_transform,
@@ -724,7 +703,6 @@ void GigaVoxel::TickChunkStreaming(const glm::vec3 & camera_position, const Tran
             tfc_bytes += source_bytes;
     }
 
-    if (aabb_dirty_) RecomputeAABB();
     if (cpu_profile) {
         RendererViewCpuScope scope(cpu_profile->giga_voxel_chunk_stats_ms);
         UpdateStreamingStats();
