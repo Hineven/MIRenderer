@@ -377,7 +377,10 @@ protected:
         RDGBuffer * ray_to_trace_origin,
         RDGBuffer * ray_to_trace_tmax,
         RDGBuffer * ray_to_trace_transmittance,
-        uint32_t seed = 0
+        uint32_t seed = 0,
+        // The origins of the batch are relative to the render origin, as GI writes them.
+        // Otherwise they are world positions.
+        bool origin_in_render_space = false
     );
 
     void Render_HardwareRadianceRayTracing (
@@ -409,7 +412,10 @@ protected:
         // For normal tracing: uint2 (packed normal, packed cached material)
         // For full tracing: uint4 (full visibility)
         RDGBuffer * ray_to_trace_result,
-        uint32_t seed, VisibilityTraceType trace_type
+        uint32_t seed, VisibilityTraceType trace_type,
+        // The origins of the batch are relative to the render origin, as GI writes them.
+        // Otherwise they are world positions.
+        bool origin_in_render_space = false
     );
 
     // TODO: isolate ctx as renderer-implementation internal context struct

@@ -16,47 +16,118 @@ void ClearCounters () {
     HashGrids_UpdateTileCount[0] = 0;
 }
 
+// The tiles of the previous frame by age: per zone, per HASHGRIDS_AGE_BIN frames. A zone that is
+// over its budget cuts its tiles by age, at the first bin that crosses the budget.
+[numthreads(WAVE_SIZE, 1, 1)]
+void CountHashGridTileAges (uint DispatchID : SV_DispatchThreadID) {
+    uint HistoryTileCount = min(HashGrids_HistoryActiveTileCount[0], HashGrids_UB.MaxNumTiles);
+    if(DispatchID >= HistoryTileCount) return;
+    uint TileIndex = HashGrids_HistoryActiveTileListBuffer[DispatchID];
+    if(TileIndex >= HashGrids_UB.MaxNumTiles) return;
+    uint Age = HashGrids_GetTileAge(TileIndex);
+    uint Zone = HashGrids_GetZone(HashGrids_TileLevelBuffer[TileIndex]);
+    uint Bin = min(Age, HASHGRIDS_AGE_BINS * HASHGRIDS_AGE_BIN - 1) / HASHGRIDS_AGE_BIN;
+    InterlockedAdd(HashGrids_TileAgeHistogram[Zone * HASHGRIDS_AGE_BINS + Bin], 1);
+}
+
+// The age up to which each zone keeps its tiles in this frame: its life span, or less when the
+// zone holds more tiles than its budget. It then keeps the newest bins that fit in the budget, so
+// it keeps up to one bin more than the budget.
+[numthreads(HASHGRIDS_NUM_ZONES, 1, 1)]
+void PickHashGridTileEvictAges (uint DispatchID : SV_DispatchThreadID) {
+    uint Zone = DispatchID;
+    uint LifeSpan = HashGrids_UB.LifeSpanByZone[Zone];
+    uint Budget = HashGrids_UB.BudgetByZone[Zone];
+    uint EvictAge = LifeSpan;
+    if(Budget != 0) {
+        uint WithinLifeSpan = 0;
+        for(uint Bin = 0; Bin < HASHGRIDS_AGE_BINS && Bin * HASHGRIDS_AGE_BIN <= LifeSpan; Bin ++) {
+            WithinLifeSpan += HashGrids_TileAgeHistogram[Zone * HASHGRIDS_AGE_BINS + Bin];
+        }
+        if(WithinLifeSpan > Budget) {
+            uint Count = 0;
+            EvictAge = HASHGRIDS_AGE_BIN - 1;
+            for(uint Bin = 0; Bin < HASHGRIDS_AGE_BINS; Bin ++) {
+                uint Num = HashGrids_TileAgeHistogram[Zone * HASHGRIDS_AGE_BINS + Bin];
+                if(Count + Num > Budget) break;
+                Count += Num;
+                EvictAge = (Bin + 1) * HASHGRIDS_AGE_BIN - 1;
+            }
+        }
+    }
+    HashGrids_TileEvictAge[Zone] = EvictAge;
+}
+
 [numthreads(WAVE_SIZE, 1, 1)]
 void ReInsertHashGridTiles (uint DispatchID : SV_DispatchThreadID) {
-	uint HistoryTileCount = min(HashGrids_HistoryActiveTileCount[0], HashGrids_UB.MaxNumTiles);
-	if(DispatchID >= HistoryTileCount) return;
-	uint TileIndex = HashGrids_HistoryActiveTileListBuffer[DispatchID];
-	if(TileIndex >= HashGrids_UB.MaxNumTiles) return;
-	uint CurrentTimestamp = HashGrids_UB.FrameIndex + 1;
-	uint TileTimestamp = HashGrids_TileTimestampBuffer[TileIndex];
-	bool bShouldFreeTile = false;
-	if(TileTimestamp + HashGrids_UB.TileLifeSpan < CurrentTimestamp) {
-		bShouldFreeTile = true;
-	}
-	// Keep the tile (and insert to the hash table)
-	uint TileBucketHash  = HashGrids_TileBucketHashBuffer[TileIndex];
-	bool bIsNewSlot = false;
-	uint SlotIndex = INVALID_UINT;
-	if(!bShouldFreeTile) {
-		// The hash table has been cleared, so just simply re-insert all living tiles
-		// Try to insert the tile to the hash table
-		SlotIndex = HashGrids_FindAndAllocate(TileBucketHash, bIsNewSlot);
-	}
-	if(IsInvalid(SlotIndex)) {
-		// The hash table is full, we have to drop the tile
-		bShouldFreeTile = true;
-	}
-	if(bShouldFreeTile) {
-		// Free the tile
-		int FreeListIndex;
-		InterlockedAdd(HashGrids_FreeTileCount[0], 1, FreeListIndex);
-		HashGrids_FreeTileListBuffer[FreeListIndex] = TileIndex;
-		return ;
-	}
-	// Theorietically, this should always be true otherwise hash collision occurred
-	if(bIsNewSlot) {
-		// Register the tile on the active list
-		int ActiveListIndex;
-		InterlockedAdd(HashGrids_ActiveTileCount[0], 1, ActiveListIndex);
-		HashGrids_ActiveTileListBuffer[ActiveListIndex] = TileIndex;
-		// Insert the tile to the hash table
-		HashGrids_BucketTileIndexBuffer[SlotIndex] = TileIndex;
-	}
+    uint HistoryTileCount = min(HashGrids_HistoryActiveTileCount[0], HashGrids_UB.MaxNumTiles);
+    if(DispatchID >= HistoryTileCount) return;
+    uint TileIndex = HashGrids_HistoryActiveTileListBuffer[DispatchID];
+    if(TileIndex >= HashGrids_UB.MaxNumTiles) return;
+    uint Level = HashGrids_TileLevelBuffer[TileIndex];
+    uint Zone = HashGrids_GetZone(Level);
+    uint CurrentTimestamp = HashGrids_UB.FrameIndex + 1;
+    uint TileTimestamp = HashGrids_TileTimestampBuffer[TileIndex];
+    bool bShouldFreeTile = false;
+    // A tile lives as long as hits read it, at most the life span of its zone, and its zone has
+    // to be within its budget
+    if(TileTimestamp + HashGrids_UB.LifeSpanByZone[Zone] < CurrentTimestamp) {
+        bShouldFreeTile = true;
+#ifdef HASHGRIDS_TILE_INFO
+        HashGrids_CountTileEvent(Level, HASHGRIDS_TILE_EVENT_EXPIRED);
+#endif
+    } else if(TileTimestamp + HashGrids_TileEvictAge[Zone] < CurrentTimestamp) {
+        bShouldFreeTile = true;
+#ifdef HASHGRIDS_TILE_INFO
+        HashGrids_CountTileEvent(Level, HASHGRIDS_TILE_EVENT_BY_BUDGET);
+#endif
+    }
+    // Keep the tile (and insert to the hash table)
+    uint TileBucketHash  = HashGrids_TileBucketHashBuffer[TileIndex];
+    bool bIsNewSlot = false;
+    uint SlotIndex = INVALID_UINT;
+    if(!bShouldFreeTile) {
+        // The hash table has been cleared, so just simply re-insert all living tiles
+        // Try to insert the tile to the hash table
+        SlotIndex = HashGrids_FindAndAllocate(TileBucketHash, bIsNewSlot);
+    }
+    if(IsInvalid(SlotIndex)) {
+        // The hash table is full, we have to drop the tile
+        bShouldFreeTile = true;
+#ifdef HASHGRIDS_TILE_INFO
+        if(TileTimestamp + HashGrids_UB.LifeSpanByZone[Zone] >= CurrentTimestamp) {
+            HashGrids_CountTileEvent(Level, HASHGRIDS_TILE_EVENT_DROPPED);
+        }
+#endif
+    }
+    if(bShouldFreeTile) {
+        // Free the tile
+        int FreeListIndex;
+        InterlockedAdd(HashGrids_FreeTileCount[0], 1, FreeListIndex);
+        HashGrids_FreeTileListBuffer[FreeListIndex] = TileIndex;
+        return ;
+    }
+    // A tile is in the list of the previous frame once, so an existing slot here belongs to
+    // another tile: two entries whose hashes are alike. This tile is not reachable any more, the
+    // hits of its entry find the slot of the other one. It goes back to the pool.
+    if(!bIsNewSlot) {
+        int FreeListIndex;
+        InterlockedAdd(HashGrids_FreeTileCount[0], 1, FreeListIndex);
+        HashGrids_FreeTileListBuffer[FreeListIndex] = TileIndex;
+#ifdef HASHGRIDS_TILE_INFO
+        HashGrids_CountTileEvent(Level, HASHGRIDS_TILE_EVENT_COLLISION);
+#endif
+        return ;
+    }
+#ifdef HASHGRIDS_TILE_INFO
+    HashGrids_CountTileEvent(Level, HASHGRIDS_TILE_EVENT_KEPT);
+#endif
+    // Register the tile on the active list
+    int ActiveListIndex;
+    InterlockedAdd(HashGrids_ActiveTileCount[0], 1, ActiveListIndex);
+    HashGrids_ActiveTileListBuffer[ActiveListIndex] = TileIndex;
+    // Insert the tile to the hash table
+    HashGrids_BucketTileIndexBuffer[SlotIndex] = TileIndex;
 }
 
 struct DispatchIndirectCommand {
@@ -86,26 +157,21 @@ void PrepareDispatchCommandForClearNewHashGridTileCells () {
 }
 
 
-// Clear the newly allocated tile cells
+// Clear the cells of the newly allocated tiles. A tile keeps the radiance of the entry that used it
+// before. The samples deposited into the tile in this frame are kept: they wait in
+// HashGrids_UpdateCellValueXBuffer for FilterHashGrids and are the first samples of the new entry.
+// (A free tile has nothing there: the filter empties it after every update.)
 [numthreads(HASHGRIDS_TILE_CELL_MIP_OFFSET_1, 1, 1)]
 void ClearNewHashGridTileCells (uint GroupID : SV_GroupID, uint LocalID : SV_GroupThreadID) {
-	uint TileIndex = HashGrids_ActiveTileListBuffer[GroupID + HashGrids_ActiveTileCountBeforeAllocationBuffer[0]];
-	uint Start = TileIndex * HASHGRIDS_NUM_CELLS_PER_TILE * 2;
-	for(uint BaseCellOffset = 0; BaseCellOffset < (HASHGRIDS_NUM_CELLS_PER_TILE * 2);
+    uint TileIndex = HashGrids_ActiveTileListBuffer[GroupID + HashGrids_ActiveTileCountBeforeAllocationBuffer[0]];
+    uint Start = TileIndex * HASHGRIDS_NUM_CELLS_PER_TILE * 2;
+    for(uint BaseCellOffset = 0; BaseCellOffset < (HASHGRIDS_NUM_CELLS_PER_TILE * 2);
         BaseCellOffset += HASHGRIDS_TILE_CELL_MIP_OFFSET_1) {
-		uint DWordIndex = BaseCellOffset + LocalID;
-		if(DWordIndex < (HASHGRIDS_NUM_CELLS_PER_TILE * 2)) {
-			HashGrids_CellValueBuffer[Start + DWordIndex] = 0;
-		}
-	}
-	Start = TileIndex * HASHGRIDS_TILE_CELL_MIP_OFFSET_1 * 4;
-	for(uint BaseCellOffset = 0; BaseCellOffset < (HASHGRIDS_TILE_CELL_MIP_OFFSET_1 * 4);
-        BaseCellOffset += HASHGRIDS_TILE_CELL_MIP_OFFSET_1) {
-		uint DWordIndex = BaseCellOffset + LocalID;
-		if(DWordIndex < (HASHGRIDS_TILE_CELL_MIP_OFFSET_1 * 4)) {
-			HashGrids_UpdateCellValueXBuffer[Start + DWordIndex] = 0;
-		}
-	}
+        uint DWordIndex = BaseCellOffset + LocalID;
+        if(DWordIndex < (HASHGRIDS_NUM_CELLS_PER_TILE * 2)) {
+            HashGrids_CellValueBuffer[Start + DWordIndex] = 0;
+        }
+    }
 }
 
 // Filter hits outside of the screen or without history radiance

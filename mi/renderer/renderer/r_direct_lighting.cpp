@@ -39,8 +39,8 @@ static CVar<float> CVar_SSRT_RelativeTexelThickness(
     0.0002f
 );
 
-static CVar<bool> CVar_UseVisibilityWorldPosition(
-    "r.direct_lighting.use_visibility_world_position",
+static CVar<bool> CVar_UseVisibilityPosition(
+    "r.direct_lighting.use_visibility_position",
     "Use exact Visibility-decoded surface positions for direct-lighting ray origins.",
     true
 );
@@ -50,7 +50,7 @@ void FillUniformBufferForDirectLighting(RendererView * view, DirectLightingUB* D
     else DI_UB->FrameIndex = view->persistent_data_->frame_index_;
     DI_UB->ShadowRayTMax = static_cast<float>(view->camera_.far_plane);
     DI_UB->ShadowRayLengthMultiplier = CVar_ShadowRayLengthMultiplier.Get();
-    DI_UB->UseVisibilityWorldPosition = CVar_UseVisibilityWorldPosition.Get() ? 1u : 0u;
+    DI_UB->UseVisibilityPosition = CVar_UseVisibilityPosition.Get() ? 1u : 0u;
     DI_UB->EnableSunSampling = CVar_DirectLightingEnableSunSampling.Get() ? 1u : 0u;
 }
 

@@ -13,7 +13,9 @@ struct DirectLightingUB {
     uint32_t FrameIndex;
     float ShadowRayTMax;
     float ShadowRayLengthMultiplier;
-    uint32_t UseVisibilityWorldPosition;
+    // Whether the surface direct lighting takes the position of a pixel from the decoded
+    // position of the visibility buffer instead of recovering it from the depth
+    uint32_t UseVisibilityPosition;
     uint32_t EnableSunSampling;
     uint32_t Padding[3];
 };

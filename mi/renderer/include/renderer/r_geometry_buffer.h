@@ -32,10 +32,9 @@ struct GeometryBufferData : public RefCounted<> {
     TRef<RDGTexture> G_emission_;
     TRef<RDGTexture> G_metallic_roughness_;
     TRef<RDGTexture> G_motion_vector_;
-    // Exact decoded surface position from Visibility + barycentrics.
-    TRef<RDGTexture> G_world_position_;
-    // The same surface point relative to the current render base. This is a
-    // transitional channel for RenderSpace consumers while GI keeps WorldPosition.
+    // Exact decoded surface position from Visibility + barycentrics, relative to the current
+    // render base. Lighting works in this space: it keeps the precision of the positions far from
+    // the world origin. Consumers of world positions add the render origin (View.SnapPosition).
     TRef<RDGTexture> G_render_position_;
 
     // Flags (R8Uint)

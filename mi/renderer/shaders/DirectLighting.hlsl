@@ -48,7 +48,7 @@ RWStructuredBuffer<uint> RWRayToTraceStateBuffer;
 // Optional (when the starting point is exactly on a pixel center)
 RWStructuredBuffer<uint> RWRayToTraceOriginScreenCoordBuffer;
 
-// Optional (when the ray origin is in world space)
+// Optional (when the ray origin is given by a position: in the render space)
 RWStructuredBuffer<float3> RWRayToTraceOriginBuffer;
 
 // Special sampler used for SSRT
@@ -64,7 +64,7 @@ struct HybridTracingUB {
 };
 ConstantBuffer<HybridTracingUB> HybridTracing_UB;
 
-RayToTrace FetchRayToTraceWithWorldOrigin(uint RayIndex, float TMax) {
+RayToTrace FetchRayToTraceWithRenderOrigin(uint RayIndex, float TMax) {
     RayToTrace Ray = (RayToTrace)0;
     Ray.Origin = RWRayToTraceOriginBuffer[RayIndex];
     Ray.Direction = RWRayToTraceDirectionBuffer[RayIndex];
@@ -92,7 +92,10 @@ void DiffuseDirectLightingClearCounters () {
 Texture2D<float> G_DepthTexture;
 Texture2D<float4> G_NormalTexture;
 Texture2D<uint> G_GeometryNormal;
-Texture2D<float4> G_WorldPosition;
+// The surface direct lighting works in the render space of the current frame: its positions are
+// relative to View.SnapPosition, which keeps their precision far from the world origin. The
+// lights and the light grid are world data, and are addressed with world positions.
+Texture2D<float4> G_RenderPosition;
 
 RWStructuredBuffer<float> RWShadowRayToTraceTMaxBuffer;
 RWStructuredBuffer<uint>  RWShadowRayToTraceSampledLightIndexBuffer;
@@ -127,17 +130,20 @@ void SpawnLightSamples(uint2 GroupID: SV_GroupID, uint2 LocalID : SV_GroupThread
     }
 
     float LinearDepth = ReversedZDepthToLinearDepth(C, ReversedZDepth);
-    float3 WorldPosition = DirectLighting_UB.UseVisibilityWorldPosition
-        ? G_WorldPosition.Load(uint3(PixelIndex, 0)).xyz
-        : RecoverWorldPositionPixelCoords(C, PixelIndex, LinearDepth);
+    float3 RenderPosition = DirectLighting_UB.UseVisibilityPosition
+        ? G_RenderPosition.Load(uint3(PixelIndex, 0)).xyz
+        : RecoverRenderPositionPixelCoords(C, PixelIndex, LinearDepth);
     float3 WorldNormal = normalize(G_NormalTexture.SampleLevel(PointEdgeSampler, PixelUV, 0).xyz - 0.5f.xxx);
     float3 WorldGeometryNormal = UnpackGeometryNormal(G_GeometryNormal.Load(uint3(PixelIndex, 0)).x);
     Random R = MakeRandom(32618420u + PixelIndex.x + PixelIndex.y * 5839, LightStructure_UB.FrameIndex);
     float SumResampleWeights = 0.f;
     uint NumValidSamples = 0;
     float LightGridLightListCdf = 1.f;
-    float3 ViewDirection = normalize(C.Position - WorldPosition);
+    float3 ViewDirection = normalize(C.RenderPosition - RenderPosition);
     float3 RadianceEstimation = 0;
+    // The light sampling takes the world position. Its sample is a point on a light in the world,
+    // or a direction for an infinite light.
+    float3 WorldPosition = RenderPosition + View.SnapPosition;
     LightSample ReservedSample = SampleOneLightSample_RIS(
         WorldPosition, WorldNormal, ViewDirection,
         true, true, false, DirectLighting_UB.EnableSunSampling != 0,
@@ -174,7 +180,7 @@ void SpawnLightSamples(uint2 GroupID: SV_GroupID, uint2 LocalID : SV_GroupThread
         RWRayToTraceDirectionBuffer[RayIndex] = TraceDirection;
         RWRayToTraceOriginScreenCoordBuffer[RayIndex] = PackUint2x16(PixelIndex);
         RWRayToTraceOriginBuffer[RayIndex] = OffsetWorldPositionFromScreenPixel(
-            C, PixelIndex, LinearDepth, WorldGeometryNormal, 0.45f, WorldPosition);
+            C, PixelIndex, LinearDepth, WorldGeometryNormal, 0.45f, RenderPosition);
         RWRayToTraceStateBuffer[RayIndex] = PackRayToTraceState(0.f, false);
         RWShadowRayToTraceTMaxBuffer[RayIndex] = TraceDistance * DirectLighting_UB.ShadowRayLengthMultiplier;
         // Keep sampled light record for visibility update.
@@ -212,18 +218,18 @@ void ScreenSpaceTraceForDirectLighting(uint DispatchThreadID: SV_DispatchThreadI
     // Shadow ray trace
     float LinearDepth = ReversedZDepthToLinearDepth(C, ReversedZDepth);
     float3 GeometryNormal = UnpackGeometryNormal(G_GeometryNormal.SampleLevel(PointEdgeSampler, PixelUV, 0).x);
-    // Recover an offseted world position to avoid self-intersection. The offset is adequate for trimming self-intersections and moves at most .45 pixel in screen space.
-    float3 WorldPosition = RecoverOffsetedWorldPositionFromScreenPixel(C, PixelIndex, LinearDepth, GeometryNormal, 0.45f);
-    if (DirectLighting_UB.UseVisibilityWorldPosition) {
-        float3 VisibilityWorldPosition = OffsetWorldPositionFromScreenPixel(
+    // Recover an offseted position in the render space to avoid self-intersection. The offset is adequate for trimming self-intersections and moves at most .45 pixel in screen space.
+    float3 RenderPosition = RecoverOffsetedRenderPositionFromScreenPixel(C, PixelIndex, LinearDepth, GeometryNormal, 0.45f);
+    if (DirectLighting_UB.UseVisibilityPosition) {
+        float3 VisibilityPosition = OffsetWorldPositionFromScreenPixel(
             C, PixelIndex, LinearDepth, GeometryNormal, 0.45f,
-            G_WorldPosition.Load(uint3(PixelIndex, 0)).xyz);
-        float DepthViewDepth = dot(WorldPosition - C.Position, C.Direction);
-        float VisibilityViewDepth = dot(VisibilityWorldPosition - C.Position, C.Direction);
+            G_RenderPosition.Load(uint3(PixelIndex, 0)).xyz);
+        float DepthViewDepth = dot(RenderPosition - C.RenderPosition, C.Direction);
+        float VisibilityViewDepth = dot(VisibilityPosition - C.RenderPosition, C.Direction);
         // SSRT uses the closer origin to reduce self-intersection. The HWRT
         // continuation still reads the exact Visibility origin from its buffer.
-        WorldPosition = VisibilityViewDepth < DepthViewDepth
-            ? VisibilityWorldPosition : WorldPosition;
+        RenderPosition = VisibilityViewDepth < DepthViewDepth
+            ? VisibilityPosition : RenderPosition;
     }
 
     float3 TraceDirection = RayToTrace.Direction;
@@ -235,14 +241,15 @@ void ScreenSpaceTraceForDirectLighting(uint DispatchThreadID: SV_DispatchThreadI
     bool DebugFlag = false; //all(PixelIndex == Debug.CursorScreenCoords);
     ScreenSpaceRayTrace(
         C, G_DepthTexture, G_HiZBuffer, G_FlagsTexture, OrFlagsTexture, PointBorder1Sampler,
-        WorldPosition, TraceDirection, TraceTMax,
+        RenderPosition, TraceDirection, TraceTMax,
         40, HybridTracing_UB.SSRT_RelativeTexelThickness, 0,
         DebugFlag,
-        bHit, HitUVZ, LastVisibleUVZ, HitTileZ, LastValidUVZ
+        bHit, HitUVZ, LastVisibleUVZ, HitTileZ, LastValidUVZ,
+        true // The origin is in the render space
     );
 
-    float3 HitWorldPosition = RecoverWorldPositionNDC2(C, UVToNDC2(HitUVZ.xy), ReversedZDepthToLinearDepth(C, HitUVZ.z));
-    float HitDistance = min(length(HitWorldPosition - WorldPosition), TraceTMax);
+    float3 HitPosition = RecoverRenderPositionNDC2(C, UVToNDC2(HitUVZ.xy), ReversedZDepthToLinearDepth(C, HitUVZ.z));
+    float HitDistance = min(length(HitPosition - RenderPosition), TraceTMax);
 
     if(HybridTracing_UB.SSRT_Disabled) {
         bHit = false;
@@ -285,8 +292,8 @@ void ScreenSpaceTraceForDirectLighting(uint DispatchThreadID: SV_DispatchThreadI
         // Not occluded, prepare for world trace and transmittance calculation.
         // Backward the ray a little from the last valid (and visible) position for ray continuation
         float LinearDepth = ReversedZDepthToLinearDepth(C, LastValidUVZ.z);
-        float3 LastValidWorldPosition = RecoverWorldPositionNDC2(C, UVToNDC2(LastValidUVZ.xy), LinearDepth);
-        HitDistance = min(length(LastValidWorldPosition - WorldPosition), TraceTMax);
+        float3 LastValidPosition = RecoverRenderPositionNDC2(C, UVToNDC2(LastValidUVZ.xy), LinearDepth);
+        HitDistance = min(length(LastValidPosition - RenderPosition), TraceTMax);
 
         float Bias = min(LinearDepth * HybridTracing_UB.RayContinuationBackwardBiasFactor, HitDistance * 0.5f);
         HitDistance = max(HitDistance - Bias, 0);
@@ -332,13 +339,14 @@ void RenderDiffuseDirectLighting(uint DispatchThreadID : SV_DispatchThreadID)
         {
             float ReversedZDepth = G_DepthTexture.SampleLevel(PointEdgeSampler, UV, 0).x;
             float LinearDepth = ReversedZDepthToLinearDepth(C, ReversedZDepth);
-            float3 WorldPosition = RecoverWorldPositionPixelCoords(C, PixelIndex, LinearDepth);
-            if (DirectLighting_UB.UseVisibilityWorldPosition) {
-                WorldPosition = G_WorldPosition.Load(uint3(PixelIndex, 0)).xyz;
+            float3 RenderPosition = RecoverRenderPositionPixelCoords(C, PixelIndex, LinearDepth);
+            if (DirectLighting_UB.UseVisibilityPosition) {
+                RenderPosition = G_RenderPosition.Load(uint3(PixelIndex, 0)).xyz;
             }
             LightSampleSrcLightRecord LightRecord = (LightSampleSrcLightRecord)0;
             LightRecord.Packed = RWShadowRayToTraceSampledLightIndexBuffer[RayIndex];
-            LightGrid_UpdateVisibilityForLightRecord(WorldPosition, RayToTrace.Direction, LightRecord);
+            // The light grid is world data
+            LightGrid_UpdateVisibilityForLightRecord(RenderPosition + View.SnapPosition, RayToTrace.Direction, LightRecord);
         }
     }
 #ifdef DEBUG_OUTPUT_TRACED_RAY
@@ -360,6 +368,7 @@ Texture2D<float4> VolumeColorTexture;
 Texture2D<float2> VolumeCdfAttenuationTexture;
 
 
+// Volume primitives direct lighting. Not compiled at present, and still in the world space.
 struct PixelVolume {
     float Min, Max;
     float Density;

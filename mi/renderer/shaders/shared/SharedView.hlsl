@@ -83,6 +83,11 @@ struct ViewCommonShaderParameters {
     float3 SnapPosition; // World-space origin of the current RT render space.
     int3 RenderBase;
     uint RenderBasePadding;
+    // The origin of the render space of the previous frame, in the current render space: the
+    // previous SnapPosition minus the current one. A position kept from frame to frame in the
+    // render space moves by it in a frame that changes the origin (RenderPosition += PreviousSnapOffset).
+    float3 PreviousSnapOffset;
+    float PreviousSnapOffsetPadding;
 };
 
 struct DirectionalLightForShadowMap

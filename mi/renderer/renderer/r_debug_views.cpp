@@ -3,6 +3,7 @@
  * Author:  hineven
  * See LICENSE for licensing.
  */
+#include <algorithm>
 #include "rdg/rdg_shader.h"
 #include "rdg/rdg_builder.h"
 #include "rdg/rdg_helper.h"
@@ -15,6 +16,7 @@
 #include "renderer/r_geometry_buffer.h"
 #include "r_view_common.h"
 #include "r_world_radiance_cache.h"
+#include "r_diffuse_indirect_lighting.h"
 #include "r_debug.h"
 #include "r_light_structure.h"
 #include "r_cloud.h"
@@ -43,6 +45,45 @@ bool IsGigaVoxelLODDebugViewEnabled() {
 static CVar<int> CVar_DebugViewVisualizeRayColors(
     "r.debug.visualize_ray_colors",
     "0: disabled, 1: enabled",
+    0
+);
+
+static CVar<int> CVar_DebugWorldCacheMode(
+    "r.debug.world_cache.mode",
+    "Content of the world cache debug view (r.debug.view_mode 2). 0: radiance, 1: mip level, "
+    "2: sample count, 3: error against the shaded radiance of the previous frame, 4: cell size, "
+    "5: tile age, 6: direction bin, 7: entries for rays from within and from outside the tile, "
+    "8 to 11: the same quantities as numbers, 12: the entry with the most samples over the direction "
+    "bins. See VisualizeWorldCache.hlsl",
+    0
+);
+
+static CVar<bool> CVar_DebugWorldCacheMarkMiss(
+    "r.debug.world_cache.mark_miss",
+    "Paint pixels without a cache entry magenta in the color modes of the world cache debug view.",
+    true
+);
+
+static CVar<float> CVar_DebugWorldCacheErrorScale(
+    "r.debug.world_cache.error_scale",
+    "Relative error at the ends of the color scale of the error mode of the world cache debug view.",
+    0.25f
+);
+
+static CVar<int> CVar_DebugWorldCachePopulation(
+    "r.debug.world_cache.population",
+    "Entries read at the visible surface in the world cache debug view. 0: those for a ray coming "
+    "from the camera, 1: those for rays that started within the same tile, 2: those for rays that "
+    "started outside of it.",
+    0
+);
+
+static CVar<int> CVar_DebugWorldCacheRays(
+    "r.debug.world_cache.rays",
+    "Draw the hits that the screen probes send into the world cache over the world cache debug "
+    "view, where they are visible now. 0: off, 1: mip level, 2: sample count, 3: a ray that started "
+    "within the tile of the hit (blue) or outside of it (green), 4: the value the ray reads. The "
+    "hits are counted into the buffer \"HashGrid Ray Stats\", see VisualizeWorldCache.hlsl.",
     0
 );
 
@@ -132,9 +173,20 @@ IMPLEMENT_RDG_GRAPHICS_SHADER(VisualizeTracedRaysShader, "mi/renderer/shaders/Vi
 
 class VisualizeWorldCacheShader : public RDGShader {
 public:
+    // Scalars only: keeps the C++ and HLSL layouts identical.
+    struct VisualizeWorldCacheUB {
+        uint32_t Mode;
+        uint32_t MarkMiss;
+        float ErrorScale;
+        uint32_t Population;
+    };
+    static_assert(sizeof(VisualizeWorldCacheUB) % 16 == 0);
+
     BEGIN_SHADER_PARAMETERS(Params)
         SHADER_UNIFORM_BUFFER(ViewCommonShaderParameters, View)
+        SHADER_UNIFORM_BUFFER(VisualizeWorldCacheUB, UB)
         SHADER_RESOURCE_PARAMETER(Texture2D, G_Depth)
+        SHADER_RESOURCE_PARAMETER(Texture2D, G_GeometryNormal)
         SHADER_RESOURCE_PARAMETER(Texture2D, PreviousShadedDiffuseRadianceWithoutEmission)
         SHADER_RESOURCE_PARAMETER(RWTexture2D, RWDebugOutputTexture)
         // Tile allocator
@@ -167,6 +219,95 @@ public:
 };
 
 IMPLEMENT_RDG_COMPUTE_SHADER(VisualizeWorldCacheShader, "mi/renderer/shaders/VisualizeWorldCache.hlsl", "VisualizeWorldCache")
+
+// The hits that the screen probes send into the world cache: what they read there.
+// While the statistics of the cache are on (r.debug.world_cache.tile_stats), the shader is built
+// with HASHGRIDS_TILE_INFO and HIT_KEYS_CAPACITY, a variant of the cache headers, and exports the
+// entry of each hit.
+class VisualizeWorldCacheRaysShader : public RDGShader {
+public:
+    // Hits whose entry is exported, at most
+    constexpr static uint32_t kHitKeysCapacity = 256 * 1024;
+
+    BEGIN_SHADER_PARAMETERS(Params)
+        SHADER_UNIFORM_BUFFER(ViewCommonShaderParameters, View)
+        SHADER_UNIFORM_BUFFER(VisualizeWorldCacheShader::VisualizeWorldCacheUB, UB)
+        SHADER_RESOURCE_PARAMETER(Texture2D, G_Depth)
+        SHADER_RESOURCE_PARAMETER(RWTexture2D, RWDebugOutputTexture)
+        // The update rays of the screen probes and their hits
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, UpdateRayCount)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, UpdateRayOrigin)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, UpdateRayDirection)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, UpdateRayState)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, UpdateRayRadiance)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, UpdateRayResult)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, HitShadingPointList)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, HitShadingPointCount)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, HitResolveBucketAndCellOffset)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, ShadingPointToLightRayIndex)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, LightRayState)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, LightRayTransmittance)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, LightRayContribution)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, LightRaySunRadiance)
+        SHADER_RESOURCE_PARAMETER(RWStructuredBuffer, RayStats)
+        SHADER_RESOURCE_PARAMETER(RWStructuredBuffer, HitKeys)
+        SHADER_RESOURCE_PARAMETER(RWStructuredBuffer, HitValues)
+        // Tile allocator
+        SHADER_RESOURCE_PARAMETER(RWStructuredBuffer, HashGrids_FreeTileCount)
+        SHADER_RESOURCE_PARAMETER(RWStructuredBuffer, HashGrids_FreeTileListBuffer)
+        // Hash table for tiles
+        SHADER_RESOURCE_PARAMETER(RWStructuredBuffer, HashGrids_BucketHashBuffer)
+        SHADER_RESOURCE_PARAMETER(RWStructuredBuffer, HashGrids_BucketTileIndexBuffer) // Store indices of tiles in the bucket
+        // Tile properties
+        SHADER_RESOURCE_PARAMETER(RWStructuredBuffer, HashGrids_TileTimestampBuffer)
+        SHADER_RESOURCE_PARAMETER(RWStructuredBuffer, HashGrids_TileBucketHashBuffer)
+        // Cell values (radiance) cached in hash grids
+        SHADER_RESOURCE_PARAMETER(RWStructuredBuffer, HashGrids_CellValueBuffer) // 2 elements per cell
+        // This is quantilized and atomic accumulated, and only contains mip0 cells
+        SHADER_RESOURCE_PARAMETER(RWStructuredBuffer, HashGrids_UpdateCellValueXBuffer) // 4 elements per cell
+        // A list of tiles that should be updated this frame
+        SHADER_RESOURCE_PARAMETER(RWStructuredBuffer, HashGrids_UpdateTileCount)
+        SHADER_RESOURCE_PARAMETER(RWStructuredBuffer, HashGrids_UpdateTileListBuffer)
+        // A list of active tile indices
+        SHADER_RESOURCE_PARAMETER(RWStructuredBuffer, HashGrids_ActiveTileCountBeforeAllocationBuffer)
+        SHADER_RESOURCE_PARAMETER(RWStructuredBuffer, HashGrids_ActiveTileCount)
+        SHADER_RESOURCE_PARAMETER(RWStructuredBuffer, HashGrids_ActiveTileListBuffer)
+        SHADER_RESOURCE_PARAMETER(RWStructuredBuffer, HashGrids_HistoryActiveTileCount)
+        SHADER_RESOURCE_PARAMETER(RWStructuredBuffer, HashGrids_HistoryActiveTileListBuffer)
+
+        SHADER_UNIFORM_BUFFER(HashGridWorldCacheUB, HashGrids_UB)
+    END_SHADER_PARAMETERS()
+    RDG_SHADER_USE_PARAMETERS(Params)
+    DECLARE_SHADER()
+};
+
+IMPLEMENT_RDG_COMPUTE_SHADER(VisualizeWorldCacheRaysShader, "mi/renderer/shaders/VisualizeWorldCache.hlsl", "VisualizeWorldCacheRays")
+
+// The tiles of the cache: counted per level, and listed for scripts. Built with HASHGRIDS_TILE_INFO:
+// the information of the tiles exists only there.
+class VisualizeWorldCacheTilesShader : public RDGShader {
+public:
+    BEGIN_SHADER_PARAMETERS(Params)
+        SHADER_RESOURCE_PARAMETER(RWStructuredBuffer, TileStats)
+        SHADER_RESOURCE_PARAMETER(RWStructuredBuffer, TileList)
+        // A list of active tile indices
+        SHADER_RESOURCE_PARAMETER(RWStructuredBuffer, HashGrids_ActiveTileCountBeforeAllocationBuffer)
+        SHADER_RESOURCE_PARAMETER(RWStructuredBuffer, HashGrids_ActiveTileCount)
+        SHADER_RESOURCE_PARAMETER(RWStructuredBuffer, HashGrids_ActiveTileListBuffer)
+        // Tile properties
+        SHADER_RESOURCE_PARAMETER(RWStructuredBuffer, HashGrids_TileTimestampBuffer)
+        SHADER_RESOURCE_PARAMETER(RWStructuredBuffer, HashGrids_TileBucketHashBuffer)
+        SHADER_RESOURCE_PARAMETER(RWStructuredBuffer, HashGrids_TileInfoBuffer)
+        // Cell values (radiance) cached in hash grids
+        SHADER_RESOURCE_PARAMETER(RWStructuredBuffer, HashGrids_CellValueBuffer)
+
+        SHADER_UNIFORM_BUFFER(HashGridWorldCacheUB, HashGrids_UB)
+    END_SHADER_PARAMETERS()
+    RDG_SHADER_USE_PARAMETERS(Params)
+    DECLARE_SHADER()
+};
+
+IMPLEMENT_RDG_COMPUTE_SHADER(VisualizeWorldCacheTilesShader, "mi/renderer/shaders/VisualizeWorldCache.hlsl", "VisualizeWorldCacheTiles")
 
 class VisualizeGigaVoxelLODShader : public RDGShader {
 public:
@@ -292,24 +433,118 @@ void Renderer::Render_DebugView(RendererView *view, RenderGraphBuilder &builder)
             RDGCommandHelper::EndGraphicsRender(queue);
         })->AddBufferH(cmd.Raw(), RHIGPUAccessFlagBits::kIndirectCommandRead, RHIPipelineStageFlagBits::kIndirect);
     }
-    // Visualize world cache
-    {
+    // Visualize world cache. It only runs when the view is shown: the other debug views do not
+    // need its texture.
+    if (CVar_DebugViewMode.Get() == 2) {
         view->debug_views_.visualize_world_cache_output_ = builder.CreateTexture2D(view->film_width_, view->film_height_,
             PixelFormatType::kR16G16B16A16_FLOAT,
             RHITextureUsageFlagBits::kUnorderedAccess | RHITextureUsageFlagBits::kShaderResource
             | RHITextureUsageFlagBits::kRenderTarget | RHITextureUsageFlagBits::kTransfer);
         view->debug_views_.visualize_world_cache_output_->SetName("Debug Vis World Cache");
-        auto shader = RDGShaderLibrary::Get().GetShader<VisualizeWorldCacheShader>();
+        // It keys the entries like the cache does: the variants with 27 bins and with the direction
+        // alone while those switches are off
+        auto face_ini = RDGShaderInitializationInfo {};
+        if (!CVar_WorldCacheSixFaceDirection.Get()) face_ini.optional_macros.push_back(kHashGrid27DirectionBinsMacro);
+        if (!CVar_WorldCacheDirectionWithNormal.Get()) face_ini.optional_macros.push_back(kHashGridDirectionWithoutNormalMacro);
+        auto shader = RDGShaderLibrary::Get().GetShader<VisualizeWorldCacheShader>(face_ini);
         auto params = builder.Allocate<VisualizeWorldCacheShader::Params>();
         params->View = view->view_common_params_;
         params->G_Depth = view->g_buffer_->G_depth_.Raw();
+        params->G_GeometryNormal = view->g_buffer_->G_geometry_normal_.Raw();
         params->PreviousShadedDiffuseRadianceWithoutEmission = view->persistent_data_->prev_shaded_radiance_no_emission_.Raw();
         params->RWDebugOutputTexture = view->debug_views_.visualize_world_cache_output_.Raw();
         FillParametersForHashGridCache(view, params);
         auto HashGrids_UB = builder.Allocate<HashGridWorldCacheUB>();
         FillUniformBufferForHashGridCache(view, HashGrids_UB);
         params->HashGrids_UB = HashGrids_UB;
+        auto UB = builder.Allocate<VisualizeWorldCacheShader::VisualizeWorldCacheUB>();
+        UB->Mode = static_cast<uint32_t>(std::max(CVar_DebugWorldCacheMode.Get(), 0));
+        UB->MarkMiss = CVar_DebugWorldCacheMarkMiss.Get() ? 1u : 0u;
+        UB->ErrorScale = std::max(CVar_DebugWorldCacheErrorScale.Get(), 1e-6f);
+        UB->Population = static_cast<uint32_t>(std::clamp(CVar_DebugWorldCachePopulation.Get(), 0, 2));
+        params->UB = UB;
         Helpers::AddComputePass(builder, shader, params, DivideAndRoundUp(view->film_width_, 8), DivideAndRoundUp(view->film_height_, 8));
+
+        // The hits that GI sends into the cache: counted, and drawn over the view where they are
+        // visible now. The hits are the shading points of the update rays of the frame.
+        const auto & batch = view->diffuse_indirect_lighting_->update_ray_batch;
+        const uint32_t rays_mode = static_cast<uint32_t>(std::clamp(CVar_DebugWorldCacheRays.Get(), 0, 4));
+        if (rays_mode != 0 && batch.scratch && batch.scratch->hit_shading_point_allocator && batch.direction) {
+            auto stats = builder.CreateBuffer<uint32_t>(256);
+            stats->SetName("HashGrid Ray Stats");
+            Helpers::Clear(builder, stats.Raw());
+            // With the statistics of the cache on, the entry of every hit is exported as well.
+            // That variant of the shader is built only then.
+            TRef<RDGBuffer> hit_keys;
+            TRef<RDGBuffer> hit_values;
+            auto ini = RDGShaderInitializationInfo {};
+            if (CVar_DebugWorldCacheTileStats.Get()) {
+                hit_keys = builder.CreateBuffer<glm::uvec4>(VisualizeWorldCacheRaysShader::kHitKeysCapacity);
+                hit_keys->SetName("HashGrid Hit Keys");
+                // What each hit reads, and its own sample
+                hit_values = builder.CreateBuffer<glm::vec2>(VisualizeWorldCacheRaysShader::kHitKeysCapacity);
+                hit_values->SetName("HashGrid Hit Values");
+                AddHashGridCacheShaderMacros(ini);
+                ini.optional_macros.push_back("HIT_KEYS_CAPACITY=" + std::to_string(VisualizeWorldCacheRaysShader::kHitKeysCapacity));
+            }
+            auto ray_shader = RDGShaderLibrary::Get().GetShader<VisualizeWorldCacheRaysShader>(ini);
+            auto ray_params = builder.Allocate<VisualizeWorldCacheRaysShader::Params>();
+            ray_params->View = view->view_common_params_;
+            auto RayUB = builder.Allocate<VisualizeWorldCacheShader::VisualizeWorldCacheUB>();
+            RayUB->Mode = 20u + rays_mode;
+            RayUB->MarkMiss = 0;
+            RayUB->ErrorScale = 0;
+            RayUB->Population = 0;
+            ray_params->UB = RayUB;
+            ray_params->G_Depth = view->g_buffer_->G_depth_.Raw();
+            ray_params->RWDebugOutputTexture = view->debug_views_.visualize_world_cache_output_.Raw();
+            auto scratch = batch.scratch.Raw();
+            ray_params->UpdateRayCount = batch.count.Raw();
+            ray_params->UpdateRayOrigin = batch.origin.Raw();
+            ray_params->UpdateRayDirection = batch.direction.Raw();
+            ray_params->UpdateRayState = batch.state.Raw();
+            ray_params->UpdateRayRadiance = batch.radiance.Raw();
+            ray_params->UpdateRayResult = batch.result.Raw();
+            ray_params->HitShadingPointList = scratch->hit_shading_point_list.Raw();
+            ray_params->HitShadingPointCount = scratch->hit_shading_point_allocator.Raw();
+            ray_params->HitResolveBucketAndCellOffset = scratch->hit_resolve_bucket_and_cell_offset.Raw();
+            ray_params->ShadingPointToLightRayIndex = scratch->shading_point_to_light_ray_index.Raw();
+            ray_params->LightRayState = scratch->light_ray_state.Raw();
+            ray_params->LightRayTransmittance = scratch->light_ray_transmittance.Raw();
+            ray_params->LightRayContribution = scratch->light_ray_contribution.Raw();
+            ray_params->LightRaySunRadiance = scratch->light_ray_sun_radiance.Raw();
+            ray_params->RayStats = stats.Raw();
+            ray_params->HitKeys = hit_keys.Raw();
+            ray_params->HitValues = hit_values.Raw();
+            FillParametersForHashGridCache(view, ray_params);
+            ray_params->HashGrids_UB = HashGrids_UB;
+            const uint32_t max_num_rays = static_cast<uint32_t>(batch.direction->GetAllocationSize() / sizeof(glm::vec3));
+            auto cmd = Helpers::SpawnDispatchIndirectCommand1D(builder, scratch->hit_shading_point_allocator.Raw(), max_num_rays, 64);
+            Helpers::AddComputeIndirectPass(builder, ray_shader, ray_params, cmd.Raw());
+        }
+        // The tiles of the cache: counted per level into "HashGrid Tile Stats" and listed, one
+        // uint4 each, in "HashGrid Tile List". Both are exported by name. They need the statistics
+        // of the cache (r.debug.world_cache.tile_stats), which also fill "HashGrid Tile Events".
+        if (CVar_DebugWorldCacheTileStats.Get()) {
+            auto tile_stats = builder.CreateBuffer<uint32_t>(512);
+            tile_stats->SetName("HashGrid Tile Stats");
+            Helpers::Clear(builder, tile_stats.Raw());
+            // Two uint4 per active tile
+            auto tile_list = builder.CreateBuffer<glm::uvec4>(2 * kHashGridMaxNumTiles);
+            tile_list->SetName("HashGrid Tile List");
+            // Reads the information of the tiles, which only this variant of the cache headers has
+            auto ini = RDGShaderInitializationInfo {};
+            ini.optional_macros.push_back(kHashGridTileInfoMacro);
+            auto tile_shader = RDGShaderLibrary::Get().GetShader<VisualizeWorldCacheTilesShader>(ini);
+            auto tile_params = builder.Allocate<VisualizeWorldCacheTilesShader::Params>();
+            FillParametersForHashGridCache(view, tile_params);
+            tile_params->HashGrids_UB = HashGrids_UB;
+            tile_params->TileStats = tile_stats.Raw();
+            tile_params->TileList = tile_list.Raw();
+            auto tile_cmd = Helpers::SpawnDispatchIndirectCommand1D(builder, view->world_cache_->active_tile_count.Raw(),
+                kHashGridMaxNumTiles, 64);
+            Helpers::AddComputeIndirectPass(builder, tile_shader, tile_params, tile_cmd.Raw());
+        }
     }
     // Visualize the actual raster LOD of each GigaVoxel pixel.
     if (IsGigaVoxelLODDebugViewEnabled()) {

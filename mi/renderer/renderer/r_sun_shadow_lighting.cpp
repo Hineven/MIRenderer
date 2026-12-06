@@ -76,6 +76,34 @@ static CVar<bool> CVar_SunShadowDebugFreezeFrameSeed(
     false
 );
 
+bool IsSunThroughShadowMaps (RendererView * view) {
+    // The lighting data exists only while the path is on for the surfaces
+    if (!view->sun_shadow_lighting_) return false;
+    const auto * clipmap = view->persistent_data_->sun_shadow_clipmap_.Raw();
+    if (!clipmap || !clipmap->IsReady()) return false;
+    DirectionalLightUniform light {};
+    FillUniformBufferForDirectionalLight(view, &light);
+    return light.Enabled != 0;
+}
+
+void FillSunShadowQueryUniformBuffer (RendererView * view, SunShadowLightingShaderParameters * UB) {
+    DirectionalLightUniform light {};
+    FillUniformBufferForDirectionalLight(view, &light);
+    UB->ToLightDirection = light.ToLightDirection;
+    UB->FrameIndex = CVar_SunShadowDebugFreezeFrameSeed.Get()
+        ? 0 : view->persistent_data_->frame_index_;
+    UB->Irradiance = light.Irradiance;
+    UB->CosAngularRadius = std::cos(glm::clamp(CVar_SunShadowAngularRadius.Get(), 0.0f, 0.25f));
+    UB->CameraNearDistance = kSunShadowFinestExtentMeters;
+    UB->MaxDistance = std::max(UB->CameraNearDistance, CVar_SunShadowMaxDistance.Get());
+    UB->MaxMarchSteps = static_cast<uint32_t>(glm::clamp(CVar_SunShadowMaxMarchSteps.Get(), 1, 4096));
+    UB->MaxStepsPerLevel = static_cast<uint32_t>(glm::clamp(CVar_SunShadowMaxStepsPerLevel.Get(), 1, 512));
+    UB->RefineSteps = static_cast<uint32_t>(glm::clamp(CVar_SunShadowRefineSteps.Get(), 0, 16));
+    UB->Flags = 0;
+    UB->DepthBiasScale = std::max(0.0f, CVar_SunShadowDepthBiasScale.Get());
+    UB->Padding = 0;
+}
+
 void SunShadowLightingData::Allocate(RenderGraphBuilder & builder, RendererView * view) {
     visibility = builder.CreateTexture2D(view->film_width_, view->film_height_,
         PixelFormatType::kR16G16_FLOAT,
@@ -187,14 +215,8 @@ void Renderer::Render_SunShadowLighting(RendererView * view, RenderGraphBuilder 
     Helpers::Clear(builder, output->radiance.Raw());
     if (output->reference_visibility) Helpers::Clear(builder, output->reference_visibility.Raw());
     if (output->reference_radiance) Helpers::Clear(builder, output->reference_radiance.Raw());
-    if (!CVar_SunShadowEnable.Get() || CVar_DirectLightingEnableSunSampling.Get()
-        || !CVar_DrawRegistryEnable.Get()) return;
+    if (!IsSunThroughShadowMaps(view)) return;
     const auto * clipmap = view->persistent_data_->sun_shadow_clipmap_.Raw();
-    if (!clipmap->IsReady()) return;
-
-    DirectionalLightUniform light {};
-    FillUniformBufferForDirectionalLight(view, &light);
-    if (!light.Enabled) return;
 
     const uint32_t num_pixels = view->film_width_ * view->film_height_;
     const bool debug_full_rt = CVar_SunShadowDebugFullRT.Get();
@@ -239,21 +261,11 @@ void Renderer::Render_SunShadowLighting(RendererView * view, RenderGraphBuilder 
     Helpers::Clear(builder, stats.Raw(), 0);
 
     auto UB = builder.Allocate<SunShadowLightingShaderParameters>();
-    UB->ToLightDirection = light.ToLightDirection;
-    UB->FrameIndex = CVar_SunShadowDebugFreezeFrameSeed.Get()
-        ? 0 : view->persistent_data_->frame_index_;
-    UB->Irradiance = light.Irradiance;
-    UB->CosAngularRadius = std::cos(glm::clamp(CVar_SunShadowAngularRadius.Get(), 0.0f, 0.25f));
-    UB->CameraNearDistance = kSunShadowFinestExtentMeters;
-    UB->MaxDistance = std::max(UB->CameraNearDistance, CVar_SunShadowMaxDistance.Get());
-    UB->MaxMarchSteps = static_cast<uint32_t>(glm::clamp(CVar_SunShadowMaxMarchSteps.Get(), 1, 4096));
-    UB->MaxStepsPerLevel = static_cast<uint32_t>(glm::clamp(CVar_SunShadowMaxStepsPerLevel.Get(), 1, 512));
-    UB->RefineSteps = static_cast<uint32_t>(glm::clamp(CVar_SunShadowRefineSteps.Get(), 0, 16));
+    FillSunShadowQueryUniformBuffer(view, UB);
+    // The A/B modes belong to this pass
     UB->Flags = (debug_full_rt ? SUN_SHADOW_LIGHTING_FULL_RT : 0u)
         | (debug_dual_rt ? SUN_SHADOW_LIGHTING_DUAL_RT : 0u)
         | (debug_map_near ? SUN_SHADOW_LIGHTING_MAP_NEAR : 0u);
-    UB->DepthBiasScale = std::max(0.0f, CVar_SunShadowDepthBiasScale.Get());
-    UB->Padding = 0;
 
     auto hybrid_UB = builder.Allocate<HybridTracingUB>();
     FillUniformBufferForHybridTracing(view, hybrid_UB);

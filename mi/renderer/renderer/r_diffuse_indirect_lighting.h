@@ -13,14 +13,17 @@ class DiffuseIndirectLightingParams;
 
 bool IsDiffuseIndirectLightingResetRequested();
 
-// Scratch buffers for shading the hits of a ray batch through the world cache and direct lighting.
+// Scratch buffers for shading the hits of a ray batch through direct lighting and the world cache.
 // One entry per ray (up to the maximum ray count of the batch).
 struct SecondaryHitResolveScratch : public RefCounted<> {
-    // Hit shading points: hits whose radiance is not yet resolved after the first resolve layer
+    // Hit shading points: the hits whose radiance is not resolved after the first resolve layer.
+    // The allocator holds their number. It is cleared when the scratch is allocated: the first
+    // layer of the batch owner appends the hits to the list through it.
     TRef<RDGBuffer> hit_shading_point_allocator;
     TRef<RDGBuffer> hit_shading_point_list;               // Shading point -> ray index
     TRef<RDGBuffer> hit_resolve_bucket_and_cell_offset;   // Ray -> world cache cell written for the hit
-    // Light (transmittance) rays spawned for the hit shading points
+    // Light (transmittance) rays spawned for the hit shading points. Their allocator is cleared
+    // when the scratch is allocated and before each light sampling.
     TRef<RDGBuffer> light_ray_allocator;
     TRef<RDGBuffer> light_ray_direction;
     TRef<RDGBuffer> light_ray_origin;
@@ -29,16 +32,28 @@ struct SecondaryHitResolveScratch : public RefCounted<> {
     TRef<RDGBuffer> light_ray_transmittance;
     TRef<RDGBuffer> light_ray_sampled_light_index;
     TRef<RDGBuffer> light_ray_contribution;               // FP16x4 (shaded radiance, valid flag)
+    // FP16x4: the sun of each hit shading point through the shadow maps, per shading point.
+    // Independent of the light ray.
+    TRef<RDGBuffer> light_ray_sun_radiance;
     TRef<RDGBuffer> shading_point_to_light_ray_index;
 
     void Allocate (RenderGraphBuilder & builder, uint32_t max_num_rays);
 };
 
-// A batch of rays sharing the last two layers of the screen probe update ray resolve (world cache
-// radiance, then direct lighting at the hit). The ray owner traces the batch and performs the
-// first layer on its own (e.g. reprojection into screen history), then hands the batch over.
+// A batch of rays whose hits are shaded through the shared layers of the GI hit resolve: the
+// direct lighting at the hit, which accumulates into the world cache
+// (Renderer::Render_ShadeSecondaryHitsWithDirectLighting), then the radiance of the world cache
+// (Renderer::Render_ResolveSecondaryHitsFromWorldCache). The screen probe update rays and the
+// reflection rays of the specular lighting are two batches. The ray owner traces the batch and
+// performs the first layer on its own (e.g. reprojection into screen history), which appends the
+// hits it cannot resolve to the shading points of the scratch, then hands the batch over.
 struct SecondaryHitRayBatch {
     TRef<SecondaryHitResolveScratch> scratch;
+    // Seed of the light sampling at the hits. The owner freezes it or lets it follow the frame.
+    uint32_t sample_seed = 0;
+    // Name of the buffer of the counters of the sun shadow queries at the hits (the layout of
+    // SunShadowStats), for exports and debugging
+    const char * sun_shadow_stats_name = "SecondaryHitSunShadowStats";
     // Number of rays (uint). Also the indirect dispatch count.
     TRef<RDGBuffer> count;
     // Ray origin (float3) per ray
@@ -79,8 +94,12 @@ struct DiffuseIndirectLightingData : public RefCounted<> {
 
     // Internally used for state keeping.
     DiffuseIndirectLightingParams * shader_params;
-    TRef<RDGBuffer> shading_point_command; // 1 thread per shading point from update rays
     TRef<RDGBuffer> spawn_list_command; // 1 thread per probe spawn list entry
+
+    // The batch of the screen probe update rays of the frame, with the scratch of their hits. The
+    // hit shading passes read it, and so does the world cache debug view (r.debug.view_mode 2).
+    // Filled by Render_UpdateDiffuseIndirectLighting.
+    SecondaryHitRayBatch update_ray_batch;
 
     void Allocate (RenderGraphBuilder & builder, RendererView * view) ;
 };

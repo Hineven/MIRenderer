@@ -15,6 +15,8 @@ struct DenoiserViewData : public RefCounted<> {
     TRef<RDGTexture> prefiltered_diffuse_direct_lighting;
     TRef<RDGTexture> denoised_diffuse_indirect_lighting;
     TRef<RDGTexture> denoised_diffuse_direct_lighting;
+    // Short history of the diffuse indirect lighting: rgb = radiance, a = luminance variance of its input
+    TRef<RDGTexture> fast_diffuse_indirect;
 
     void Allocate(RenderGraphBuilder & builder, RendererView * view);
 };
@@ -25,6 +27,7 @@ struct DenoiserPersistentData : public RefCounted<> {
     // RELAX: this is temporally accumulated (rgb + luminance variance)
     TRef<RDGTexture> prev_prefiltered_diffuse_direct_lighting;
     TRef<RDGTexture> prev_denoised_diffuse_indirect_lighting;
+    TRef<RDGTexture> prev_fast_diffuse_indirect;
 
     bool MakeSureExists(RendererView * view, RenderGraphBuilder & builder) ;
 

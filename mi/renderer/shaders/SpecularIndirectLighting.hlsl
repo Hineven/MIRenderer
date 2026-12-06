@@ -36,11 +36,15 @@
 // Number of lobe samples integrated against the screen probes for one pixel and frame
 #define PROBE_SAMPLE_COUNT 8
 
+// Positions are in the render space of the current frame: relative to View.SnapPosition, which
+// keeps their precision far from the world origin. The camera of the previous frame
+// (PreviousCamera) is given in the same space.
+
 // --- G-buffer ---
 Texture2D<float>   G_Depth;
 Texture2D<float3>  G_Normal;
 Texture2D<uint>    G_GeometryNormal;
-Texture2D<float4>  G_WorldPosition;
+Texture2D<float4>  G_RenderPosition;
 Texture2D<float4>  G_Albedo;
 Texture2D<float2>  G_MetallicRoughness;
 
@@ -63,7 +67,7 @@ RWStructuredBuffer<uint>   RWReflectionRayCount;
 RWStructuredBuffer<float3> RWReflectionRayDirectionBuffer;
 // Packed ray-to-trace state: TMin before tracing, hit distance after tracing
 RWStructuredBuffer<uint>   RWReflectionRayStateBuffer;
-RWStructuredBuffer<float3> RWReflectionRayOriginBuffer;
+RWStructuredBuffer<float3> RWReflectionRayOriginBuffer; // In the render space
 // Packed uint2x16 pixel coordinates of the reflecting pixel
 RWStructuredBuffer<uint>   RWReflectionRayOriginPixelBuffer;
 // Monte Carlo weight of the traced sample: BRDF * cosine / pdf
@@ -198,11 +202,11 @@ void GenerateReflectionRays (uint2 DispatchID : SV_DispatchThreadID)
     float TraceWeight = GetReflectionTraceWeight(MetallicRoughness.y);
     if (TraceWeight <= 0) return;
 
-    float3 WorldPosition = G_WorldPosition.Load(uint3(DispatchID, 0)).xyz;
+    float3 RenderPosition = G_RenderPosition.Load(uint3(DispatchID, 0)).xyz;
     float3 GeometryNormal = UnpackGeometryNormal(G_GeometryNormal.Load(uint3(DispatchID, 0)).x);
     float3 Normal = GetSpecularNormal(normalize(G_Normal.Load(uint3(DispatchID, 0)).xyz * 2 - 1), GeometryNormal,
-        normalize(C.Position - WorldPosition));
-    float3 ViewDirection = normalize(C.Position - WorldPosition);
+        normalize(C.RenderPosition - RenderPosition));
+    float3 ViewDirection = normalize(C.RenderPosition - RenderPosition);
 
     float Alpha = GetSpecularAlpha(MetallicRoughness.y);
     float3 F0 = lerp(0.04f.xxx, G_Albedo.Load(uint3(DispatchID, 0)).rgb, MetallicRoughness.x);
@@ -232,7 +236,7 @@ void GenerateReflectionRays (uint2 DispatchID : SV_DispatchThreadID)
     RWReflectionRayStateBuffer[RayIndex] = 0; // TMin = 0, not traced yet
     // Offset the origin along the geometry normal by a fraction of the pixel footprint
     RWReflectionRayOriginBuffer[RayIndex] = OffsetWorldPositionFromScreenPixel(
-        C, DispatchID, LinearDepth, GeometryNormal, 0.45, WorldPosition);
+        C, DispatchID, LinearDepth, GeometryNormal, 0.45, RenderPosition);
     RWReflectionRayOriginPixelBuffer[RayIndex] = PackUint2x16(DispatchID);
     RWReflectionRayWeightBuffer[RayIndex] = SampleWeight;
     RWReflectionRayLobeBuffer[RayIndex] = float2(MetallicRoughness.y, TraceWeight);
@@ -261,9 +265,9 @@ void ResolveReflectionHitsFromScreenHistory (uint DispatchID : SV_DispatchThread
         CachedHitMaterial HitMaterial = UnpackCachedHitMaterial(RWReflectionRayResultBuffer[RayIndex]);
         if(HitMaterial.HitType == CACHED_HIT_MATERIAL_HIT_TYPE_SURFACE) {
             // Reproject the hit point into the previous frame
-            float3 HitWorldPosition = RayOrigin + RayDirection * RayHitT;
+            float3 HitRenderPosition = RayOrigin + RayDirection * RayHitT;
             CameraParameters PrevC = GetPreviousCamera();
-            float4 PreviousHomogeneousW = mul(PrevC.WorldToNDC, float4(HitWorldPosition, 1));
+            float4 PreviousHomogeneousW = mul(PrevC.RenderToNDC, float4(HitRenderPosition, 1));
             float3 PreviousHomogeneous = PreviousHomogeneousW.xyz / PreviousHomogeneousW.w;
             PreviousHomogeneous.xy -= PrevC.Jitter; // Remove TAA jitter
             bool bOnScreen = PreviousHomogeneousW.w > 0
@@ -327,8 +331,8 @@ uint FindClosestScreenProbe (uint2 PixelCoords, int2 Offset = 0) {
 // direction falls below the shading normal horizon are dropped. The returned coverage is the
 // bilinear weight sum of the surviving taps: 0 when the probe does not record the direction.
 float3 SampleScreenProbeRadiance (
-    ScreenProbeHeader Probe, float3 ProbeWorldPosition, float3 ProbeNormal,
-    float3 WorldDirection, float3 WorldPosition, float3 Normal, out float Coverage
+    ScreenProbeHeader Probe, float3 ProbeRenderPosition, float3 ProbeNormal,
+    float3 WorldDirection, float3 RenderPosition, float3 Normal, out float Coverage
 ) {
     Coverage = 0;
     float3 ProbeTangent, ProbeBitangent;
@@ -349,7 +353,7 @@ float3 SampleScreenProbeRadiance (
             float3 TexelLocalDirection = HemiOctahedron01ToUnitVectorA((Texel + 0.5f) / TILE_SIZE);
             float3 TexelWorldDirection = TexelLocalDirection.x * ProbeTangent
                 + TexelLocalDirection.y * ProbeBitangent + TexelLocalDirection.z * ProbeNormal;
-            float3 ToHit = ProbeWorldPosition + TexelWorldDirection * RadianceDepth.w - WorldPosition;
+            float3 ToHit = ProbeRenderPosition + TexelWorldDirection * RadianceDepth.w - RenderPosition;
             float  ToHitLength = length(ToHit);
             float3 ReprojectedDirection = ToHit / max(ToHitLength, 1e-6f);
             float2 BilinearWeight = lerp(1.0f.xx - Fraction, Fraction, float2(TexelOffset));
@@ -363,7 +367,7 @@ float3 SampleScreenProbeRadiance (
 
 // Integration of the reflection lobe against the radiance recorded by the nearby screen probes.
 float3 IntegrateLobeWithScreenProbes (
-    uint2 PixelCoords, float3 WorldPosition, float3 Normal, float LinearDepth,
+    uint2 PixelCoords, float3 RenderPosition, float3 Normal, float LinearDepth,
     float3 Tangent, float3 Bitangent, float3 LocalView, float Alpha, float Roughness, float3 F0,
     inout Random rng
 ) {
@@ -392,13 +396,13 @@ float3 IntegrateLobeWithScreenProbes (
             float2 ProbeUV = (Header.PixelCoords + 0.5f) * C.InvFilmDimensions;
             float ProbeReversedZDepth = G_Depth.Load(int3(Header.PixelCoords, 0)).x;
             float ProbeLinearDepth = ReversedZDepthToLinearDepth(C, ProbeReversedZDepth);
-            float3 ProbePosition = G_WorldPosition.Load(int3(Header.PixelCoords, 0)).xyz;
+            float3 ProbePosition = G_RenderPosition.Load(int3(Header.PixelCoords, 0)).xyz;
             float3 ProbeNormal = normalize(G_Normal.Load(int3(Header.PixelCoords, 0)).xyz * 2 - 1);
             ProbePositions[i] = ProbePosition;
             ProbeNormals[i] = ProbeNormal;
             // A probe on another plane stores radiance for another region: prevent it from
             // leaking radiance into occluded geometry behind it
-            float PlaneDistance = abs(dot(ProbePosition - WorldPosition, Normal));
+            float PlaneDistance = abs(dot(ProbePosition - RenderPosition, Normal));
             float RelativeDepthDifference = abs(ProbeLinearDepth - LinearDepth) / max(ProbeLinearDepth, LinearDepth);
             float NormalWeight = pow(saturate(dot(Normal, ProbeNormal)), 8);
             PlaneWeights[i] = (PlaneDistance <= SearchSize) ? exp(-2000 * RelativeDepthDifference * RelativeDepthDifference) * NormalWeight : 0;
@@ -426,7 +430,7 @@ float3 IntegrateLobeWithScreenProbes (
             CumulativeWeight += Weights[i];
             if(ProbeSelection <= CumulativeWeight) {
                 SampleRadiance = SampleScreenProbeRadiance(UnpackProbeHeader(NearbyProbes[i]),
-                    ProbePositions[i], ProbeNormals[i], WorldDirection, WorldPosition, Normal, Coverage);
+                    ProbePositions[i], ProbeNormals[i], WorldDirection, RenderPosition, Normal, Coverage);
                 break;
             }
         }
@@ -468,9 +472,9 @@ void ComposeSpecularIndirect (uint2 DispatchID : SV_DispatchThreadID)
         }
         // Screen probe term
         if(TraceWeight < 1.0f) {
-            float3 WorldPosition = G_WorldPosition.Load(uint3(DispatchID, 0)).xyz;
+            float3 RenderPosition = G_RenderPosition.Load(uint3(DispatchID, 0)).xyz;
             float3 GeometryNormal = UnpackGeometryNormal(G_GeometryNormal.Load(uint3(DispatchID, 0)).x);
-            float3 ViewDirection = normalize(C.Position - WorldPosition);
+            float3 ViewDirection = normalize(C.RenderPosition - RenderPosition);
             float3 Normal = GetSpecularNormal(normalize(G_Normal.Load(uint3(DispatchID, 0)).xyz * 2 - 1), GeometryNormal, ViewDirection);
             float3 Tangent, Bitangent;
             GetOrthoVectors(Normal, Tangent, Bitangent);
@@ -479,7 +483,7 @@ void ComposeSpecularIndirect (uint2 DispatchID : SV_DispatchThreadID)
             float3 F0 = lerp(0.04f.xxx, G_Albedo.Load(uint3(DispatchID, 0)).rgb, MetallicRoughness.x);
             Random rng = MakeRandom(DispatchID.x + DispatchID.y * 8192u + 0x51edu, UB.FrameIndex);
             float LinearDepth = ReversedZDepthToLinearDepth(C, ReversedZDepth);
-            float3 ProbeRadiance = IntegrateLobeWithScreenProbes(DispatchID, WorldPosition, Normal, LinearDepth,
+            float3 ProbeRadiance = IntegrateLobeWithScreenProbes(DispatchID, RenderPosition, Normal, LinearDepth,
                 Tangent, Bitangent, LocalView, Alpha, MetallicRoughness.y, F0, rng);
             Radiance += (1.0f - TraceWeight) * ProbeRadiance;
         }

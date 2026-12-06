@@ -452,6 +452,7 @@ void RendererViewPersistentData::FinalUpdate(RendererView *view) {
     prev_unjittered_world_to_ndc_valid_ = true;
     prev_camera_parameters_ = view->view_common_params_->Camera;
     prev_camera_jitter_ = view->camera_jitter_;
+    prev_render_origin_ = view->render_origin_;
 
     prev_radiance_ = view->radiance_;
     prev_taa_radiance_ = view->taa_radiance_;
@@ -689,6 +690,9 @@ void RendererView::SetupViewCommonShaderParameters(RenderGraphBuilder &builder) 
     }
     render_origin_ = glm::dvec3(render_base_);
     view_common_params_->SnapPosition = glm::vec3(render_origin_);
+    view_common_params_->PreviousSnapOffset = glm::vec3(
+        persistent_data_->prev_unjittered_world_to_ndc_valid_
+            ? persistent_data_->prev_render_origin_ - render_origin_ : glm::dvec3(0.0));
     view_common_params_->RenderBase = render_base_;
     view_common_params_->RenderBasePadding = 0;
 

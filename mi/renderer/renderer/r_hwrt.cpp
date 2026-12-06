@@ -154,7 +154,9 @@ class TraceTransmittanceRaysShader : public RDGShader {
 public:
     struct TraceTransmittanceRaysUB {
         uint32_t Seed;
-        glm::uvec3 Padding;
+        // The origins of the traced batch are relative to the render origin (SetupRayDesc)
+        uint32_t OriginInRenderSpace;
+        glm::uvec2 Padding;
     };
     BEGIN_SHADER_PARAMETERS(Params)
         SHADER_UNIFORM_BUFFER(TraceTransmittanceRaysUB, UB)
@@ -211,6 +213,8 @@ IMPLEMENT_RDG_RAY_TRACING_SHADER(TraceTransmittanceRaysShader, "mi/renderer/shad
 // More than shadow rays, transmittance rays can evaluate the transmittance from 0 and TMax.
 // NOTE: if the transmittance ray hits an opaque object and early terminates, the evaluated
 // transmittance is always 0.
+// origin_in_render_space: the origins of the batch are relative to the render origin, as GI
+// writes them. Otherwise they are world positions.
 void Renderer::Render_HardwareTransmittanceRayTracing(
     RendererView *view, RenderGraphBuilder &builder,
     RDGBuffer *ray_to_trace_list_length, RDGBuffer *ray_to_trace_list,
@@ -218,7 +222,7 @@ void Renderer::Render_HardwareTransmittanceRayTracing(
     RDGBuffer *ray_to_trace_origin_screen_coords, RDGBuffer *ray_to_trace_origin,
     RDGBuffer *ray_to_trace_tmax,
     RDGBuffer *ray_to_trace_transmittance,
-    uint32_t seed) {
+    uint32_t seed, bool origin_in_render_space) {
     mi_assert(ray_to_trace_list_length && ray_to_trace_direction && ray_to_trace_state, "Essential tracing buffers must be provided.");
     auto & lib = RDGShaderLibrary::Get();
     auto ini = RDGShaderInitializationInfo {};
@@ -235,6 +239,8 @@ void Renderer::Render_HardwareTransmittanceRayTracing(
     auto UB = builder.Allocate<TraceTransmittanceRaysShader::TraceTransmittanceRaysUB>();
     {
         UB->Seed = seed;
+        UB->OriginInRenderSpace = origin_in_render_space ? 1u : 0u;
+        UB->Padding = glm::uvec2(0);
     }
     params->UB = UB;
     params->RayToTraceListLengthBuffer = ray_to_trace_list_length;
@@ -281,7 +287,9 @@ public:
     struct TraceVisibilityRaysUB {
         uint32_t Seed;
         float VolumeScatteringEventShellHitCullingBias;
-        glm::uvec2 Padding;
+        // The origins of the traced batch are relative to the render origin (SetupRayDesc)
+        uint32_t OriginInRenderSpace;
+        uint32_t Padding;
     };
     BEGIN_SHADER_PARAMETERS(Params)
         SHADER_UNIFORM_BUFFER(TraceVisibilityRaysUB, UB)
@@ -351,7 +359,7 @@ void Renderer::Render_HardwareVisibilityRayTracing(
     RDGBuffer *ray_to_trace_direction, RDGBuffer *ray_to_trace_state,
     RDGBuffer *ray_to_trace_origin_screen_coords, RDGBuffer *ray_to_trace_origin,
     RDGBuffer *ray_to_trace_tmax, RDGBuffer *ray_to_trace_result,
-    uint32_t seed, VisibilityTraceType trace_type
+    uint32_t seed, VisibilityTraceType trace_type, bool origin_in_render_space
 ) {
     if (trace_type == VisibilityTraceType::kFull) {
         mi_assert(false, "Not implemented");
@@ -375,6 +383,8 @@ void Renderer::Render_HardwareVisibilityRayTracing(
     {
         UB->Seed = seed;
         UB->VolumeScatteringEventShellHitCullingBias = CVar_VolumeScatteringEventShellHitCullingBias.Get();
+        UB->OriginInRenderSpace = origin_in_render_space ? 1u : 0u;
+        UB->Padding = 0;
     }
     params->UB = UB;
     params->RayToTraceListLengthBuffer = ray_to_trace_list_length;

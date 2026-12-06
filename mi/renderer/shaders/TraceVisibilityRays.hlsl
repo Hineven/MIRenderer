@@ -28,7 +28,9 @@
 struct TraceVisibilityRaysUB {
     uint Seed;
     float VolumeScatteringEventShellHitCullingBias;
-    uint2 Padding;
+    // The origins of the traced batch are relative to the render origin (SetupRayDesc)
+    uint OriginInRenderSpace;
+    uint Padding;
 };
 ConstantBuffer<TraceVisibilityRaysUB> UB;
 
@@ -85,7 +87,7 @@ void TraceVisibilityRaysRaygen() {
 #endif
 
     RayDesc Ray;
-    SetupRayDesc(RayIndex, Ray);
+    SetupRayDesc(RayIndex, Ray, UB.OriginInRenderSpace != 0u);
 
     RayPayload Payload = (RayPayload)0;
     Payload.HitDistance = Ray.TMax; // Default to TMax, will only be updated in a closest hit on meshes

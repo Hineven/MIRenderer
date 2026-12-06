@@ -115,8 +115,6 @@ RWTexture2D<float2> RWMetallicRoughness;
 [[vk::image_format("rg32f")]]
 RWTexture2D<float2> RWMotionVector;
 [[vk::image_format("rgba32f")]]
-RWTexture2D<float4> RWWorldPosition;
-[[vk::image_format("rgba32f")]]
 RWTexture2D<float4> RWRenderPosition;
 Texture2D<uint4> VisibilityTexture;
 Texture2D<float> DepthTexture;
@@ -156,7 +154,7 @@ void DecodeWriteIntersectionToGBuffers(uint2 PixelCoords,
     RWEmission[PixelCoords] = float4(Intersection.Emission, 1);
     RWMetallicRoughness[PixelCoords] = Intersection.MetallicRoughness;
     RWMotionVector[PixelCoords] = Motion;
-    RWWorldPosition[PixelCoords] = float4(Intersection.WorldPosition, 1.f);
+    // The position in the render space. Consumers that need the world position add View.SnapPosition.
     RWRenderPosition[PixelCoords] = float4(Intersection.RenderPosition, 1.f);
 }
 

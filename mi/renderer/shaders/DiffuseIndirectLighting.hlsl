@@ -16,6 +16,13 @@
 #include "resources/HashGridCacheResources.hlsl"
 #include "resources/CommonSamplerResources.hlsl"
 #include "resources/LightGridSampling.hlsl"
+#include "shared/SharedSunShadow.hlsl"
+
+// Positions in this file are in the render space of the current frame: relative to
+// View.SnapPosition, which keeps their precision far from the world origin. The camera of the
+// previous frame (PreviousCamera) is given in the same space. The lights and the light grid are
+// world data and are addressed with world positions. The world cache keys its entries by world
+// tiles, assembled from the render positions (HashGridCacheResources.hlsl).
 
 // Foreground screen probes
 Texture2D<float4> PreviousScreenProbeRadianceDepthTexture;
@@ -65,24 +72,26 @@ RWStructuredBuffer<uint> RWScreenProbeCacheMRUFlagPrefixSumBuffer; // Prefix sum
 RWStructuredBuffer<uint> RWScreenProbeCacheMRUQueueEntryAllocator; // Allocate new entries (overwriting the tail elements of the MRU queue)
 
 // Probe cache (Backup for screen probes. Evicted probes will be stored here)
-RWStructuredBuffer<uint4> RWScreenProbeCacheDataBuffer; // Cached data (world position + normal)
+RWStructuredBuffer<uint4> RWScreenProbeCacheDataBuffer; // Cached data (render position + normal)
 struct CacheEntryData {
     bool bAlive;
-    float3 WorldPosition;
+    // In the render space of the frame that wrote the entry. ReprojectCachedProbes moves it in a
+    // frame that changes the origin of the render space.
+    float3 RenderPosition;
     float3 Normal;
 };
 
 CacheEntryData UnpackCacheEntry (uint4 Data) {
     CacheEntryData Entry;
     Entry.bAlive = Data.w != 0;
-    Entry.WorldPosition = asfloat(Data.xyz);
+    Entry.RenderPosition = asfloat(Data.xyz);
     Entry.Normal = UnpackNormal(Data.w);
     return Entry;
 }
 
 uint4 PackCacheEntry (CacheEntryData Entry) {
     uint4 Data;
-    Data.xyz = asuint(Entry.WorldPosition);
+    Data.xyz = asuint(Entry.RenderPosition);
     Data.w = Entry.bAlive ? PackNormal(Entry.Normal) : 0;
     return Data;
 }
@@ -113,7 +122,7 @@ RWStructuredBuffer<uint>   RWScreenProbeUpdateRayCountsBuffer;
 RWStructuredBuffer<float3> RWScreenProbeUpdateRayDirectionBuffer;
 RWStructuredBuffer<uint>   RWScreenProbeUpdateRayStateBuffer;
 RWStructuredBuffer<uint>   RWScreenProbeUpdateRayOriginScreenCoordsBuffer;
-RWStructuredBuffer<float3> RWScreenProbeUpdateRayOriginBuffer;
+RWStructuredBuffer<float3> RWScreenProbeUpdateRayOriginBuffer; // In the render space
 RWStructuredBuffer<uint>   RWScreenProbeUpdateRayAllocator; // Number of all rays to be traced
 
 // Ray trace results
@@ -129,7 +138,7 @@ RWStructuredBuffer<uint>  RWScreenProbeUpdateRayHitShadingPointListBuffer; // Sh
 // Transmittance ray traces
 RWStructuredBuffer<uint>   RWShadePointTransmittanceRayAllocator;
 RWStructuredBuffer<float3> RWShadePointTransmittanceRayDirectionBuffer;
-RWStructuredBuffer<float3> RWShadePointTransmittanceRayOriginBuffer;
+RWStructuredBuffer<float3> RWShadePointTransmittanceRayOriginBuffer; // In the render space
 RWStructuredBuffer<uint>   RWShadePointTransmittanceRayStateBuffer;
 RWStructuredBuffer<float>  RWShadePointTransmittanceRayTMaxBuffer;
 RWStructuredBuffer<uint>   RWShadePointTransmittanceRaySampledLightIndexBuffer;
@@ -137,6 +146,21 @@ StructuredBuffer<float>    ShadePointTransmittanceRayTransmittanceBuffer;
 
 RWStructuredBuffer<uint2>  RWShadePointTransmittanceRayContributionBuffer;
 RWStructuredBuffer<uint>   RWShadePointToTransmittanceRayIndexBuffer;
+// The sun of each hit shading point, through the shadow maps (FP16x4). It does not depend on the
+// light ray of the hit. Written by SampleLightRaysForUpdateRayHits, zero when the sun is a
+// candidate of the light sampling.
+RWStructuredBuffer<uint2>  RWShadePointSunRadianceBuffer;
+
+// The sun at the hits through the shadow maps, the path of the surface sun lighting
+// (SunShadowLighting.hlsl). The clipmap is queried in the render space, like the surface path.
+// The uniform buffer, the depth array, the levels and the counters are bound when
+// UB.SunThroughShadowMaps is set.
+ConstantBuffer<SunShadowLightingShaderParameters> SunShadow_UB;
+Texture2DArray<float> SunShadowDepthArray;
+StructuredBuffer<SunShadowLevelShaderParameters> SunShadowLevels;
+// The counters of the light marches of the hits, in the layout of the surface sun lighting.
+// No march debug is written: the ray of the surface pass is the only one that records it.
+RWStructuredBuffer<uint> RWSunShadowStats;
 
 // For debugging
 RWStructuredBuffer<uint> RWDebugTracedRaysCount;
@@ -147,7 +171,7 @@ RWStructuredBuffer<uint> RWDebugTracedRayStates;
 Texture2D<float> G_Depth;
 Texture2D<float3> G_Normal;
 Texture2D<uint> G_GeometryNormal;
-Texture2D<float4> G_WorldPosition;
+Texture2D<float4> G_RenderPosition;
 
 Texture2D<float> PreviousDepthTexture;
 Texture2D<float3> PreviousNormalTexture;
@@ -184,7 +208,15 @@ struct DiffuseIndirectLightingUB {
     uint2 DebugProbeTile; // was Padding
 
     uint DebugProbeTileEnabled;
-    uint3 Padding;
+    // The sun of the hits goes through the shadow maps and is not a candidate of their light
+    // sampling (the path of the surface sun lighting)
+    uint SunThroughShadowMaps;
+    // The light march of the hits through the clipmap (SunShadow_LightMarchVisibility): samples
+    // per march, step in texels of the level, step growth with the distance travelled
+    uint SunMarchSteps;
+    float SunMarchStepTexels;
+    float SunMarchStepGrowth;
+    uint Padding;
 };
 
 ConstantBuffer<DiffuseIndirectLightingUB> UB;
@@ -303,7 +335,7 @@ void ReprojectScreenProbes (uint2 GroupID : SV_GroupID, uint LocalID : SV_GroupT
         float LinearDepth = ReversedZDepthToLinearDepth(C, ReversedZDepth);
         float ZDepth = 1 - ReversedZDepth;
         float3 NDC = float3(UVToNDC2(UV), ZDepth);
-        float3 WorldPosition = G_WorldPosition.Load(uint3(PixelCoords, 0)).xyz;
+        float3 RenderPosition = G_RenderPosition.Load(uint3(PixelCoords, 0)).xyz;
 
         float SearchSize = LinearDepth * UB.ProbeReprojectionSearchSize 
             * max(C.FilmPixelWorldSize.x, C.FilmPixelWorldSize.y);
@@ -321,14 +353,14 @@ void ReprojectScreenProbes (uint2 GroupID : SV_GroupID, uint LocalID : SV_GroupT
                     float2 PreviousPixelCoords = PreviousProbe.PixelCoords;
                     float2 PreviousUV = ScreenCoordsToUV(PrevC, PreviousPixelCoords);
                     float PreviousReversedZDepth = PreviousDepthTexture.SampleLevel(PointEdgeSampler, PreviousUV, 0);
-                    float3 PreviousProbeWorldPosition = RecoverWorldPositionNDC2(
+                    float3 PreviousProbeRenderPosition = RecoverRenderPositionNDC2(
                         PrevC, UVToNDC2(PreviousUV), 
                         ReversedZDepthToLinearDepth(PrevC, PreviousReversedZDepth)
                     );
                     float3 PreviousProbeWorldNormal = normalize(PreviousNormalTexture.SampleLevel(PointEdgeSampler, PreviousUV, 0).rgb * 2 - 1);
 
-                    if(abs(dot(PreviousProbeWorldPosition - WorldPosition, Normal)) <= SearchSize && dot(PreviousProbeWorldNormal, Normal) > 0.95f) {
-                        uint ProbeScore = (f32tof16(distance(PreviousProbeWorldPosition, WorldPosition) / SearchSize) << 16) | TexelIndex;
+                    if(abs(dot(PreviousProbeRenderPosition - RenderPosition, Normal)) <= SearchSize && dot(PreviousProbeWorldNormal, Normal) > 0.95f) {
+                        uint ProbeScore = (f32tof16(distance(PreviousProbeRenderPosition, RenderPosition) / SearchSize) << 16) | TexelIndex;
                         InterlockedMin(SharedScreenProbeMinScore, ProbeScore);
                     }
                 }
@@ -345,7 +377,7 @@ void ReprojectScreenProbes (uint2 GroupID : SV_GroupID, uint LocalID : SV_GroupT
     {
         float SelectedPixelReversedZDepth = G_Depth.Load(int3(SelectedPixelCoords, 0)).x;
         float2 SelectedPixelUV = ScreenCoordsToUV(C, SelectedPixelCoords);
-        float3 SelectedPixelWorldPosition = G_WorldPosition.Load(uint3(SelectedPixelCoords, 0)).xyz;
+        float3 SelectedPixelRenderPosition = G_RenderPosition.Load(uint3(SelectedPixelCoords, 0)).xyz;
         float3 SelectedPixelWorldNormal = normalize(G_Normal.SampleLevel(PointEdgeSampler, SelectedPixelUV, 0).rgb * 2 - 1);
         // Recovering the results from the selected pixel. No need for boundary checks as we've found it's a valid probe 
         // in the previous step.
@@ -362,7 +394,7 @@ void ReprojectScreenProbes (uint2 GroupID : SV_GroupID, uint LocalID : SV_GroupT
         float2 PrevProbeUV = ScreenCoordsToUV(PrevC, PrevProbeHeader.PixelCoords);
         float3 PrevProbeNormal = normalize(PreviousNormalTexture.SampleLevel(PointEdgeSampler, PrevProbeUV, 0).rgb * 2 - 1);
         float PrevProbeLinearDepth = ReversedZDepthToLinearDepth(PrevC, PreviousDepthTexture.Load(int3(PrevProbeHeader.PixelCoords, 0)).x);
-        float3 PrevProbeWorldPosition = RecoverWorldPositionPixelCoords(PrevC, PrevProbeHeader.PixelCoords, PrevProbeLinearDepth);
+        float3 PrevProbeRenderPosition = RecoverRenderPositionPixelCoords(PrevC, PrevProbeHeader.PixelCoords, PrevProbeLinearDepth);
         uint2 PrevProbeTile = PrevProbeHeader.PixelCoords / TILE_SIZE;
 
         float3 PrevProbeTangent, PrevProbeBitangent;
@@ -382,8 +414,8 @@ void ReprojectScreenProbes (uint2 GroupID : SV_GroupID, uint LocalID : SV_GroupT
                 + PrevProbeBitangent * HistoryRadianceLocalDirection.y
                 + PrevProbeNormal * HistoryRadianceLocalDirection.z;
 
-            float3 HistoryHitPoint = PrevProbeWorldPosition + HistoryRadianceWorldDirection * HistoryRadianceDepth.w;
-            float3 ReprojectedWorldDirection = HistoryHitPoint - SelectedPixelWorldPosition;
+            float3 HistoryHitPoint = PrevProbeRenderPosition + HistoryRadianceWorldDirection * HistoryRadianceDepth.w;
+            float3 ReprojectedWorldDirection = HistoryHitPoint - SelectedPixelRenderPosition;
             float  ReprojectedDepth = length(ReprojectedWorldDirection);
 
             ReprojectedWorldDirection /= max(ReprojectedDepth, 1e-5f);
@@ -494,13 +526,24 @@ void ReprojectCachedProbes (uint DispatchID : SV_DispatchThreadID) {
     if(QueueIndex >= UB.TileCount) return;
     uint CacheEntryIndex = RWScreenProbeCacheMRUQueueBuffer[QueueIndex];
     CacheEntryData CacheEntry = UnpackCacheEntry(RWScreenProbeCacheDataBuffer[CacheEntryIndex]);
-    float3 ProbeWorldPosition = CacheEntry.WorldPosition;
+    float3 ProbeRenderPosition = CacheEntry.RenderPosition;
 
     CameraParameters C = GetActiveCamera();
 
+    // The position is in the render space of the frame that wrote the entry. In a frame that
+    // changed the origin, every alive entry moves by the change of the origin. The moved position
+    // is written back: the other readers of the cache in this frame do not move it again.
+    float3 OriginShift = View.PreviousSnapOffset;
+    if (CacheEntry.bAlive && any(OriginShift != 0.0f.xxx))
+    {
+        ProbeRenderPosition += OriginShift;
+        CacheEntry.RenderPosition = ProbeRenderPosition;
+        RWScreenProbeCacheDataBuffer[CacheEntryIndex] = PackCacheEntry(CacheEntry);
+    }
+
     if (CacheEntry.bAlive)
     {
-        float3 NDC = TransformPoint(C.WorldToNDC, ProbeWorldPosition);
+        float3 NDC = TransformPoint(C.RenderToNDC, ProbeRenderPosition);
         float2 UV  = NDC2ToUV(NDC.xy);
         if (all(UV > 0.0f) && all(UV < 1.0f))
         {
@@ -687,7 +730,7 @@ void ReconstructRadiance_SampleSpawnScreenProbeUpdateRays_LocateCacheEntries (ui
     // Properties of the newly spawned probe
     float2 UV = (Header.PixelCoords + 0.5f) * C.InvFilmDimensions;
     float LinearDepth = ReversedZDepthToLinearDepth(C, G_Depth.SampleLevel(PointEdgeSampler, UV, 0).x);
-    float3 WorldPosition = G_WorldPosition.Load(uint3(Header.PixelCoords, 0)).xyz;
+    float3 RenderPosition = G_RenderPosition.Load(uint3(Header.PixelCoords, 0)).xyz;
     float3 Normal = normalize(G_Normal.SampleLevel(PointEdgeSampler, UV, 0) * 2 - 1);
     float3 Tangent, Bitangent;
     GetOrthoVectors(Normal, Tangent, Bitangent);
@@ -696,11 +739,11 @@ void ReconstructRadiance_SampleSpawnScreenProbeUpdateRays_LocateCacheEntries (ui
     // (the reprojected probe is going to be evicted by the newly spawned probe)
     uint PackedReprojectedProbeHeader = RWTileScreenProbeHeaderTexture[TileIndex];
     ScreenProbeHeader ReprojectedProbe = UnpackProbeHeader(PackedReprojectedProbeHeader);
-    float3 ReprojectedProbeWorldPos = 0;
+    float3 ReprojectedProbeRenderPos = 0;
     float3 ReprojectedProbeNormal = 0;
     if(ReprojectedProbe.bValid) {
         float2 ReprojectedProbeUV = (ReprojectedProbe.PixelCoords + 0.5f) * C.InvFilmDimensions;
-        ReprojectedProbeWorldPos = G_WorldPosition.Load(uint3(ReprojectedProbe.PixelCoords, 0)).xyz;
+        ReprojectedProbeRenderPos = G_RenderPosition.Load(uint3(ReprojectedProbe.PixelCoords, 0)).xyz;
         ReprojectedProbeNormal = normalize(G_Normal.SampleLevel(PointEdgeSampler, ReprojectedProbeUV, 0).rgb * 2 - 1);
     }
 
@@ -718,8 +761,8 @@ void ReconstructRadiance_SampleSpawnScreenProbeUpdateRays_LocateCacheEntries (ui
             ScreenProbeHeader NeighborHeader = UnpackProbeHeader(RWTileScreenProbeHeaderTexture[NeighborTileIndex]);
             if(!NeighborHeader.bValid) continue ;
             float2 NeighborProbeUV = (NeighborHeader.PixelCoords + 0.5f) * C.InvFilmDimensions;
-            float3 NeighborProbeWorldPos = G_WorldPosition.Load(uint3(NeighborHeader.PixelCoords, 0)).xyz;
-            if(abs(dot(NeighborProbeWorldPos - WorldPosition, Normal)) > SearchSize) continue ;
+            float3 NeighborProbeRenderPos = G_RenderPosition.Load(uint3(NeighborHeader.PixelCoords, 0)).xyz;
+            if(abs(dot(NeighborProbeRenderPos - RenderPosition, Normal)) > SearchSize) continue ;
             float3 NeightborProbeNormal = normalize(G_Normal.SampleLevel(PointEdgeSampler, NeighborProbeUV, 0).rgb * 2 - 1);
             float3 NeighborProbeTangent, NeighborProbeBitangent;
             GetOrthoVectors(NeightborProbeNormal, NeighborProbeTangent, NeighborProbeBitangent);
@@ -731,8 +774,8 @@ void ReconstructRadiance_SampleSpawnScreenProbeUpdateRays_LocateCacheEntries (ui
                 float2 ProbeTexelUV = (ProbeTexelCoords + 0.5f) / TILE_SIZE;
                 float3 ProbeLocalDirection = HemiOctahedron01ToUnitVectorA(ProbeTexelUV);
                 float3 ProbeWorldDirection = ProbeLocalDirection.x * NeighborProbeTangent + ProbeLocalDirection.y * NeighborProbeBitangent + ProbeLocalDirection.z * NeightborProbeNormal;
-                float3 HitPosition = NeighborProbeWorldPos + ProbeWorldDirection * ProbeRadianceDepth.w;
-                float3 UnnormalizedReprojectedDirection = HitPosition - WorldPosition;
+                float3 HitPosition = NeighborProbeRenderPos + ProbeWorldDirection * ProbeRadianceDepth.w;
+                float3 UnnormalizedReprojectedDirection = HitPosition - RenderPosition;
                 if(dot(Normal, UnnormalizedReprojectedDirection) > 1e-4f) {
                     float  ReprojectedDepth = length(UnnormalizedReprojectedDirection);
                     float3 ReprojectedWorldDirection = UnnormalizedReprojectedDirection / ReprojectedDepth;
@@ -774,9 +817,9 @@ void ReconstructRadiance_SampleSpawnScreenProbeUpdateRays_LocateCacheEntries (ui
                 uint CacheEntryIndex = RWTileScreenProbeCacheIndexListBuffer[TileCacheIndexListIndex];
                 uint4 PackedCacheEntry = RWScreenProbeCacheDataBuffer[CacheEntryIndex];
                 CacheEntryData CacheEntry = UnpackCacheEntry(PackedCacheEntry);
-                float3 CachedProbeWorldPos = CacheEntry.WorldPosition;
+                float3 CachedProbeRenderPos = CacheEntry.RenderPosition;
                 float3 CachedProbeNormal = CacheEntry.Normal;
-                if(abs(dot(CachedProbeWorldPos - WorldPosition, Normal)) < SearchSize) {
+                if(abs(dot(CachedProbeRenderPos - RenderPosition, Normal)) < SearchSize) {
                     float3 CachedProbeTangent, CachedProbeBitangent;
                     GetOrthoVectors(CachedProbeNormal, CachedProbeTangent, CachedProbeBitangent);
                     for(uint BaseTexelIndex = 0; BaseTexelIndex < TILE_TEXEL_COUNT; BaseTexelIndex += WAVE_SIZE) {
@@ -788,8 +831,8 @@ void ReconstructRadiance_SampleSpawnScreenProbeUpdateRays_LocateCacheEntries (ui
                         float2 ProbeTexelUV = (ProbeTexelCoords + 0.5f) / TILE_SIZE;
                         float3 ProbeLocalDirection = HemiOctahedron01ToUnitVectorA(ProbeTexelUV);
                         float3 ProbeWorldDirection = ProbeLocalDirection.x * CachedProbeTangent + ProbeLocalDirection.y * CachedProbeBitangent + ProbeLocalDirection.z * CachedProbeNormal;
-                        float3 HitPosition = CachedProbeWorldPos + ProbeWorldDirection * ProbeRadianceDepth.w;
-                        float3 UnnormalizedReprojectedDirection = HitPosition - WorldPosition;
+                        float3 HitPosition = CachedProbeRenderPos + ProbeWorldDirection * ProbeRadianceDepth.w;
+                        float3 UnnormalizedReprojectedDirection = HitPosition - RenderPosition;
                         if(dot(Normal, UnnormalizedReprojectedDirection) > 1e-4f) {
                             float  ReprojectedDepth = length(UnnormalizedReprojectedDirection);
                             float3 ReprojectedWorldDirection = UnnormalizedReprojectedDirection / ReprojectedDepth;
@@ -809,14 +852,14 @@ void ReconstructRadiance_SampleSpawnScreenProbeUpdateRays_LocateCacheEntries (ui
                             ReusedProbeTexelCount ++;
                         }
                     }
-                    float ProbeScore = distance(CachedProbeWorldPos, WorldPosition);
+                    float ProbeScore = distance(CachedProbeRenderPos, RenderPosition);
                     if(dot(Normal, CachedProbeNormal) >= 0.95f && ProbeScore < MinUpdateProbeScoreFromCache) {
                         MinUpdateProbeScoreFromCache = ProbeScore;
                         MinUpdateProbeScoreCacheEntryIndex = CacheEntryIndex;
                     }
                 }
-                if(abs(dot(CachedProbeWorldPos - ReprojectedProbeWorldPos, Normal)) < SearchSize && ReprojectedProbe.bValid) {
-                    float ProbeScore = distance(CachedProbeWorldPos, ReprojectedProbeWorldPos);
+                if(abs(dot(CachedProbeRenderPos - ReprojectedProbeRenderPos, Normal)) < SearchSize && ReprojectedProbe.bValid) {
+                    float ProbeScore = distance(CachedProbeRenderPos, ReprojectedProbeRenderPos);
                     if(dot(ReprojectedProbeNormal, CachedProbeNormal) >= 0.95f && ProbeScore < MinReprojectedProbeScoreFromCache) {
                         MinReprojectedProbeScoreFromCache = ProbeScore;
                         MinReprojectedProbeScoreCacheEntryIndex = CacheEntryIndex;
@@ -969,7 +1012,7 @@ void ReconstructRadiance_SampleSpawnScreenProbeUpdateRays_LocateCacheEntries (ui
             RWScreenProbeUpdateRayOriginScreenCoordsBuffer[RayIndex] = PackUint2x16(Header.PixelCoords);
             float3 GeometryNormal = UnpackGeometryNormal(G_GeometryNormal.Load(uint3(Header.PixelCoords, 0)).x);
             RWScreenProbeUpdateRayOriginBuffer[RayIndex] = OffsetWorldPositionFromScreenPixel(
-                C, Header.PixelCoords, LinearDepth, GeometryNormal, 0.45, WorldPosition);
+                C, Header.PixelCoords, LinearDepth, GeometryNormal, 0.45, RenderPosition);
 			RWScreenProbeUpdateRayResultBuffer[RayIndex] = 0;
 			// Keep extra data for later probe update
 			float RayInvPdf = 1.f / RayPdf;
@@ -993,7 +1036,8 @@ void ClipUpdateRayCount () {
 
 // The sampled rays are traced in separate shaders via hybrid tracing (no written here)
 // HWRT trace visibility rays (without indirection ray index list)
-// This MUST be consistent wit SetUpRayDesc() provided ray origin!
+// This MUST be consistent with the ray origin that SetUpRayDesc provides: the visibility trace of
+// these rays is dispatched with its origins marked as render space ones, which are not shifted.
 float3 GetScreenProbeUpdateRayOrigin (int RayIndex) {
     return RWScreenProbeUpdateRayOriginBuffer[RayIndex];
 }
@@ -1033,10 +1077,10 @@ void ResolveHitLightingFromScreenHistoryAndSpecialEmitter (uint DispatchID : SV_
             bBypass = true;
             RWScreenProbeUpdateRayRadianceBuffer[RayIndex] = Packed;
         } else if(CM.HitType == CACHED_HIT_MATERIAL_HIT_TYPE_SURFACE) {
-            float3 HitWorldPosition = RayOrigin + RayDirection * RayHitT;
+            float3 HitRenderPosition = RayOrigin + RayDirection * RayHitT;
             // For surface hits, we try to reproject the hit point to previous frame to fetch the radiance from history if possible
             CameraParameters PrevC = GetPreviousCamera();
-            float4 PreviousHomogeneousW = mul(PrevC.WorldToNDC, float4(HitWorldPosition, 1));
+            float4 PreviousHomogeneousW = mul(PrevC.RenderToNDC, float4(HitRenderPosition, 1));
             float3 PreviousHomogeneous = PreviousHomogeneousW.xyz / PreviousHomogeneousW.w;
             PreviousHomogeneous.xy -= PrevC.Jitter; // Remove TAA jitter
             if(PreviousHomogeneousW.w > 0 && all(PreviousHomogeneous.xy >= -1) && all(PreviousHomogeneous.xy <= 1)
@@ -1161,9 +1205,16 @@ void SampleLightRaysForUpdateRayHits (uint DispatchID : SV_DispatchThreadID) {
     uint   NumValidSamples = 0;
     float  LightGridLightListCdf = 0;
     float3 ShadedRadiance = 0.f;
+    // With the sun going through the shadow maps, as for the surfaces, it is not a candidate of
+    // the light sampling: the sampling is left to the other lights, which the sun used to outvote.
+    // The sun is evaluated apart, below, for surfaces.
+    const bool bSunThroughShadowMaps = UB.SunThroughShadowMaps != 0 && ShadeMaterial.IsSurface();
+    // The lights and the light grid are world data: the light sampling takes the world position.
+    // Its sample is a point on a light in the world, or a direction for an infinite light.
+    float3 ShadeWorldPosition = ShadePosition + View.SnapPosition;
     LightSample ReservedSample = SampleOneLightSample_RIS(
-        ShadePosition, ShadeNormal, ShadeViewDirection,
-        ShadeMaterial.IsSurface(), false, true, true,
+        ShadeWorldPosition, ShadeNormal, ShadeViewDirection,
+        ShadeMaterial.IsSurface(), false, true, !bSunThroughShadowMaps,
         R,
         ShadedRadiance,
         SumResampleWeights, NumValidSamples,
@@ -1177,17 +1228,41 @@ void SampleLightRaysForUpdateRayHits (uint DispatchID : SV_DispatchThreadID) {
     
     uint BucketSlotIndex = INVALID_UINT;
     uint2 CellOffset;
-	uint AllocatedTileIndex = HashGrids_AllocateTile(
+    // The normal of the hit turns the direction that selects the entry towards it
+    // (r.world_cache.direction_with_normal)
+    uint AllocatedTileIndex = HashGrids_AllocateTile(
         ShadePosition, ShadeViewDirection, UpdateRayDepth,
-        BucketSlotIndex, CellOffset
+        BucketSlotIndex, CellOffset,
+        ShadeMaterial.IsSurface() ? ShadeNormal : float3(0, 0, 0)
     );
 	// Probe update ray results should be resolved from cell within the tile referred by the bucket slot
     // with corresponding cell offset.
 	RWScreenProbeUpdateRayHitResolveBucketAndCellOffsetBuffer[UpdateRayIndex]
         = PackBucketSlotAndCellOffset(BucketSlotIndex, CellOffset);
 
-	// Spawn shadow ray
-	float3 TransmittanceRayDirection         = 0;
+    // The sun of the hit through the shadow maps: one sample of the solar disk, whose visibility
+    // is the light march of the hits. The jittered direction, the jittered first sample and the
+    // accumulation of the cache give the penumbra. Like the sample of the light sampling, the
+    // radiance carries the cosine and is multiplied by the BRDF without one.
+    float3 SunRadiance = 0.f;
+    if(bSunThroughShadowMaps) {
+        float3 SunDirection = SunShadow_SampleDiskDirection(
+            SunShadow_UB.ToLightDirection, SunShadow_UB.CosAngularRadius, R.rand2());
+        float3 SunBRDF = EvaluateCachedMaterialBRDF_ColorOnly(
+            ShadeMaterial, ShadeViewDirection, SunDirection, 0);
+        float SunNoL = saturate(dot(ShadeNormal, SunDirection));
+        if(SunNoL > 0.f && dot(SunBRDF, 1.f.xxx) > 0.f) {
+            float SunVisibility = SunShadow_LightMarchVisibility(SunShadowDepthArray, SunShadowLevels,
+                RWSunShadowStats, ShadePosition, SunDirection, SunNoL,
+                UB.SunMarchSteps, UB.SunMarchStepTexels, UB.SunMarchStepGrowth,
+                SunShadow_UB.MaxDistance, SunShadow_UB.DepthBiasScale, R.rand());
+            SunRadiance = SunShadow_UB.Irradiance * (SunNoL * SunVisibility) * SunBRDF;
+        }
+    }
+    RWShadePointSunRadianceBuffer[ShadePointIndex] = PackFp16x4Safe(float4(SunRadiance, 1.f));
+
+    // Spawn shadow ray
+    float3 TransmittanceRayDirection         = 0;
 	float TransmittanceRayOcclusionThreshold = 0;
 	bool bValidRay = ReservedSample.IsValid() && dot(ShadedRadiance, 1.f.xxx) > 0;
     const float OcclusionEpsilon = 2e-3f; // 25.10.19: a too small value can cause false positives for shadow rays due to precision issues
@@ -1198,9 +1273,10 @@ void SampleLightRaysForUpdateRayHits (uint DispatchID : SV_DispatchThreadID) {
             TransmittanceRayDirection = ReservedSample.Position;
             TransmittanceRayOcclusionThreshold = C.FarPlane; // Far plane
         } else {
-            TransmittanceRayDirection = normalize(ReservedSample.Position - ShadePosition);
-            TransmittanceRayOcclusionThreshold = length(ReservedSample.Position - ShadePosition);
+            TransmittanceRayDirection = normalize(ReservedSample.Position - ShadeWorldPosition);
+            TransmittanceRayOcclusionThreshold = length(ReservedSample.Position - ShadeWorldPosition);
             // Avoid self-intersection
+            // The coordinates are those of the space the ray is traced in
             float CoordinateEpsilon = max(TransmittanceRayOcclusionThreshold, dot(abs(ShadePosition), 1.xxx)) * OcclusionEpsilon;
             TransmittanceRayOcclusionThreshold = max(TransmittanceRayOcclusionThreshold - max(OcclusionEpsilon, CoordinateEpsilon), 0.f);
         }
@@ -1250,22 +1326,24 @@ void ResolveUpdateRayHitsDirectLightingFromTraceResult (uint DispatchID : SV_Dis
 	uint UpdateRayIndex = RWScreenProbeUpdateRayHitShadingPointListBuffer[ShadePointIndex];
     uint TransmittanceRayIndex = RWShadePointToTransmittanceRayIndexBuffer[ShadePointIndex];
 
-	float3 Radiance = 0;
+    // The sun of the hit comes from the shadow maps and does not depend on its light ray
+    float3 Radiance = UnpackFp16x4Safe(RWShadePointSunRadianceBuffer[ShadePointIndex]).xyz;
     if(IsValid(TransmittanceRayIndex)) {
         float Transmittance = ShadePointTransmittanceRayTransmittanceBuffer[TransmittanceRayIndex];
-		Radiance = UnpackFp16x4Safe(RWShadePointTransmittanceRayContributionBuffer[TransmittanceRayIndex]).xyz;
+        float3 LightRadiance = UnpackFp16x4Safe(RWShadePointTransmittanceRayContributionBuffer[TransmittanceRayIndex]).xyz;
         bool bHit;
         float THit = UnpackRayToTraceState(RWShadePointTransmittanceRayStateBuffer[TransmittanceRayIndex], bHit);
         // If the ray hits a solit surface before reaching the light, it is occluded.
         // Otherwise just multiply the estimated ray transmittance.
-		Radiance *= bHit ? 0 : Transmittance;
-        float3 WorldPosition = RWShadePointTransmittanceRayOriginBuffer[TransmittanceRayIndex];
+		Radiance += bHit ? 0 : LightRadiance * Transmittance;
+        float3 RayOrigin = RWShadePointTransmittanceRayOriginBuffer[TransmittanceRayIndex]; // Render space
         float3 RayDirection  = RWShadePointTransmittanceRayDirectionBuffer[TransmittanceRayIndex];
         if(!bHit) {
             // Update light grid visibility for the sampled light
             LightSampleSrcLightRecord SampledLightRecord = (LightSampleSrcLightRecord)0;
             SampledLightRecord.Packed = RWShadePointTransmittanceRaySampledLightIndexBuffer[TransmittanceRayIndex];
-            LightGrid_UpdateVisibilityForLightRecord(WorldPosition, RayDirection, SampledLightRecord);
+            // The light grid is world data
+            LightGrid_UpdateVisibilityForLightRecord(RayOrigin + View.SnapPosition, RayDirection, SampledLightRecord);
         }
 	}
 
@@ -1347,7 +1425,7 @@ void UpdateScreenProbesAndCache (uint GroupID : SV_GroupID, uint LocalID : SV_Gr
     float2 ProbeUV = (ProbePixelCoords + 0.5f) * C.InvFilmDimensions;
     float  ProbeReversedZDepth = G_Depth.SampleLevel(PointEdgeSampler, ProbeUV, 0).x;
     float  ProbeLinearDepth = ReversedZDepthToLinearDepth(C, ProbeReversedZDepth);
-    float3 ProbeWorldPos = G_WorldPosition.Load(uint3(ProbePixelCoords, 0)).xyz;
+    float3 ProbeRenderPos = G_RenderPosition.Load(uint3(ProbePixelCoords, 0)).xyz;
     float3 ProbeNormal = normalize(G_Normal.SampleLevel(PointEdgeSampler, ProbeUV, 0).xyz * 2 - 1);
     float3 ProbeTangent, ProbeBitangent;
     GetOrthoVectors(ProbeNormal, ProbeTangent, ProbeBitangent);
@@ -1394,7 +1472,7 @@ void UpdateScreenProbesAndCache (uint GroupID : SV_GroupID, uint LocalID : SV_Gr
                 RWDebugTracedRaysCount[0] = UpdateRayCount;
                 RWDebugTracedRayDirections[251] = float3(-12345.0f, 678.0f, 0.0f); // magic: dump ran this frame
                 RWDebugTracedRayDirections[253] = float3(asfloat(UB.FrameIndex), 0.0f, 0.0f); // freshness stamp
-                RWDebugTracedRayDirections[248] = ProbeWorldPos;
+                RWDebugTracedRayDirections[248] = ProbeRenderPos + View.SnapPosition; // The dump is in the world space
                 RWDebugTracedRayDirections[249] = ProbeNormal;
                 RWDebugTracedRayDirections[250] = float3(ProbePixelCoords.x, ProbePixelCoords.y, ProbeLinearDepth);
             }
@@ -1410,7 +1488,7 @@ void UpdateScreenProbesAndCache (uint GroupID : SV_GroupID, uint LocalID : SV_Gr
                     float2 OctUVDbg = UnitVectorToHemiOctahedron01A(RayLocalDirDbg);
                     uint2 TexelDbg = clamp(uint2(OctUVDbg * TILE_SIZE), 0u, TILE_SIZE - 1u);
                     uint Slot = TexelDbg.x + TexelDbg.y * TILE_SIZE;
-                    RWDebugTracedRayOrigins[Slot] = ProbeWorldPos;
+                    RWDebugTracedRayOrigins[Slot] = ProbeRenderPos + View.SnapPosition;
                     RWDebugTracedRayStates[Slot] = RWScreenProbeUpdateRayStateBuffer[RayIndex];
                     RWDebugTracedRayDirections[Slot] = RayWorldDirDbg;
                     RWDebugTracedRayDirections[64 + Slot] = CM.Normal;
@@ -1474,7 +1552,7 @@ void UpdateScreenProbesAndCache (uint GroupID : SV_GroupID, uint LocalID : SV_Gr
     uint ProbeToUpdateCacheEntryIndex = CacheMatches.y;
 
     if(bReprojectedProbeValid && IsInvalid(ProbeToEvictCacheEntryIndex)) {
-        float3 ReprojectedProbeWorldPos = G_WorldPosition.Load(uint3(ReprojectedProbe.PixelCoords, 0)).xyz;
+        float3 ReprojectedProbeRenderPos = G_RenderPosition.Load(uint3(ReprojectedProbe.PixelCoords, 0)).xyz;
         float3 ReprojectedProbeNormal = normalize(G_Normal.SampleLevel(PointEdgeSampler, ReprojectedProbeUV, 0).rgb * 2 - 1);
 
         // The reprojected probe have to be allocated a new cache entry
@@ -1489,7 +1567,7 @@ void UpdateScreenProbesAndCache (uint GroupID : SV_GroupID, uint LocalID : SV_Gr
                 // Write metadata
                 CacheEntryData NewCacheEntry = (CacheEntryData)0;
                 NewCacheEntry.bAlive = true;
-                NewCacheEntry.WorldPosition = ReprojectedProbeWorldPos;
+                NewCacheEntry.RenderPosition = ReprojectedProbeRenderPos;
                 NewCacheEntry.Normal = ReprojectedProbeNormal;
                 RWScreenProbeCacheDataBuffer[CacheEntryIndex] 
                     = PackCacheEntry(NewCacheEntry);
@@ -1584,7 +1662,7 @@ void FilterScreenProbes(uint2 GroupID : SV_GroupID, uint2 LocalID : SV_GroupThre
     float  ProbeReversedZDepth = G_Depth.SampleLevel(PointEdgeSampler, ProbeUV, 0).x;
     float3 ProbeNormal = normalize(G_Normal.SampleLevel(PointEdgeSampler, ProbeUV, 0).xyz * 2 - 1);
     float  ProbeLinearDepth = ReversedZDepthToLinearDepth(C, ProbeReversedZDepth);
-    float3 ProbeWorldPos = G_WorldPosition.Load(uint3(Header.PixelCoords, 0)).xyz;
+    float3 ProbeRenderPos = G_RenderPosition.Load(uint3(Header.PixelCoords, 0)).xyz;
     
     float  SearchSize = ProbeLinearDepth * UB.ProbeReprojectionSearchSize * max(C.FilmPixelWorldSize.x, C.FilmPixelWorldSize.y);
     float3 ProbeTangent, ProbeBitangent;
@@ -1628,10 +1706,10 @@ void FilterScreenProbes(uint2 GroupID : SV_GroupID, uint2 LocalID : SV_GroupThre
         float2 DestProbeUV = (DestHeader.PixelCoords + 0.5f) * C.InvFilmDimensions;
         float  DestProbeReversedZDepth = G_Depth.SampleLevel(PointEdgeSampler, DestProbeUV, 0).x;
         float  DestProbeLinearDepth = ReversedZDepthToLinearDepth(C, DestProbeReversedZDepth);
-        float3 DestProbeWorldPos = G_WorldPosition.Load(uint3(DestHeader.PixelCoords, 0)).xyz;
+        float3 DestProbeRenderPos = G_RenderPosition.Load(uint3(DestHeader.PixelCoords, 0)).xyz;
         float3 DestProbeNormal = normalize(G_Normal.SampleLevel(PointEdgeSampler, DestProbeUV, 0).xyz * 2 - 1);
 
-        if (abs(dot(ProbeWorldPos - DestProbeWorldPos, ProbeNormal)) > SearchSize * RelaxFactor || dot(WorldTexelDirection, DestProbeNormal) < 0.0f)
+        if (abs(dot(ProbeRenderPos - DestProbeRenderPos, ProbeNormal)) > SearchSize * RelaxFactor || dot(WorldTexelDirection, DestProbeNormal) < 0.0f)
         {
             continue;   // oriented hemispheres do not overlap
         }
@@ -1652,8 +1730,8 @@ void FilterScreenProbes(uint2 GroupID : SV_GroupID, uint2 LocalID : SV_GroupThre
 #else
         float4 DestProbeRadianceDepth = RWScreenProbeVerticalFilteredRadianceDepthTexture[DestProbeAtlasTexelCoords];
 #endif
-        float3 HitPosition = DestProbeRadianceDepth.w * WorldTexelDirection + DestProbeWorldPos;
-        float3 ReprojectedDirection = HitPosition - ProbeWorldPos;
+        float3 HitPosition = DestProbeRadianceDepth.w * WorldTexelDirection + DestProbeRenderPos;
+        float3 ReprojectedDirection = HitPosition - ProbeRenderPos;
         float  HitDistance = length(ReprojectedDirection) + 1e-5f;
         ReprojectedDirection /= HitDistance;
         if(dot(ReprojectedDirection, WorldTexelDirection) < 0.99f) {
@@ -1873,7 +1951,7 @@ void ComputeDiffuseIndirectLighting(uint2 GroupID : SV_GroupID, uint2 LocalID : 
         return; 
     }
     float LinearDepth = ReversedZDepthToLinearDepth(C, ReversedZDepth);
-    float3 WorldPosition = G_WorldPosition.Load(uint3(PixelCoords, 0)).xyz;
+    float3 RenderPosition = G_RenderPosition.Load(uint3(PixelCoords, 0)).xyz;
     float  SearchSize = LinearDepth * UB.ProbeReprojectionSearchSize
             * max(C.FilmPixelWorldSize.x, C.FilmPixelWorldSize.y);
 
@@ -1909,10 +1987,10 @@ void ComputeDiffuseIndirectLighting(uint2 GroupID : SV_GroupID, uint2 LocalID : 
             float2 ProbeUV    = (Header.PixelCoords + 0.5f) * C.InvFilmDimensions;
             float  ProbeReversedZDepth = G_Depth.Load(int3(Header.PixelCoords, 0)).x;
             float  ProbeLinearDepth = ReversedZDepthToLinearDepth(C, ProbeReversedZDepth);
-            float3 ProbeWorldPosition  = G_WorldPosition.Load(uint3(Header.PixelCoords, 0)).xyz;
+            float3 ProbeRenderPosition  = G_RenderPosition.Load(uint3(Header.PixelCoords, 0)).xyz;
             float3 ProbeNormal = normalize(G_Normal.Load(int3(Header.PixelCoords, 0)).xyz * 2 - 1);
 
-            if (abs(dot(ProbeWorldPosition - WorldPosition, Normal)) > SearchSize)
+            if (abs(dot(ProbeRenderPosition - RenderPosition, Normal)) > SearchSize)
                 NearbyProbeWeights[i] = 0.0f;    // prevent probes ahead of pixel plane to leak radiance into occluded background
             else
             {   

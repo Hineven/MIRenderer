@@ -90,7 +90,8 @@ BEGIN_SHADER_PARAMETERS(SpecularIndirectLightingParams)
     SHADER_RESOURCE_PARAMETER(Texture2D, G_Depth)
     SHADER_RESOURCE_PARAMETER(Texture2D, G_Normal)
     SHADER_RESOURCE_PARAMETER(Texture2D, G_GeometryNormal)
-    SHADER_RESOURCE_PARAMETER(Texture2D, G_WorldPosition)
+    // GI works in the render space: positions are relative to the render origin
+    SHADER_RESOURCE_PARAMETER(Texture2D, G_RenderPosition)
     SHADER_RESOURCE_PARAMETER(Texture2D, G_Albedo)
     SHADER_RESOURCE_PARAMETER(Texture2D, G_MetallicRoughness)
 
@@ -223,6 +224,7 @@ void Renderer::Render_UpdateSpecularIndirectLighting(RendererView * view, Render
     batch.radiance->SetName("ReflectionRayRadiance");
     batch.scratch = new SecondaryHitResolveScratch();
     batch.scratch->Allocate(builder, num_pixels);
+    batch.sample_seed = view->persistent_data_->frame_index_ + 7198272u;
 
     // Buffers of the rays that are not part of the shared resolve
     data->weight_buffer = builder.CreateBuffer<glm::vec3>(num_pixels);
@@ -276,7 +278,7 @@ void Renderer::Render_UpdateSpecularIndirectLighting(RendererView * view, Render
         params->G_Depth = view->g_buffer_->G_depth_.Raw();
         params->G_Normal = view->g_buffer_->G_normal_.Raw();
         params->G_GeometryNormal = view->g_buffer_->G_geometry_normal_.Raw();
-        params->G_WorldPosition = view->g_buffer_->G_world_position_.Raw();
+        params->G_RenderPosition = view->g_buffer_->G_render_position_.Raw();
         params->G_Albedo = view->g_buffer_->G_albedo_.Raw();
         params->G_MetallicRoughness = view->g_buffer_->G_metallic_roughness_.Raw();
         // Previous frame
@@ -321,7 +323,7 @@ void Renderer::Render_UpdateSpecularIndirectLighting(RendererView * view, Render
     }
 
     // Trace the reflection rays. The coarse trace suffices: only the albedo and the geometry
-    // normal of the hit are needed to resolve its radiance.
+    // normal of the hit are needed to resolve its radiance. The origins are in the render space.
     Render_HardwareVisibilityRayTracing(
         view, builder,
         batch.count.Raw(),
@@ -333,7 +335,8 @@ void Renderer::Render_UpdateSpecularIndirectLighting(RendererView * view, Render
         nullptr,
         batch.result.Raw(),
         view->persistent_data_->frame_index_ * 718 + 53,
-        VisibilityTraceType::kCoarseWithExactVolumeScattering
+        VisibilityTraceType::kCoarseWithExactVolumeScattering,
+        true
     );
 
     // Resolve layer 1: surface radiance from the screen history

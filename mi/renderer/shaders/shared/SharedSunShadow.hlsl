@@ -69,6 +69,21 @@ MI_SHARED_HLSL_END
 #ifdef MI_SHADER
 
 #include "../headers/Conversions.hlsl"
+#include "../headers/Transform.hlsl"
+
+// A direction towards the solar disk, uniform over the disk: U.x picks the cosine of the angle
+// to its centre between CosAngularRadius and 1, U.y the azimuth around it.
+float3 SunShadow_SampleDiskDirection(float3 ToLightDirection, float CosAngularRadius, float2 U) {
+    const float CosTheta = lerp(CosAngularRadius, 1.0f, U.x);
+    const float SinTheta = sqrt(max(0.0f, 1.0f - CosTheta * CosTheta));
+    const float Phi = 6.28318530718f * U.y;
+    float3 Tangent, Bitangent;
+    GetOrthoVectors(ToLightDirection, Tangent, Bitangent);
+    return normalize(
+        Tangent * (cos(Phi) * SinTheta)
+        + Bitangent * (sin(Phi) * SinTheta)
+        + ToLightDirection * CosTheta);
+}
 
 bool SunShadow_LevelInterval(SunShadowLevelShaderParameters Level,
     float3 Origin, float3 Direction, out float Enter, out float Exit) {
@@ -300,6 +315,89 @@ float SunShadow_MarchVisibility(Texture2DArray<float> DepthArray,
     }
     SunShadow_WriteMarchDebug(MarchDebug, DebugIndex, MinF, MaxF,
         TotalSteps, T, CurrentLevel, LastDepth, 0.0f, LevelSteps);
+    return 1.0f;
+}
+
+bool SunShadow_HoldsPoint(float4 Q) {
+    return all(abs(Q.xy) <= 1.0f) && Q.z > 0.0f && Q.z < 1.0f;
+}
+
+// The finest ready level that holds a point, with the point and the direction in its space
+// (reversed Z).
+bool SunShadow_FinestLevelAt(StructuredBuffer<SunShadowLevelShaderParameters> Levels,
+    float3 Point, float3 Direction, out int LevelIndex, out float4 Q, out float4 QD) {
+    LevelIndex = -1;
+    Q = 0.0f;
+    QD = 0.0f;
+    [loop]
+    for (uint L = 0; L < SUN_SHADOW_LEVEL_COUNT; ++L) {
+        if (!Levels[L].Ready) continue;
+        const float4x4 RenderToNDC = Levels[L].RenderToNDCReversedZ;
+        const float4 P = mul(RenderToNDC, float4(Point, 1.0f));
+        if (!SunShadow_HoldsPoint(P)) continue;
+        LevelIndex = (int)L;
+        Q = P;
+        QD = mul(RenderToNDC, float4(Direction, 0.0f));
+        return true;
+    }
+    return false;
+}
+
+// The light march of the GI hits, apart from the march of the surfaces above. NumSteps samples
+// along the direction, each one in the finest ready level that holds it and against the depth of
+// its texel; one occluded sample shadows the point. A step is the larger of StepTexels texels of
+// the level and StepGrowth times the distance travelled, so the samples get sparse with the
+// distance like the clipmap does, and the first sample lies at a random fraction of the first
+// step. The result is 0 or 1. An occluder that covers the column of the hit is found by the first
+// sample. One that lies between two samples is found with the probability that a sample falls
+// behind it, which is the bias of the march. The accumulation of the cache averages the direction
+// and the jitter.
+float SunShadow_LightMarchVisibility(Texture2DArray<float> DepthArray,
+    StructuredBuffer<SunShadowLevelShaderParameters> Levels,
+    RWStructuredBuffer<uint> Stats,
+    float3 Origin, float3 Direction, float NoL,
+    uint NumSteps, float StepTexels, float StepGrowth, float MaxDistance,
+    float DepthBiasScale, float Jitter) {
+    int CurrentLevel;
+    float4 Q0;
+    float4 QD;
+    if (!SunShadow_FinestLevelAt(Levels, Origin, Direction, CurrentLevel, Q0, QD)) {
+        InterlockedAdd(Stats[SUN_SHADOW_STATS_LEVEL_MISS], 1u);
+        return 1.0f;
+    }
+    float T = Jitter * StepTexels * Levels[CurrentLevel].DepthRangeAndTexelSize.z;
+    uint TotalSteps = 0;
+    [loop]
+    for (uint Step = 0; Step < NumSteps && T < MaxDistance; ++Step) {
+        float4 Q = Q0 + T * QD;
+        // A sample that left its level continues in the finest one that holds it
+        if (!SunShadow_HoldsPoint(Q)) {
+            if (!SunShadow_FinestLevelAt(Levels, Origin + Direction * T, Direction,
+                CurrentLevel, Q0, QD)) {
+                InterlockedAdd(Stats[SUN_SHADOW_STATS_LEVEL_MISS], 1u);
+                break;
+            }
+            Q = Q0 + T * QD;
+        }
+        const SunShadowLevelShaderParameters Level = Levels[CurrentLevel];
+        const float2 UV = NDC2ToUV(Q.xy);
+        const uint2 Texel = uint2(clamp(UV * SUN_SHADOW_RESOLUTION,
+            0.0f.xx, (SUN_SHADOW_RESOLUTION - 1.0f).xx));
+        const float Depth = DepthArray.Load(uint4(Texel, (uint)CurrentLevel, 0)).r;
+        ++TotalSteps;
+        if (Depth > 0.0f) {
+            const float BiasNDC = DepthBiasScale * Level.DepthRangeAndTexelSize.z
+                * (1.0f + 2.0f * (1.0f - saturate(NoL)))
+                / max(Level.DepthRangeAndTexelSize.y - Level.DepthRangeAndTexelSize.x, 1.0e-3f);
+            if (Q.z < Depth - BiasNDC) {
+                InterlockedAdd(Stats[SUN_SHADOW_STATS_MAP_HIT], 1u);
+                InterlockedAdd(Stats[SUN_SHADOW_STATS_TOTAL_STEPS], TotalSteps);
+                return 0.0f;
+            }
+        }
+        T += max(StepTexels * Level.DepthRangeAndTexelSize.z, StepGrowth * T);
+    }
+    InterlockedAdd(Stats[SUN_SHADOW_STATS_TOTAL_STEPS], TotalSteps);
     return 1.0f;
 }
 

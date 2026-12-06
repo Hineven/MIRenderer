@@ -75,15 +75,8 @@ void SpawnSunShadowRays(uint2 GroupID : SV_GroupID, uint2 LocalID : SV_GroupThre
     Random R = MakeRandom(918273645u + PixelIndex.x + PixelIndex.y * 5839u,
         SunShadow_UB.FrameIndex);
     const float2 U = R.rand2();
-    const float CosTheta = lerp(SunShadow_UB.CosAngularRadius, 1.0f, U.x);
-    const float SinTheta = sqrt(max(0.0f, 1.0f - CosTheta * CosTheta));
-    const float Phi = 6.28318530718f * U.y;
-    float3 Tangent, Bitangent;
-    GetOrthoVectors(SunShadow_UB.ToLightDirection, Tangent, Bitangent);
-    const float3 Direction = normalize(
-        Tangent * (cos(Phi) * SinTheta)
-        + Bitangent * (sin(Phi) * SinTheta)
-        + SunShadow_UB.ToLightDirection * CosTheta);
+    const float3 Direction = SunShadow_SampleDiskDirection(
+        SunShadow_UB.ToLightDirection, SunShadow_UB.CosAngularRadius, U);
     if (dot(WorldNormal, Direction) <= 0.0f) return;
 
     const uint Capacity = View.Camera.FilmDimensions.x * View.Camera.FilmDimensions.y;

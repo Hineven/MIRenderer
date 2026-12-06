@@ -4,23 +4,38 @@
 
 ### 路线图
 
-按下面的顺序推进。
+按下面的顺序推进。2026-12-05 更新：已经完成的项目不再列在这里，它们的状态记在下面各自的节里。
 
-1. macromc 侧接入物理引擎 Jolt。模拟范围只覆盖 VC 区块，和游戏内的模拟区域一致；暂不增加任何物理特性，要用的只有 Jolt 的 CPU 端射线追踪。现在只有一个 WorldShell（世界 Shell，纯静态），所以可以直接把 Meshing 好的非凸几何交给 Jolt。2026-12-04 已实现，状态见下面的「Jolt 接入」。
-2. macromc 内增加简单的第一人称方块放置和破坏，用来驱动开发下面这些需要支撑的新机制：
-   * a. macromc 端区块的主动更新，和 LOD 的异步更新节拍。
-   * b. macromc 端向渲染器增加自定义 forward pass，或者加 forward geometry，用来渲染当前鼠标选中的方块或物体的高亮框。
-   * c. 用 Jolt 的 CPU 端射线追踪确定鼠标选中的方块。只依赖物理 shape 选取，不考虑半透明等情况。
-   2026-12-04 实现了最小版本：只放草方块，没有 UI，状态见下面的「方块放置和破坏」。c 已随 Jolt 接入完成；a 的近处更新走整块重新网格化，LOD 的异步更新没有做；b 是选中框，2026-12-05 完成，见下面的「选中框」。
-3. 加入栅栏。它依赖「非 1m×1m×1m 方块」和「复杂变体方块」两项支持。需要增加 BlockState 来标记一个方块的不同状态；Meshing 时对这类方块做特殊处理，LOD 里也要特别处理。2026-12-05 实现第一步：橡木栅栏和它背后的通用方块模型机制。连接关系没有存进 `BlockData.state`，meshing 时从邻居派生；state 留给以后推不出来的属性（栅栏门的开关和朝向）。见下面的「方块模型与栅栏」。
-4. 改进 GI：
-   * a. 无限平行光的阴影仍然走通用的直接光照降噪通路，这条通路会产生较严重的拖影，需要拆分出去。2026-12-05 完成，只针对 shadow map 通路，见下面的「太阳阴影降噪通道」。
-   * a1. 近距离 RT 的无限平行光没有考虑太阳的角大小，需要按太阳角大小采样方向，并走独立的降噪通道。按太阳角大小采样已在 shadow map 通路里实现（`r.sun_shadow.angular_radius`）；独立降噪通道 2026-12-05 完成，见「太阳阴影降噪通道」。
-   * b. GI 的实现没有考虑大坐标下的精度问题，远距离的 GI 质量很差。
-   * c. GI 的直接光照部分还是老版本的统一逻辑，没有接入「无限平行光与其他直接光分离」，需要接入。
-   * d. GI 没有单独的远场辐射缓存结构，需要重新设计。
+近期：
 
-Jolt 接入（路线图第 1 条，2026-12-04 实现。新增目录 `applications/macromc/physics/` 和 `cmake/vcpkg-overlay/`，新文件 `tests/macromc/voxel_physics_test.cpp`）：
+0. 远景 GI 增强：
+   * a. 已完成（2026-12-06）：GI 和表面漫反射直接光迁到 RenderSpace，世界缓存的 tile 锚在世界坐标上，不需要随 snap 滚动。见「GI 与表面直接光迁到 RenderSpace」，仍留在世界空间的路径列在那一节。
+   * b. 然后优化 GI 的 hash grid cache（近场），并改造远场 GI 的辐射缓存。远场现在没有单独的辐射缓存结构。需要讨论。已经定下的远场路线见「远场 GI 路线」，近场缓存的现状和问题见「HashGrid 缓存的可视化与现状检查」，按距离分档的统计见「HashGrid 缓存的分档统计与两处修复」，方向键（默认是六个面加法线均值）和它的两个开关见「方向键的两个开关」，tile 的分区寿命和上限见「分区的 tile 寿命和上限」。
+   * c. 已完成（2026-12-06）：GI 命中点的 RIS 里去掉了平行光，太阳单独一项，走级联阴影贴图，可见性是 8 步自适应的 light march。viewer 里 GI 能量与原来的做法一致。macromc 的山地里贴图通路比光追高约 1.2%，一半左右来自深度偏置，原因和数字见「GI 命中点的太阳改走阴影贴图」。表面直接光在 shadow map 通路上已经把太阳拆了出去，RIS 通路没有改，见「太阳阴影降噪通道」。
+   * d. 基于 hash grid cache 的光照需要增强到无限次弹射。需要弄清 AMD GI 1.2 / 1.3 是怎么做的，对比差异，作为参考。
+1. 流体方块支持。需要新增液体 state、meshing 和相关渲染。
+   * 首先修 macromc 侧的流体 meshing 策略。
+   * 为 renderer 增加统一的、基于物体距离排序的半透明物体渲染通道：draw command 收集、culling、GPU 排序、alpha 混合光栅化。现在没有这条通道。
+   * 流体相关物体动得很快，区块 meshing 可能要和普通的区块几何分通道存储：只有流体流动时不用更新整个子块，只更新流体这部分的子块网格数据。这需要升级 renderer 侧的存储协议和 macromc 与 renderer 之间的区块更新协议。
+   * 现状：方块类里已有 `kLiquid`，mesher 把每个子块网格的三角形按类排成连续段；含非 opaque 三角形的子块（树叶、水）走 alpha 测试的 masked 管线，没有混合和排序，见「GigaVoxel LFC 与 SQLite Archive」；更新是整块重新网格化。一次测量里海水区域的三角形有 91% 是液体，见「Jolt 接入」。
+
+中期：
+
+2. 发光物体增添（萤石、火把等）。需要增强现有管线里基于 RIS 和光网格的直接光照以及它的降噪系统。需要仔细讨论。
+3. 方块增添和地形生成算法增强。地形生成现在有两个问题：山脉等结构的尺度过大，重复度太高，可玩性较低；没有 decoration 步骤，生成后的平原地形上没有任何植被。需要增加草方块和一些单格的花朵方块，然后强化地形生成算法：先拿 2D 图快速试验，稳定后开始正式实验。现状见「地形生成管线」。
+4. 云渲染大幅增强。现在云只覆盖原点 10 km 的范围，渲染质量也较差。参考 UE 的相关扩展、模拟飞行、GIS 等云渲染算法做全面升级。代码在 `mi/renderer/renderer/r_cloud.cpp` 和 `mi/renderer/shaders/` 下的 `Cloud.hlsl`、`CloudTemporal.hlsl`、`CloudUpscale.hlsl`。
+
+中远期。第 5 到 10 条需要深入讨论，之后再谈：
+
+5. macromc 加入天气系统，并驱动云和大气渲染。
+6. 雨水和雪花渲染，降雨和降雪的地表贴花系统。
+7. 方块破坏的粒子特效，驱动 renderer 侧增加 GPU 粒子系统。
+8. macromc 侧增加 Entity 系统，并增加玩家角色的渲染，用来驱动 renderer 侧增加 SkinnedMesh 支持。
+9. 掉落物 Entity 系统，驱动物理引擎和渲染的结合效果测试。
+10. BlockEntity 和 Inventory 概念在 macromc 侧的引入。
+
+Jolt 接入（2026-12-04 实现。新增目录 `applications/macromc/physics/` 和 `cmake/vcpkg-overlay/`，新文件 `tests/macromc/voxel_physics_test.cpp`）：
+
 * 范围：视觉包络里已网格化的区块，只做 CPU 射线拾取，没有模拟。`PhysicsSystem::Update` 没有被调用，静态 body 加入后直接查询。
 * 方块分类：`registry/types.h` 的 `enum class BlockClass : uint8_t { kOpaque, kMaskedSolid, kLiquid, kCount }`，`BlockDefinition::block_class`，`kSolidBlockClassMask` 和 `BlocksMovement()`。水是 `kLiquid`，橡树叶是 `kMaskedSolid`。`GreedyMesher` 把每个子块网格的三角形按类排成连续段，`VoxelMesh::GetTriangleCount(cls)`、`GetFirstTriangle(cls)` 给出各段，`opaque` 由计数推出。说明在 gigavoxel_transparent_materials.md 第 10.5 节。
 * 模块 `macromc_physics`（`include/physics/voxel_physics_world.h`，公开头文件不出现 Jolt 类型）：`VoxelPhysicsWorld::SetChunkMesh / RemoveChunk / RayCast / Maintain`。每个子块的每个类一个 `MeshShape` 静态 body。固态类和其余类各在一棵广相树里，射线带类掩码，只进入点名的树。准星查询只带 `kSolidBlockClassMask`；水要由点名 `kLiquid` 的查询才能到达。所有方法在 gameplay 线程调用。
@@ -40,7 +55,8 @@ Jolt 接入（路线图第 1 条，2026-12-04 实现。新增目录 `application
   * 广相优化的时机（8,192 个或 5 秒）是经验值，没有按帧时间分布调过。
 * 没有做：按子块更新碰撞几何（区块重新网格化后是对整个区块再次 `SetChunkMesh`，重建它全部的 body，改一个方块的代价是整块）；点名液体的查询在游戏逻辑里的使用。放置和破坏见下一节。独立基准的数字移到了 HISTORICAL_LESSONS.md。
 
-方块放置和破坏（路线图第 2 条，2026-12-04 实现最小版本；2026-12-05 加了滚轮切换的手持方块列表）：
+方块放置和破坏（2026-12-04 实现最小版本；2026-12-05 加了滚轮切换的手持方块列表）：
+
 * 写入模型：gameplay 线程对驻留区块有读写权，`EditBlock` 原地 `SetBlock`，区块对象在驻留期间身份不变。离开 gameplay 线程的读者读副本，副本由 tick 里的区块读阶段统一产出。
   * 内容版本：`ChunkData::GetContentVersion()`，`SetBlock` 和 `Fill` 每次加一，`Clone()` 带上。副本按「来源对象加内容版本」判断是否仍然有效。
   * `ChunkReadStage`（`world/chunk_read_stage.h`，gameplay 线程专用）：`Request` 登记，下一次 `Publish` 服务；`Acquire` 返回当前副本，没有就登记并返回空；`Refresh` 丢掉副本并重新登记，副本不齐的读者用它把整套再要一遍；`Publish(budget)` 按登记顺序复制，每 tick 最多 budget 个区块，同 tick 的所有派发共用一份；卸载时 `Forget`。区块不驻留或超出预算的请求直接丢掉，读者下次再要。表里最多留 4 倍预算的副本（至少 64 个），超出时丢最早发布的。副本持有来源的 `TRef`，来源的地址不会被别的区块占用。
@@ -77,14 +93,16 @@ Jolt 接入（路线图第 1 条，2026-12-04 实现。新增目录 `application
   * 新方块的阴影要过一会儿才出现。斜视图里放置后按固定间隔取帧，阴影区变暗量占最终变暗量的比例：0.06 秒 0.01，0.46 秒 0.28，0.84 秒 0.55，1.24 秒 0.76，1.61 秒 0.88，2.5 秒 0.98。破坏后阴影消失得快：0.45 秒剩 0.21，0.85 秒剩 0.06。几何、准星和碰撞都是几十毫秒内更新的，只有阴影滞后。这是 denoiser 的问题，暂时不处理。
   * 网格派发的上限是每 tick 的复制预算：128 份副本，一套七个区块，约 18 个网格。流送期间排空的快慢由它决定，这个值没有按帧时间分布和最慢帧调过。
 
-选中框（路线图第 2 条 b，2026-12-05 实现）：
+选中框（2026-12-05 实现）：
+
 * 渲染器的接口是 `RendererView::AddForwardPass`。应用在 view 上登记 `RendererViewForwardPass`（参数是 view、builder 和 `RendererViewForwardStage` 的 `std::function`），`Renderer::Render` 在 forward 静态网格之后、overlay 合成之前按登记顺序调用，交出 overlay 的颜色（线性 `kR8G8B8A8_UNORM`，已清空，用 `kLoad` 接着画）和 `G_depth_`（reversed-Z，只测试不写）。这一段在 TAA 和 tonemap 之后，画的内容不进时间累积，尺寸是 film 尺寸。应用着色器用 `SHADER_UNIFORM_BUFFER(ViewCommonShaderParameters, View)` 绑定 view，结构体来自 `shaders/shared/SharedView.hlsl`。游戏自己的效果写在应用里，渲染器只提供这个阶段和这两张图。
 * macromc 的实现：`applications/macromc/shaders/SelectionBox.hlsl`、`src/selection_box.h/.cpp`。一次 draw 72 个顶点（12 条边各 6 个），没有顶点缓冲。每条边在屏幕空间挤成固定像素宽的带，clip 空间的偏移乘 `w`；一端在相机后方时，沿这条边的齐次直线把它挪到 `w = 1e-4`，带朝消失点的方向延伸；两端都在后方或者边正对相机时不画。片元按到带中心的距离做解析抗锯齿。深度作为附件做 `kGreater` 测试，不写；alpha 混合进 stage 的颜色。
 * 接入：`InitRenderer` 里登记一个 pass，`r.selection.outline`（默认开）打开且拾取有命中才画。盒子是 `hit.block` 到 `hit.block + 1`，每侧外扩 0.002 m；黑色，alpha 0.4；宽 `max(1, round(2 × 短边 / 1080))` 像素，1080p 下是 2。
 * 导出图（`%TEMP%\mi_selection_smoke.py`、`mi_selection_turn.py`，只传送和转视角，每个姿态开关 cvar 各导出一帧）：框套在 `mc player pick` 报告的方块上，地形挡住的边不显示；转 10°、30°、−30°、60° 后框跟到新的方块；朝天空和关闭 cvar 时没有框。`color`、`backbuffer` 和 `overlay` 三个通道里都有框，`overlay` 里只有 alpha 变化。贴近地面 0.15 m 向下 45° 看时，顶面的两条近边在画面顶部呈「Λ」，位置和按相机位姿算的投影一致。
 * 没有做：拾取在 gameplay tick 的 S4 里算，框落后相机最多一个 tick，快速转视角时晚一拍换格；没有准星；只有盒子，没有通用的线段或调试绘制列表。
 
-方块模型与栅栏（路线图第 3 条第一步，2026-12-05 实现。新文件 `registry/include/registry/block_model.h`、`registry/src/block_model.cpp`、`gameplay/include/gameplay/hand_selector.h`）：
+方块模型与栅栏（2026-12-05 实现。新文件 `registry/include/registry/block_model.h`、`registry/src/block_model.cpp`、`gameplay/include/gameplay/hand_selector.h`）：
+
 * 机制（通用，不针对栅栏）：`BlockDefinition::shape_set` 非 0 的方块有模型。模型是一组轴对齐的盒子（`BlockModelBox`，1/16 格）。生成器去掉被同模型其他盒子挡住的面，得到 `BlockModel`：一组 `BlockModelQuad`，角点从正面看逆时针。一个形状集（`BlockShapeSet`）有多种变体，由形状键选：`kSingle` 一种；`kHorizontalConnections` 是 4 位连接键（北 1、东 2、南 4、西 8）。`MakeCrossCollisionShapes` 是十字连接这一族的参数化生成器（一根柱子，加上每个连通方向的一组横杆），栅栏、墙、玻璃板共用。
 * 连接关系：`BlockDefinition::connection_group`（同组相连）和 `connects_to_solid_faces`（也连接到朝向它的面实心的邻居）。`BlockRegistry::Connects(block, neighbour, face)` 是规则本身，`ComputeShapeKey(block, north, east, south, west)` 由四个水平邻居算键。格子里不存任何东西。编辑的传播用现有机制：`MarkBlockEdited` 把被编辑方块触碰到的边界邻区块一并标脏，重网格是整块的，邻居格子的形状随重网格更新。`streaming_test` 原有的 `BlockEditMarksTheChunkAndTheTouchedFaceNeighbourDirty` 覆盖了这条规则。
 * Meshing：`GreedyMesher` 多一个构造参数 `GreedyModelMode`。
@@ -111,14 +129,18 @@ Jolt 接入（路线图第 1 条，2026-12-04 实现。新增目录 `application
   * 塞满栅栏的子区块是 356,352 个三角形、712,704 个顶点，单元测试里网格化约 20 ms。栅栏线不受影响（每个格子 52 个三角形）。
 
 ### 地形生成管线（qoduck-develop 分支）
+
 设计见 `applications/macromc/planning/TERRAIN_PIPELINE_DESIGN.md`，代码在 `worldgen/`。
+
 * 首要问题：东北 `(150000,-70000)` 的宽高核和两区侧翼的平行细沟。下一个方向是山带尺度的次级构造抬升结构。
 * 已否决、不要重复：单调调 K、扩散、routing jitter、平流 stride 和速度、sd8、断层剪切、整段速率差、低收敛带。
 * 流程：结构候选先跑主山带 `(-200000,150000)` 和东北两个 100km／100m／stride 2 局部域并目检，两区都改善且水文不回归才改默认，采纳后再跑全域 `--checks`。局部域不能替代部署版水文边界验证，单次耗时不能当成加速比。
 * 未开始：低地湖泊的出口问题、离线工具的缓存体积优化、曲流河道、洞穴、植被、矿脉、气象模块；Priority-Flood 仍是单线程。
 
 ### GigaVoxel LFC 与 SQLite Archive
+
 设计文档在 `applications/macromc/planning/gigavoxel/`：LFC_RENDERER_CONTRACT.md、CHUNK_ARCHIVE_DESIGN.md。
+
 * 现状：
   * 流送调度和网格规则在 2026-11-26 重写，热存档下 VC 0.22 s、TFC 1.39 s。测量工具 `tools/macromc_stream_profile.py`。
   * 存档 payload 按层光栅顺序做游程（codec 版本 1），全量测量见 CHUNK_ARCHIVE_DESIGN.md 第 3 节。
@@ -165,11 +187,12 @@ Jolt 接入（路线图第 1 条，2026-12-04 实现。新增目录 `application
 * 2026-11-27 定下走路线 2：远场走不依赖 RT 的 GI，近远场之间过渡。第一步把太阳光照换成阴影贴图，VSM 在后。设计和已定的约束见 [SUN_SHADOW_MAP_PLAN.md](../planning/gigavoxel/SUN_SHADOW_MAP_PLAN.md)。clipmap 阴影已经有实现（c65b854、421e8b5），实施缺口以该文档第 2 节为准。
 * 路线 1（把 RT 的分裂阈值和屏幕尺寸阈值改成和光栅相同）量过一次，代码已改回。脚本 `temp/pq/lfc_cost.py`，数据在 `temp/pq/ui/lfccost_*`。规模：出生点 RT 集从 944 个节点、23 万三角形、24 MB（网格加 BLAS）变成 2903 个、58 万、61 MB；东北从 3451 个、290 万、282 MB 变成 4699 个、727 万、697 MB。稳态 GPU：三段射线合计基线约 0.21 ms，统一后相差 0.01 ms 以内。传送东北后的 60 秒：超过 50 ms 的帧 23 变 52，渲染线程单帧 `work` 最大 72 变 132 ms（BLAS 构建的驱动调用）。
 * 阴影贴图实施前记下的验收项，没有逐项记录结果：march 的层级接续和深度穿越判定；每帧采样预算与深度加速结构；视锥外 caster 的枚举和未流送区域的语义；活动图/更新图的跨帧生命周期；太阳方向变化时整套阴影帧的切换（若重建期间仍要使用旧帧，单个 pending 层级不够，需要两套完整帧或接受回退）；大世界坐标下的光空间局部坐标。
-* GI 的直接光照和远场缓存还没有按这条路线改，见路线图第 4 条。表面直接光里太阳的降噪通道已经拆出，见下一节。
+* GI 的直接光照和远场缓存还没有按这条路线改，见路线图第 0 条。表面直接光里太阳的降噪通道已经拆出，见下一节。
 
-### 太阳阴影降噪通道（路线图第 4 条的 a 和 a1，2026-12-05 实现。只针对 shadow map 通路，RIS 通路没有改）
+### 太阳阴影降噪通道（2026-12-05 实现。只针对 shadow map 通路，RIS 通路没有改）
 
 新文件 `mi/renderer/renderer/r_sun_shadow_denoiser.h`、`r_sun_shadow_denoiser.cpp`、`mi/renderer/shaders/DenoiseSunShadow.hlsl`。
+
 * 结构：`Render_SunShadowLighting` 不再把太阳累加进 `diffuse_direct_lighting_->radiance`（删掉了 `AccumulateSunDirectLighting`），输出的清空挪到提前返回之前，pass 没有运行的帧里原始输入是确定的 0。紧跟它的 `Renderer::Render_DenoiseSunShadow` 做时间累积和空间滤波，`LightingComposition` 把结果和 diffuse direct lighting 相加。
 * 语义变化：`diffuse_direct`、`denoised_diffuse_direct` 和 `r.debug.final_output_type=5` 在 shadow map 通路上不再含太阳。新增导出 `denoised_sun_direct`（A 是亮度的二阶矩，降噪器内部使用）；`final_output_type` 12 是降噪后的太阳光照，13 是原始的。
 * 时间累积：重投影、深度和平面测试照 `r_specular_denoiser`，历史长度上限默认 8 帧。历史值夹取到原始输入 5×5 邻域的逐通道 min/max（`history_clamp`）：全亮和全影区域的原始值逐帧完全不变，落在邻域范围之外的历史是过期的，对应「可见表面上出现或消失的阴影」，重投影测试看不出来。邻域取 3×3 不够：半影像素的 9 个采样碰巧一致的概率在真值接近 0 或 1 时很高（模拟：半影噪声 0.101 变 0.109，偏差翻倍）；5×5 与不夹取没有差别，滞后仍是 1 帧。
@@ -187,11 +210,286 @@ Jolt 接入（路线图第 1 条，2026-12-04 实现。新增目录 `application
   * 几何轮廓上随 TAA 抖动在两个表面间切换的像素，历史每帧被拒绝，降噪结果和原始值一样噪（测试场景里远处地平线的两条线各约 1,900 像素，方块轮廓约 800 像素）。通用降噪器也是这样，最终画面靠 TAA。
   * 半影噪声比旧通路高，是窗口从 32 帧缩到 8 帧的直接后果。空间滤波只能用边缘保真度换噪声；要两者都改善需要每像素多于一个采样。
   * pymi 的通道元数据表（`applications/3d_viewer/pymi/zmq_client.py`）没有登记 `sun_direct` 和 `denoised_sun_direct`。那是子模块，导出不受影响。
-  * GI 命中点的直接光（路线图 4c）和太阳的镜面直接光没有做。
+  * GI 命中点的太阳已经改走阴影贴图（路线图 0c，见那一节）。太阳的镜面直接光没有做。
+
+### GI 漫反射间接光降噪器的防滞后（2026-12-05 实现。不加空间滤波）
+
+改的是 `mi/renderer/shaders/DenoiseDiffuseLighting.hlsl` 的 `PreFilterDiffuseLightingAndTemporalAccumulate` 和 `mi/renderer/renderer/r_denoiser.h/.cpp`。
+
+* 原来的问题：间接光是 32 帧的指数平均，没有历史加速。3d_viewer 里方块跳变后，降噪后的 GI 到达 50 / 90 / 98% 要 24 / 72 / 114 帧（变亮的核心区）和 21 / 70 / 113 帧（变暗的核心区）。
+* 结构：
+  * 快历史：同一份输入的 8 帧指数平均，存一张新增的全分辨率 RGBA16F 纹理（rgb 是辐亮度，a 是输入亮度的方差），1080p 约 16 MB。
+  * 触发：两个历史的亮度之差超过 `sigma` × 噪声模型 + `min_relative` × 亮度。噪声模型按白噪声算两个平均各自的方差和协方差。慢历史的长度不超过快历史时不触发。
+  * 跟随：慢历史直接取快历史的值（窗口 8）。快历史安静时计数加一，不安静时减一，计满 `hold_frames` 后释放，慢历史从长度 24 接着累积。跟随状态和计数存在降噪间接光纹理的 alpha 里，形式是（长度 + 64 × 跟随）/ 255；合成只读这张纹理的 rgb。
+  * 方差估计：输入新息的 32 帧指数平均。新息超过估计（或 `min_relative` 下限）的 4 倍时这一帧不更新估计，所以跳变不会抬高阈值。
+  * 亮度和方差都在 `RadianceToLuminance` 的空间里。它先做 `pow(radiance, 1/2.2)`，相对差值是线性空间的 1/2.2。
+  * fp16 写入：写入 rgba16f 存储纹理的 float32 值被截断，`f32tof16` 也一样。每帧写回的平均每帧丢半个 ulp，原来的 32 帧历史稳定在比输入低 1.2% 的位置，快历史低 0.3%，两者相差约 0.9%，变亮和变暗的触发门槛因此不对称。现在两个历史在写入前加上半个 ulp（`RoundToFP16`），都无偏。间接光的输出因此比以前亮约 1.2%。
+* cvar（前缀 `r.denoiser.diffuse_indirect.`）：`.anti_lag.enable`（true）、`.anti_lag.sigma`（5.0）、`.anti_lag.min_relative`（0.005，gamma 空间）、`.anti_lag.quiet_sigma`（2.0）、`.anti_lag.hold_frames`（16）、`.max_fast_history_length`（8）、`.max_history_length`（32，原来写死）。
+* 测量（3d_viewer，地面上的 2 m 方块跳到 8.5 m 外。每个数字来自一次运行，机器共享。脚本在 `%TEMP%`：`mi_gi_antilag_ab2.py` 调 `mi_gi_antilag_diag.py` 抓帧、`mi_gi_antilag_eval.py` 出表；`mi_gi_fp16_round_test.py` 测写入舍入）：
+  * 核心区（降噪后步长最大和最小的 5% 稳定地面）到达 50 / 90 / 98% 的帧数：关闭 24 / 72 / 114 和 21 / 70 / 113；默认 7 / 19 / 33 和 5 / 16 / 36；快历史自身 7 / 19 / 33 和 5 / 16 / 28。
+  * 按原始 GI 的步长分档，曾经跟随的块的比例（过半开始跟随的帧，跟随降到 5% 以下的帧）：20% 以上 100%（2 到 3，31 到 46）；10% 到 20% 100%（3 到 7，32 到 35）；6% 到 10% 87% 到 90%（8 到 14，35 到 42）；4% 到 6% 20% 到 32%；2% 到 4% 约 1% 到 3%。慢历史自己也会向新值移动，两个历史的差值最高约为步长的 40%，所以能检测的最小步长约为阈值的 2.5 倍，默认参数下是 6% 到 7%。
+  * 静止时的误跟随（块里过半像素跟随）：占块帧的 3.6e-5，每块帧触发 3.2e-6 次，集中在原始噪声超过 8% 的轮廓像素（约 0.6% 的块，那一档里 4.4e-4）。关闭、σ=7、6、5 四个配置的静止输出噪声相同，0.24%。
+  * σ 取 7 时 6% 到 10% 的步长只有一半触发，所以默认取 5。拒绝门限取 3σ 时静止误跟随是 3.6e-5 的约 3 倍，最吵一档是 27 倍。
+* macromc（一次性世界，平台上放一块石头。单次运行。`%TEMP%\mi_mc_gi_lag3.py`）：
+  * 变亮核心区到达 50 / 90 / 98% 的帧数：关闭 27 / 78 / 121，默认 11 / 35 / 78，快历史自身 10 / 35 / 65。步长 10% 以上的块有 63% 到 98% 跟随。快历史的 98% 在 135 帧以后，原始 GI 自己收敛就慢，这部分延迟不在降噪器。
+  * 变暗的核心区步长只有 −2.3%，原始 GI 到 90% 要 78 帧，和防滞后无关。
+  * 静止时误跟随占块帧的 9.0e-4；原始噪声超过 8% 的块（约 6%）里是 1.3e-2。静止输出噪声和关闭时相同，0.54%。
+* 验证层冒烟没有新增消息。GPU 时间没有量。
+* 未解决：
+  * 同一个 pass 里直接光的历史仍是截断写入。按同一个机理它的稳定值也比输入低约 1.2%（推算，没有单独测），TAA 等 fp16 反馈应该也有。修法相同：写入前调用 `RoundToFP16`。
+  * 6% 以下的步长不跟随。要更低需要同时降低 `sigma` 和 `min_relative`，代价是噪声大的像素误跟随变多。
+  * 噪声特别大的像素仍有 1% 到 2% 的块帧在跟随，每次 20 帧左右，期间噪声约为慢历史的两倍。
+  * 有一次 3d_viewer 在启动阶段退出（0xC0000409，日志停在 `Failed to wait for fence`，等待上限 2 秒），当时 GPU 上有两个 CUDA 进程和一个 Blender。之后的运行没有复现，原因没有查。
+  * pymi 的 `rdg:` 导出里，持久纹理在图中出现两次（上一帧的 SRV 和本帧的 UAV 同名），`#2` 是本帧的那张。详见 `HISTORICAL_LESSONS.md`。
+
+### HashGrid 缓存的可视化与现状检查（2026-12-05。路线图 0b 的前置，缓存本身没有改）
+
+改的是 `mi/renderer/shaders/VisualizeWorldCache.hlsl` 和 `mi/renderer/renderer/r_debug_views.cpp`。另外 `r_diffuse_indirect_lighting.h/.cpp` 把屏幕 probe 的更新射线批次存进 `DiffuseIndirectLightingData::update_ray_batch`，`HashGridCacheResources.hlsl` 修了一处越界（见下）。
+
+* 为什么重做：
+  * 原 pass 只输出滤波后的辐亮度，找不到条目时静默回退到上一帧的着色结果，分不清命中、没命中和样本不足。
+  * 它不受 `r.debug.view_mode` 控制，每帧都跑。着色器对每个像素调用 `HashGrids_TouchTile`，调试视图一直在改 tile 的时间戳和更新列表。
+  * 它把 `TraveledDistance` 当 0，查的是「射线起点在同一 tile 内」那一族条目。96% 的样本来自 tile 外，属于另一族。
+  * 相机可见的表面不是缓存的用户。命中点能在上一帧屏幕上重投影时直接取屏幕历史，只有上一帧不可见的表面才走缓存。逐像素视图在这些表面上看到的只是旁支信息。
+* 现在的结构（`r.debug.view_mode 2`）：
+  * 逐像素 pass，只读。`r.debug.world_cache.mode`：0 辐亮度，1 mip，2 样本数，3 相对上一帧着色结果的误差，4 格大小和格边界，5 tile 年龄，6 方向档，7 tile 内外两族条目的有无，8 到 11 同一批量的数值（给脚本用），12 27 个方向档里样本最多的条目。`r.debug.world_cache.population` 选条目族，`.mark_miss`、`.error_scale` 见 cvar 说明。
+  * 射线 pass。按 GI 的命中点列表逐条读它实际读到的格子，把当前可见的命中点画在视图上（`r.debug.world_cache.rays` 1 到 4：mip、样本数、tile 内外、读到的值），并统计进缓冲区 `HashGrid Ray Stats`（64 个 uint，布局见着色器头部，`rdg:` 按名字导出）。
+  * 三个计数缓冲区起了名字，可以导出：`HashGrid Active Tile Count`、`HashGrid Update Tile Count`、`HashGrid Free Tile Count`。
+  * 验证层冒烟：13 个逐像素模式和 4 个射线绘制模式都跑过，只有原有的三类消息。
+* 脚本在 `%TEMP%`：`mi_hg_modes.py`（3d_viewer 抓模式、静止统计、相机运动）、`mi_hg_reset.py`（重置后逐帧）、`mi_hg_stats.py`（解码统计表）、`mi_mc_hg.py`（macromc 一次性世界）、`mi_hg_val_smoke.py`。
+* 3d_viewer 灯房（每个数字来自一次运行，机器共享）：
+  * 静止 150 帧后，每帧 62.4 万条更新射线（每帧一半的 tile 各发一个 probe，每个 64 条），27 万条命中进缓存（43%），其余走屏幕历史或打到天空。读到的 mip 0/1/2/3 占 0.91/0.054/0.019/0.016，87% 的射线读到攒满 128 个样本的格子。再静止 300 帧，mip 0 升到 0.97。
+  * 读到的值和当帧样本的均值（辐亮度空间，绿通道）之比是 0.9986。偏差 −0.14%，量级和 fp16 截断对每帧二十几个样本的格子的预期相符，对画面没有影响。
+  * 活跃 tile 3.9 万（占 65,536 的 60%），每帧更新 2.07 万个。重置后 26 帧内涨到 4.8 万，第一批到期后回落到 3.9 万。
+  * 重置后的收敛：读 mip 0 的射线占比在第 0、11、31、49 帧是 0%、31%、65%、76%。
+  * 慢速平移（俯视机位，每帧 2.5 cm）：读 mip 0 的占比从 0.873 降到 0.827，读 mip 3 的从 2.3% 升到 4.6%，停住后约 60 帧恢复。tile 峰值 4.39 万。
+  * 逐像素视图在可见表面上：相机方向档里 81% 的像素没有条目；取 27 个方向档里最好的，71% 有条目，其中 68% 读 mip 3。这些数字说明的是可见表面不走缓存，不是缓存的质量。
+* macromc（一次性世界，站在平台上。单次运行）：
+  * 低头看近处：每帧 98.5 万条射线，9.0 万条进缓存（9.1%）。tile 池用满（65,536，空闲 0），每帧 715 条命中（0.8%）分不到 tile，辐射度保持 0。看地平线时用到 97%。
+  * 转身：第一帧 6,196 条命中（10%）分不到 tile，86.5% 的射线读 mip 3。120 帧后读 mip 0 的占 62%，读 mip 3 的 22%。转身前的稳态是 72% 和 11%。
+  * 按格大小：63% 的缓存命中在 6.25 cm 的格子里，24% 在 12.5 cm，这两档约 1% 旁路。0.5 m 的格子 8% 旁路，1 m 27%，2 m 42%，4 m 以上 55% 到 76%。
+  * 进入缓存的射线占发出射线的 5% 到 9%。
+* 修掉的：哈希表探测越界。`HashGrids_Find` 和 `HashGrids_FindAndAllocate` 最多探测 8 个槽，每桶 2 个槽，槽号是桶号×2+序号。最后三个桶溢出时槽号越过缓冲区末尾（最多 6 个 uint），`InterlockedCompareExchange` 写到表外，验证层看不到。现在探测到表尾就停，按表满处理。
+* 没有改、留给 0b 的问题：
+  * tile 池和寿命对 macromc 的视野不够：65,536 个 tile、30 帧寿命，分配失败的射线得到 0。至少应当在分不到 tile 时退回成旁路，用射线自己的样本。
+  * 条目碎片化：一个条目由 tile、层、格大小档、tile 内外和 27 个方向档共同决定。macromc 每个 tile 每帧约 4.5 个样本，3d_viewer 是 13 个，所以收敛更慢、读粗 mip 的更多。漫反射表面的辐亮度几乎和方向无关，方向档是否需要可以讨论。
+  * 32 m 以外格子大于 0.5 m，大部分命中离射线起点不到一格，走旁路，得不到滤波。
+  * 参数写死（格大小、级联半径、寿命、样本上限、目标样本数）。基础格大小名义上是 0.1 m，经 `floor(log2(0.1))` 之后实际是 0.0625 m。
+  * 3d_viewer 里静止时也有每帧十几到两百多次哈希探测失败（热区连续 8 个槽被占），和 tile 不够无关。
+  * 其中两处在 2026-12-06 修掉（池空时槽里留着旧的 tile 索引、新 tile 第一帧的样本被清掉），见下一节。
+
+### HashGrid 缓存的分档统计与两处修复（2026-12-06。远场设计的前置）
+
+改的是 `mi/renderer/shaders/resources/HashGridCacheResources.hlsl`、`HashGridWorldCache.hlsl`、`VisualizeWorldCache.hlsl`、`renderer/r_world_radiance_cache.h/.cpp`、`r_diffuse_indirect_lighting.cpp`、`r_debug_views.cpp`。
+
+* 这一节的数字都在旧的方向键下测的（27 档，方向不混法线）。同一天稍后默认键改成了六个面加法线均值，见「方向键的两个开关」。
+
+* 开关 `r.debug.world_cache.tile_stats`（默认关）。开：缓存里每个 tile 多存一个 uint2（位置哈希、词条特征的打包），缓存自己按档记 tile 的分配和丢失。关：带 `HASHGRIDS_TILE_INFO` 宏的着色器变体不编译，统计用的缓冲区不创建，运行时和以前一样。打开时缓存重置。要配合 `r.debug.view_mode 2` 和 `r.debug.world_cache.rays`。
+
+* 导出（`rdg:` 按名字，布局见 `VisualizeWorldCache.hlsl` 头部）：
+  
+  * `HashGrid Ray Stats` 从 64 个 uint 扩到 256 个。新增：按档的无 tile 命中（64 到 73）、读到错 tile 的命中（74）、各档读各 mip 的命中（80 到 119）、各档读到攒满格子的命中（120 到 129）。
+  * `HashGrid Tile Stats`（512 个 uint，每档 32 个）：活跃 tile、年龄、整块 tile 的样本数分布、tile 内外、主轴、在用的方向档、Σlog2(1+样本数)。
+  * `HashGrid Tile Events`（每档 16 个），缓存自己记的：请求、分到 tile、池空、哈希表满、过期、重插入时丢失、保留。
+  * `HashGrid Tile List`（每个活跃 tile 两个 uint4）、`HashGrid Hit Keys`（每个命中一个 uint4，一帧最多 262,144 个）。
+
+* 档是 log2(格大小)+4，由命中点到相机的距离决定：近场 L0 到 L2（格 0.0625 到 0.25 m，32 m 内），中场 L3 到 L6（0.5 到 4 m，32 到 512 m），远场 L7 起（8 m 起，512 m 起）。射线统计在第 9 档封顶。
+
+* 修掉的两处（原有问题）：
+  
+  * 池空时哈希槽里留着上一帧的 tile 索引。`HashGrids_AllocateTile` 先抢到槽，再从空闲链表取 tile；取不到时直接返回，`HashGrids_BucketTileIndexBuffer` 从不清空。同一词条在这一帧后面的命中按这个旧索引存样本、读辐射度。现在取不到 tile 时把槽里的索引写成 `INVALID_UINT`，这些命中按无 tile 处理。修前 macromc 低头（池满）每帧 702 条命中读错 tile，3d_viewer 每帧转身 90° 是 2,500 条，修后都是 0。没有辐射度的命中相应从 1,000 升到 1,700（macromc），从 5,121 升到 8,374（3d_viewer）。
+  * 新 tile 第一帧的样本被清掉。帧内顺序是采样（分配 tile）、存样本、`Render_UpdateHashGridCache`（清空新 tile、滤波）、读。清空 pass 把格子值和样本暂存区一起清零，暂存区里正是新词条第一帧的样本。修前每个当帧新分配的 tile 在帧末样本数都是 0（3d_viewer 134/134，macromc 978/978），这些命中当帧读到 0；之后没再被命中的 tile 一直空着，macromc 看地平线时占活跃 tile 的 31%。格子值要清，复用的 tile 还带着上一个词条的辐射度。暂存区不用清，滤波在每次更新后把它清空。现在只清格子值。修后空 tile 是 0；各档每个 tile 的平均 log2(1+样本数) 比修前高 0.1 到 0.6。
+  * 分不到 tile 的命中辐射度仍然是 0，见上一节留给 0b 的第一条。
+
+* 测量（macromc 一次性世界，站在平台上，视线静止 150 帧后取 32 帧的平均。每个数字来自一次运行，机器共享）：
+  
+  |        | 命中 / 帧 | 旁路  | 活跃 tile | 占池  | 新分配 / 帧 | 过期 / 帧 | 池空 / 帧 | 表满 / 帧 | 平均 log2(1+样本数) | 换成六个面投影后的条目 |
+  | ------ | ------:| ---:| -------:| ---:| -------:| ------:| ------:| ------:| --------------:| -----------:|
+  | 低头，近场  | 73,328 | 1%  | 32,560  | 50% | 106     | 109    | 518    | 208    | 5.75           | 50%         |
+  | 低头，中场  | 8,364  | 32% | 18,646  | 28% | 168     | 161    | 360    | 36     | 3.90           | 58%         |
+  | 低头，远场  | 6,376  | 60% | 10,201  | 16% | 122     | 124    | 268    | 18     | 3.57           | 53%         |
+  | 地平线，近场 | 18,789 | 1%  | 23,363  | 36% | 213     | 205    | 0      | 25     | 4.70           | 59%         |
+  | 地平线，中场 | 7,103  | 36% | 20,720  | 32% | 305     | 300    | 0      | 18     | 3.33           | 52%         |
+  | 地平线，远场 | 4,861  | 65% | 13,790  | 21% | 234     | 234    | 0      | 10     | 2.98           | 51%         |
+  
+  * 低头：每帧 98.5 万条射线，9.0 万条命中进缓存，池是满的（65,536）。每帧 395 个新词条分到 tile，1,143 个因池空失败，263 个因哈希表连续 8 个槽被占失败。1,700 条命中（1.9%）没有得到辐射度。
+  * 地平线：每帧 53.1 万条射线，3.1 万条命中，池用了 97%。
+  * 每帧被触碰的 tile：近场 15% 到 45%，中场 9% 到 23%，远场 9% 到 16%。整个生命周期不超过 7 个样本的 tile：中场 30% 到 64%，远场 49% 到 69%。
+  * 同一个（tile 位置、层）上平均有几个方向档的条目：近场 1.6 到 4.5 个，中场 1.8 到 3.6 个，远场 2.6 到 3.0 个。每个 tile 位置沿主轴有 2.7 层（远场）到 6.9 层（近场）。
+
+* 请求过的词条（16 个采样帧，跨 31 帧，每 2 帧取 1 帧）：
+  
+  |        | 请求过的词条 | 只在 1 个采样帧出现 | 它们占的命中 | 按六个面投影计 | 不分方向计  | 六个面且不分层计 |
+  | ------ | ------:| -----------:| ------:| -------:| ------:| --------:|
+  | 低头，近场  | 39,902 | 28%         | 1.0%   | 17,513  | 10,154 | 3,466    |
+  | 低头，中场  | 20,053 | 47%         | 8.2%   | 12,089  | 9,491  | 3,401    |
+  | 低头，远场  | 16,971 | 59%         | 11.3%  | 9,592   | 7,186  | 4,114    |
+  | 地平线，近场 | 20,442 | 37%         | 2.6%   | 12,042  | 8,437  | 2,640    |
+  | 地平线，中场 | 15,231 | 54%         | 9.1%   | 8,234   | 5,943  | 2,920    |
+  | 地平线，远场 | 14,202 | 60%         | 14.2%  | 7,589   | 5,382  | 3,579    |
+  
+  * 命中集中在少数词条上：在中场和远场，40% 到 60% 的命中落在 16 个采样帧里出现 8 次以上的词条上，这类词条只占词条数的 4% 到 7%。
+
+* 视线变化（每帧记录 32 帧）：
+  
+  * 转身（从地平线转到身后）：第 0 帧 5.8 万条命中，2,451 个新词条分到 tile，7,519 个池空，1,662 个表满，读 mip 0 的占 6%。第 20 帧池里才有空位。之前视角的 tile 分批过期，第 28 帧过期 4,308 个，活跃 51,400。32 帧平均每帧 4,025 条命中没有辐射度。
+  * 前进（每帧 0.5 m）：第 12 帧池接近满（剩 2,434），第 16 帧起每帧 3.8K 到 6.7K 个新词条池空。平均每帧 7,453 条命中（16%）没有辐射度。
+  * 翻转（低头和地平线逐帧交替）：第 0 帧 15.6 万条命中，16,778 个词条池空，5,987 个表满，读 mip 0 的占 7%。之后每帧 6.7 万到 7.0 万条命中，池 98% 到 100%，读 mip 0 的占比从第 4 帧的 8% 升到第 28 帧的 51%。
+
+* 3d_viewer 灯房（全部在近场）：静止时活跃 tile 40,618（62%），每帧新分配 156、过期 157、表满 14，读 mip 0 的占 88%。同一个（tile 位置、层）平均 9.05 个方向档的条目，按六个面投影计是现在的 26%。每帧转身 90° 时池用到 98%，每帧 2,243 个词条池空、4,979 个表满，8,374 条命中（1.2%）没有辐射度。
+
+* 近场 tile 的去向（`%TEMP%\mi_hg_near.py`，把列表里的位置哈希反解成世界坐标。macromc，第 28 帧，单次运行）：
+  
+  * 低头：近场 32,434 个 tile 落在 1,435 个世界 tile 上（0.5 m 的 588 个，1 m 的 436 个，2 m 的 411 个）。每个世界 tile 的条目数中位数是 26、10、6，最多 277。75 个世界 tile（5%）各有 65 个以上条目，合起来占条目的 30%、命中的 56%；563 个（39%）不超过 8 个条目，合起来占命中的 0.6%。
+  * 位置：4 到 8 m 占 tile 的 60%、命中的 65%；8 到 16 m 占 17% 和 21%；16 到 32 m 占 10% 和 3%。85% 在视线以下 3 到 6 m 的表面上。
+  * 键的各部分：主轴水平（从侧面看）的条目占 88%，8 个层各占 11% 到 14%，tile 外一族占 89%。同一（位置、层、主轴、内外）平均 2.2 个方向档，44% 只有一个。方向档 (+1,+1,+1) 独占 tile 的 56%，服务 35% 的命中。没有重复词条（65,536 个 tile 里 65,535 个不同的键）。
+  * 这一帧 58% 的近场 tile 一次也没被读，它们平均 7 帧前被读过、攒了 49 个样本。8% 的 tile 服务了 74% 的命中。
+  * 分不到 tile 的 828 条命中（近场的 1.1%）落在 604 个词条上，98% 在已有条目的世界 tile 上，缺的是新的方向、层或内外组合。
+  * 看地平线：近场 23,376 个 tile 服务 18,885 条命中，78% 这一帧没被读，方向档 (+1,+1,+1) 占 79%。
+
+* 口径：
+  
+  * 只统计漫反射 GI 的命中。高光通路的次要命中（`Render_ShadeSecondaryHitsWithDirectLighting`）也分配和触碰 tile，不在射线统计和键导出里。地平线视角每帧触碰约 9,800 个 tile，漫反射命中覆盖约 8,900 个。
+  * 键每 2 帧取 1 帧，只在没被采样的帧里出现的词条没有计入，"请求过的词条"是下界。
+  * 体积通路的命中（`VolumeIndirectLighting.hlsl`）没有编译，不计。
+  * 键的比较有一处例外：两个方向的主轴不同、而被丢掉的那两个坐标相等时，哈希和格子偏移都相同，它们是同一个词条。3d_viewer 里 2.7% 的命中属于这种情况，统计时按不同词条计，略微多算。
+
+* 脚本在 `%TEMP%`：`mi_hg_tiles.py`（抓取，`--app viewer|mc`）、`mi_hg_report.py`（分档表）、`mi_hg_keys.py`（词条的复用和方向键）、`mi_hg_off_check.py`。数据在 `%TEMP%\zcode_scratch\hashgrid\`：`tiles_mc2`（修后）、`tiles_mc1`（修前）、`tiles_viewer4`、`tiles_viewer3`。
+
+* 验证：ctest 27 项通过。关着 cvar 启动 3d_viewer，日志里没有统计变体，没有错误。
+
+### 方向键的两个开关（2026-12-06。默认都开：六个面加法线均值）
+
+改的是 `HashGridCacheResources.hlsl`（`HashGrids_GetEntryKey`、`HashGrids_AllocateTile`，新增 `HashGrids_GetEntryDirection`）、`DiffuseIndirectLighting.hlsl` 的调用点、`VisualizeWorldCache.hlsl`、`r_world_radiance_cache.h/.cpp`、`r_debug_views.cpp`。
+
+* `r.world_cache.six_face_direction`（默认开）。开：方向只分主轴和正负，共六个面，`Features1 = uint3(主轴 * 2 + 为负, 0, 0)`。关：27 档。27 档的量化两种情况下都算，写进 tile 信息的方向位。
+
+* `r.world_cache.direction_with_normal`（默认开）。开：选词条的方向是命中点几何法线和 view dir 的均值，`normalize(normalize(N) + V)`，法线先翻到射线来的那一侧。之后的量化（27 档或六个面）、主轴、格子偏移、层数都用这个方向。法线取自命中材质的 `ShadeMaterial.Normal`，`TraceVisibilityRays.hlsl` 填的是几何法线（对着射线翻过，每分量 10 位）。没有表面的命中传 0，方向不变。关：方向就是 view dir。
+
+* 两个开关独立。任一个切换都让每个词条换哈希，缓存重置（`HashGridPersistentData::MakeSureExists` 记着创建词条时用的键）。
+
+* 着色器变体：不带宏的默认变体就是默认键，着色器库启动时预编译的是它，GI 每帧用的也是它。开关关掉时加宏 `HASHGRIDS_27_DIRECTION_BINS`、`HASHGRIDS_DIRECTION_WITHOUT_NORMAL`，这些变体在第一次用到时才编译，`AddHashGridCacheShaderMacros` 按开关状态加。没有用 `GetShaderOptionalMacros` 在启动时枚举排列：那样每次启动多编译三个 GI 着色器，默认路径还落在带宏的变体上。
+
+* 调试视图跟键走：逐像素 pass 多绑了 `G_GeometryNormal`，用像素的几何法线做同样的混合；`Hit Keys` 重算键时传命中材质的法线。Tile 信息里的方向档和主轴是混合后的方向的。体积通路（`VolumeIndirectLighting.hlsl`，未编译）用默认参数，方向不变。
+
+* 冒烟（`%TEMP%\mi_hg_normal_smoke.py`，3d_viewer 灯房，一次运行）：默认启动后的 120 帧里 GI 着色器没有被按需编译（只有 `MakeTileScreenProbeHeaderIndexShader`，和这次改动无关），打开调试视图也没有。四种组合加上统计开关，九个阶段都出图，日志没有错误；关掉开关时对应的变体按需编译，回到默认时没有。活跃 tile：默认 4,341，只关六面 19,223，都关 40,517，只关法线 10,612，回到默认 4,390。逐像素视图里有词条的像素：默认 28% 到 29%，27 档加法线 23%，都关 11% 到 12%，六个面不加法线 25%。macromc 用一次性世界按默认配置抓了两个场景，日志没有错误。
+
+* 键的核对（`Hit Keys`，按词条的位置、档、层、主轴、正负分组，六个面下方向档不进键）：3d_viewer 静止一帧 208,028 条有 tile 的命中分成 2,973 组，没有一组落在两个 tile 上。macromc 低头 32 帧里 3 帧、地平线 32 帧里 0 帧各有一组例外，3d_viewer 72 帧里 2 帧，见下面「核对时看到的两处」。换回旧键的对照：3d_viewer 一帧 7,918 组里 5,876 组有多个 tile。
+
+* 统计（和上一节同口径：macromc 站在平台上静止 150 帧后取 32 帧，3d_viewer 灯房静止 150 帧后取 24 帧。每列来自一次运行，机器共享）：
+  
+  活跃 tile：
+  
+  |                    | 27 档   | 六个面    | 法线均值   | 两个都开（默认） |
+  | ------------------ | ------:| ------:| ------:| --------:|
+  | macromc 低头，近场      | 32,560 | 19,324 | 8,177  | 3,263    |
+  | macromc 低头，中场      | 18,646 | 15,098 | 10,129 | 5,256    |
+  | macromc 低头，远场      | 10,201 | 8,940  | 7,052  | 3,854    |
+  | macromc 地平线，近场     | 23,363 | 14,114 | 5,449  | 2,580    |
+  | macromc 地平线，中场     | 20,720 | 11,007 | 8,917  | 4,608    |
+  | macromc 地平线，远场     | 13,790 | 7,096  | 6,492  | 3,598    |
+  | 3d_viewer 静止       | 40,618 | 10,624 | 19,170 | 4,390    |
+  | 3d_viewer 平移       | 41,956 | 11,030 | 19,692 | 4,553    |
+  | 3d_viewer 每帧转身 90° | 64,359 | 19,000 | 30,706 | 6,719    |
+  
+  下面各条的次序都是 27 档、六个面、法线均值、默认。
+  
+  * 池空和表满：macromc 低头每帧池空 1,145、表满 262；六个面 0 和 38；法线均值 0 和 0；默认 0 和 0。3d_viewer 转身每帧池空 2,243、表满 4,979，三个新键下都是 0。
+  * 每帧新词条：macromc 地平线 751，352，244，91。3d_viewer 静止 156，20，108，13。
+  * 读 mip 0 的占比：macromc 地平线 74%，84%，85%，92%。3d_viewer 静止 88%，98%，96%，99%。
+  * 每个 tile 的平均 log2(1+样本数)：macromc 地平线 3.80，4.55，4.38，5.36；3d_viewer 静止 6.40，8.15，5.79，7.72；macromc 低头近场 5.75，6.10，5.30，6.67。只看法线均值时样本数反而比 27 档少，和六个面同开时比 27 档多。
+  * 空闲 tile：macromc 低头 0，17,453，36,806，50,929。
+  * 命中数在各键下相差 1% 到 2%。
+
+* 核对时看到的两处（命中的存和读走的是同一次算出的键，两处都不改变命中读到的值）：
+  
+  * 哈希里的主轴格坐标没有夹。`BucketHash` 用 `DroppedAxisCoord` 的原值，tile 信息里存的是夹到 63 以后的值。macromc 低头 32 帧、46.8 万个活跃 tile 观测里，119 个的信息对不上自己的哈希；按信息重算，差的都是「位置哈希 + 8」。也就是命中落在 tile 沿主轴的远边上时，这个坐标偶尔算成 8（正常 0 到 7），得到一个和邻格不同的词条。都在远场（档 7、8、11），主轴 x、负方向；窗口里新出现 3 个。这一段哈希是原有代码。每帧空闲加活跃都是 65,536，没有 tile 在活跃列表里出现两次。
+  * 调试导出重算的键偶尔和生产时的不同。macromc 的 3 组例外里 2 组是这种（另一组是上面坐标为 8 的）：那条命中的 slot 指向的 tile 自己是自洽的，导出算出的位置哈希、方向档和它的不同。约占命中的十万分之一，只影响统计脚本，没有查原因。3d_viewer 的 2 组没有查。
+
+* 没有量的：
+  
+  * 画面。各键下 GI 通道的差异和噪声对照都没有做，上面的数字只说明条目的数量和样本的集中程度。
+  * 六个面的代价。同一个面里不同方向的辐射度被平均。按词条比较出的 31% 混进了位置差异，作废；按格子的版本没有跑。
+  * 默认键下 macromc 的转身、前进、翻转三个场景；坐标算成 8 的原因。
+
+* 脚本在 `%TEMP%`：`mi_hg_normal_smoke.py`（3d_viewer 冒烟，含键的核对）、`mi_hg_ab_brief.py`（两个抓取的分档对照，`mi_hg_ab_stats.py` 的精简版）。默认配置直接抓，不用 `--cvar`；要旧键用 `--cvar r.world_cache.six_face_direction=0 --cvar r.world_cache.direction_with_normal=0`。按方向档聚合的脚本在默认键下要掩掉方向位（`mi_hg_report.py --six-face`、`mi_hg_keys.py --six-face`）。数据在 `%TEMP%\zcode_scratch\hashgrid\`：`default_mc`（d1）、`default_viewer`（d1）、`dup_mc`（u1，带 tile 列表）、`default_on_smoke`；上一轮的 `six_mc`（s6）、`six_viewer`（s6）、`normal_mc`（n1）、`normal_viewer`（n1）。
+
+### 中场和远场缓存的寿命：设计前的测量（2026-12-06）
+
+寿命和上限随后实现了，见「分区的 tile 寿命和上限」。
+
+* 现状：`TileLifeSpan = 30` 写死在 `r_world_radiance_cache.h` 的 `FillUniformBufferForHashGridCache`。三个区共用 65,536 个 tile 和一张每帧清空重建的表。`ReInsertHashGridTiles` 在帧首释放超过 30 帧没被读的 tile。
+
+* 静止视角（macromc 一次性世界，默认键，静止 150 帧后记录 100 帧，单次运行。`%TEMP%\mi_hg_ttl.py`，数据在 `%TEMP%\zcode_scratch\hashgrid\ttl_mc`，标签 g1）：
+  
+  |        | 寿命 30 留下的条目 | 寿命 60 | 寿命 100 | 按对数外推到 600 | 隔了 31 到 100 帧又被要回来的条目 | 这些命中占全区的 |
+  | ------ | -----------:| -----:| ------:| ----------:| ---------------------:| --------:|
+  | 中场，低头  | 5,199       | 5,968 | 6,485  | 约 8,300    | 1,144 / 6,499         | 0.2%     |
+  | 中场，地平线 | 4,537       | 5,346 | 5,927  | 约 8,000    | 1,252 / 5,937         | 0.3%     |
+  | 远场，低头  | 5,982       | 7,145 | 7,999  | 约 11,000   | 1,756 / 8,014         | 0.4%     |
+  | 远场，地平线 | 5,351       | 6,588 | 7,491  | 约 10,700   | 1,902 / 7,513         | 0.7%     |
+  
+  * 条目按记录到的命中算，高光通路的命中不在内，缓存里的 tile 略多（地平线视角中场 4,568 个 tile 对 4,537 个条目）。
+  * 外推是对寿命取对数以后的线性拟合（30、60、100 三个点），没有实测。
+  * 下一帧被读的概率随年龄下降：中场是 31% 到 37%（1 帧）、16% 到 18%（4 帧）、6% 到 7%（15 帧）、3%（29 帧）。远场是 23% 到 27%、13% 到 15%、6% 到 7%、3%。静止视角下每个区有 16% 到 50% 的 tile 当帧被读。
+
+* 运动时的新 tile（默认键，每个场景 32 帧，单次运行。g2）：转身稳定以后中场每帧 27 个、远场 105 个；每帧前进 0.5 m（32 帧共 16 m）是中场 108、远场 146；逐帧翻转是中场 96、远场 126，翻转的第一帧中场 1,229。按这个出生率，600 帧的寿命不加封顶会超出池子。
+
+* 读到的一条代码路径，没有观察到：`ReInsertHashGridTiles` 里，一个 tile 重插入时如果槽里已经是相同的哈希（32 位哈希撞车），这个 tile 既不保留也不释放。各次抓取里空闲加活跃每帧都是 65,536，窗口内没有丢过 tile。驻留的 tile 变多以后更容易碰到。同一天稍后改掉了，见「分区的 tile 寿命和上限」。
+
+* 没有量的：每帧重建哈希表的 GPU 时间，现在的工具导不出单个 pass 的时间。驻留 2 万到 5 万个 tile 时这一项是否可见，决定中场的冷 tile 要不要从每帧重建的表里分出去。
+
+### 分区的 tile 寿命和上限（2026-12-06。中场留在 hash grid 里的做法已经实现）
+
+改的是 `shared/SharedHashGridCache.hlsl`、`resources/HashGridCacheResources.hlsl`、`HashGridWorldCache.hlsl`、`VisualizeWorldCache.hlsl`、`renderer/r_world_radiance_cache.h/.cpp`、`r_diffuse_indirect_lighting.cpp`。
+
+* 三个区：近场是档 0 到 2（32 m 内），中场是档 3 到 6（32 m 到远场），远场是档 7 起（512 m 起）。
+* 每个 tile 常驻记着自己的档（`HashGrid Tile Level`，分配时写）。以前只有开着统计时才记。
+* 寿命按区取：`r.world_cache.near_tile_life_span`（30）、`mid_tile_life_span`（600）、`far_tile_life_span`（600）。写死的 30 帧常量去掉了。
+* 每区的 tile 数上限：`r.world_cache.mid_tile_budget`（24,576）、`far_tile_budget`（16,384），0 是不限。近场没有上限。
+* 帧首多两个 pass。`CountHashGridTileAges` 把上一帧的 tile 按区、按 16 帧一档计数。`PickHashGridTileEvictAges` 给每个区定一个保留年龄，通常是寿命，区内 tile 超过上限时降到刚好装进上限的那一档。`ReInsertHashGridTiles` 释放年龄大于保留年龄的 tile。每帧只释放超出的部分，上限会多留最多一档。保留年龄从 `HashGrid Tile Evict Age`（4 个 uint：近、中、远）导出。事件 7 是因上限释放的 tile，按档计数。
+* 顺手改的一处：重插入时撞上相同哈希的 tile 以前既不保留也不释放，现在放回池子，记事件 8。
+* 调试视图：tile 年龄的颜色按该像素所在区的寿命算。tile 统计里年龄的后两档改成 8 到 31 帧和 32 帧以上。
+
+静止视角（macromc 一次性世界，默认键，静止 700 帧后取 32 帧，单次运行。寿命 30 的对照是 150 帧后的 32 帧。远场这里只算档 7 到 9）：
+
+|        | 活跃 tile：寿命 30 | 寿命 600 | 每帧新 tile：寿命 30 | 寿命 600 | 读 mip 0：寿命 30 | 寿命 600 | 平均 log2(1+样本数)：寿命 30 | 寿命 600 |
+| ------ | -------------:| ------:| --------------:| ------:| -------------:| ------:| --------------------:| ------:|
+| 低头，中场  | 5,256         | 8,645  | 36             | 2      | 72%           | 78%    | 5.02                 | 5.24   |
+| 低头，远场  | 3,854         | 6,293  | 29             | 1      | 65%           | 80%    | 4.54                 | 5.09   |
+| 地平线，中场 | 4,608         | 8,257  | 38             | 2      | 86%           | 91%    | 5.03                 | 5.74   |
+| 地平线，远场 | 3,598         | 6,217  | 34             | 1      | 67%           | 83%    | 4.50                 | 5.67   |
+
+* 中场的条目数和上一节的外推一致（8,000 到 8,300）。远场算上全部远场档是 11,145 和 10,758，也和外推一致。静止时中场和远场每帧只新出生 2 到 4 个 tile。
+* 远场受益最明显：读 mip 0 的占比提高 15 个百分点左右。
+* 驻留 21,600 到 23,100，池子空着 65%。空闲加活跃每帧都是 65,536。
+
+上限的行为（单次运行）：
+
+|                                  | 活跃 tile（最小到最大）  | 每帧因上限释放，平均（最大） | 保留年龄的最小值 |
+| -------------------------------- | ---------------:| --------------:| --------:|
+| 每帧前进 0.5 m，上限压到 5,000 和 6,000：中场 | 4,551 到 5,641   | 107（670）       | 15       |
+| 同上，远场                            | 5,644 到 7,065   | 188（720）       | 15       |
+| 逐帧翻转，上限压到 5,000 和 6,000：中场       | 4,139 到 6,848   | 122（1,330）     | 15       |
+| 同上，远场                            | 4,011 到 7,409   | 253（2,173）     | 15       |
+| 每帧前进 0.5 m 共 240 帧，默认上限：中场       | 5,949 到 14,535  | 0              | 600      |
+| 同上，远场                            | 12,741 到 16,441 | 9（204）         | 255      |
+
+* 上限会多留一档，压低的上限下最多超出一千多。三种情况下都没有分不到 tile 的命中，没有事件 8。
+* 240 帧前进（共 120 m）时远场顶到了默认的 16,384，开始按年龄释放。中场到 14,535，没有碰上限。
+
+验证：构建无警告。3d_viewer 冒烟九个阶段无报错，默认键下活跃 tile 和改动前一致，没有 uniform buffer 大小不匹配的警告。macromc 三次抓取日志没有错误。ctest 没有重跑。
+
+没有量的：画面；每帧重建哈希表的 GPU 时间（驻留从 1.3 万涨到 2.3 万）；真实速度下长时间移动时中场的数量。
+
+脚本在 `%TEMP%`：`mi_hg_zone.py`（按区的 tile 表，读 `mi_hg_tiles.py` 的抓取，抓取现在多导出 `HashGrid Tile Evict Age`）。数据在 `%TEMP%\zcode_scratch\hashgrid\ttl2_mc`：t1（静止 700 帧）、t2（压低上限的运动）、t3（240 帧前进）。
+
+远场的独立索引和 cold atlas 还没有做。
 
 ### 通用 DrawRegistry 与 History HiZ（c65b854、421e8b5、bc91ab8）
 
 实现和验收数据见 [GENERAL_CULLING_PLAN.md](../planning/gigavoxel/GENERAL_CULLING_PLAN.md) 第 11 节。
+
 * GigaVoxel 和 StaticMesh 共用持久 DrawRegistry，主光栅可以走 CPU 或 GPU 通用视锥剔除，History HiZ 使用独立的最远深度金字塔。额外的 128×128 m 正交 CullView 验证过独立输出、History 生命周期和 viewport 失效，没有接入实际阴影 pass。材质的 forward/double-sided 变化通过材质反向引用推进 mesh raster revision，adapter 能迁移对应 DrawBatch。
 * 默认是 `r.draw_registry.enable=true`，`gpu_culling=false`，`gpu_draw=false`，`history_hiz=false`。同会话性能采样里的流送集合不同，History 后的真实可见数也还没有读回，暂时没有总体收益结论。
 * device lost 调查中定位到 cull 在 item/range 上传前执行，compute 因而读到旧 mirror。输入已改为 cull 前显式有序上传，稀疏输出先清零，CPU、GPU 和公共间接发射路径都加了容量及工作量上限。修复后的命令对照和画面回归中没有再出现 device lost，其他触发路径未覆盖。
@@ -202,6 +500,7 @@ Jolt 接入（路线图第 1 条，2026-12-04 实现。新增目录 `application
 ### Debug UI（ImGui，c75f1c8）
 
 代码在 `applications/macromc/ui/`。2026-11-27 按决定拆掉了自制的声明式 UI 抽象层，调试 UI 直接调 ImGui。成品游戏 UI 走单独的 3D 绘制流程和自定义 shader，不经过这一层。调试脚本在 `temp/pq/ui_*.py`，会话类是 `temp/pq/ui_session.py`。
+
 * 结构：一个 `DebugUi` 类，按窗口拆在 `ui/src/*_window.cpp`，对外头文件 `include/ui/debug_ui.h` 不包含 `<imgui.h>`。不依赖 ImGui 的部分是 `TimeSeries`、`UiImage`、指令补全和 `TerrainMap`。UI 跑在主线程，应用每帧交一份 `DebugSnapshot`；`RenderTo` 在渲染线程把绘制数据画进 backbuffer。Profiler 指标由 gameplay 线程每 6 tick 发布，宏观地形在 `StageS0_Registry` 发布，两者都在 `gameplay_debug_mutex_` 下；帧历史和 GPU 分段由 `RenderThreadContext` 在 `frame_timing_mutex_` 下发布。
 * 窗口：状态栏显示 FPS、帧时间、渲染线程耗时、GPU 时间、区块、上传和网格数，带 tooltip，右端是 Console、Debug、Overlay 三个开关。Console 有级别过滤、换行的日志、用法行、补全列表和输入框。Debug 窗口有 Performance、Streaming、Renderer、Camera、Profiler、Terrain、Commands 七个标签页。`get_status` 返回 `frame_ms`、`render_thread_ms`、`rhi_wait_ms`、`gpu_wait_ms`、`gpu_ms`；`mc debug dump` 打印上一帧 GPU 时间最长的 24 个图段。
 * 控制台：Tab 补全；有多个候选时再按 Tab 逐个循环；候选唯一且在行尾时补一个空格。Up/Down 翻历史。书签名、标签页名、地形图层名和 on/off 都有补全和参数说明。
@@ -219,14 +518,175 @@ Jolt 接入（路线图第 1 条，2026-12-04 实现。新增目录 `application
 ### RenderSpace 与大世界精度（2026-11-29，bc91ab8）
 
 基线提交为 `421e8b5`。采用 snapped RenderSpace：CPU 保留权威世界状态，GPU 光栅、运动矢量、TAA 和 PTLAS 使用相对当前 render base 的 float 坐标。这是这套设计唯一的文字记录。
+
 * CPU 表示：`Transform` 的世界位置改为 double，新增 double `WorldAABB`，DrawRegistry 和 CPU culling 使用高精度世界 AABB。局部几何和局部 AABB 继续使用 float。
 * 变换分解：每个 Renderable 维护 `WorldBaseTransform`，包含 int32 世界 base 和 local-to-base 的 float 矩阵。base 取世界平移的整数部分，矩阵保留线性部分和小数平移。光栅与 PTLAS 通过整数 `base - render_base` 消除大坐标，再转换为 float；不能从 float 世界矩阵反推高精度 base。
 * GigaVoxel：区块和 LOD 节点同样保存 `WorldBaseTransform`。持久 DrawItem 记录实例侧变换和实际 `chunk_header_index`，Renderer 以 `DrawItemId` 为行号维护普通 RDG current/previous buffer；光栅 binding 和 visibility payload 携带 DrawItemId，RT 编码保持不变。稳态只上传脏行，历史按行推进，re-snap 不产生变换上传，也不使用 bindless storage buffer。
 * RenderSpace：默认 256 m snap，主视图、阴影和 PTLAS 共用当前 render base。新增 RenderToNDC 等矩阵，GI 原有的 WorldToNDC 入口暂时保留。当前和上一帧的 Renderable 变换都用当前 render base 求 motion vector，re-snap 不重置 TAA；需要跨 origin 保存的位置按 origin delta 重定位。
 * PTLAS：re-snap 时全量重写 instance transform 和显式 AABB，使用既有 inplace update。集中更新需要单独记录 p99 和最慢帧，不能用平均帧时间掩盖。
-* GI 延后：HashGrid、WorldRadianceCache、屏幕/体积 probe 和其他持久 GI 世界坐标索引的迁移、重定位与精度增强不在这一轮。GI 暂时保留绝对 WorldPosition 和原 WorldToNDC 路径；光栅 decode 额外保存精确 RenderPosition 供 RenderSpace 路径使用。后续需要单独审计跨 re-snap 的缓存身份和混合版本行为。大坐标精度和远场辐射缓存的重设计在路线图第 4 条。
+* GI 延后（2026-12-06 更新：已完成，见下一节）：HashGrid、WorldRadianceCache 和屏幕 probe 已经迁到 RenderSpace，光栅 decode 保存的 `RenderPosition` 是 G-buffer 里唯一的位置通道。体积 probe 和其他留在世界空间的路径列在下一节。远场辐射缓存的重设计在路线图第 0 条。
+
+### GI 与表面直接光迁到 RenderSpace（2026-12-06）
+
+路线图 0a。GI 和表面漫反射直接光里保存、比较和寻址用的位置，现在都是当前帧 render space 里的位置。范围是漫反射 GI（屏幕 probe、世界缓存）、镜面间接光、世界缓存的键和调试视图、表面漫反射直接光。
+
+约定：
+
+* GI 和表面直接光读 `G_render_position`，相机用 `Camera.RenderPosition` 和 `Camera.RenderToNDC`，重投影用 `PrevC.RenderToNDC`。`PreviousCamera` 本来就表示在当前 render base 里，`Reprojection` 里没有大数，没有动。
+* 光源和光网格是世界数据，继续用世界坐标访问，写成 `RenderPosition + View.SnapPosition`。GI 命中点采样光、更新光的可见性记录、表面直接光的 RIS 三处都是这样。
+* 世界缓存的 tile 锚在世界坐标上。原点变化时缓存不重置，也不滚动。
+* 跨帧保存位置的 GI 状态只有屏幕 probe 缓存（`ScreenProbeCacheData`，每项一个 uint4）。新增 `View.PreviousSnapOffset`，是上一帧的 render 原点在当前 render space 里的位置，等于上一帧的 `SnapPosition` 减去当前的。原点变化的帧，`ReprojectCachedProbes` 把每个活着的项移动这个量并写回，同一帧里后面的读取者不再移动它。第一帧和上一帧无效时它是 0。
+
+键函数。`HashGrids_GetEntryKey` 接收 render 位置。设格边长是 `2^L` 米，L 可以为负：
+
+* `OriginCells = (RenderBase >> max(L,0)) << max(-L,0)` 是原点所在的世界格坐标，只有整数运算。
+* 原点在格内的余数是 `RenderBase & ((1 << max(L,0)) - 1)`，换算成格的分数后加到 `RenderPosition / CellSize` 上，再取整并加上 `OriginCells`。余数先加后取整，和留在相机附近，float 保得住格内的小数。
+
+`RenderBase` 为 0 时，它和原来的式子逐位相同。`RenderBase` 是 int3，到 ±2^31 米都精确。
+
+硬件光追的射线原点。`SetupRayDesc(RayIndex, OutRay, bOriginInRenderSpace)` 的默认行为不变：原点是世界坐标，减去 `SnapPosition`。GI 和表面直接光写出的原点已经在 render space 里，调用时传 true。`TraceVisibilityRays` 和 `TraceTransmittanceRays` 通过 UB 里的运行时标志带这个参数，预编译变体的数量没有变（viewer 188 个，macromc 189 个）。
+
+随之改动：
+
+* G-buffer 只保留一个位置通道 `G_render_position`，导出名是 `rdg:GBuffer RenderPosition`。`G_world_position`、导出 `rdg:GBuffer WorldPosition`，以及 `DrawStaticMeshes.hlsl` 和 `r_decode_visibility.cpp` 里对它的写入都删了。
+* `r.direct_lighting.use_visibility_world_position` 改名为 `r.direct_lighting.use_visibility_position`，默认值不变（开）。仓库里的 cfg、md、json、py 没有引用旧名字。
+
+仍在世界空间的路径：
+
+* 体积图元的直接光（`DirectLighting.hlsl` 末尾的一段，目前没有编译）和体积网格的直接光（用到相机的世界位置和网格的边界）。
+* `VolumeIndirectLighting.hlsl`：没有编译，C++ 里没有引用。
+* 降噪器、AO 和云：从深度恢复世界位置，双边权重用世界坐标。
+* `ReferencePathTracer`：用 `IntersectionMaterial.WorldPosition` 着色，snap 打开时跳过。
+* `VisualizeTracedRays.hlsl` 的调试转储：生产者加回 `SnapPosition`，导出仍是世界坐标。
+* `View.SnapPosition` 是 float。世界坐标超过 16,777 km 之后，光源和光网格的寻址精度开始下降。macromc 的世界规模碰不到这一条。
+
+验证，都是单次运行：
+
+* 键函数的 CPU 模拟，float32，每处 400,000 个命中点，随机点和整数平面两种分布，统计落进其他格或 tile 的比例：旧式子在 0 km 是 0.01%～0.07%，100 km 是 0.23%～1.15%，1,000 km 是 1.79%～8.76%，30,000 km 是 35%～48%；新式子在四处都不超过 0.002%。
+* 3d_viewer 默认设置，新构建对旧键的抓取：entry 相同的命中占 91.8%～92.3%（静止、平移、跳转），任意两次运行之间的差也是这个水平。
+* 3d_viewer 冻结种子，1 m 格子，原点 (0,0,0) 对 (0,3,3)：entry 相同的 tile 占 98.85% / 98.77%（3,486 / 3,489 个，全在第 0 档）。
+* 3d_viewer，太阳场景放在 x≈z=6398，256 m 格子，相机每帧跨过格子的边界，原点每帧变 256 m。从第 10 对帧起，两帧都活着的缓存项里有 95.1% 恰好移动了原点的变化量（逐帧 94.1%～95.7%），4.9% 是这一帧重写的，没有不变的。格内做同样抖动的对照里，重写的占 5.7%，其余不变。GI 的帧间变化（均值 1.25）是 0.054，对照是 0.053。
+* 表面直接光，3d_viewer 的光照房间，照明的种子全部冻结（同一设置启动两次，估计值纹理逐位相同），原点 (0,0,0) 对 (0,3,3)。用 G-buffer 的位置时，98.3% 的像素差在 0.1% 以内，1.45% 差过 20%，几乎都在发光板自己身上：着色点落在发光体上，位置的舍入决定结果。从深度恢复位置时是 99.93% 和 0.04%。
+* macromc 出生点，约 6 km。同一构建两次运行，entry 相同的 tile 占 86%～88%，命中占 83%～84%（俯视）和 72%（远望）。旧键的抓取里有 92%～94% 的 tile 出现在新抓取里。每帧新 tile 25～36 个，没有 tile 的命中不超过 0.01%。
+* macromc 在 2,000 km 处，山地，海拔 995 m。snap 开时 GI 的时间标准差除以均值是 5.7%，帧间变化 5.7%，缓存项位置的典型大小是 150 m（render space）。snap 关时是 5.9%、6.7%，位置是 2×10^6 m。GI 在这个距离上两个设置的全局统计量接近；这个场景是大面积的平坦沙地，对细档缓存的误差不敏感，键的精度看键函数的模拟和冻结种子那两项。最终颜色的帧间变化是 0.16 对 0.70（8 bit 单位），差在哪里没有查。
+* 最终构建的七次 app 运行（viewer 三次，macromc 四次）和今天的 viewer 运行，日志里没有 `[Error]`。
+
+未解释和没有做完的：
+
+* macromc 出生点的命中和旧抓取的重合率是 55%～64%，低于同构建两次运行的 72%～84%；tile 的重合率没有这个问题。候选原因是旧抓取时 tile 的寿命是 30 帧，重要度采样的历史不同，加上种子没有冻结。没有验证。
+* 2,000 km 那次运行在 `mc quit` 之后 60 s 内没有退出，被脚本结束了进程。同一天出生点的运行 3.1 s 退出。原因没有查。
+* 原点附近的对照和 macromc 上 16 m 格子的原点变化检查还没有数据。前者在 (0, 0) 的那次运行赶上 GPU 被其他任务占满（`step_frames` 60 s 没有返回，随后一次 `Failed to wait for fence`）。后者的第一次运行没有把格子设成 16 m，原点其实没有变。原点变化本身已经在 viewer 上验过，见上面。
+
+脚本在 `%TEMP%`：`mi_gi_rs_key_emul.py`（键的模拟）、`mi_gi_rs_final.py`（回归抓取的对比）、`mi_gi_rs_resnap_viewer.py`（原点变化）、`mi_gi_rs_di_ab.py`（表面直接光）、`mi_gi_rs_far.py`（远处的 snap 开关）、`mi_gi_rs_resnap.py`（macromc 上的原点变化）、`mi_gi_rs_exit.py`（退出时间）。上面没有数据的三项用 `mi_gi_rs_chain_c.py` 重跑，它等到 GPU 空闲后依次运行。数据在 `%TEMP%\zcode_scratch\hashgrid\gi_rs\final\`。
+
+### GI 命中点的太阳改走阴影贴图（2026-12-06）
+
+路线图 0c。GI 命中点（屏幕 probe 的更新射线和镜面反射的次级射线的落点）的光采样里不再有平行光。表面命中点的太阳单独算一项，过级联阴影贴图，加进命中点的辐射。其他光（环境光、网格灯）照旧走 RIS。开关是 `r.diffuse_indirect_lighting.sun_through_shadow_maps`（默认开），关掉后回到原来的做法。
+
+生效条件与表面的阴影贴图通路相同（`IsSunThroughShadowMaps`）：`r.sun_shadow.enable` 开、`r.direct_lighting.enable_sun_sampling` 关、`r.draw_registry.enable` 开，级联贴图就绪，平行光启用。条件不成立时太阳仍是 RIS 的候选，行为与改动前相同。
+
+计算：
+
+* 每个表面命中点取太阳圆盘上的一个方向（`SunShadow_SampleDiskDirection`，表面通路和这里共用）。可见性用命中点专用的 light march（`SunShadow_LightMarchVisibility`，在 `SharedSunShadow.hlsl`）：沿这个方向取 8 个采样点，步长取「当前级的 8 个纹素」和「已走距离的 2 倍」里较大的一个，第一个采样点落在第一步之内随机抖动。每个采样点取包含它的最细一级就绪的贴图，做一次带偏置的深度比较，任一采样点被挡就判影并提前结束。采样点离开当前级时换到包含它的最细一级。结果是 0 或 1，由世界缓存的累积和降噪平均。太阳不再占光追射线。
+* 这是蒙特卡洛近似。盖住命中点所在那一列的遮挡物在第一个采样点就判出来；落在两个采样点之间的遮挡物，按采样点落进它后面的概率被判出来，这是偏差的来源。
+* 主视角表面的阴影计算没有改，仍是 `SunShadow_MarchVisibility`（逐纹素，单级最多 48 步）。
+* 太阳辐射 = `Irradiance × NoL × 可见性 × BRDF`，BRDF 与光采样的样本用同一个 `EvaluateCachedMaterialBRDF_ColorOnly`。逐着色点存 FP16x4（`RWShadePointSunRadianceBuffer`），在 `ResolveUpdateRayHitsDirectLightingFromTraceResult` 里与光线贡献相加，再写进世界缓存的格子和旁路射线的辐射。
+* 体积命中点不变。
+* 表面通路只对离相机 128 m 以外的接收点用阴影贴图（`CameraNearDistance` 以内用光追）。命中点没有这个区分，所有距离都走贴图。
+
+随之改动：
+
+* `r_sun_shadow_lighting.h/.cpp`：`IsSunThroughShadowMaps`、`FillSunShadowQueryUniformBuffer`。`Render_SunShadowLighting` 开头的几个提前返回合并成一个判断，条件没有变。
+* `DiffuseIndirectLightingParams` 多了 `SunShadow_UB`、`SunShadowDepthArray`、`SunShadowLevels`、`RWSunShadowStats`、`RWShadePointSunRadianceBuffer`。`DiffuseIndirectLightingUB` 多了 `SunThroughShadowMaps`、`SunMarchSteps`、`SunMarchStepTexels`、`SunMarchStepGrowth`，后三个对应 `r.diffuse_indirect_lighting.sun_march_steps`（8）、`.sun_march_step_texels`（8）、`.sun_march_step_growth`（2）。两个调用点（屏幕 probe 的更新射线、镜面的次级命中）各有一份每帧清零的计数器，名字是 `DiffuseIndirectSunShadowStats` 和 `SecondaryHitSunShadowStats`，布局同表面通路的 `SunShadowStats`，可以按名字导出。其中 `TOTAL_STEPS` 是全部 march 的采样点数，`MAP_HIT` 是判影的 march 数。
+* 世界缓存的调试视图（`VisualizeWorldCache.hlsl`）里，命中点的样本也加上这一项。
+
+验证。下面的数字每个都来自一次运行，机器上有别的负载。3d_viewer 的场景都建在阴影脚本的「地面」上。这个资产是一个没顶的方槽：box 资源是厚壁盒，顶面只有一圈边框，相机看到的地面在 y = −0.94，GI 射线会打到内壁。
+
+* 表面回归：种子全部冻结，`sun_direct`、`sun_shadow_visibility`、`diffuse_direct` 与改动前的构建逐位相同（只有方槽、太阳、太阳加小灯三个场景）。
+* 表面的贴图对光追（`r.sun_shadow.debug_map_near` 加 `debug_dual_rt`，同一帧）：178 万个表面像素里贴图判影 138,221 个，光追判影 137,933 个，两者不一致 747 + 459 个（0.07%）。贴图查询本身在方槽场景里与光追一致。
+* GI 能量：32 帧自由运行的亮像素平均亮度，旧通路是同一构建把开关关掉。分段比值是上中下三段和左中右三段的 GI 均值之比。
+
+  | 场景 | 旧通路 | light march | 分段比值 | 时间噪声（旧 / 新） |
+  | --- | --- | --- | --- | --- |
+  | 只有方槽 | 1.17505 | 1.17534 | 0.9997～1.0007 | 2.24% / 2.24% |
+  | 太阳 | 1.24396 | 1.24481 | 0.9991～1.0028 | 2.39% / 2.37% |
+  | 太阳 + 小灯 | 1.38568 | 1.38616 | 0.9988～1.0008 | 3.07% / 3.07% |
+  | 小灯放大 4 倍 | 1.41831 | 1.41875 | 0.9994～1.0013 | 3.25% / 3.23% |
+  | 方块阴影里放灯 | 1.41586 | 1.41571 | 0.9994～1.0003 | 3.15% / 3.14% |
+
+* 小灯：灯贡献最大的 1% 像素（按 GI 的增量选）上，太阳加小灯的场景 GI 旧 5.104、新 5.098，时间噪声 2.29% 对 2.28%；灯放大 4 倍时是 5.107 对 5.104、2.26% 对 2.31%。两条通路在灯旁没有量得出差别。
+* 计数器：太阳场景的一帧里有 88.7 万条射线、3.46 万个命中，light march 共 161,535 步，判影 1,848 次，169 次没有落在任何一级里（判受光）。
+* 冻结种子的单帧：太阳场景 GI 均值 1.18673 对 1.18676，逐像素比值的 1% 和 99% 分位是 0.982 和 1.015。冻结种子下每个命中点每帧抽到同一组随机数，单个表面会偏离均值，能量对比以自由运行为准。
+* 验证层在太阳场景上启动两次，日志没有 `[Error]`，验证消息只有原有的三类（`VUID-VkRayTracingPipelineCreateInfoKHR-layout-07990`、`VkDescriptorSetAllocateInfo-descriptorCount`、天空 LUT 的 `Undefined-Value-StorageImage-FormatMismatch-ImageView`）。ctest 27/27。
+
+macromc，一次性世界：
+
+* 出生点（平原）：32 帧均值 0.44898 对 0.44765（高 0.3%，在单次运行的精度边缘），时间噪声都是 4.39%，日志没有 `[Error]`。每帧 light march 968,668 步、判影 24,448 次，没有用满步数的。改之前命中点走 48 步的 `SunShadow_MarchVisibility`，每帧 569 万步、判影 24,359 次，步数降到 17%。这一组录制时只等了 chunk 的四个队列为空，LFC 细化队列的状态没有记录。之后在出生点上另看了一次：`wait_settled` 报完成时 LFC 队列在 3,000～4,000，4 秒内还有 2.7% 的像素位置在变，所以这一组也是在细化没完成时录的。
+* 山地机位：站在 (−9 km, 220.2 km) 的山体上，yaw 200、pitch 8，画面是一排雪峰加近处的岩坡，太阳高度 20.5°。等 chunk 侧的待办清零、raster 和光追要的 LFC 节点全部解析、LFC 的生成任务数归零、raster 节点数不再变之后录（这时 G-buffer 的位置在 2 m 阈值下只有 0.15% 的像素随 TAA 抖动变化，LFC 的细化队列仍停在 4,096）。两种设置交替录了 6 轮，各 192 帧。
+  * GI 亮像素均值：光追 0.28335，贴图 0.28671，比值 1.0119。各轮的整幅均值贴图 0.2062～0.2065，光追 0.2038～0.2040。时间噪声光追 7.91%，贴图 7.63%。
+  * 按行：画面上部（0～540 行，远山和天空）比值 1.015～1.032，下部近处地面（630 行以下）0.993～1.008。贴图比光追亮超过 3σ 的像素占 31.9%，暗的占 1.4%。
+  * 每帧 light march 59 万～63 万步，判影 11.4 万～12.2 万次。
+  * 对照，各自和同一次运行里的光追比：
+
+    | 设置 | 贴图 / 光追 | 轮数 |
+    | --- | --- | --- |
+    | 默认（深度偏置 2.0，8 步） | 1.0119 | 6 |
+    | march 加密到 32 步、增长系数 1.25 | 1.0110 | 2 |
+    | `r.sun_shadow.depth_bias_scale` 1.0 | 1.0084 | 2 |
+    | `r.sun_shadow.depth_bias_scale` 0.5 | 约 1.0067 | 1 |
+
+    光追那一边在四组里是 0.2832～0.2837，不随偏置变。
+
+解释（推断）：命中点离相机几公里时落在粗的级里，纹素是米级的。深度偏置按纹素缩放，山脊背后偏置深度以内的一段会漏光；纹素尺度以下的细阴影同样丢掉。对照的结果和这个解释相符：加密 march 没有改变比值，偏置缩小到一半和四分之一时，多出来的部分从 1.2% 降到 0.8% 和 0.7%。
+
+未解决：
+
+* 山地里贴图通路的 GI 比光追高约 1.2%，画面上有远山的部分高 2%～3%。一半左右可以用更小的深度偏置收回：命中点的查询现在和表面通路共用 `r.sun_shadow.depth_bias_scale`（2.0），可以给它单独一个系数。偏置 1.0 时暗于光追的像素没有增加（1.4% 对 1.4%），但只在这一个机位量过，其他地形上会不会出阴影痤疮没有查。剩下的一半要靠更细的远处级。需要你定。
+* 长距离传送之后，LFC 的细化队列长时间停在 4,000 个单元上下（接近上限），`mi_fence_visual.py` 的 `wait_settled` 不看这个队列。这次用的等待办法见下面的脚本。传送之后主线程会忙几秒到几分钟，这期间 RPC 不应答。
+* 之前记在这里的「2,000 km 的山地」数据已经删掉。那个位置在宏观地形的域（以原点为中心的 500 km 见方）之外，是平地，传送后也没有等流送。
+* 帧时间没有量，机器上有别的 GPU 负载。
+* 只开灯、关掉平行光的时候 GI 和直接光都是 0（`light`、`light4`、`shadow_light_only` 三个场景）。`r_sky.cpp` 按平行光的开关决定是否渲染，没有再往下查。按分量相加核对 GI 的办法没有做成。
+
+脚本在 `%TEMP%`：`mi_0c_capture.py`（viewer 抓取，场景定义在里面）、`mi_0c_mc8_surface.py`（表面回归）、`mi_0c_mc8_free.py`（自由运行的对比）、`mi_0c_mc8_light.py`（小灯旁）、`mi_0c_compare.py`（冻结帧和自由运行的对比）、`mi_0c_mapnear.py` 和 `mi_0c_mapnear_analyze.py`（表面的贴图对光追）、`mi_0c_val_scene.py`（验证层）、`mi_0c_mc.py`（macromc 出生点）、`mi_mc_hold.py`（常驻的 macromc 实例，不用的时候要挂起，否则占 GPU）、`mi_mc_iv.py`（传送、转向、拍图、判断流送是否停稳）、`mi_mc_settle.py`（流送状态的读法）、`mi_mc_ab_live.py`（两种设置交替录制并比较）。`mi_0c_mc_far.py` 的数据已作废；`mi_0c_mc_levels.py` 和 `mi_0c_mc_march.py` 是级参数和表面通路 march 的 CPU 模拟，仍然适用。数据在 `%TEMP%\zcode_scratch\hashgrid\sun0c\`。
+
+### GI 命中点着色迁到共享入口（2026-12-06）
+
+`DiffuseIndirectLighting.hlsl` 里命中点的着色分四层。第一层由各批射线自己做（屏幕历史重投影）。后三层是三个共享核：`SampleLightRaysForUpdateRayHits`（光采样、命中点的太阳、分配世界缓存的格子），`ResolveUpdateRayHitsDirectLightingFromTraceResult`（可见性的结果写进世界缓存和旁路射线），`ResolveProbeUpdateRayRadianceFromCells`（从世界缓存取辐射）。迁移前只有镜面走 `Render_ShadeSecondaryHitsWithDirectLighting` 和 `Render_ResolveSecondaryHitsFromWorldCache`，屏幕 probe 的更新射线在 `Render_UpdateDiffuseIndirectLighting` 里内联派发同样三个核。现在两批射线都走这两个函数。
+
+迁移时查出两处缺陷：
+
+* `Render_ShadeSecondaryHitsWithDirectLighting` 在派发前清空 `hit_shading_point_allocator`（eab6f01 起）。镜面第一层排进列表的命中点全被作废，后三层没有处理过一个镜面命中（`SecondaryHitSunShadowStats` 全零），屏幕历史解决不了的反射落点一直是黑的。镜面的第一层还在一个从没清过的缓冲区上做 `InterlockedAdd`（`RDGBuffer::Create` 不清零内存）。
+* `FillSecondaryHitResolveParameters` 没有绑 `EnvironmentMap`。把三个核编译成 SPIR-V、列出它们引用的资源之后，两个参数结构的差异里只有这一项被读到。光采样把环境光当作候选之一（`LightGridSampling.hlsl` 的 `EvaluateEnvironmentMap`），贴图为空时读到 0，三个场景的 GI 因此低 0.7%～1.1%。验证层不报，未绑定的资源是空描述符。
+
+改动：
+
+* `SecondaryHitRayBatch` 多了 `sample_seed`（命中点光采样的种子，拥有者决定冻结还是跟帧）和 `sun_shadow_stats_name`。
+* `SecondaryHitResolveScratch::Allocate` 在分配时清两个分配器。共享函数不清着色点列表，只清光线分配器。
+* 主通路填完整的 batch；它的参数结构里命中点专用的十个资源置空，只留着色点列表和两个分配器；太阳阴影的槽只设 uniform buffer 和标志。然后调两个共享函数，`Render_FinishDiffuseIndirectLighting` 开头调世界缓存那一个。`shading_point_command` 删掉，三个核都按着色点数派发。
+* 共享绑定函数绑上环境贴图，种子和统计名取自 batch。
+* 镜面给 batch 设种子（跟帧）。
+* `VolumeIndirectLighting.hlsl` 里三个核的旧拷贝没有动，这个分支以后可能移除。
+
+验证。每个数字来自一次运行，机器上有别的负载。3d_viewer 的三个场景同上一节。
+
+* 主通路单独看（镜面的两个调用静音时）：
+  * `sun`、`sun_light` 冻结种子的 GI 与迁移前逐位相同。
+  * 自由运行 32 帧的亮像素均值比（迁移后 / 迁移前）：只有方槽 0.9996，太阳 1.0001，太阳加小灯 1.0007。缺环境贴图时是 0.9926 / 0.9890 / 0.9911。
+  * 只有方槽的冻结帧不作为判据。这一帧在同一个二进制的两次启动之间就有 84% 的像素不同。远处沿口的 25 行，均值在同一个二进制的两次启动间稳定（2.034 和 2.042），迁移前后不同（3.05 对 2.04），只在种子冻结时出现；自由运行下这几行是 0.9988。自由运行重复录制同一个二进制：两次之间超过 3σ 的像素 22 个，第三次 75,804 个，均值比 0.9999～1.0001。迁移前后是 46,160～81,907 个，均值比 0.9995～0.9997。原因没有查，按「正常运行里没有偏差」停下。
+* 镜面恢复后：
+  * `SecondaryHitSunShadowStats` 不再是零。太阳场景的一帧里 142,294 步、判影 941 次，太阳加小灯 125,814 步、248 次；主通路同帧是 159,839 和 93,125 步。
+  * 镜面辐射的均值 0.00864 → 0.00903、0.00797 → 0.00831（各约 +4.5%，单帧）。屏幕历史解决不了的落点从黑变成单样本的直接光照加世界缓存，方块右侧在原始的镜面辐射纹理里有看得出的噪点。最终颜色的亮度比是 1.00005 和 1.00002。
+  * 验证层在太阳场景启动两次，消息只有原有的三类，日志没有 `[Error]`。
+* ctest 26/27，失败的是 `core_task` 的 `TaskExceptionHandling`（见「其他」里记录的竞态）。`renderer_giga_voxel_partition`、`_coverage`、`_bounds_tree` 通过。
+* macromc 出生点，一次性世界：贴图通路的 GI 均值 0.44930，光追通路 0.44720，时间噪声 3.87% 对 3.84%。录的最后一帧里 light march 主通路 973,421 步、镜面 0 步（判影 0 次）。日志的 `[Error]` 和 `[Fatal]` 共 0 条。这一组同样录在 LFC 细化完成之前，帧时间没有量。镜面那一批的计数在 macromc 里是零：出生点的画面里镜面辐射纹理的 alpha（追迹部分的权重）逐像素为 0，没有可追的反射（推断：这些材质的粗糙度不低于 `probe_min_roughness`，没有去读材质确认）。
+
+未解决：
+
+* 镜面命中点的着色是第一次真正执行。它的噪点水平和对帧时间的影响没有量；原始镜面辐射纹理里方块旁的噪点经时间累积后是什么样，只看了缩小的整帧图。
+* `lfc_payload_bounds_dirty_` 是资产上的一个标志，`RebuildVisibleAABB` 里第一个更新的实例把它清掉。一个资产挂多个实例时（头文件写明支持 1:N），其余实例的 `world_aabb_` 会停在旧值，直到自己的变换变脏。仓库里现在每个实例各有一个资产（macromc 的每个 shell 一个，3d_viewer 的两处各一个），所以没有触发。
 
 ### 其他
+
 * 待讨论：VC/TFC 共存、LOD 选择、renderer streaming 和 MacroMC 命令契约。
 * 待做：方块编辑的后续（子块级渲染更新、被编辑区块的 LOD 重新归并，见上面的「方块放置和破坏」）；VC 区块光栅迁移到 mesh shader（大规模 GPU-driven culling 的前置）；动态天空盒渲染。
 * 未解决（2026-12-04 发现，没有改）：`core_task` 测试有竞态。`mi/core/task.cpp` 的 `Task::Execute` 先 `promise_.set_value()` 再写 `state_ = kFinished`，测试在 `WaitForTask` 之后读状态会读到 `kRunning`。`TaskExceptionHandling`、`CancellationTokenCooperative`、`TaskPriority` 都出现过；一次会话末尾统计的 33 次运行里失败 3 次，成簇出现。把状态写入挪到 `set_value()` 之前可以消除这个窗口。

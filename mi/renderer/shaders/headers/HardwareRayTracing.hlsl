@@ -37,11 +37,15 @@
 //   - ORIGIN_IN_RENDER_SPACE: The input world-origin buffer is already snap-relative
 //   - USE_RAY_TMAX_BUFFER: If defined, use custom ray TMax from buffer, otherwise use camera far plane
 //
+// bOriginInRenderSpace: the origins of the traced batch are already relative to the render origin.
+// The shaders that trace batches of both kinds carry it in a uniform. It has no effect on the
+// variants with ORIGIN_IN_RENDER_SPACE, whose origins are always in the render space.
+//
 
 #include "HybridTracing.hlsl"
 #include "Packing.hlsl"
 
-void SetupRayDesc(uint RayIndex, out RayDesc OutRay)
+void SetupRayDesc(uint RayIndex, out RayDesc OutRay, bool bOriginInRenderSpace = false)
 {
     OutRay = (RayDesc)0;
     
@@ -51,9 +55,12 @@ void SetupRayDesc(uint RayIndex, out RayDesc OutRay)
 #ifndef USE_SCREEN_COORDS
     // Ray origin in world space from buffer
     OutRay.Origin = RayToTraceOriginBuffer[RayIndex];
-#ifndef ORIGIN_IN_RENDER_SPACE
-    OutRay.Origin -= View.SnapPosition;
+#ifdef ORIGIN_IN_RENDER_SPACE
+    const bool bRenderSpaceOrigin = true;
+#else
+    const bool bRenderSpaceOrigin = bOriginInRenderSpace;
 #endif
+    if(!bRenderSpaceOrigin) OutRay.Origin -= View.SnapPosition;
 #else
     // Ray origin recovered from screen coordinates and depth buffer.
     // RecoverOffsetedWorldPositionFromScreenPixel is preferred here over OffsetRayOrigin (RTG Ch.6)

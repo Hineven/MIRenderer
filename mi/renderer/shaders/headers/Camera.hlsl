@@ -157,15 +157,17 @@ float2 GetPixelWorldSize(CameraParameters C, float LinearDepth)
     return C.FilmPixelWorldSize * LinearDepth;
 }
 
-// Offset a world position along the geometry normal while limiting the offset
-// to a fraction of the pixel footprint in world space.
+// Offset a position along the geometry normal while limiting the offset
+// to a fraction of the pixel footprint in world space. The offset depends on the depth and the
+// normal only: Position may be given in the world or in the render space, and comes back in the
+// same space.
 float3 OffsetWorldPositionFromScreenPixel(
     CameraParameters C,
     uint2 PixelCoords,
     float LinearDepth,
     float3 GeometryNormal,
     float MaxPixelOffsetFraction,
-    float3 WorldPosition)
+    float3 Position)
 {
     float MaxOffsetLength = LinearDepth * 2e-4f;
     float2 PixelSize = GetPixelWorldSize(C, LinearDepth);
@@ -174,7 +176,7 @@ float3 OffsetWorldPositionFromScreenPixel(
     float MaxX = MaxPixelOffsetFraction * PixelSize.x / max(ProjectionX, 1e-4f);
     float MaxY = MaxPixelOffsetFraction * PixelSize.y / max(ProjectionY, 1e-4f);
     float OffsetLength = min(MaxOffsetLength, min(MaxX, MaxY));
-    return WorldPosition + OffsetLength * GeometryNormal;
+    return Position + OffsetLength * GeometryNormal;
 }
 
 // Recover a world position from a screen pixel and apply the same adaptive offset.

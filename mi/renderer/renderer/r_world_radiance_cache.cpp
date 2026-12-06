@@ -27,14 +27,92 @@
 
 MI_NAMESPACE_BEGIN
 
+CVar<bool> CVar_DebugWorldCacheTileStats(
+    "r.debug.world_cache.tile_stats",
+    "Keep the level and the features of each tile of the world radiance cache, and count the "
+    "allocations, the losses and the re-insertions of its tiles per level. For the world cache "
+    "debug view (r.debug.view_mode 2): its tile statistics need it. Off: the shader variants and "
+    "the buffers of the statistics do not exist. Turning it on starts the cache over.",
+    false
+);
+
+CVar<bool> CVar_WorldCacheSixFaceDirection(
+    "r.world_cache.six_face_direction",
+    "Key the entries of the world radiance cache by the dominant axis of the direction and the "
+    "sign of that component (six faces). Off: by 27 direction bins. Every entry changes with it: "
+    "turning it on or off starts the cache over.",
+    true
+);
+
+CVar<bool> CVar_WorldCacheDirectionWithNormal(
+    "r.world_cache.direction_with_normal",
+    "Turn the direction that selects the entry of the world radiance cache halfway towards the "
+    "geometry normal of the surface that the ray hit, before it is quantized. Off: the view "
+    "direction alone. Every entry changes with it: turning it on or off starts the cache over.",
+    true
+);
+
+// The zones: near tiles are the levels below 32 m, mid tiles the levels below the far field, far
+// tiles the rest. A tile that no hit reads for its life span is freed.
+CVar<int> CVar_WorldCacheNearTileLifeSpan(
+    "r.world_cache.near_tile_life_span",
+    "The frames a near tile of the world radiance cache (closer than 32 m) lives without being "
+    "read by a hit.",
+    30
+);
+
+CVar<int> CVar_WorldCacheMidTileLifeSpan(
+    "r.world_cache.mid_tile_life_span",
+    "The frames a mid tile of the world radiance cache (32 m to the far field) lives without being "
+    "read by a hit.",
+    600
+);
+
+CVar<int> CVar_WorldCacheFarTileLifeSpan(
+    "r.world_cache.far_tile_life_span",
+    "The frames a far tile of the world radiance cache (from 512 m) lives without being read by a "
+    "hit.",
+    600
+);
+
+CVar<int> CVar_WorldCacheMidTileBudget(
+    "r.world_cache.mid_tile_budget",
+    "The most mid tiles the world radiance cache keeps. Above it, the oldest mid tiles are freed at "
+    "the start of each frame. 0: no limit.",
+    24576
+);
+
+CVar<int> CVar_WorldCacheFarTileBudget(
+    "r.world_cache.far_tile_budget",
+    "The most far tiles the world radiance cache keeps. Above it, the oldest far tiles are freed at "
+    "the start of each frame. 0: no limit.",
+    16384
+);
+
+void AddHashGridCacheShaderMacros (RDGShaderInitializationInfo & ini) {
+    if (CVar_DebugWorldCacheTileStats.Get()) ini.optional_macros.push_back(kHashGridTileInfoMacro);
+    if (!CVar_WorldCacheSixFaceDirection.Get()) ini.optional_macros.push_back(kHashGrid27DirectionBinsMacro);
+    if (!CVar_WorldCacheDirectionWithNormal.Get()) ini.optional_macros.push_back(kHashGridDirectionWithoutNormalMacro);
+}
+
 bool HashGridPersistentData::MakeSureExists(
     [[maybe_unused]] RendererView *view, RenderGraphBuilder &builder) {
     const uint32_t max_num_tiles = kHashGridMaxNumTiles;
     // const uint32_t num_buckets = kHashGridMaxNumBuckets;
     // const uint32_t num_elements_per_bucket = kHashGridNumElementsPerBucket;
     bool flag = false;
+    // The entries were created with one direction key: another one gives every entry another hash
+    if (six_face_direction != CVar_WorldCacheSixFaceDirection.Get()) {
+        six_face_direction = CVar_WorldCacheSixFaceDirection.Get();
+        flag = true;
+    }
+    if (direction_with_normal != CVar_WorldCacheDirectionWithNormal.Get()) {
+        direction_with_normal = CVar_WorldCacheDirectionWithNormal.Get();
+        flag = true;
+    }
     if (!free_tile_count) {
         free_tile_count = builder.CreateBuffer<uint32_t>();
+        free_tile_count->SetName("HashGrid Free Tile Count");
         free_tile_count->SetExport();
         flag = true;
     }
@@ -51,6 +129,23 @@ bool HashGridPersistentData::MakeSureExists(
     if (!tile_bucket_hash_buffer) {
         tile_bucket_hash_buffer = builder.CreateBuffer<uint32_t>(max_num_tiles);
         tile_bucket_hash_buffer->SetExport();
+        flag = true;
+    }
+    if (!tile_level_buffer) {
+        tile_level_buffer = builder.CreateBuffer<uint32_t>(max_num_tiles);
+        tile_level_buffer->SetName("HashGrid Tile Level");
+        tile_level_buffer->SetExport();
+        flag = true;
+    }
+    if (!CVar_DebugWorldCacheTileStats.Get()) {
+        tile_info_buffer = nullptr;
+    } else if (!tile_info_buffer) {
+        // Created: the tiles allocated before carry no information, so the cache starts over.
+        // It lives for more than one frame, like the buffers above it, so the pool must not
+        // hand its memory to the transient resources of the following frames.
+        tile_info_buffer = builder.CreateBuffer<glm::uvec2>(max_num_tiles);
+        tile_info_buffer->SetName("HashGrid Tile Info");
+        tile_info_buffer->SetExport();
         flag = true;
     }
     // Fp16x4 packed
@@ -142,11 +237,29 @@ void WorldRadianceCacheData::Allocate(RenderGraphBuilder & builder) {
 
     bucket_hash_buffer = builder.CreateBuffer<uint32_t>(num_buckets * num_elements_per_bucket);
     bucket_tile_index_buffer = builder.CreateBuffer<uint32_t>(num_buckets * num_elements_per_bucket);
+    // The counts are named so that they can be exported ("rdg:HashGrid ...") when the cache is inspected.
     update_tile_count_buffer = builder.CreateBuffer<uint32_t>();
+    update_tile_count_buffer->SetName("HashGrid Update Tile Count");
     update_tile_list_buffer = builder.CreateBuffer<uint32_t>(max_num_tiles);
     active_tile_count_before_allocation_buffer = builder.CreateBuffer<uint32_t>();
     active_tile_count = builder.CreateBuffer<uint32_t>();
+    active_tile_count->SetName("HashGrid Active Tile Count");
     active_tile_list_buffer = builder.CreateBuffer<uint32_t>(max_num_tiles);
+    // The ages of the tiles of the previous frame, per zone and per HASHGRIDS_AGE_BIN frames, and
+    // the age up to which each zone keeps its tiles. Cleared and written at the start of every
+    // frame. Named so that they can be exported.
+    tile_age_histogram = builder.CreateBuffer<uint32_t>(HASHGRIDS_NUM_ZONES * HASHGRIDS_AGE_BINS);
+    tile_age_histogram->SetName("HashGrid Tile Age Histogram");
+    tile_evict_age = builder.CreateBuffer<uint32_t>(4);
+    tile_evict_age->SetName("HashGrid Tile Evict Age");
+    // The counters of the tiles. Cleared at the start of every frame.
+    if (CVar_DebugWorldCacheTileStats.Get()) {
+        tile_event_buffer = builder.CreateBuffer<uint32_t>(kHashGridTileEventCount);
+        tile_event_buffer->SetName("HashGrid Tile Events");
+        tile_event_buffer->SetExport();
+    } else {
+        tile_event_buffer = nullptr;
+    }
 }
 
 IMPLEMENT_SHADER_PARAMETERS(HashGridCommonParameters)
@@ -190,6 +303,32 @@ namespace WorldRadianceCacheShaders {
     };
 
     IMPLEMENT_RDG_COMPUTE_SHADER_SHADER_SHARED_PARAMETER(ReInsertHashGridTilesShader, "mi/renderer/shaders/HashGridWorldCache.hlsl", "ReInsertHashGridTiles")
+
+    class CountHashGridTileAgesShader : public RDGShader {
+    public:
+        RDG_SHADER_USE_PARAMETERS(HashGridCommonParameters)
+        DECLARE_SHADER()
+        static std::vector<std::string> GetShaderDefaultMacros () {
+            return {
+                "WAVE_SIZE=" + std::to_string(RHI::Get().GetDeviceProperties().wave_size)
+            };
+        }
+    };
+
+    IMPLEMENT_RDG_COMPUTE_SHADER_SHADER_SHARED_PARAMETER(CountHashGridTileAgesShader, "mi/renderer/shaders/HashGridWorldCache.hlsl", "CountHashGridTileAges")
+
+    class PickHashGridTileEvictAgesShader : public RDGShader {
+    public:
+        RDG_SHADER_USE_PARAMETERS(HashGridCommonParameters)
+        DECLARE_SHADER()
+        static std::vector<std::string> GetShaderDefaultMacros () {
+            return {
+                "WAVE_SIZE=" + std::to_string(RHI::Get().GetDeviceProperties().wave_size)
+            };
+        }
+    };
+
+    IMPLEMENT_RDG_COMPUTE_SHADER_SHADER_SHARED_PARAMETER(PickHashGridTileEvictAgesShader, "mi/renderer/shaders/HashGridWorldCache.hlsl", "PickHashGridTileEvictAges")
 
     class PrepareDispatchCommandForClearNewHashGridTileCellsShader : public RDGShader {
     public:
@@ -272,10 +411,30 @@ void Renderer::Render_PrepareHashGridCache(RendererView *view, RenderGraphBuilde
     {
         auto shader = lib.GetShader<ClearCountersShader>();
         Helpers::AddComputePass(builder, shader, params);
+        // The counters of the frame: the re-insertion below is the first to count into them.
+        if (view->world_cache_->tile_event_buffer) {
+            Helpers::Clear(builder, view->world_cache_->tile_event_buffer.Raw());
+        }
+    }
+    {
+        // The ages of the tiles of the previous frame, and the age up to which each zone keeps
+        // its tiles: its life span, or less when the zone is over its budget.
+        Helpers::Clear(builder, view->world_cache_->tile_age_histogram.Raw());
+        auto cmd = Helpers::SpawnDispatchIndirectCommand1D(builder, persistent->active_tile_count.Raw(), max_num_tiles, wave_size);
+        Helpers::AddComputeIndirectPass(builder, lib.GetShader<CountHashGridTileAgesShader>(), params, cmd.Raw());
+        Helpers::AddComputePass(builder, lib.GetShader<PickHashGridTileEvictAgesShader>(), params, 1);
     }
     {
         Helpers::Clear(builder, view->world_cache_->bucket_hash_buffer.Raw());
-        auto shader = lib.GetShader<ReInsertHashGridTilesShader>();
+        // The variant that counts the events of the tiles is built only while the statistics are on.
+        auto shader = [&]() {
+            if (CVar_DebugWorldCacheTileStats.Get()) {
+                auto ini = RDGShaderInitializationInfo {};
+                ini.optional_macros.push_back(kHashGridTileInfoMacro);
+                return lib.GetShader<ReInsertHashGridTilesShader>(ini);
+            }
+            return lib.GetShader<ReInsertHashGridTilesShader>();
+        }();
         auto cmd = Helpers::SpawnDispatchIndirectCommand1D(builder, persistent->active_tile_count.Raw(), max_num_tiles, wave_size);
         Helpers::AddComputeIndirectPass(builder, shader, params, cmd.Raw());
     }

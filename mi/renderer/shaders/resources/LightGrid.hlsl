@@ -48,7 +48,7 @@ struct DirectLightingUB {
     uint FrameIndex;
     float ShadowRayTMax;
     float ShadowRayLengthMultiplier;
-    uint UseVisibilityWorldPosition;
+    uint UseVisibilityPosition;
     uint EnableSunSampling;
     uint3 Padding;
 };

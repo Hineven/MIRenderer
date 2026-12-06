@@ -18,7 +18,9 @@
 
 struct TraceTransmittanceRaysUB {
     uint Seed;
-    uint3 Padding;
+    // The origins of the traced batch are relative to the render origin (SetupRayDesc)
+    uint OriginInRenderSpace;
+    uint2 Padding;
 };
 ConstantBuffer<TraceTransmittanceRaysUB> UB;
 
@@ -69,7 +71,7 @@ void TraceTransmittanceRaysRaygen() {
 #endif
 
     RayDesc Ray;
-    SetupRayDesc(RayIndex, Ray);
+    SetupRayDesc(RayIndex, Ray, UB.OriginInRenderSpace != 0u);
 
     RayPayload Payload = (RayPayload)0;
     Payload.HitDistance = Ray.TMax; // Default to TMax, will only be updated in a closest hit on meshes

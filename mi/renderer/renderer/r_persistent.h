@@ -159,6 +159,9 @@ struct RendererViewPersistentData {
     glm::dmat4 prev_world_to_ndc_reversed_z_ {1.0};
     bool prev_unjittered_world_to_ndc_valid_ = false;
     CameraParameters prev_camera_parameters_ {};
+    // The render origin of the previous frame. Positions kept across frames in the render space
+    // are shifted by its difference from the current one (View.PreviousSnapOffset).
+    glm::dvec3 prev_render_origin_ {0.0};
 
     // Jitter used in previous frame (in NDC space per-axis)
     glm::dvec2 prev_camera_jitter_ {};

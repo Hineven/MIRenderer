@@ -6,6 +6,7 @@
 #include <rdg/rdg_shader.h>
 #include <rdg/rdg_builder.h>
 #include <rdg/rdg_helper.h>
+#include <algorithm>
 #include <renderer/mi_cvar.h>
 #include <renderer/mi_renderer.h>
 #include "r_view_common.h"
@@ -35,6 +36,49 @@ static CVar<bool> CVar_DenoiseDiffuseIndirect("r.denoiser.diffuse_indirect.enabl
     true
 );
 
+static CVar<int> CVar_DiffuseIndirectMaxHistoryLength("r.denoiser.diffuse_indirect.max_history_length",
+    "Maximum number of frames accumulated into the diffuse indirect history.",
+    32
+);
+
+static CVar<int> CVar_DiffuseIndirectMaxFastHistoryLength("r.denoiser.diffuse_indirect.max_fast_history_length",
+    "Maximum number of frames accumulated into the fast history of the diffuse indirect lighting. Where the slow "
+    "history disagrees with the fast one, it follows it.",
+    8
+);
+
+static CVar<bool> CVar_DiffuseIndirectAntiLag("r.denoiser.diffuse_indirect.anti_lag.enable",
+    "Whether the slow history of the diffuse indirect lighting follows its fast history when the two disagree.",
+    true
+);
+
+static CVar<float> CVar_DiffuseIndirectAntiLagSigma("r.denoiser.diffuse_indirect.anti_lag.sigma",
+    "Disagreement between the two histories at which the slow one starts to follow the fast one, in standard "
+    "deviations of the disagreement under noise. All radiance comparisons of the anti-lag are made in the "
+    "gamma-compressed luminance of RadianceToLuminance. The slow history moves towards a new lighting by "
+    "itself, so the two disagree at most by about 40 % of the step: with the defaults a step of the raw "
+    "lighting of 6 to 7 % is followed.",
+    5.0f
+);
+
+static CVar<float> CVar_DiffuseIndirectAntiLagMinRelative("r.denoiser.diffuse_indirect.anti_lag.min_relative",
+    "Lower bound of that disagreement, relative to the luminance of the fast history.",
+    0.005f
+);
+
+static CVar<float> CVar_DiffuseIndirectAntiLagQuietSigma("r.denoiser.diffuse_indirect.anti_lag.quiet_sigma",
+    "Change of the fast history between two frames, in standard deviations of its input, below which the input "
+    "counts as quiet. While the slow history follows, a quiet frame counts for it and a frame that is not quiet "
+    "against it.",
+    2.0f
+);
+
+static CVar<int> CVar_DiffuseIndirectAntiLagHoldFrames("r.denoiser.diffuse_indirect.anti_lag.hold_frames",
+    "Quiet frames of the fast history, counted as described by quiet_sigma, after which the slow history stops "
+    "following it.",
+    16
+);
+
 void DenoiserViewData::Allocate(RenderGraphBuilder &builder, RendererView *view) {
     history_length = builder.CreateTexture2D(
         view->film_width_, view->film_height_,
@@ -62,6 +106,13 @@ void DenoiserViewData::Allocate(RenderGraphBuilder &builder, RendererView *view)
         | RHITextureUsageFlagBits::kTransfer
     );
     denoised_diffuse_direct_lighting->SetName("CurrentDenoisedDiffuseDirectLighting");
+    fast_diffuse_indirect = builder.CreateTexture2D(
+        view->film_width_, view->film_height_,
+        PixelFormatType::kR16G16B16A16_FLOAT,
+        RHITextureUsageFlagBits::kUnorderedAccess
+        | RHITextureUsageFlagBits::kShaderResource
+    );
+    fast_diffuse_indirect->SetName("CurrentFastDiffuseIndirect");
 }
 
 bool DenoiserPersistentData::MakeSureExists(
@@ -77,6 +128,9 @@ bool DenoiserPersistentData::MakeSureExists(
         flag = true;
     }
     if (!prev_denoised_diffuse_indirect_lighting) {
+        flag = true;
+    }
+    if (!prev_fast_diffuse_indirect) {
         flag = true;
     }
     return flag;
@@ -98,9 +152,14 @@ void DenoiserPersistentData::FinalUpdate(RendererView *view) {
     persistent->prev_denoised_diffuse_indirect_lighting->SetName("PrevDenoisedDiffuseIndirectLighting");
     persistent->prev_denoised_diffuse_indirect_lighting->SetExport();
 
+    persistent->prev_fast_diffuse_indirect = denoiser_data->fast_diffuse_indirect;
+    persistent->prev_fast_diffuse_indirect->SetName("PrevFastDiffuseIndirect");
+    persistent->prev_fast_diffuse_indirect->SetExport();
+
 }
 
 
+// Scalars only: keeps the C++ and HLSL layouts identical.
 struct DenoiseDiffuseLightingUB {
     uint  Reset;
     uint  FrameIndex;
@@ -110,7 +169,16 @@ struct DenoiseDiffuseLightingUB {
     float DilatedConvolutionLuminanceSize;
     float ConvolutionNormalDifferenceWeight;
     uint32_t DenoiseDiffuseIndirect;
+    uint32_t MaxIndirectHistoryLength;
+    uint32_t AntiLagEnable;
+    float AntiLagSigma;
+    float AntiLagMinRelative;
+    float AntiLagQuietSigma;
+    float AntiLagHoldFrames;
+    float Padding0;
+    float Padding1;
 };
+static_assert(sizeof(DenoiseDiffuseLightingUB) % 16 == 0);
 
 class PreFilterDiffuseLightingAndTemporalAccumulateShader : public RDGShader {
 public:
@@ -127,10 +195,12 @@ public:
 
         SHADER_RESOURCE_PARAMETER(Texture2D, PreviousPreFilteredDiffuseDirectRadianceTexture)
         SHADER_RESOURCE_PARAMETER(Texture2D, PreviousDenoisedDiffuseIndirectRadianceTexture)
+        SHADER_RESOURCE_PARAMETER(Texture2D, PreviousFastDiffuseIndirectTexture)
 
         SHADER_RESOURCE_PARAMETER(RWTexture2D, RWPreFilteredDiffuseDirectRadianceTexture)
         SHADER_RESOURCE_PARAMETER(RWTexture2D, RWDenoisedDiffuseDirectRadianceTexture)
         SHADER_RESOURCE_PARAMETER(RWTexture2D, RWDenoisedDiffuseIndirectRadianceTexture)
+        SHADER_RESOURCE_PARAMETER(RWTexture2D, RWFastDiffuseIndirectTexture)
 
         // New share textures
         SHADER_RESOURCE_PARAMETER(SamplerState, PointBorder0Sampler)
@@ -196,7 +266,15 @@ void Renderer::Render_DenoiseLighting(RendererView *view, RenderGraphBuilder &bu
         UB->Reset = need_reset || IsDiffuseIndirectLightingResetRequested();
         UB->FrameIndex = view->persistent_data_->frame_index_;
         UB->MaxHistoryLength = 32;
-        UB->MaxFastHistoryLength = 8;
+        UB->MaxFastHistoryLength = uint32_t(std::max(CVar_DiffuseIndirectMaxFastHistoryLength.Get(), 1));
+        UB->MaxIndirectHistoryLength = uint32_t(std::max(CVar_DiffuseIndirectMaxHistoryLength.Get(), 1));
+        UB->AntiLagEnable = CVar_DiffuseIndirectAntiLag.Get() ? 1 : 0;
+        UB->AntiLagSigma = std::max(CVar_DiffuseIndirectAntiLagSigma.Get(), 0.0f);
+        UB->AntiLagMinRelative = std::max(CVar_DiffuseIndirectAntiLagMinRelative.Get(), 0.0f);
+        UB->AntiLagQuietSigma = std::max(CVar_DiffuseIndirectAntiLagQuietSigma.Get(), 0.0f);
+        UB->AntiLagHoldFrames = float(std::max(CVar_DiffuseIndirectAntiLagHoldFrames.Get(), 1));
+        UB->Padding0 = 0;
+        UB->Padding1 = 0;
         UB->DepthHistoryThreshold = 0.001f;
         UB->DilatedConvolutionLuminanceSize = glm::clamp(CVar_DilatedConvolutionLuminanceSize.Get(), 0.01f, 100.f);
         UB->ConvolutionNormalDifferenceWeight = glm::clamp(CVar_ConvolutionNormalDifferenceWeight.Get(), 0.01f, 100.f);
@@ -228,6 +306,8 @@ void Renderer::Render_DenoiseLighting(RendererView *view, RenderGraphBuilder &bu
             params->RWDenoisedDiffuseDirectRadianceTexture = nullptr;
         }
         params->RWDenoisedDiffuseIndirectRadianceTexture = denoiser_data->denoised_diffuse_indirect_lighting.Raw();
+        params->PreviousFastDiffuseIndirectTexture = view->persistent_data_->denoiser_persistent_data_->prev_fast_diffuse_indirect.Raw();
+        params->RWFastDiffuseIndirectTexture = denoiser_data->fast_diffuse_indirect.Raw();
         // Bind new share textures
         params->PointBorder0Sampler = RHI::Get().GetGlobalSamplers().point_border_0;
         params->PointEdgeSampler = RHI::Get().GetGlobalSamplers().point_edge;

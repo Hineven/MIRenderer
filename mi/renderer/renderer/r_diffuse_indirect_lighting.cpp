@@ -25,6 +25,7 @@
 #include "r_sky.h"
 #include "r_world_radiance_cache.h"
 #include "r_directional_light.h"
+#include "r_sun_shadow_lighting.h"
 
 MI_NAMESPACE_BEGIN
 static CVar<float> CVar_ProbeSearchSize(
@@ -90,6 +91,30 @@ static CVar<glm::vec2> CVar_DebugProbeTile(
     "Negative disables the dump.",
     glm::vec2{-1.0f}
 );
+// The sun of the hit points leaves the light sampling and goes through the shadow maps, like the
+// sun of the surfaces. Off: the sun is a candidate of the light sampling again.
+static CVar<bool> CVar_SunThroughShadowMapsForHits(
+    "r.diffuse_indirect_lighting.sun_through_shadow_maps",
+    "Evaluate the sun at the hits of GI through the shadow maps instead of the light sampling.",
+    true
+);
+// The light march of the hits through the clipmap (SunShadow_LightMarchVisibility): the samples
+// of a march, the step in texels of the clipmap level and its growth with the distance travelled.
+static CVar<int> CVar_SunMarchStepsForHits(
+    "r.diffuse_indirect_lighting.sun_march_steps",
+    "Samples of the light march that tests the sun at the hits of GI against the shadow maps.",
+    8
+);
+static CVar<float> CVar_SunMarchStepTexelsForHits(
+    "r.diffuse_indirect_lighting.sun_march_step_texels",
+    "Smallest step of the light march of the hits, in texels of the clipmap level of the sample.",
+    8.0f
+);
+static CVar<float> CVar_SunMarchStepGrowthForHits(
+    "r.diffuse_indirect_lighting.sun_march_step_growth",
+    "Growth of the step of the light march of the hits with the distance travelled.",
+    2.0f
+);
 
 struct DiffuseIndirectLightingUB {
     uint32_t MaxNumUpdateRays;
@@ -119,7 +144,14 @@ struct DiffuseIndirectLightingUB {
     glm::uvec2 DebugProbeTile; // was Padding
 
     uint32_t DebugProbeTileEnabled;
-    glm::uvec3 Padding;
+    // The sun of the hits goes through the shadow maps and is not a candidate of the light sampling
+    // (the path of the surface sun lighting). The light march that tests it:
+    // SunShadow_LightMarchVisibility.
+    uint32_t SunThroughShadowMaps;
+    uint32_t SunMarchSteps;
+    float    SunMarchStepTexels;
+    float    SunMarchStepGrowth;
+    uint32_t Padding;
 };
 
 BEGIN_SHADER_PARAMETERS(DiffuseIndirectLightingParams)
@@ -198,7 +230,8 @@ BEGIN_SHADER_PARAMETERS(DiffuseIndirectLightingParams)
     SHADER_RESOURCE_PARAMETER(Texture2D, G_Depth)
     SHADER_RESOURCE_PARAMETER(Texture2D, G_Normal)
     SHADER_RESOURCE_PARAMETER(Texture2D, G_GeometryNormal)
-    SHADER_RESOURCE_PARAMETER(Texture2D, G_WorldPosition)
+    // GI works in the render space: positions are relative to the render origin
+    SHADER_RESOURCE_PARAMETER(Texture2D, G_RenderPosition)
     SHADER_RESOURCE_PARAMETER(TextureCube, EnvironmentMap)
     SHADER_RESOURCE_PARAMETER(Texture2D, PreviousDepthTexture)
     SHADER_RESOURCE_PARAMETER(Texture2D, PreviousNormalTexture)
@@ -218,6 +251,9 @@ BEGIN_SHADER_PARAMETERS(DiffuseIndirectLightingParams)
     // Tile properties
     SHADER_RESOURCE_PARAMETER(RWStructuredBuffer, HashGrids_TileTimestampBuffer)
     SHADER_RESOURCE_PARAMETER(RWStructuredBuffer, HashGrids_TileBucketHashBuffer)
+    SHADER_RESOURCE_PARAMETER(RWStructuredBuffer, HashGrids_TileLevelBuffer)
+    SHADER_RESOURCE_PARAMETER(RWStructuredBuffer, HashGrids_TileInfoBuffer)
+    SHADER_RESOURCE_PARAMETER(RWStructuredBuffer, HashGrids_TileEventBuffer)
     // Cell values (radiance) cached in hash grids
     SHADER_RESOURCE_PARAMETER(RWStructuredBuffer, HashGrids_CellValueBuffer) // 2 elements per cell
     // This is quantilized and atomic accumulated, and only contains mip0 cells
@@ -274,6 +310,14 @@ BEGIN_SHADER_PARAMETERS(DiffuseIndirectLightingParams)
     SHADER_RESOURCE_PARAMETER(RWStructuredBuffer, RWDebugTracedRayDirections)
     SHADER_RESOURCE_PARAMETER(RWStructuredBuffer, RWDebugTracedRayStates)
 
+    // The sun of the hits through the shadow maps: the parameters of the queries of the frame,
+    // the clipmap and the counters of the light marches (FillSunShadowParametersForHitShading)
+    SHADER_UNIFORM_BUFFER(SunShadowLightingShaderParameters, SunShadow_UB)
+    SHADER_RESOURCE_PARAMETER(Texture2DArray, SunShadowDepthArray)
+    SHADER_RESOURCE_PARAMETER(StructuredBuffer, SunShadowLevels)
+    SHADER_RESOURCE_PARAMETER(RWStructuredBuffer, RWSunShadowStats)
+    // The sun radiance of each hit shading point (FP16x4)
+    SHADER_RESOURCE_PARAMETER(RWStructuredBuffer, RWShadePointSunRadianceBuffer)
 
 END_SHADER_PARAMETERS()
 
@@ -522,6 +566,38 @@ static uint32_t GetTileIndexMipLevels(glm::uvec2 tile_dimensions) {
     return tile_index_mip_levels;
 }
 
+// Binds what the hit shading kernels need for the sun through the shadow maps: the parameters of
+// the queries of the frame, the clipmap and, when stats_name is set, a buffer of counters for the
+// marches of the batch. The uniform buffer of the parameters and the flag of the diffuse indirect
+// lighting uniform buffer are always set: the sun stays a candidate of the light sampling when it
+// does not go through the shadow maps in the frame.
+static void FillSunShadowParametersForHitShading (
+    RendererView * view, RenderGraphBuilder & builder, DiffuseIndirectLightingParams * params,
+    RDGBuffer * sun_shadow_levels, const char * stats_name
+) {
+    auto sun_shadow_ub = builder.Allocate<SunShadowLightingShaderParameters>();
+    FillSunShadowQueryUniformBuffer(view, sun_shadow_ub);
+    params->SunShadow_UB = sun_shadow_ub;
+    params->SunShadowDepthArray = nullptr;
+    params->SunShadowLevels = nullptr;
+    params->RWSunShadowStats = nullptr;
+    params->UB->SunThroughShadowMaps = 0;
+    params->UB->SunMarchSteps = (uint32_t)std::max(CVar_SunMarchStepsForHits.Get(), 0);
+    params->UB->SunMarchStepTexels = CVar_SunMarchStepTexelsForHits.Get();
+    params->UB->SunMarchStepGrowth = CVar_SunMarchStepGrowthForHits.Get();
+    // A batch without the hit shading kernels (resolved from the world cache only) binds no more
+    if (!stats_name || !CVar_SunThroughShadowMapsForHits.Get() || !sun_shadow_levels
+        || !IsSunThroughShadowMaps(view)) return;
+    params->SunShadowDepthArray = view->persistent_data_->sun_shadow_clipmap_->GetDepthArray();
+    params->SunShadowLevels = sun_shadow_levels;
+    auto stats = builder.CreateBuffer<uint32_t>(SUN_SHADOW_STATS_COUNT);
+    stats->SetName(stats_name);
+    stats->SetExport();
+    Helpers::Clear(builder, stats.Raw(), 0);
+    params->RWSunShadowStats = stats.Raw();
+    params->UB->SunThroughShadowMaps = 1;
+}
+
 void DiffuseIndirectLightingData::Allocate(RenderGraphBuilder &builder, RendererView * view) {
     auto tile_dimensions = GetTileDimensions(view);
     auto atlas_dimensions = tile_dimensions * DiffuseIndirectLightingShader::kTileSize;
@@ -726,7 +802,41 @@ void Renderer::Render_UpdateDiffuseIndirectLighting(RendererView * view, RenderG
     auto shade_point_transmittance_ray_sampled_light_index = builder.CreateBuffer<uint32_t>(max_num_update_rays);
 
     auto shade_point_transmittance_ray_contribution = builder.CreateBuffer<glm::uvec2>(max_num_update_rays);
+    auto shade_point_sun_radiance = builder.CreateBuffer<glm::uvec2>(max_num_update_rays);
     auto shade_point_to_transmittance_ray_index = builder.CreateBuffer<uint32_t>(max_num_update_rays);
+
+    // The seed of the light sampling at the hits of the update rays
+    const uint32_t update_ray_sample_seed =
+        CVar_ScreenProbesRayFreezeSeed.Get() ? 0 : (view->persistent_data_->frame_index_ + 7198272u);
+    {
+        // The batch of the update rays: the shared hit shading passes shade its hits through the
+        // scratch, and the world cache debug view (r.debug.view_mode 2) reads both.
+        auto scratch = new SecondaryHitResolveScratch();
+        scratch->hit_shading_point_allocator = screen_probe_update_ray_hit_shading_point_allocator;
+        scratch->hit_shading_point_list = screen_probe_update_ray_hit_shading_point_list_buffer;
+        scratch->hit_resolve_bucket_and_cell_offset = screen_probe_update_ray_hit_resolve_bucket_and_cell_offset_buffer;
+        scratch->light_ray_allocator = shade_point_transmittance_ray_allocator;
+        scratch->light_ray_direction = shade_point_transmittance_ray_direction;
+        scratch->light_ray_origin = shade_point_transmittance_ray_origin;
+        scratch->light_ray_state = shade_point_transmittance_ray_state;
+        scratch->light_ray_tmax = shade_point_transmittance_ray_tmax;
+        scratch->light_ray_transmittance = shade_point_transmittance_ray_transmittance;
+        scratch->light_ray_sampled_light_index = shade_point_transmittance_ray_sampled_light_index;
+        scratch->light_ray_contribution = shade_point_transmittance_ray_contribution;
+        scratch->light_ray_sun_radiance = shade_point_sun_radiance;
+        scratch->shading_point_to_light_ray_index = shade_point_to_transmittance_ray_index;
+        auto & batch = view->diffuse_indirect_lighting_->update_ray_batch;
+        batch.scratch = scratch;
+        batch.sample_seed = update_ray_sample_seed;
+        batch.sun_shadow_stats_name = "DiffuseIndirectSunShadowStats";
+        batch.count = screen_probe_update_ray_allocator;
+        batch.origin = screen_probe_update_ray_origin_buffer;
+        batch.direction = screen_probe_update_ray_direction_buffer;
+        batch.state = screen_probe_update_ray_state_buffer;
+        batch.origin_screen_coords = screen_probe_update_ray_origin_screen_coords_buffer;
+        batch.result = screen_probe_update_ray_result_buffer;
+        batch.radiance = screen_probe_update_ray_radiance_buffer;
+    }
 
     auto params = builder.Allocate<DiffuseIndirectLightingParams>();
     {
@@ -825,8 +935,12 @@ void Renderer::Render_UpdateDiffuseIndirectLighting(RendererView * view, RenderG
             screen_probe_update_ray_radiance_buffer.Raw();
         params->RWScreenProbeUpdateRayInvPdfBuffer =
             screen_probe_update_ray_inv_pdf_buffer.Raw();
-        params->RWScreenProbeUpdateRayHitResolveBucketAndCellOffsetBuffer =
-            screen_probe_update_ray_hit_resolve_bucket_and_cell_offset_buffer.Raw();
+
+        // The hit shading passes bind the scratch of the hits themselves (the cell of each hit,
+        // the light rays and the sun radiance of the shading points) from the batch of the update
+        // rays: the kernels dispatched with this parameter struct do not use it. The allocator of
+        // the light rays is still cleared together with the counters of the frame.
+        params->RWScreenProbeUpdateRayHitResolveBucketAndCellOffsetBuffer = nullptr;
 
         params->RWScreenProbeUpdateRayHitShadingPointAllocator =
             screen_probe_update_ray_hit_shading_point_allocator.Raw();
@@ -835,29 +949,20 @@ void Renderer::Render_UpdateDiffuseIndirectLighting(RendererView * view, RenderG
 
         params->RWShadePointTransmittanceRayAllocator =
             shade_point_transmittance_ray_allocator.Raw();
-        params->RWShadePointTransmittanceRayDirectionBuffer =
-            shade_point_transmittance_ray_direction.Raw();
-        params->RWShadePointTransmittanceRayOriginBuffer =
-            shade_point_transmittance_ray_origin.Raw();
-        params->RWShadePointTransmittanceRayStateBuffer =
-            shade_point_transmittance_ray_state.Raw();
-        params->RWShadePointTransmittanceRayTMaxBuffer =
-            shade_point_transmittance_ray_tmax.Raw();
-        params->ShadePointTransmittanceRayTransmittanceBuffer =
-            shade_point_transmittance_ray_transmittance.Raw();
-
-        params->RWShadePointTransmittanceRaySampledLightIndexBuffer =
-            shade_point_transmittance_ray_sampled_light_index.Raw();
-
-        params->RWShadePointTransmittanceRayContributionBuffer =
-            shade_point_transmittance_ray_contribution.Raw();
-        params->RWShadePointToTransmittanceRayIndexBuffer =
-            shade_point_to_transmittance_ray_index.Raw();
+        params->RWShadePointTransmittanceRayDirectionBuffer = nullptr;
+        params->RWShadePointTransmittanceRayOriginBuffer = nullptr;
+        params->RWShadePointTransmittanceRayStateBuffer = nullptr;
+        params->RWShadePointTransmittanceRayTMaxBuffer = nullptr;
+        params->ShadePointTransmittanceRayTransmittanceBuffer = nullptr;
+        params->RWShadePointTransmittanceRaySampledLightIndexBuffer = nullptr;
+        params->RWShadePointTransmittanceRayContributionBuffer = nullptr;
+        params->RWShadePointSunRadianceBuffer = nullptr;
+        params->RWShadePointToTransmittanceRayIndexBuffer = nullptr;
 
         params->G_Depth = view->g_buffer_->G_depth_.Raw();
         params->G_Normal = view->g_buffer_->G_normal_.Raw();
         params->G_GeometryNormal = view->g_buffer_->G_geometry_normal_.Raw();
-        params->G_WorldPosition = view->g_buffer_->G_world_position_.Raw();
+        params->G_RenderPosition = view->g_buffer_->G_render_position_.Raw();
         params->EnvironmentMap = GetSceneEnvironmentMap(view->scene_, view, builder);
         params->PreviousDepthTexture =
             view->persistent_data_->g_buffer_data_->prev_G_depth_.Raw();
@@ -888,8 +993,7 @@ void Renderer::Render_UpdateDiffuseIndirectLighting(RendererView * view, RenderG
             UB->ProbeUpdateRaysNoImportanceSampling =
                 CVar_ScreenProbesRayImportanceSampling.Get() ? 0 : 1;
             UB->ProbeHeaderIndexMipLevelCount = tile_index_mip_levels;
-            UB->ProbeUpdateRaySampleSeed =
-                CVar_ScreenProbesRayFreezeSeed.Get() ? 0 : (view->persistent_data_->frame_index_ + 7198272u);
+            UB->ProbeUpdateRaySampleSeed = update_ray_sample_seed;
 
             UB->ProbeUpdateRaysNoAdaptiveAllocation = CVar_AdaptiveProbeUpdateRayAllocation.Get() ? 0 : 1;
             UB->ProbeSpawnSubTileJitterSeed =
@@ -905,7 +1009,7 @@ void Renderer::Render_UpdateDiffuseIndirectLighting(RendererView * view, RenderG
                 UB->DebugProbeTileEnabled = (tile.x >= 0.0f && tile.y >= 0.0f) ? 1 : 0;
                 UB->DebugProbeTile = glm::uvec2(glm::max(glm::ivec2(0), glm::ivec2(glm::round(tile))));
             }
-            UB->Padding = glm::uvec3{0};
+            UB->Padding = 0;
         }
         params->UB = UB;
         params->Debug = view->debug_common_params_;
@@ -929,6 +1033,9 @@ void Renderer::Render_UpdateDiffuseIndirectLighting(RendererView * view, RenderG
             FillUniformBufferForDirectionalLight(view, directional_light_ub);
             params->DirectionalLight_UB = directional_light_ub;
         }
+        // The sun shadow slots of the parameter struct. The kernels dispatched with it do not read
+        // them: the sun of the hits is bound by the shared hit shading passes of the batch.
+        FillSunShadowParametersForHitShading(view, builder, params, nullptr, nullptr);
 
         // Geometry & Material & Lighting
         {
@@ -1045,6 +1152,7 @@ void Renderer::Render_UpdateDiffuseIndirectLighting(RendererView * view, RenderG
 
     // Ray tracing...
     // TODO screen space tracing
+    // The ray origins of GI are in the render space.
     Render_HardwareVisibilityRayTracing(
         view, builder,
         screen_probe_update_ray_allocator.Raw(),
@@ -1056,7 +1164,8 @@ void Renderer::Render_UpdateDiffuseIndirectLighting(RendererView * view, RenderG
         nullptr,
         screen_probe_update_ray_result_buffer.Raw(),
         view->persistent_data_->frame_index_ * 718 + 21,
-        VisibilityTraceType::kCoarseWithExactVolumeScattering // Coarse visibility will be okay
+        VisibilityTraceType::kCoarseWithExactVolumeScattering, // Coarse visibility will be okay
+        true
     );
 
     {
@@ -1069,38 +1178,9 @@ void Renderer::Render_UpdateDiffuseIndirectLighting(RendererView * view, RenderG
         );
     }
 
-    view->diffuse_indirect_lighting_->shading_point_command = Helpers::SpawnDispatchIndirectCommand1D(
-        builder, screen_probe_update_ray_hit_shading_point_allocator.Raw(), max_num_update_rays, wave_size
-    );
-    {
-        auto shader = lib.GetShader<SampleLightRaysForUpdateRayHitsShader>(ini);
-        Helpers::AddComputeIndirectPass<SampleLightRaysForUpdateRayHitsShader>(
-            builder, shader, params, view->diffuse_indirect_lighting_->shading_point_command.Raw()
-        );
-    }
-
-    Render_HardwareTransmittanceRayTracing(
-        view, builder,
-        shade_point_transmittance_ray_allocator.Raw(),
-        nullptr,
-        shade_point_transmittance_ray_direction.Raw(),
-        shade_point_transmittance_ray_state.Raw(),
-        nullptr,
-        shade_point_transmittance_ray_origin.Raw(),
-        shade_point_transmittance_ray_tmax.Raw(),
-        shade_point_transmittance_ray_transmittance.Raw()
-    );
-
-    {
-        auto shader = lib.GetShader<ResolveUpdateRayHitsDirectLightingFromTraceResultShader>(ini);
-        auto cmd = Helpers::SpawnDispatchIndirectCommand1D(
-            builder, screen_probe_update_ray_hit_shading_point_allocator.Raw(), max_num_update_rays, wave_size
-        );
-        Helpers::AddComputeIndirectPass<ResolveUpdateRayHitsDirectLightingFromTraceResultShader>(
-            builder, shader, params, cmd.Raw()
-        );
-    }
-
+    // The hits that the screen history does not resolve: the direct lighting at the hit,
+    // accumulated into the world cache, through the shared hit shading pass of the batch
+    Render_ShadeSecondaryHitsWithDirectLighting(view, builder, view->diffuse_indirect_lighting_->update_ray_batch);
 }
 
 void Renderer::Render_FinishDiffuseIndirectLighting(RendererView * view, RenderGraphBuilder & builder) {
@@ -1108,12 +1188,8 @@ void Renderer::Render_FinishDiffuseIndirectLighting(RendererView * view, RenderG
     auto & lib = RDGShaderLibrary::Get();
     auto ini = GetDiffuseIndirectLightingShaderInitializationInfo();
     auto params = view->diffuse_indirect_lighting_->shader_params;
-    {
-        auto shader = lib.GetShader<ResolveProbeUpdateRayRadianceFromCellsShader>(ini);
-        Helpers::AddComputeIndirectPass<ResolveProbeUpdateRayRadianceFromCellsShader>(
-            builder, shader, params, view->diffuse_indirect_lighting_->shading_point_command.Raw()
-        );
-    }
+    // The radiance of the world cache at the hits of the update rays, through the shared pass
+    Render_ResolveSecondaryHitsFromWorldCache(view, builder, view->diffuse_indirect_lighting_->update_ray_batch);
 
     {
         auto ini_s = ini;
@@ -1248,18 +1324,27 @@ void SecondaryHitResolveScratch::Allocate(RenderGraphBuilder &builder, uint32_t 
     light_ray_sampled_light_index->SetName("SecondaryHitLightRaySampledLightIndex");
     light_ray_contribution = builder.CreateBuffer<glm::uvec2>(max_num_rays);
     light_ray_contribution->SetName("SecondaryHitLightRayContribution");
+    light_ray_sun_radiance = builder.CreateBuffer<glm::uvec2>(max_num_rays);
+    light_ray_sun_radiance->SetName("SecondaryHitLightRaySunRadiance");
     shading_point_to_light_ray_index = builder.CreateBuffer<uint32_t>(max_num_rays);
     shading_point_to_light_ray_index->SetName("SecondaryHitToLightRayIndex");
+
+    // The counters start at 0: the first layer of the owner counts the shading points through the
+    // allocator of the list, and the light sampling counts its rays through the other one
+    Helpers::Clear(builder, hit_shading_point_allocator.Raw());
+    Helpers::Clear(builder, light_ray_allocator.Raw());
 }
 
-// Bind the inputs of the secondary hit shading kernels: the ray batch, the scene (for light
-// sampling) and the world cache. All shared with the screen probe update ray resolve, so the
-// batch buffers are exposed to the kernels under the update ray names.
+// Bind the inputs of the shared hit shading kernels for a batch: the ray batch, the scene (for
+// the light sampling) and the world cache. The kernels are declared with the parameter struct of
+// the screen probe lighting, so the buffers of the batch are exposed to them under the names of
+// the update rays.
 static void FillSecondaryHitResolveParameters (
     RendererView * view, RenderGraphBuilder & builder,
     DiffuseIndirectLightingParams * params, const SecondaryHitRayBatch & batch,
     RDGBuffer * renderable_header_buffer, RDGBuffer * renderable_transform_buffer,
-    RDGBuffer * renderable_world_base_buffer, DeviceBindlessResourceAllocator * device_allocator
+    RDGBuffer * renderable_world_base_buffer, DeviceBindlessResourceAllocator * device_allocator,
+    RDGBuffer * sun_shadow_levels
 ) {
     params->View = view->view_common_params_;
     // The secondary hit kernels use a part of the shared parameter struct only. Every declared
@@ -1276,7 +1361,7 @@ static void FillSecondaryHitResolveParameters (
     }
     {
         auto UB = builder.Allocate<DiffuseIndirectLightingUB>();
-        UB->ProbeUpdateRaySampleSeed = view->persistent_data_->frame_index_ + 7198272u;
+        UB->ProbeUpdateRaySampleSeed = batch.sample_seed;
         params->UB = UB;
         // Every uniform buffer of the shared struct belongs to the root signature and must be bound
         params->Debug = view->debug_common_params_;
@@ -1288,17 +1373,21 @@ static void FillSecondaryHitResolveParameters (
         FillUniformBufferForHashGridCache(view, HashGrid_UB);
         params->HashGrids_UB = HashGrid_UB;
     }
-    // Light grid
+    // Light grid. The environment light is one of the candidates of the light sampling at the
+    // hits: its map is read by the sampling kernel.
     {
         FillParametersForLightStructure(view, params);
         auto LightStructure_UB = builder.Allocate<LightStructureUB>();
         FillUniformBufferForLightStructure(view, LightStructure_UB);
         params->LightStructure_UB = LightStructure_UB;
+        params->EnvironmentMap = GetSceneEnvironmentMap(view->scene_, view, builder);
 
         auto directional_light_ub = builder.Allocate<DirectionalLightUniform>();
         FillUniformBufferForDirectionalLight(view, directional_light_ub);
         params->DirectionalLight_UB = directional_light_ub;
     }
+    // The sun of the hits through the shadow maps; the counters take the name of the batch
+    FillSunShadowParametersForHitShading(view, builder, params, sun_shadow_levels, batch.sun_shadow_stats_name);
     // Geometry & Material & Lighting
     {
         params->RenderableHeaderBuffer = renderable_header_buffer;
@@ -1337,6 +1426,7 @@ static void FillSecondaryHitResolveParameters (
     params->ShadePointTransmittanceRayTransmittanceBuffer = scratch->light_ray_transmittance.Raw();
     params->RWShadePointTransmittanceRaySampledLightIndexBuffer = scratch->light_ray_sampled_light_index.Raw();
     params->RWShadePointTransmittanceRayContributionBuffer = scratch->light_ray_contribution.Raw();
+    params->RWShadePointSunRadianceBuffer = scratch->light_ray_sun_radiance.Raw();
     params->RWShadePointToTransmittanceRayIndexBuffer = scratch->shading_point_to_light_ray_index.Raw();
     // Samplers
     params->PointEdgeSampler = RHI::Get().GetGlobalSamplers().point_edge;
@@ -1355,16 +1445,22 @@ void Renderer::Render_ShadeSecondaryHitsWithDirectLighting (
         builder.Import(scene_ds->d_renderable_headers_.Raw()),
         builder.Import(scene_ds->d_renderable_transforms_.Raw()),
         builder.Import(scene_ds->d_renderable_world_bases_.Raw()),
-        device_allocator_.Raw());
+        device_allocator_.Raw(), ctx.sun_shadow.d_level_parameters.Raw());
     uint32_t wave_size = RHI::Get().GetDeviceProperties().wave_size;
     const uint32_t max_num_rays = static_cast<uint32_t>(
         batch.direction->GetAllocationSize() / sizeof(glm::vec3));
     auto scratch = batch.scratch.Raw();
-    Helpers::Clear(builder, scratch->hit_shading_point_allocator.Raw());
+    // The shading points are the list that the first layer of the owner built: it is read here,
+    // never reset. The light rays of the sampling are counted from 0.
     Helpers::Clear(builder, scratch->light_ray_allocator.Raw());
     {
-        auto cmd = Helpers::SpawnDispatchIndirectCommand1D(builder, batch.count.Raw(), max_num_rays, wave_size);
-        auto shader = lib.GetShader<SampleLightRaysForUpdateRayHitsShader>(ini);
+        // Dispatched per shading point, like the other two kernels
+        auto cmd = Helpers::SpawnDispatchIndirectCommand1D(builder, scratch->hit_shading_point_allocator.Raw(), max_num_rays, wave_size);
+        // The variants with the statistics and with a direction key that is switched off are built
+        // only while they are used.
+        auto ini_s = ini;
+        AddHashGridCacheShaderMacros(ini_s);
+        auto shader = lib.GetShader<SampleLightRaysForUpdateRayHitsShader>(ini_s);
         Helpers::AddComputeIndirectPass<SampleLightRaysForUpdateRayHitsShader>(
             builder, shader, params, cmd.Raw()
         );
@@ -1379,7 +1475,8 @@ void Renderer::Render_ShadeSecondaryHitsWithDirectLighting (
         nullptr,
         scratch->light_ray_origin.Raw(),
         scratch->light_ray_tmax.Raw(),
-        scratch->light_ray_transmittance.Raw()
+        scratch->light_ray_transmittance.Raw(),
+        0, true // The origins are in the render space
     );
     {
         auto cmd = Helpers::SpawnDispatchIndirectCommand1D(
@@ -1404,7 +1501,7 @@ void Renderer::Render_ResolveSecondaryHitsFromWorldCache (
         builder.Import(scene_ds->d_renderable_headers_.Raw()),
         builder.Import(scene_ds->d_renderable_transforms_.Raw()),
         builder.Import(scene_ds->d_renderable_world_bases_.Raw()),
-        device_allocator_.Raw());
+        device_allocator_.Raw(), ctx.sun_shadow.d_level_parameters.Raw());
     uint32_t wave_size = RHI::Get().GetDeviceProperties().wave_size;
     const uint32_t max_num_rays = static_cast<uint32_t>(
         batch.direction->GetAllocationSize() / sizeof(glm::vec3));

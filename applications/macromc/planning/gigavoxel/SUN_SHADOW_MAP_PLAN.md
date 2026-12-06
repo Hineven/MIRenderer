@@ -231,6 +231,8 @@ V_i = distance(P, camera) < 128m
 
 实验开关为 `r.render.snap_origin`，默认关闭；`r.render.snap_origin_cell_size` 默认 256 m。当前实现不加入驻留，相机跨 cell 时下一帧立即重吸附。光栅矩阵、G-buffer、SSRT、clipmap、世界缓存和流送 key 保持绝对世界坐标。PTLAS instance transform、explicit AABB 和硬件 RT ray origin 使用同一个 snap 局部坐标。
 
+2026-12-06 更新：代码里 `r.render.snap_origin` 的默认值是开启。G-buffer 的位置通道、SSRT、世界缓存和 GI 也已经迁到 render space，见 [IMMEDIATE.md](../../tasks/IMMEDIATE.md) 的「GI 与表面直接光迁到 RenderSpace」。
+
 太阳阴影保留精确 Visibility decode 和 `OffsetRayOrigin`。三参数重载先在 `position - SnapPosition` 上执行原有 ULP offset，再把局部结果直接交给 HWRT。SSRT 和 clipmap 需要绝对坐标时才加回 `SnapPosition`。原点变化只触发现有 PTLAS update，不改变 BLAS、resident、TargetPlan 或 LOD。非零 snap 下跳过 ReferencePathTracer，避免混用世界空间着色和局部 PTLAS。
 
 2026-11-29 在 `bug_near_shadow` 的 1920×1080 导出中，snap off/on 的 G-buffer 世界位置逐位一致，近场各有 1,857,820 条光线：

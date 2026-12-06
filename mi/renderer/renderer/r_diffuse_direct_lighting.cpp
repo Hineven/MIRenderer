@@ -100,7 +100,8 @@ BEGIN_SHADER_PARAMETERS(DirectLightingShaderParameters)
     SHADER_RESOURCE_PARAMETER(Texture2D, G_DepthTexture)
     SHADER_RESOURCE_PARAMETER(Texture2D, G_NormalTexture)
     SHADER_RESOURCE_PARAMETER(Texture2D, G_GeometryNormal)
-    SHADER_RESOURCE_PARAMETER(Texture2D, G_WorldPosition)
+    // The surface direct lighting works in the render space: positions are relative to the render origin
+    SHADER_RESOURCE_PARAMETER(Texture2D, G_RenderPosition)
     SHADER_RESOURCE_PARAMETER(Texture2D, G_HiZBuffer)
     SHADER_RESOURCE_PARAMETER(Texture2D, G_HistoryDepthTexture)
     SHADER_RESOURCE_PARAMETER(Texture2D, G_FlagsTexture)
@@ -195,7 +196,7 @@ void Renderer::Render_ComputeDiffuseDirectLighting(RendererView *view, RenderGra
     ini.optional_macros = ini_macros;
 
     auto params = builder.Allocate<DirectLightingShaderParameters>();
-    bool use_visibility_world_position = false;
+    bool use_visibility_position = false;
 
     uint32_t num_screen_pixels = view->film_width_ * view->film_height_;
 
@@ -242,7 +243,7 @@ void Renderer::Render_ComputeDiffuseDirectLighting(RendererView *view, RenderGra
 
         auto DI_UB = builder.Allocate<DirectLightingUB>();
         FillUniformBufferForDirectLighting(view, DI_UB);
-        use_visibility_world_position = DI_UB->UseVisibilityWorldPosition != 0;
+        use_visibility_position = DI_UB->UseVisibilityPosition != 0;
         params->DirectLighting_UB = DI_UB;
         auto directional_light_ub = builder.Allocate<DirectionalLightUniform>();
         FillUniformBufferForDirectionalLight(view, directional_light_ub);
@@ -287,7 +288,7 @@ void Renderer::Render_ComputeDiffuseDirectLighting(RendererView *view, RenderGra
         params->G_DepthTexture = view->g_buffer_->G_depth_.Raw();
         params->G_NormalTexture = view->g_buffer_->G_normal_.Raw();
         params->G_GeometryNormal = view->g_buffer_->G_geometry_normal_.Raw();
-        params->G_WorldPosition = view->g_buffer_->G_world_position_.Raw();
+        params->G_RenderPosition = view->g_buffer_->G_render_position_.Raw();
         params->G_HiZBuffer = view->hzb_.Raw();
         params->G_HistoryDepthTexture = view->persistent_data_->g_buffer_data_->prev_G_depth_.Raw();
         params->G_FlagsTexture = view->g_buffer_->G_flags_.Raw();
@@ -342,7 +343,8 @@ void Renderer::Render_ComputeDiffuseDirectLighting(RendererView *view, RenderGra
         );
     }
 
-    // Continue the rays that does not hit anything or went through volumes using HWRT
+    // Continue the rays that does not hit anything or went through volumes using HWRT.
+    // The origins that the batch gives by a position are in the render space.
     {
         // HWRT
         Render_HardwareTransmittanceRayTracing(
@@ -351,10 +353,11 @@ void Renderer::Render_ComputeDiffuseDirectLighting(RendererView *view, RenderGra
             ray_to_trace_list.Raw(),
             ray_to_trace_direction.Raw(),
             ray_to_trace_state.Raw(),
-            use_visibility_world_position ? nullptr : ray_to_trace_origin_screen_coords.Raw(),
-            use_visibility_world_position ? ray_to_trace_origin.Raw() : nullptr,
+            use_visibility_position ? nullptr : ray_to_trace_origin_screen_coords.Raw(),
+            use_visibility_position ? ray_to_trace_origin.Raw() : nullptr,
             shadow_ray_to_trace_tmax.Raw(),
-            shadow_ray_to_trace_transmittance.Raw()
+            shadow_ray_to_trace_transmittance.Raw(),
+            0, true
         );
     }
     {
