@@ -34,8 +34,10 @@ Texture2D<float4> ReflectionRadianceTexture;
 // Reversed-Z depth of the liquid surface and of the binary layer.
 Texture2D<float> LiquidDepthTexture;
 Texture2D<float> DepthTexture;
-// The radiance of the binary layer, temporally resolved.
+// The radiance of the binary layer, temporally resolved, and the sorted
+// translucent fragments behind the liquid surface.
 Texture2D<float4> RadianceTexture;
+Texture2D<float4> TranslucentUnderTexture;
 
 [[vk::image_format("rgba16f")]]
 RWTexture2D<float4> RWShadedTexture;
@@ -194,7 +196,9 @@ void LiquidShading(uint2 tid : SV_DispatchThreadID) {
     float path = under_surface
         ? UB.Limits.y / max(dot(view, C.Direction), 0.1f)
         : max(ReversedZDepthToLinearDepth(C, bottom_depth) - liquid_linear_depth, 0.0f) / axial_travel;
-    float3 behind = RadianceTexture.SampleLevel(LinearEdgeSampler, sample_uv, 0.0f).rgb;
+    float4 under = TranslucentUnderTexture.SampleLevel(LinearEdgeSampler, sample_uv, 0.0f);
+    float3 binary = RadianceTexture.SampleLevel(LinearEdgeSampler, sample_uv, 0.0f).rgb;
+    float3 behind = under.rgb + (1.0f - saturate(under.a)) * binary;
 
     float3 transmittance = exp(-UB.Absorption.xyz * path);
     float3 radiance = transmittance * behind + (1.0f - transmittance) * UB.Scattering.xyz;

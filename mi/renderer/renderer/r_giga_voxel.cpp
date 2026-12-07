@@ -23,6 +23,7 @@
 
 #include "r_view_common.h"
 #include "r_debug.h"
+#include "r_translucent.h"
 
 MI_NAMESPACE_BEGIN
 
@@ -385,7 +386,7 @@ void Renderer::Render_PrepareGigaVoxel(RendererView * view, [[maybe_unused]] Ren
         }
 
         data.d_draw_commands = RDGBuffer::Create(
-            RHIBufferUsageFlagBits::kIndirect,
+            RHIBufferUsageFlagBits::kStorage | RHIBufferUsageFlagBits::kIndirect,
             sizeof(RHIDrawIndexedIndirectCommand) * command_capacity);
         data.d_draw_commands->SetName("GigaVoxelVCDrawCommandsBuffer");
         data.d_renderable_chunk_indices = RDGBuffer::Create(
@@ -501,7 +502,7 @@ void Renderer::Render_PrepareGigaVoxel(RendererView * view, [[maybe_unused]] Ren
     }
 
     data.d_draw_commands = RDGBuffer::Create(
-        RHIBufferUsageFlagBits::kIndirect,
+        RHIBufferUsageFlagBits::kStorage | RHIBufferUsageFlagBits::kIndirect,
         sizeof(RHIDrawIndexedIndirectCommand) * data.draw_invocation_sorting_headers.size());
     data.d_draw_commands->SetName("GigaVoxelVCDrawCommandsBuffer");
     data.d_renderable_chunk_indices = RDGBuffer::Create(
@@ -748,6 +749,96 @@ void Renderer::Render_DrawGigaVoxelLiquid(RendererView * view, RenderGraphBuilde
     );
     liquid_pass->AddBufferH(data.d_draw_commands.Raw(), RHIGPUAccessFlagBits::kIndirectCommandRead);
     liquid_pass->AddBufferH(data.d_draw_command_counts.Raw(), RHIGPUAccessFlagBits::kIndirectCommandRead);
+}
+
+class EmitGigaVoxelTranslucentShader : public RDGShader {
+public:
+    struct EmitGigaVoxelTranslucentUB {
+        uint32_t FirstCommand;
+        uint32_t CommandCapacity;
+        uint32_t CommandCountIndex;
+        uint32_t PrimitiveCapacity;
+    };
+    BEGIN_SHADER_PARAMETERS(Params)
+        SHADER_UNIFORM_BUFFER(ViewCommonShaderParameters, View)
+        SHADER_UNIFORM_BUFFER(EmitGigaVoxelTranslucentUB, UB)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, DrawCommands)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, DrawCommandCounts)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, RenderableIndexAndChunkIndexBuffer)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, RenderableHeaderBuffer)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, GigaVoxelHeaderBuffer)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, GigaVoxelChunkHeaderBuffer)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, GigaVoxelChunkTransformBuffer)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, GigaVoxelVertexBuffer)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, GigaVoxelIndexBuffer)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, GigaVoxelMaterialBuffer)
+        SHADER_RESOURCE_PARAMETER(RWStructuredBuffer, RWPrimitives)
+        SHADER_RESOURCE_PARAMETER(RWStructuredBuffer, RWRequestedCount)
+        SHADER_RESOURCE_PARAMETER(RWStructuredBuffer, RWOrdinalKeys)
+        SHADER_RESOURCE_PARAMETER(RWStructuredBuffer, RWDepthKeys)
+        SHADER_RESOURCE_PARAMETER(RWStructuredBuffer, RWRecordIndices)
+    END_SHADER_PARAMETERS()
+    RDG_SHADER_USE_PARAMETERS(Params)
+    DECLARE_SHADER()
+
+    static std::vector<std::string> GetShaderDefaultMacros() {
+        return {"WAVE_SIZE=" + std::to_string(RHI::Get().GetDeviceProperties().wave_size)};
+    }
+    static std::vector<std::string> GetShaderOptionalMacros() {
+        return {"GIGA_VOXEL_TRANSLUCENT_GPU_CULLING"};
+    }
+};
+IMPLEMENT_RDG_COMPUTE_SHADER(EmitGigaVoxelTranslucentShader,
+    "mi/renderer/shaders/EmitGigaVoxelTranslucent.hlsl", "EmitGigaVoxelTranslucent");
+
+void Renderer::Render_EmitGigaVoxelTranslucent(RendererView * view, RenderGraphBuilder & builder) {
+    if (!view->translucent_ || !view->translucent_->primitives) return;
+    auto & data = ctx.giga_voxel_vc;
+    const uint32_t group = static_cast<uint32_t>(GigaVoxelDrawGroup::kTranslucent);
+    const uint32_t command_capacity = data.command_capacity[group];
+    if (command_capacity == 0 || !data.d_draw_commands || !data.d_renderable_chunk_indices) return;
+    const bool gpu_culling = CVar_DrawRegistryEnable.Get() && CVar_DrawRegistryGPUCulling.Get();
+    if (gpu_culling && !CVar_DrawRegistryGPUDraw.Get()) return;
+
+    RDGSectionGuard section_guard(builder, "Render_EmitGigaVoxelTranslucent");
+    auto & translucent = *view->translucent_;
+    auto * heap = GigaVoxel::GetGlobalGeometryHeap();
+    auto * scene = view->scene_->GetDeviceScene();
+    auto ub = builder.Allocate<EmitGigaVoxelTranslucentShader::EmitGigaVoxelTranslucentUB>();
+    ub->FirstCommand = data.first_command[group];
+    ub->CommandCapacity = command_capacity;
+    ub->CommandCountIndex = group;
+    ub->PrimitiveCapacity = translucent.primitive_capacity;
+
+    auto params = builder.Allocate<EmitGigaVoxelTranslucentShader::Params>();
+    params->View = view->view_common_params_;
+    params->UB = ub;
+    params->DrawCommands = data.d_draw_commands.Raw();
+    params->DrawCommandCounts = gpu_culling ? data.d_draw_command_counts.Raw() : nullptr;
+    params->RenderableIndexAndChunkIndexBuffer = data.d_renderable_chunk_indices.Raw();
+    params->RenderableHeaderBuffer = builder.Import(scene->d_renderable_headers_.Raw());
+    params->GigaVoxelHeaderBuffer = builder.Import(device_allocator_->GetGigaVoxelHeaderBuffer());
+    params->GigaVoxelChunkHeaderBuffer = builder.Import(heap->GetGPUChunkHeaderBuffer());
+    params->GigaVoxelChunkTransformBuffer = giga_voxel_draw_transforms_buffer_
+        ? builder.Import(giga_voxel_draw_transforms_buffer_.Raw()) : nullptr;
+    params->GigaVoxelVertexBuffer = builder.Import(heap->GetGPUVertexBuffer());
+    params->GigaVoxelIndexBuffer = builder.Import(heap->GetGPUIndexBuffer());
+    params->GigaVoxelMaterialBuffer = builder.Import(
+        device_allocator_->GetGigaVoxelChunkMaterialBuffer()->GetRHI(0));
+    params->RWPrimitives = translucent.primitives.Raw();
+    params->RWRequestedCount = translucent.requested_count.Raw();
+    params->RWOrdinalKeys = translucent.keys_a.Raw();
+    params->RWDepthKeys = translucent.keys_b.Raw();
+    params->RWRecordIndices = translucent.values_a.Raw();
+
+    RDGShaderInitializationInfo ini {};
+    if (gpu_culling) ini.optional_macros.push_back("GIGA_VOXEL_TRANSLUCENT_GPU_CULLING");
+    auto shader = RDGShaderLibrary::Get().GetShader<EmitGigaVoxelTranslucentShader>(ini);
+    const uint32_t group_count = DivideAndRoundUp(command_capacity, 16);
+    builder.AddPass<EmitGigaVoxelTranslucentShader>({}, shader, params,
+        [shader, group_count](RDGPass * pass, RHICommandQueueGraphics & queue) {
+            RDGCommandHelper::Dispatch(queue, shader, pass->GetParameterTableId(), group_count);
+        })->SetName("Emit GigaVoxel Translucent");
 }
 
 MI_NAMESPACE_END

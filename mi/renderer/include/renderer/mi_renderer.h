@@ -168,6 +168,8 @@ protected:
     void Render_DrawGigaVoxelVC(RendererView * view, RenderGraphBuilder & builder);
     // The raster pass of the liquid layer, after the visibility decode.
     void Render_DrawGigaVoxelLiquid(RendererView * view, RenderGraphBuilder & builder);
+    // Wave-cooperative emission of the translucent subchunk ranges.
+    void Render_EmitGigaVoxelTranslucent(RendererView * view, RenderGraphBuilder & builder);
 
     // Unified visibility-buffer decode -> G-buffer. Runs AFTER both the static
     // mesh deferred raster and the GigaVoxel VC raster (both write G_visibility_
@@ -332,6 +334,12 @@ protected:
         RendererView * view, RenderGraphBuilder & builder,
         RDGTexture * source, bool liquid_layer
     ) ;
+    void Render_PrepareTranslucent(
+        RendererView * view, RenderGraphBuilder & builder
+    );
+    void Render_SortAndDrawTranslucent(
+        RendererView * view, RenderGraphBuilder & builder
+    );
     // Initializes the liquid G-buffer shared by every renderable: the depth
     // and motion vectors start from the binary layer, the coverage and normal
     // start empty. Liquid raster passes run after it and load their targets.
@@ -503,7 +511,7 @@ protected:
             // at first_command[g] and number command_capacity[g]. The opaque
             // and the masked group are drawn into the depth buffer of the
             // binary layer, the liquid group into the liquid layer after it.
-            // The translucent group has no pass yet.
+            // The translucent group feeds the common primitive emit pass.
             std::array<uint32_t, kDrawGroupCount> first_command {};
             std::array<uint32_t, kDrawGroupCount> command_capacity {};
             std::array<uint32_t, kDrawGroupCount> visible_command_count {};

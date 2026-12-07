@@ -333,6 +333,7 @@ public:
     BEGIN_SHADER_PARAMETERS(P)
         SHADER_RESOURCE_PARAMETER(Texture2D, LiquidLayerTexture)
         SHADER_RESOURCE_PARAMETER(Texture2D, RadianceTexture)
+        SHADER_RESOURCE_PARAMETER(Texture2D, TranslucentFrontTexture)
         SHADER_RESOURCE_PARAMETER(RWTexture2D, RWRadianceTexture)
     END_SHADER_PARAMETERS()
     RDG_SHADER_USE_PARAMETERS(P)
@@ -380,6 +381,7 @@ public:
         SHADER_RESOURCE_PARAMETER(Texture2D, LiquidDepthTexture)
         SHADER_RESOURCE_PARAMETER(Texture2D, DepthTexture)
         SHADER_RESOURCE_PARAMETER(Texture2D, RadianceTexture)
+        SHADER_RESOURCE_PARAMETER(Texture2D, TranslucentUnderTexture)
         SHADER_RESOURCE_PARAMETER(Texture2D, BlueNoiseTexture)
         SHADER_RESOURCE_PARAMETER(RWTexture2D, RWShadedTexture)
         SHADER_RESOURCE_PARAMETER(SamplerState, LinearEdgeSampler)
@@ -540,6 +542,7 @@ void Renderer::Render_LiquidShading (
     params->LiquidDepthTexture = g_buffer->L_depth_.Raw();
     params->DepthTexture = g_buffer->G_depth_.Raw();
     params->RadianceTexture = binary_radiance;
+    params->TranslucentUnderTexture = g_buffer->T_under_.Raw();
     params->BlueNoiseTexture = blue_noise_128x128_ ? builder.Import(blue_noise_128x128_.Raw()) : nullptr;
     params->RWShadedTexture = g_buffer->L_shaded_.Raw();
     params->LinearEdgeSampler = RHI::Get().GetGlobalSamplers().linear_edge;
@@ -574,6 +577,7 @@ RDGTexture * Renderer::Render_LiquidLayerOverFrame (
     auto params = builder.Allocate<LiquidCompositeShader::ShaderParameters>();
     params->LiquidLayerTexture = shaded;
     params->RadianceTexture = binary_radiance;
+    params->TranslucentFrontTexture = g_buffer->T_front_.Raw();
     params->RWRadianceTexture = g_buffer->L_radiance_.Raw();
     auto groups_x = DivideAndRoundUp(view->film_width_, 8u);
     auto groups_y = DivideAndRoundUp(view->film_height_, 8u);

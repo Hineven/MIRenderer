@@ -134,6 +134,8 @@ const std::vector<mi::AppZmqExportBinding>& GetMacroMCFrameExportBindings() {
         {"liquid_shaded", "liquid_shaded", nullptr, PixelFormatType::kUnknown, false},
         {"liquid_taa_layer", "liquid_taa_layer", nullptr, PixelFormatType::kUnknown, false},
         {"liquid_radiance", "liquid_radiance", nullptr, PixelFormatType::kUnknown, false},
+        {"translucent_under", "translucent_under", nullptr, PixelFormatType::kUnknown, false},
+        {"translucent_front", "translucent_front", nullptr, PixelFormatType::kUnknown, false},
         {"transmittance", "transmittance", nullptr, PixelFormatType::kUnknown, false},
         {"visibility", "visibility", nullptr, PixelFormatType::kUnknown, false},
         {"normal", "normal", nullptr, PixelFormatType::kUnknown, false},

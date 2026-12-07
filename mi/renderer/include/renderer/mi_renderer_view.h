@@ -194,6 +194,8 @@ struct RendererView {
 
     // Geometry buffers, rendered by deferred passes & some special passes
     TRef<GeometryBufferData> g_buffer_;
+    // Per-frame sorted translucent primitives and delayed capacity feedback.
+    TRef<TranslucentViewData> translucent_;
 
     // Depth for forward rendering pass
     TRef<RDGTexture> forward_depth_;

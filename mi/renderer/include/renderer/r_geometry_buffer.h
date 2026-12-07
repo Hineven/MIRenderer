@@ -70,8 +70,13 @@ struct GeometryBufferData : public RefCounted<> {
     TRef<RDGTexture> L_shaded_;
     // L_shaded_ after temporal accumulation.
     TRef<RDGTexture> L_taa_layer_;
-    // The liquid layer over the radiance behind it.
+    // The liquid layer and the translucent front over the radiance behind them.
     TRef<RDGTexture> L_radiance_;
+
+    // Sorted translucent fragments behind and in front of the liquid surface.
+    // Both are premultiplied RGBA16F layers; neither writes transparent depth.
+    TRef<RDGTexture> T_under_;
+    TRef<RDGTexture> T_front_;
 
     GeometryBufferData();
     ~GeometryBufferData() override;

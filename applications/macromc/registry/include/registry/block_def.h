@@ -157,6 +157,7 @@ namespace BuiltinBlocks {
     static constexpr BlockId kOakLeavesId = 10;
     static constexpr BlockId kOakFenceId = 11;
     static constexpr BlockId kGlassId = 12;
+    static constexpr BlockId kWhiteStainedGlassId = 13;
 }
 
 // The connection groups of the builtin blocks (BlockDefinition::connection_group).

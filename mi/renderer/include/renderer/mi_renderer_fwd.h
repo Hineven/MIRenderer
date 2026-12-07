@@ -27,6 +27,7 @@ class RenderableRTInstanceSet;
 class BatchedUploadContext;
 
 struct GeometryBufferData;
+struct TranslucentViewData;
 struct WorldRadianceCacheData;
 struct LightStructureData;
 struct DiffuseIndirectLightingData;

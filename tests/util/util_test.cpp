@@ -244,6 +244,52 @@ TEST(UtilTest, UtilRadixSortIndirect) {
     DestroyInfra();
 }
 
+TEST(UtilTest, UtilRadixSortIndirectEmpty) {
+    using namespace mi;
+    TransferInfra(std::make_unique<MyInfra>(true));
+    GetInfra().Init();
+    SetCurrentThreadType(ThreadType::kRenderThread);
+    RHI::InitializeSingleton(RHIType::kVulkan);
+    TaskGraph::InitializeSingleton(2, 2);
+    RDGShaderLibrary::Get().Init();
+
+    {
+        RenderGraphBuilder builder;
+        auto pool = RDGResourcePool::Create();
+        auto src_keys = builder.CreateBuffer(RHIBufferUsageFlagBits::kStorage, sizeof(uint32_t));
+        auto src_values = builder.CreateBuffer(RHIBufferUsageFlagBits::kStorage, sizeof(uint32_t));
+        auto dst_keys = builder.CreateBuffer(RHIBufferUsageFlagBits::kStorage, sizeof(uint32_t));
+        auto dst_values = builder.CreateBuffer(RHIBufferUsageFlagBits::kStorage, sizeof(uint32_t));
+        auto count = builder.CreateBuffer(RHIBufferUsageFlagBits::kStorage, sizeof(uint32_t));
+        const uint32_t initial_key = 17, initial_value = 29, empty_count = 0;
+        Helpers::UploadWithRDG(builder, src_keys.Raw(), &initial_key, sizeof(uint32_t));
+        Helpers::UploadWithRDG(builder, src_values.Raw(), &initial_value, sizeof(uint32_t));
+        Helpers::UploadWithRDG(builder, count.Raw(), &empty_count, sizeof(uint32_t));
+        Helpers::Clear(builder, dst_keys.Raw(), 0xCDu);
+        Helpers::Clear(builder, dst_values.Raw(), 0xCDu);
+        DeviceRadixSort::AddRadixSort32BitsPass(builder, 1,
+            src_keys.Raw(), dst_keys.Raw(), src_values.Raw(), dst_values.Raw(), count.Raw());
+        auto readback_keys = RHI::Get().CreateBuffer(sizeof(uint32_t), RHIBufferUsageFlagBits::kReadback);
+        auto readback_values = RHI::Get().CreateBuffer(sizeof(uint32_t), RHIBufferUsageFlagBits::kReadback);
+        Helpers::ReadbackWithRDG(builder, dst_keys.Raw(), 0, readback_keys->GetSpan());
+        Helpers::ReadbackWithRDG(builder, dst_values.Raw(), 0, readback_values->GetSpan());
+        builder.Compile()->Execute(pool.Raw());
+        RHI::Get().AdvanceFrame();
+        RHI::Get().WaitForIdle();
+        uint32_t key = 0, value = 0;
+        std::memcpy(&key, readback_keys->Map(), sizeof(uint32_t));
+        std::memcpy(&value, readback_values->Map(), sizeof(uint32_t));
+        EXPECT_EQ(key, 0xCDu);
+        EXPECT_EQ(value, 0xCDu);
+    }
+
+    RDGShaderLibrary::Get().Deinit();
+    TaskGraph::DestroySingleton();
+    RHI::DestroySingleton();
+    GetInfra().Shutdown();
+    DestroyInfra();
+}
+
 TEST(UtilTest, UtilScanSum) {
     using namespace mi;
     TransferInfra(std::make_unique<MyInfra>(true));

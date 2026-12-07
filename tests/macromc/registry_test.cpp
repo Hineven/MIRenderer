@@ -96,13 +96,14 @@ TEST_F(BlockRegistryTest, SandstoneTopSideBottomMapping) {
 
     // Appended ids keep the legacy slots stable and grow the builtin count
     // (the oak log and leaves tiles took 13 to 15, oak planks took 16, glass
-    // took 17).
+    // took 17, and white stained glass took 18).
     EXPECT_EQ(AtlasTiles::kSandstone, 9);
     EXPECT_EQ(AtlasTiles::kSandstoneTop, 10);
     EXPECT_EQ(AtlasTiles::kSandstoneSide, 11);
     EXPECT_EQ(AtlasTiles::kSandstoneBottom, 12);
     EXPECT_EQ(AtlasTiles::kGlass, 17);
-    EXPECT_EQ(AtlasTiles::kBuiltinTileCount, 18);
+    EXPECT_EQ(AtlasTiles::kWhiteStainedGlass, 18);
+    EXPECT_EQ(AtlasTiles::kBuiltinTileCount, 19);
 }
 
 // A log picks its tile by the axis in its state: end grain on the two faces
@@ -188,6 +189,29 @@ TEST_F(BlockRegistryTest, GlassIsAMaskedCutoutThatMergesWithGlass) {
         EXPECT_FALSE(glass->IsFaceSolid(block_face));
         EXPECT_TRUE(glass->IsFaceRendered(block_face));
         EXPECT_FALSE(reg.IsBlockOpaque(BuiltinBlocks::kGlassId, block_face));
+    }
+}
+
+TEST_F(BlockRegistryTest, WhiteStainedGlassIsATranslucentSolid) {
+    auto& reg = GetGlobalBlockRegistry();
+    const auto* glass = reg.GetDefinition(BuiltinBlocks::kWhiteStainedGlassId);
+    ASSERT_NE(glass, nullptr);
+    EXPECT_EQ(BuiltinBlocks::kWhiteStainedGlassId, 13);
+    EXPECT_EQ(reg.GetBlockId(std::string("white_stained_glass")), BuiltinBlocks::kWhiteStainedGlassId);
+    EXPECT_EQ(glass->name, "white_stained_glass");
+    EXPECT_FALSE(glass->solid);
+    EXPECT_TRUE(glass->transparent);
+    EXPECT_TRUE(glass->render);
+    EXPECT_EQ(glass->block_class, BlockClass::kTranslucentSolid);
+    EXPECT_FALSE(glass->alpha_mask);
+    EXPECT_TRUE(glass->mergeable);
+    EXPECT_EQ(reg.GetLodOpacity(BuiltinBlocks::kWhiteStainedGlassId), 1);
+    for (int face = 0; face < static_cast<int>(BlockFace::kCount); ++face) {
+        const auto block_face = static_cast<BlockFace>(face);
+        EXPECT_EQ(glass->GetFaceTexture(block_face), AtlasTiles::kWhiteStainedGlass);
+        EXPECT_FALSE(glass->IsFaceSolid(block_face));
+        EXPECT_TRUE(glass->IsFaceRendered(block_face));
+        EXPECT_FALSE(reg.IsBlockOpaque(BuiltinBlocks::kWhiteStainedGlassId, block_face));
     }
 }
 

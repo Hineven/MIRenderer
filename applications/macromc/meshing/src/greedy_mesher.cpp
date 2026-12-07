@@ -473,14 +473,17 @@ void GreedyMesher::MeshFaceDirection(const ChunkData& chunk,
                 const MaskEntry entry = mask[cell];
                 if (entry.owner == kAirBlockId) continue;
 
+                // Translucent solids keep unit quads. Opaque mode changes
+                // their mesh class, so LFC meshes still merge greedily.
+                const bool expand = entry.mesh_class != BlockClass::kTranslucentSolid;
                 int w = 1;
-                while (iv + w < n_v) {
+                while (expand && iv + w < n_v) {
                     const size_t c2 = static_cast<size_t>(iu) * n_v + iv + w;
                     if (merged[c2] || mask[c2] != entry) break;
                     ++w;
                 }
                 int h = 1;
-                bool done = false;
+                bool done = !expand;
                 while (!done) {
                     if (iu + h >= n_u) break;
                     for (int k = 0; k < w; ++k) {

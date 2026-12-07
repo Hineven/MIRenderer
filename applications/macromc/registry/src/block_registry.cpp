@@ -315,6 +315,26 @@ void BlockRegistry::RegisterBuiltinBlocks() {
     }
     glass.lod_opacity = 1;
     RegisterBlock("glass", glass);
+
+    // White stained glass blends its straight RGBA texture in the translucent
+    // pass. Like glass, it has no solid faces and culls the faces between
+    // cells of its own kind.
+    BlockDefinition white_stained_glass;
+    white_stained_glass.id = BuiltinBlocks::kWhiteStainedGlassId;
+    white_stained_glass.name = "white_stained_glass";
+    white_stained_glass.solid = false;
+    white_stained_glass.transparent = true;
+    white_stained_glass.render = true;
+    white_stained_glass.alpha_mask = false;
+    white_stained_glass.mergeable = true;
+    white_stained_glass.block_class = BlockClass::kTranslucentSolid;
+    white_stained_glass.SetUniformTexture(AtlasTiles::kWhiteStainedGlass);
+    for (int i = 0; i < static_cast<int>(BlockFace::kCount); ++i) {
+        white_stained_glass.face_solid[i] = false;
+        white_stained_glass.face_render[i] = true;
+    }
+    white_stained_glass.lod_opacity = 1;
+    RegisterBlock("white_stained_glass", white_stained_glass);
 }
 
 // Global registry singleton

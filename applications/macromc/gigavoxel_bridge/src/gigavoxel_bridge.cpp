@@ -68,6 +68,7 @@ constexpr std::array<NamedTileColor, MACROMC_REGISTRY_NAMESPACE::AtlasTiles::kBu
         {MACROMC_REGISTRY_NAMESPACE::AtlasTiles::kOakLogTop, {151, 121, 73, 255}},
         {MACROMC_REGISTRY_NAMESPACE::AtlasTiles::kOakLeaves, {67, 95, 26, 255}},
         {MACROMC_REGISTRY_NAMESPACE::AtlasTiles::kGlass, {190, 215, 225, 255}},
+        {MACROMC_REGISTRY_NAMESPACE::AtlasTiles::kWhiteStainedGlass, {255, 255, 255, 128}},
     }};
 
 constexpr Color kDefaultTileColor {128, 128, 128, 255};
@@ -453,6 +454,9 @@ mi::TRef<mi::Texture> BuildBlockAtlas() {
     // Glass: the per-texel alpha is kept, and the masked raster pass and the
     // RT any-hit shaders cut the texels below the alpha threshold.
     bake_direct(reg::AtlasTiles::kGlass, "glass.png");
+    // Stained glass uses the same straight RGBA source path; the translucent
+    // pass blends its fractional alpha instead of applying a cutout.
+    bake_direct(reg::AtlasTiles::kWhiteStainedGlass, "white_stained_glass.png");
 
     // Oak leaves: grayscale cutout texture with the plains foliage tint. The
     // per-texel alpha is kept; the VC raster pass and the RT any-hit shaders

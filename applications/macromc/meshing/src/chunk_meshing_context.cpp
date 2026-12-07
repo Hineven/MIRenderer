@@ -28,7 +28,8 @@ MACROMC_MESHING_NAMESPACE_BEGIN
 // ============================================================================
 class ContextVoxelSource : public VoxelSource {
 public:
-    // The copies of {coord -> ChunkData} for the center + 6 face neighbors.
+    // The copies of {coord -> ChunkData} required by one mesh. Besides the
+    // center and its face neighbors, a liquid mesh can need upper side edges.
     // Built by RequestMesh on the gameplay thread; moved into the task body.
     using Snapshot = std::unordered_map<MACROMC_WORLD_NAMESPACE::ChunkCoord,
                                         mi::TRef<MACROMC_WORLD_NAMESPACE::ChunkData>,
@@ -66,15 +67,30 @@ private:
     mutable bool missing_ = false;
 };
 
-// The chunks a mesh of `coord` reads: the chunk and its in-world face
-// neighbors, at most seven. Chunks beyond the vertical world bounds are air.
-size_t MeshReadChunks(ChunkCoord coord, ChunkCoord (&out)[kFaceNeighborChunkOffsets.size() + 1]) {
+constexpr size_t kFaceMeshReadCount = kFaceNeighborChunkOffsets.size() + 1;
+constexpr size_t kUpperSideEdgeReadCount = 4;
+constexpr size_t kMaxMeshReadCount = kFaceMeshReadCount + kUpperSideEdgeReadCount;
+
+// The chunks a mesh reads: the chunk and its in-world face neighbors, at most
+// seven. A liquid cell at the top of a horizontal face neighbor also needs the
+// cell above that neighbor. Those four upper side-edge chunks are included on
+// demand. Chunks beyond the vertical world bounds are air.
+size_t MeshReadChunks(ChunkCoord coord, ChunkCoord (&out)[kMaxMeshReadCount],
+                      bool include_upper_side_edges = false) {
     out[0] = coord;
     size_t count = 1;
     for (const ChunkCoord& offset : kFaceNeighborChunkOffsets) {
         const ChunkCoord nc{coord.x + offset.x, coord.y + offset.y, coord.z + offset.z};
         if (nc.y < 0 || nc.y >= static_cast<int32_t>(kWorldChunkCountY)) continue;
         out[count++] = nc;
+    }
+    if (include_upper_side_edges) {
+        for (const ChunkCoord& offset : kFaceNeighborChunkOffsets) {
+            if (offset.y != 0) continue;
+            const ChunkCoord nc{coord.x + offset.x, coord.y + 1, coord.z + offset.z};
+            if (nc.y >= static_cast<int32_t>(kWorldChunkCountY)) continue;
+            out[count++] = nc;
+        }
     }
     return count;
 }
@@ -125,8 +141,8 @@ void ChunkMeshingContext::UnregisterChunk(ChunkCoord coord) {
 
 void ChunkMeshingContext::RequestChunkReads(ChunkCoord coord) {
     if (!chunk_reads_) return;
-    ChunkCoord read[kFaceNeighborChunkOffsets.size() + 1];
-    const size_t count = MeshReadChunks(coord, read);
+    ChunkCoord read[kMaxMeshReadCount];
+    size_t count = MeshReadChunks(coord, read);
     for (size_t i = 0; i < count; ++i) {
         if (!chunks_.contains(read[i])) return;
     }
@@ -160,12 +176,13 @@ mi::TaskRef ChunkMeshingContext::RequestMesh(ChunkCoord coord, const glm::vec3& 
 
     const mi::TaskPriority priority = MeshTaskPriority(coord, camera_position);
 
-    // Capture exactly the chunks that can cull a boundary face. Every in-world
-    // face neighbor must be registered before dispatch; treating a missing
-    // neighbor as air would bake temporary seam faces into the result.
+    // Capture every chunk the mesher can read. Every in-world face neighbor
+    // must be registered before dispatch; treating a missing neighbor as air
+    // would bake temporary seam faces into the result. Liquid shape evaluation
+    // adds the upper side-edge chunks below.
     ContextVoxelSource::Snapshot snapshot;
-    ChunkCoord read[kFaceNeighborChunkOffsets.size() + 1];
-    const size_t count = MeshReadChunks(coord, read);
+    ChunkCoord read[kMaxMeshReadCount];
+    size_t count = MeshReadChunks(coord, read);
     // A mesh whose neighbourhood is not registered asks for nothing. The
     // dispatch pass goes through the mesh queue nearest first and ends once
     // the stage holds a budget of requests. A mesh is reached before the
@@ -184,6 +201,33 @@ mi::TaskRef ChunkMeshingContext::RequestMesh(ChunkCoord coord, const glm::vec3& 
             continue;
         }
         snapshot.emplace(read[i], std::move(copy));
+    }
+    if (complete) {
+        const ChunkData& center = *snapshot.find(coord)->second;
+        bool contains_liquid = false;
+        const auto& palette = center.GetPalette();
+        for (uint32_t i = 0; i < palette.GetSize(); ++i) {
+            const BlockDefinition* def = registry_.GetDefinition(palette.GetEntries()[i].id);
+            contains_liquid |= def && def->block_class == BlockClass::kLiquid;
+        }
+        if (contains_liquid) {
+            // ShowsLiquidStrip reads the above cell of a horizontal neighbor.
+            // At the neighbor's top layer that is an upper side-edge chunk of
+            // this mesh. Only liquid meshes pay for these four extra copies.
+            const size_t face_count = count;
+            count = MeshReadChunks(coord, read, true);
+            for (size_t i = face_count; i < count; ++i) {
+                if (!chunks_.contains(read[i])) return nullptr;
+            }
+            for (size_t i = face_count; i < count; ++i) {
+                mi::TRef<ChunkData> copy = chunk_reads_->Acquire(read[i]);
+                if (!copy) {
+                    complete = false;
+                    continue;
+                }
+                snapshot.emplace(read[i], std::move(copy));
+            }
+        }
     }
     // A set that is not complete is asked for as a whole. The copies that are
     // there came with other sets, one Publish apart, and the table of copies

@@ -127,6 +127,12 @@ void RadixSortSumBins (uint LocalID : SV_GroupThreadID) {
 #else
     uint NumSegments = (Count[0] + ELEMENTS_PER_SEGMENT - 1) / ELEMENTS_PER_SEGMENT;
 #endif
+    // The fixed one-group bin prefix dispatch also runs for an empty indirect
+    // input. Avoid turning NumSegments - 1 into an out-of-bounds bin index.
+    if (NumSegments == 0) {
+        RWSumBins[LocalID] = 0;
+        return;
+    }
     // Load the sums of bins
     {
         SharedBins[LocalID] = Bins[LocalID * NumSegments + NumSegments - 1];

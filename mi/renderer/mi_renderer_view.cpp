@@ -35,6 +35,7 @@
 #include "renderer/r_specular_indirect_lighting.h"
 #include "renderer/r_specular_denoiser.h"
 #include "renderer/r_volume_grid_direct_lighting.h"
+#include "renderer/r_translucent.h"
 #include "renderer/mi_noise.h"
 
 MI_NAMESPACE_BEGIN
@@ -562,7 +563,12 @@ void RendererView::InitFrame () {
         persistent_data_ = new RendererViewPersistentData();
         persistent_data_->Init();
     }
-    ResolveRasterDepthBoundsReadback(RHI::Get().GetFrameIndex());
+    // Delayed GPU feedback shares the applications' existing frame pacing.
+    // No fence or wait is introduced by either consumer.
+    const uint64_t readback_frame_index = RHI::Get().GetFrameIndex();
+    ResolveRasterDepthBoundsReadback(readback_frame_index);
+    if (!translucent_) translucent_ = Create<TranslucentViewData>();
+    translucent_->BeginFrame(readback_frame_index);
 
     view_common_params_ = {};
     debug_common_params_ = {};

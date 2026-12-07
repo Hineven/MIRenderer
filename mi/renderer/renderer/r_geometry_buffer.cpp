@@ -124,6 +124,15 @@ void GeometryBufferData::Allocate([[maybe_unused]] RenderGraphBuilder &builder, 
         RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kUnorderedAccess
         | RHITextureUsageFlagBits::kTransfer);
     L_radiance_->SetName("Liquid Radiance");
+
+    const auto translucent_usage = RHITextureUsageFlagBits::kShaderResource
+        | RHITextureUsageFlagBits::kRenderTarget | RHITextureUsageFlagBits::kTransfer;
+    T_under_ = RDGTexture::Create2D(width, height, PixelFormatType::kR16G16B16A16_FLOAT,
+        translucent_usage);
+    T_under_->SetName("Translucent Under Liquid");
+    T_front_ = RDGTexture::Create2D(width, height, PixelFormatType::kR16G16B16A16_FLOAT,
+        translucent_usage);
+    T_front_->SetName("Translucent Front");
 }
 
 GeometryBufferPersistentData::GeometryBufferPersistentData() {

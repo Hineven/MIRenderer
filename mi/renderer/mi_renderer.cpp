@@ -43,6 +43,7 @@
 #include "renderer/r_cloud.h"
 #include "renderer/r_volume_grid_direct_lighting.h"
 #include "renderer/r_world_radiance_cache.h"
+#include "renderer/r_translucent.h"
 
 #include "dlss/ngx_context.h"
 #include "dlss/dlss_rr_context.h"
@@ -598,6 +599,8 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
             exports->RegisterResource("liquid_shaded", view->g_buffer_->L_shaded_.Raw());
             exports->RegisterResource("liquid_taa_layer", view->g_buffer_->L_taa_layer_.Raw());
             exports->RegisterResource("liquid_radiance", view->g_buffer_->L_radiance_.Raw());
+            exports->RegisterResource("translucent_under", view->g_buffer_->T_under_.Raw());
+            exports->RegisterResource("translucent_front", view->g_buffer_->T_front_.Raw());
         }
     }
 
@@ -645,6 +648,15 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
     Render_PrepareLiquidLayer(view, builder);
     Render_DrawGigaVoxelLiquid(view, builder);
     Render_ResolveLiquidSurface(view, builder);
+    Render_PrepareTranslucent(view, builder);
+    Render_EmitGigaVoxelTranslucent(view, builder);
+    Render_SortAndDrawTranslucent(view, builder);
+    if (view->translucent_ && view->translucent_->readback) {
+        exports->RegisterResource("translucent_requested_count", view->translucent_->requested_count.Raw());
+        exports->RegisterResource("translucent_draw_count", view->translucent_->draw_count.Raw());
+        exports->RegisterResource("translucent_readback", view->translucent_->readback.Raw());
+        exports->RegisterResource("translucent_sorted_indirection", view->translucent_->values_a.Raw());
+    }
 
     // Volume primitives
     if (should_render_volume_lighting) {

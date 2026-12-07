@@ -40,7 +40,8 @@ namespace AtlasTiles {
     // Glass keeps the alpha of its texture: the frame streaks are opaque and
     // the interior is fully transparent.
     inline constexpr uint16_t kGlass = 17;
-    inline constexpr uint16_t kBuiltinTileCount = 18;
+    inline constexpr uint16_t kWhiteStainedGlass = 18;
+    inline constexpr uint16_t kBuiltinTileCount = 19;
 } // namespace AtlasTiles
 
 MACROMC_REGISTRY_NAMESPACE_END

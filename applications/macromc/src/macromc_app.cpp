@@ -100,7 +100,7 @@ constexpr float kPickReach = 5.0f;
 
 // The blocks the wheel steps through, in order; the first one is in hand at
 // startup. A block joins the hand by its registry name here.
-constexpr const char* kHandBlockNames[] = {"grass", "oak_fence", "glass"};
+constexpr const char* kHandBlockNames[] = {"grass", "oak_fence", "glass", "white_stained_glass"};
 
 class MacroMCSuspendedDisplayShader : public RDGShader {
     DECLARE_SHADER()

@@ -46,10 +46,12 @@ struct ChunkMeshState {
 // Responsibilities:
 //   1. Mesh tasks read copies, never the chunks. A resident chunk belongs to
 //      the gameplay thread, which edits it in place; ChunkReadStage copies the
-//      chunks a task reads, the center and its six face neighbors.
-//      RequestChunkReads registers them in the tick's chunk read stage, and
-//      RequestMesh takes the copies and hands them to the task, which meshes
-//      against them lock-free. This realises TICK_PACING §3.3(II) — zero
+//      chunks a task reads. Every mesh takes its center and six face neighbors.
+//      A liquid mesh also takes the four upper side-edge chunks because the
+//      shape of a horizontal neighbor can depend on the cell above it.
+//      RequestChunkReads registers the face set, and RequestMesh adds the edge
+//      set when the center copy contains liquid. The task reads the resulting
+//      immutable copies lock-free. This realises TICK_PACING §3.3(II) — zero
 //      fine-grained locks on the hot path.
 //   2. Distance-based priority: RequestMesh() derives the mesh task priority
 //      from the shared streaming key (macromc/stream_work_queue.h), so meshes
@@ -87,20 +89,22 @@ public:
     // any in-flight mesh keeps its own copies valid until it finishes.
     void UnregisterChunk(MACROMC_WORLD_NAMESPACE::ChunkCoord coord);
 
-    // Registers the chunk reads of a mesh of `coord`: its chunk and its in-world
-    // face neighbors, when all of them are registered, and none otherwise (as
-    // RequestMesh, which needs the whole neighbourhood). Called in the chunk
-    // read stage of the tick, so that the copies exist when RequestMesh runs.
+    // Registers the face reads of a mesh of `coord`: its chunk and its in-world
+    // face neighbors, when all of them are registered, and none otherwise.
+    // RequestMesh adds the four upper side-edge reads after finding liquid in
+    // the center copy. Called in the chunk read stage so the face copies exist
+    // when RequestMesh runs.
     void RequestChunkReads(MACROMC_WORLD_NAMESPACE::ChunkCoord coord);
 
     // Request (re-)meshing of a chunk. Schedules one greedy-mesh task that meshes
     // all subchunks into the chunk's VoxelMeshJobResult. The task takes copies
     // of the center + 6 face neighbors from ChunkReadStage, so it can read
-    // boundary voxels lock-free on the worker. Every in-world face neighbor
-    // must be registered; vertical neighbors outside the world height are
-    // treated as air. When a copy is not there yet, the whole neighbourhood is
-    // registered again for the next chunk read stage, the copies that are
-    // there included, so that one stage copies them together.
+    // boundary voxels lock-free on the worker. If the center contains liquid,
+    // it also takes the four upper side-edge neighbors needed by the liquid
+    // shape rules. Every required in-world neighbor must be registered;
+    // vertical neighbors outside the world height are treated as air. When a
+    // copy is not there yet, the whole required set is registered again for
+    // the next chunk read stage, so that one stage copies it together.
     // camera_position keys the mesh task's priority (MeshTaskPriority). The
     // ChunkCoord overload places the camera at that chunk's centre.
     // Returns the task (so the caller can wait/cancel). Nullptr if a copy is

@@ -385,6 +385,36 @@ TEST_F(MeshingSchedulerTest, VerticalNeighborSharingCullsBoundaryFaces) {
     ValidateMesh(top_section);
 }
 
+TEST_F(MeshingSchedulerTest, LiquidStripAtAnUpperSideEdgeNeedsTheDiagonalChunk) {
+    const ChunkCoord center{0, 1, 0};
+    auto chunk = mi::Create<ChunkData>(center);
+    // This cell is full because water continues into the upper face neighbor.
+    chunk->SetBlock(31, 63, 0, BuiltinBlocks::kWaterId);
+    Register(center, chunk);
+    RegisterMissingAirFaceNeighbors(center);
+    world_.at(ChunkCoord{0, 2, 0})->SetBlock(31, 0, 0, BuiltinBlocks::kWaterId);
+
+    // The horizontal neighbor is a surface cell. Deciding that shape reads its
+    // above cell, which lies in the upper +X edge neighbor of the center chunk.
+    world_.at(ChunkCoord{1, 1, 0})->SetBlock(0, 63, 0, BuiltinBlocks::kWaterId);
+    for (const ChunkCoord& offset : kFaceNeighborChunkOffsets) {
+        if (offset.y != 0) continue;
+        const ChunkCoord upper_side{center.x + offset.x, center.y + 1, center.z + offset.z};
+        Register(upper_side, mi::Create<ChunkData>(upper_side));
+    }
+
+    mi::TaskRef task;
+    for (int attempt = 0; attempt < 3 && !task; ++attempt) {
+        Publish();
+        task = ctx_->RequestMesh(center, center);
+    }
+    ASSERT_NE(task, nullptr);
+    mi::TaskGraph::Get().WaitForTask(task);
+    auto result = ctx_->GetResult(center);
+    ASSERT_NE(result, nullptr) << "the liquid shape read escaped the supplied snapshot";
+    EXPECT_GT(result->subchunk_meshes[13].GetTriangleCount(BlockClass::kLiquid), 0u);
+}
+
 TEST_F(MeshingSchedulerTest, RequestMeshWaitsForAllSixFaceNeighbors) {
     const ChunkCoord center{0, 1, 0};
     Register(center, mi::Create<ChunkData>(center));
@@ -785,7 +815,8 @@ TEST_F(GreedyMeshingTest, TrianglesAreGroupedByBlockClass) {
 }
 
 // Rendered opaque, every block of an LFC node is meshed like stone: leaves,
-// glass and water join the opaque class, and the mesh is opaque.
+// glass, white stained glass and water join the opaque class, and the mesh is
+// opaque.
 TEST_F(GreedyMeshingTest, OpaqueModeClassesEveryBlockAsOpaque) {
     const ChunkCoord coord{0, 0, 0};
     auto chunk = mi::Create<ChunkData>(coord);
@@ -798,6 +829,7 @@ TEST_F(GreedyMeshingTest, OpaqueModeClassesEveryBlockAsOpaque) {
     opaque_mesher.MeshSubChunk(*chunk, coord, 0, source, dry);
     chunk->SetBlock(6, 0, 0, BuiltinBlocks::kWaterId);
     chunk->SetBlock(9, 0, 0, BuiltinBlocks::kGlassId);
+    chunk->SetBlock(12, 0, 0, BuiltinBlocks::kWhiteStainedGlassId);
     opaque_mesher.MeshSubChunk(*chunk, coord, 0, source, wet);
     for (const VoxelMesh* mesh : {&dry, &wet}) {
         ValidateMesh(*mesh);
@@ -807,7 +839,7 @@ TEST_F(GreedyMeshingTest, OpaqueModeClassesEveryBlockAsOpaque) {
         EXPECT_TRUE(mesh->opaque);
     }
     EXPECT_EQ(dry.GetTriangleCount(BlockClass::kOpaque), 24u);
-    EXPECT_EQ(wet.GetTriangleCount(BlockClass::kOpaque), 48u);
+    EXPECT_EQ(wet.GetTriangleCount(BlockClass::kOpaque), 60u);
 }
 
 // Water against water merges. A lone water block shows its six faces, two
@@ -1259,6 +1291,59 @@ TEST_F(GreedyMeshingTest, GlassMergesWithGlassAndHidesNoFace) {
     // The stone's face towards the glass, and the far face of the glass.
     EXPECT_EQ(CountTrianglesWithNormal(mesh, glm::vec3(1, 0, 0)), 4u);
     EXPECT_EQ(CountTrianglesWithNormal(mesh, glm::vec3(-1, 0, 0)), 2u);
+}
+
+// A stained-glass slab keeps each exposed cell face as a unit quad for
+// translucency. Faces between its cells stay culled, and opaque unit-cube
+// meshing still folds the slab into one cuboid for LFC.
+TEST_F(GreedyMeshingTest, WhiteStainedGlassKeepsUnitQuadsButOpaqueModeMerges) {
+    const ChunkCoord coord{0, 0, 0};
+    auto chunk = mi::Create<ChunkData>(coord);
+    for (int x = 0; x < 2; ++x) {
+        for (int z = 0; z < 2; ++z) {
+            chunk->SetBlock(x, 0, z, BuiltinBlocks::kWhiteStainedGlassId);
+        }
+    }
+    SingleChunkVoxelSource source(*chunk, coord);
+
+    VoxelMesh mesh;
+    mesher_->MeshSubChunk(*chunk, coord, 0, source, mesh);
+    ValidateMesh(mesh);
+    EXPECT_EQ(TriCount(mesh), 32u);
+    EXPECT_EQ(mesh.GetTriangleCount(BlockClass::kTranslucentSolid), 32u);
+    EXPECT_FALSE(mesh.opaque);
+    for (uint32_t t = 0; t < mesh.GetTriangleCount(BlockClass::kTranslucentSolid); ++t) {
+        const uint32_t triangle = mesh.GetFirstTriangle(BlockClass::kTranslucentSolid) + t;
+        const uint32_t i = triangle * 3;
+        const glm::vec3& a = mesh.vertices[mesh.indices[i + 0]].position;
+        const glm::vec3& b = mesh.vertices[mesh.indices[i + 1]].position;
+        const glm::vec3& c = mesh.vertices[mesh.indices[i + 2]].position;
+        EXPECT_FLOAT_EQ(glm::length(glm::cross(b - a, c - a)), 1.0f)
+            << "unit-quad triangle " << triangle;
+        EXPECT_EQ(mesh.triangle_materials[triangle], AtlasTiles::kWhiteStainedGlass);
+    }
+    const glm::vec3 normals[] = {
+        glm::vec3(1, 0, 0), glm::vec3(-1, 0, 0),
+        glm::vec3(0, 1, 0), glm::vec3(0, -1, 0),
+        glm::vec3(0, 0, 1), glm::vec3(0, 0, -1),
+    };
+    for (const glm::vec3& normal : normals) {
+        const uint32_t expected = normal.y == 0.0f ? 4u : 8u;
+        EXPECT_EQ(CountTrianglesWithNormal(mesh, normal), expected);
+    }
+
+    GreedyMesher opaque_mesher(GetGlobalBlockRegistry(), GreedyMaskedBlockMode::kOpaque,
+                               GreedyModelMode::kUnitCube);
+    VoxelMesh opaque;
+    opaque_mesher.MeshSubChunk(*chunk, coord, 0, source, opaque);
+    ValidateMesh(opaque);
+    EXPECT_EQ(TriCount(opaque), 12u);
+    EXPECT_EQ(opaque.GetTriangleCount(BlockClass::kOpaque), 12u);
+    EXPECT_EQ(opaque.vertices.size(), 8u);
+    EXPECT_TRUE(opaque.opaque);
+    for (uint32_t material : opaque.triangle_materials) {
+        EXPECT_EQ(material, AtlasTiles::kWhiteStainedGlass);
+    }
 }
 
 // ============================================================================
