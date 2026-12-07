@@ -22,6 +22,13 @@ struct SpecularDenoiserData : public RefCounted<> {
     void Allocate (RenderGraphBuilder & builder, RendererView * view);
 };
 
+struct LiquidReflectionDenoiserData : public RefCounted<> {
+    // Pass-through radiance of the liquid reflection. This keeps the final
+    // consumer independent from the raw trace while the denoiser is validated.
+    TRef<RDGTexture> denoised_radiance;
+    void Allocate (RenderGraphBuilder & builder, RendererView * view);
+};
+
 struct SpecularDenoiserPersistentData : public RefCounted<> {
     // Temporally accumulated reflection (rgb) + luminance second moment (a) of the previous frame
     TRef<RDGTexture> prev_radiance;

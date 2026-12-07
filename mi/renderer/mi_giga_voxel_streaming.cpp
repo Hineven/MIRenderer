@@ -307,9 +307,6 @@ GigaVoxelUpdateResult GigaVoxel::StartChunkUpload([[maybe_unused]] GigaVoxelChun
     }
 
     payload->subchunks.subchunks.reserve(subchunk_count);
-    payload->subchunks.draw_ranges.reserve(subchunk_count);
-    std::vector<GigaVoxelChunkNonEmptySubchunkMetadata> device_meta;
-    device_meta.reserve(subchunk_count);
     for (uint32_t i = 0; i < source_subchunk_count; ++i) {
         const uint32_t v_offset = host.subchunk_vertex_offsets[i];
         const uint32_t i_offset = host.subchunk_index_offsets[i];
@@ -321,17 +318,21 @@ GigaVoxelUpdateResult GigaVoxel::StartChunkUpload([[maybe_unused]] GigaVoxelChun
         const auto & source = host.subchunk_metadata[i];
         payload->subchunks.subchunks.push_back({
             v_offset, v_count, v_count, i_offset, i_count, i_count,
-            source.subchunk_index, source.opaque
+            source.subchunk_index, source.opaque, source.triangle_groups
         });
-        payload->subchunks.draw_ranges.push_back({
-            v_offset, v_count, i_offset, i_count,
-            static_cast<uint32_t>(payload->subchunks.draw_ranges.size())
-        });
+    }
+    OrderTracedSubchunksFirst(payload->subchunks);
+    RebuildDrawRanges(payload->subchunks);
+    // The device list is written in list order: the shaders index it by the
+    // subchunk of a draw range.
+    std::vector<GigaVoxelChunkNonEmptySubchunkMetadata> device_meta;
+    device_meta.reserve(subchunk_count);
+    for (const auto & s : payload->subchunks.subchunks) {
         GigaVoxelChunkNonEmptySubchunkMetadata meta {};
-        meta.SubchunkVertexOffset = v_offset;
-        meta.SubchunkIndexOffset = i_offset;
-        meta.SubchunkVertexCount = v_count;
-        meta.SubchunkIndexCount = i_count;
+        meta.SubchunkVertexOffset = s.subchunk_vertex_offset;
+        meta.SubchunkIndexOffset = s.subchunk_index_offset;
+        meta.SubchunkVertexCount = s.subchunk_vertex_count;
+        meta.SubchunkIndexCount = s.subchunk_index_count;
         device_meta.push_back(meta);
     }
     payload->subchunks.last_update_frame = RHI::Get().GetFrameIndex();
@@ -506,6 +507,7 @@ void GigaVoxel::UpdateStreamingStats() {
 
 void GigaVoxel::ReplaceHostSubchunk(
     ChunkRecord & record, uint32_t subchunk_index, bool opaque,
+    GigaVoxelSubchunkTriangleGroups triangle_groups,
     const std::vector<GigaVoxelVertex> & vertices,
     const std::vector<uint32_t> & indices,
     const std::vector<uint32_t> & triangle_materials) {
@@ -533,7 +535,8 @@ void GigaVoxel::ReplaceHostSubchunk(
 
         updated.subchunk_vertex_offsets.push_back(static_cast<uint32_t>(updated.vertices.size()));
         updated.subchunk_index_offsets.push_back(static_cast<uint32_t>(updated.indices.size()));
-        updated.subchunk_metadata.push_back({index, replace ? opaque : old->opaque});
+        updated.subchunk_metadata.push_back({index, replace ? opaque : old->opaque,
+            replace ? triangle_groups : old->triangle_groups});
         if (replace) {
             updated.vertices.insert(updated.vertices.end(), vertices.begin(), vertices.end());
             updated.indices.insert(updated.indices.end(), indices.begin(), indices.end());

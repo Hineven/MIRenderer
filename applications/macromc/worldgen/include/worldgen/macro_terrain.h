@@ -95,7 +95,10 @@ struct MacroTerrainConfig {
     float domain_center_x_m = 0.0f;
     float domain_center_z_m = 0.0f;
     float cell_size_m = 100.0f;
-    float sea_level_m = 500.0f;
+    // The sea surface lies at a power of two. The cells of every LFC level
+    // are aligned to powers of two, so no fold lifts the surface to the top
+    // of its cell: the sea stays flat where the exact chunks end.
+    float sea_level_m = 512.0f;
     float world_height_m = 4096.0f;      // voxel column height; final DEM is softly mapped below it
 
     // Erosion loop.

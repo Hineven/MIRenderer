@@ -17,7 +17,8 @@
    * 首先修 macromc 侧的流体 meshing 策略。
    * 为 renderer 增加统一的、基于物体距离排序的半透明物体渲染通道：draw command 收集、culling、GPU 排序、alpha 混合光栅化。现在没有这条通道。
    * 流体相关物体动得很快，区块 meshing 可能要和普通的区块几何分通道存储：只有流体流动时不用更新整个子块，只更新流体这部分的子块网格数据。这需要升级 renderer 侧的存储协议和 macromc 与 renderer 之间的区块更新协议。
-   * 现状：方块类里已有 `kLiquid`，mesher 把每个子块网格的三角形按类排成连续段；含非 opaque 三角形的子块（树叶、水）走 alpha 测试的 masked 管线，没有混合和排序，见「GigaVoxel LFC 与 SQLite Archive」；更新是整块重新网格化。一次测量里海水区域的三角形有 91% 是液体，见「Jolt 接入」。
+   * 现状：方块类里已有 `kLiquid`，mesher 把每个子块网格的三角形按类排成连续段。2026-12-07 之前，含非 opaque 三角形的子块（树叶、水）走 alpha 测试的 masked 管线，没有混合和排序，见「GigaVoxel LFC 与 SQLite Archive」。2026-12-07 的代码把水分到了单独的液体层，已经构建并在 app 里跑通，见「半透明管线与水渲染」。更新是整块重新网格化。一次测量里海水区域的三角形有 91% 是液体，见「Jolt 接入」。
+   * 2026-12-06：材质分类和 UE、MC 的做法整理在 `planning/gigavoxel/TRANSLUCENT_PIPELINE_PLAN.md`。分类是 opaque、masked、translucent，translucent 分反射型（液体，走类似 deferred 的专门过程）和非反射型（染色玻璃，forward 混色）。按这个分类，上面第二条的排序通道可以缩小。2026-12-07 定下了设计（那份文档的第 2 节），第 1、2 步已经实现并跑通，状态见「半透明管线与水渲染」。
 
 中期：
 
@@ -73,7 +74,7 @@ Jolt 接入（2026-12-04 实现。新增目录 `applications/macromc/physics/` �
 * 一个 tick 内的合并：`tick_edited_chunks_` 是坐标集合，S1 末尾 `CommitBlockEdits()` 对每个编辑过的区块通知 LFC 和存档各一次。脏标记在编辑时插进 `dirty_set_`，重复插入不累计。控制台指令在 gameplay 线程上直接调用 `EditBlock`，和左右键走同一条路径。
 * 重新网格化：整块。`ChunkStreamer::MarkBlockEdited` 把方块所在区块插进 `dirty_set_`；方块落在区块面上时，再插那个方向上已就绪的面邻区块。之后是现有的 S2 请求、网格、上传、渲染器同 id 整块替换、S4 重建碰撞。
 * 存档：`LFCGenerationService::SaveExactEdit` 用比已有版本高的版本号保存（`content_revision`、从存档装入的版本、本会话上次编辑保存的版本三者取最大再加一），并从 `archive_exact_installs_` 去掉该坐标，绕过「本版本从存档装入，不用再存」的跳过分支。
-* 操作：右键在准星方块的前面放手持方块，目标必须是空气；左键把准星方块设成空气。准星取上一个 tick S4 的拾取结果。手持方块是一个固定列表里的一项（`macromc_app.cpp` 的 `kHandBlockNames`，现在是 `grass`、`oak_fence`），滚轮每滚一格走一步，循环，状态栏有 `hand` 一项。指令 `mc world place [x y z] [block]`、`mc world break [x y z]` 在 gameplay 线程执行，不带坐标时用准星，不带方块名时放手持方块。`mc player hand [next|prev|block]` 也在 gameplay 线程执行，不带参数时打印手持方块，和滚轮走同一个 `HandSelector`。ZMQ 上的回复只有 queued，结果读 `get_streaming_stats` 的 gameplay 段：`block_edits_applied`、`block_edits_rejected`、`block_edit_commits`、`last_block_edit`、`last_block_edit_tick`、`last_block_edit_reject`、`held_block`。拒绝的理由有四种：超出世界高度、区块没有加载、目标不是空气、方块已经是目标方块。
+* 操作：右键在准星方块的前面放手持方块，目标必须是空气；左键把准星方块设成空气。准星取上一个 tick S4 的拾取结果。手持方块是一个固定列表里的一项（`macromc_app.cpp` 的 `kHandBlockNames`，现在是 `grass`、`oak_fence`），滚轮每滚一格走一步，循环，状态栏有 `hand` 一项。指令 `mc world place [x y z] [block]`、`mc world break [x y z]`、`mc world setblock <x y z> <block>` 在 gameplay 线程执行。`place` 和 `break` 不带坐标时用准星，`place` 不带方块名时放手持方块。`setblock` 替换任何方块，`air` 清除，坐标和方块名都要给。`mc player hand [next|prev|block]` 也在 gameplay 线程执行，不带参数时打印手持方块，和滚轮走同一个 `HandSelector`。ZMQ 上的回复只有 queued，结果读 `get_streaming_stats` 的 gameplay 段：`block_edits_applied`、`block_edits_rejected`、`block_edit_commits`、`last_block_edit`、`last_block_edit_tick`、`last_block_edit_reject`、`held_block`。拒绝的理由有四种：超出世界高度、区块没有加载、目标不是空气（只有 `place` 要求）、方块已经是目标方块。
 * 脚本要注意的三件事：app 启动时菜单是打开的，gameplay 输入关闭，用鼠标之前先 `mc menu off`；`mc player face` 要下一个 tick 才作用到拾取结果，紧跟着读的 `mc player pick` 是旧视角的；gameplay 线程指令的结果只在日志里。
 * 测试：`world_test` 的 `ChunkDataContentVersionAdvancesWithWrites` 和 `ChunkReadStageTest` 的 10 个用例；`streaming_test` 的 `BlockEditMarksTheChunkAndTheTouchedFaceNeighbourDirty`、`EditedChunkRemeshesFromTheEditedChunk`（原地编辑：注册表指针不变、新网格含新方块、编辑前取的副本内容不变）；`greedy_meshing_test` 的夹具带阶段，另有两条派发停滞的回归用例（见上）。`macromc_lfc_headless` 多一个可选参数 `[exact_radius_chunks]`：给出时在开跑 10 拍后通过注册表一次性加载相机周围的精确区块，走到采纳驻留区块、把叶子交给注册表、gameplay 线程填掩码这三条路径；不给时和以前的运行可比。这些路径在 profiler 里有计数器：`lfc.chunk.adopted`、`lfc.chunk.handed_over`、`lfc.exact_masks.computed`、作废重试 `lfc.unit.retried`，计时器 `lfc.exact_masks`。
 * app 里的测量（`%TEMP%\mi_edit_smoke.py` 三次启动，`mi_edit_visual.py` 多视角；每个数字来自一次运行，机器共享）。下面的数字测于写入模型改造之前，当时编辑还是写时复制；改造后没有在 app 里重测，只跑了 headless 的 LFC 回归（冷启动所有可见节点 38.3 秒到位，改造前 41.3 秒；`lfc.unit.retried` 为 0），编辑由人工验证：
@@ -127,6 +128,58 @@ Jolt 接入（2026-12-04 实现。新增目录 `applications/macromc/physics/` �
 * 未解决：
   * L0 LFC 节点边缘的栅栏会朝未加载的邻居伸出臂：`LodVoxelSource` 对缺失的接触按石头算。只在精确区块没覆盖、L0 节点被直接画出来时出现。
   * 塞满栅栏的子区块是 356,352 个三角形、712,704 个顶点，单元测试里网格化约 20 ms。栅栏线不受影响（每个格子 52 个三角形）。
+
+半透明管线与水渲染（2026-12-07 已跑通液体层光栅、折射和均匀散射。第一阶段是液体层的光栅、TAA 和合成，水不带光照。设计和决定见 `planning/gigavoxel/TRANSLUCENT_PIPELINE_PLAN.md`，实现状态记在它的第 11 节）：
+
+* 工具链：VS 2022 在 2026-12-06 被卸载后改用 VS 2026 Insiders（MSVC 14.52）。构建目录的 CMakeCache 和 `%TEMP%\zcode_build_targets.bat` 都指向新工具链。仓库里的 `build_with_msvc.bat` 和 `build_macromc.ps1` 还指向 VS 2022，没有改；构建目录里留有两个 `*.vs2022.bak`。
+* 分类（`registry`）：`BlockClass` 加 `kTranslucentSolid`，排在 `kMaskedSolid` 之后、`kLiquid` 之前，计入 `kSolidBlockClassMask`。没有方块用它，白色染色玻璃留到液体层的光照之后。`IsBinaryBlockClass` 和 `kBinaryBlockClassCount` 给出进深度缓冲的两类。水的 `mergeable` 是 true，水与水相贴的面剔除。新方块 `glass`，id 12，masked，`mergeable=true`，贴图槽 17，`glass.png` 取自 26.4 的资源。手持列表是 `grass`、`oak_fence`、`glass`。
+* 海平面 512（`worldgen/include/worldgen/macro_terrain.h` 的 `sea_level_m`，`ui/src/terrain_map.h` 的默认值）。`water_level` 的含义改成水面的高度，格子中心不高于它的格子是水。现有存档要删掉重新生成，我没有动它。
+* 网格（`meshing`）：
+  * `GreedyMesher::GetMeshClass` 在不透明模式（LFC 的 L1 以上）下把所有类返回成 `kOpaque`。`FlattenLFCMesh` 把 LFC 节点的每个子块整个声明成不透明的，从存档装入的节点也按这个规则上传。
+  * 液体格子有两种形状（`LiquidCell`）。上方是同种液体的格子是 `kFull`，填满格子；其余是 `kSurface`，顶面和侧面的上边落在 `BlockDefinition::liquid_surface_height`，底面不动。水取 8/9，是原版 source block 的高度。形状不同的格子不合并。
+  * `kFull` 格子的侧面贴着同种液体的 `kSurface` 格子时，从后者的液面到自己格顶的一条要画（`FaceExtent::kStrip`）。`kSurface` 格子贴着 `kFull` 的侧面整面剔除。单位立方体模式下液体格子填满。
+  * 焊接键在整数角点之外带方块号，把液面高度的顶点和格子角点分开。surface 格顶面的顶角和上一层 strip 的底角在同一个整数角点上，高度差一格，键的第 19 位把这两者再分开。
+  * `IsUniformSubchunkHidden` 认得这两种形状。均匀的液体子区块贴着同种液体的均匀邻居子区块时只查顶行，顶行以下每格的上方都是液体；邻居不均匀、为空或在区块外时逐格查。
+* 绘制组（`mi/renderer/`）：`GigaVoxelDrawGroup` 是 opaque、masked、translucent、liquid。子块元数据带 `GigaVoxelSubchunkTriangleGroups`（opaque 之后每类的三角形数），上传时校验（`GigaVoxelSubchunkTriangleGroups::Fits`）。`GigaVoxel::RebuildDrawRanges` 按「子块 × 绘制组」生成绘制范围，不透明的子块是一整个 opaque 范围，其余子块的 opaque 和 masked 三角形合成一个 masked 范围。绑定行的第三个字打包子块下标（低 4 位）和范围的第一个三角形，顶点着色器解包，可见性负载里写回子块内的三角形号。
+* BLAS（`GigaVoxel::BuildDirtyChunkBLAS_Async`）：每个子块只放 binary 的前缀，前缀为空的子块不放，整个区块都为空时不建 BLAS、不进 TLAS。光追命中解码按 geometry 下标取子块元数据，所以 `OrderTracedSubchunksFirst` 把有前缀的子块排到元数据列表的前面，解码着色器没有改。LFC 的水由此全部是不透明的 geometry，any-hit 不再运行。改之前 LFC 水所在的子块 `opaque=false`，每条命中水面的射线都进 `TraceVisibilityRaysAnyHit_GigaVoxel`，按贴图 alpha 180/255 做自由路径采样，穿过水面的概率是 1 − 0.706，约三成。
+* 液体层的公共契约（`r_composition.cpp` 的 `Render_PrepareLiquidLayer`）：renderer 在 `Render_DecodeVisibility` 之后把 `G_depth_` 和 `G_motion_vector_` 分别拷进 `L_depth_` 和 `L_motion_vector_`，清 `L_layer_` 和 `L_normal_`。各 renderable 随后加载这些目标并写入自己的液体表面。着色、TAA 和合成只依赖公共缓冲，不再读取 GigaVoxel 的液体层有效标志。
+* GigaVoxel 的液体光栅（`r_giga_voxel.cpp` 的 `Render_DrawGigaVoxelLiquid`，`DrawGigaVoxel.hlsl` 的 `DrawGigaVoxelLiquidVS/PS`）：只画自己的 liquid 组，双面，带深度测试和写入，法线目标用 `kLoad`。片元着色器输出 `(贴图颜色 × 覆盖, 覆盖)`、运动向量和映射到 0..1 的面法线，运动向量的算法和 `DecodeVisibility` 相同。四条管线的间接命令在同一个缓冲里按组排列，计数缓冲是 4 个 `uint32`。运动向量的片元输出是 `float4`：RHI 只接受四分量的浮点片元输出，DXC 的检查发现不了，写错时应用在启动时中止。
+* 水的颜色：`water_still.png` 是灰度图，alpha 均匀为 180/255。烘焙图集时乘平原的生物群系水色 `#3F76E4`（`gigavoxel_bridge.cpp` 的 `kWaterTint`），和草、树叶的染色是同一个做法。液体层的 alpha 就是贴图的覆盖，0.7056。
+* 折射和均匀散射（`r_composition.cpp` 的 `Render_LiquidShading`，`LiquidShading.hlsl`）：在二值层的 TAA 之后、液体层的 TAA 之前运行。光栅层的 alpha 作为液体掩码，面法线在 `L_normal_`。三组波的高度场扰动面法线，图案以 4096 米为周期固定在世界上，波矢量和噪声格随周期回绕，默认不随时间运动。`refract` 产生水下方向，再把射线终点投回屏幕取二值层的颜色。偏移上限 256 像素，沿偏移走 8 步并二分 3 次，采样点处必须仍看得到液体且二值表面在水面后方。光程固定取原像素二值底面与水面深度之差，再除以折射方向的轴向分量，不随折射采样点改变；从下方看水面且后面是天空时取 `r.liquid.surface_thickness`。用于偏移的水层距离另受 `r.liquid.refraction_depth_cap` 限制，默认 8 米，吸收仍用未钳制的光程。透射项为 `L_current = T·B(p') + (1−T)·S`，`T=exp(−σ_a·d)`；反射按 Fresnel 权重并入，输出 alpha 为 1，液体层的 TAA 读取这个结果。
+* 折射截断的淡出（`LiquidShading.hlsl`）：`r.liquid.refraction_fade_width` 默认 64 像素。折射目标离屏幕边缘的距离和遮挡搜索得到的 reach 分别形成连续权重，再用 `smoothstep` 衰减偏移。TAA 开启时复用 `blue_noise_128x128_`，按帧改变蓝噪，只扰动两个权重的过渡区，由液体层 TAA 累积；TAA 关闭时使用同一套连续权重，不采样蓝噪。淡出只降低截断的相干性，不补回屏幕外或被遮挡的辐射。
+  * 共享法线和第一版完美镜面反射：`Render_ResolveLiquidSurface` 在全部液体光栅之后运行，输出 `L_shading_normal_`（RGB 最终波纹法线，A 覆盖），反射和折射共用。液体反射复用 glossy 的射线批次、硬件追踪以及屏幕历史、world cache、direct lighting 三层命中解析。每个液体像素一条单位权重的镜面射线，不走 GGX BSDF 或 screen probe。raw reflection 不预乘 Fresnel，denoiser 目前是原样传递的隔离版本；`LiquidShading` 最后按精确介质 Fresnel 计算 `F·R + (1−F)·(T·B(p') + (1−T)·S)`。仰视水面的旧近似不叠加这项反射，水下全反射未处理。
+  * 反射导出和开关：`r.liquid.reflection.enable`、`r.liquid.reflection.strength`。新增 `liquid_shading_normal`、`liquid_reflection_raw`、`liquid_reflection_ray_info`、`liquid_reflection`。这次没有引入反射历史，也没有改现有 glossy 降噪算法；射线分配与共享参数填充抽成了两条反射路径共用的辅助函数。
+* 参数：`r.liquid.absorption=(0.35,0.07,0.04)` 每米，`r.liquid.scattering=(0.02,0.10,0.16)`，`r.liquid.wave_strength=0.04`，`r.liquid.wave_speed=0`，`r.liquid.refraction_strength=1`，`r.liquid.refraction_max_offset=256`，`r.liquid.refraction_depth_cap=8` 米，`r.liquid.refraction_fade_width=64` 像素，`r.liquid.surface_thickness=1` 米。散射目前是一个 uniform 颜色，乘 `(1−T)` 后进入水的辐射。
+* 合成（`r_composition.cpp`，`LiquidComposite.hlsl`）：`Render_TemporalAntiAliasing` 从 `Render_DrawToOutput` 里抽成独立的函数，液体层用 `TAAShader` 的 `TAA_PREMULTIPLIED_LAYER` 变体（不做天空直通，重置时保留 A），历史在 `RendererViewPersistentData::prev_liquid_taa_layer_`。`Render_LiquidLayerOverFrame` 先调 `Render_LiquidShading`，再按开关做液体层 TAA，最后算 `L_taa.rgb + (1 − L_taa.a) · B_taa`，结果在 `GeometryBufferData::L_radiance_`。`r.debug.final_output_type` 为 0 时 `Renderer::Render` 先做 binary 的 TAA，再调它，最后输出。
+* 导出的资源：`liquid_depth`、`liquid_motion_vector`、`liquid_layer`、`liquid_normal`、`liquid_shading_normal`、`liquid_reflection_raw`、`liquid_reflection_ray_info`、`liquid_reflection`、`liquid_shaded`、`liquid_taa_layer`、`liquid_radiance`，和 `frame_radiance`。`frame_radiance` 是类型 0 的输出画到屏幕的那张图，已经做过 binary 的 TAA 和液体层的合成。应用的 `color` 导出改用它。改之前 `color` 用 `radiance` 在导出帧里重做一遍 TAA，而且没有液体层。`color` 的格式是 `B8G8R8A8_SRGB`。
+* 构建和测试（MSVC 14.52）：`macromc_app`、`3d_viewer`、全部 macromc 测试目标和 `renderer_giga_voxel_streaming_test` 构建通过。macromc 的 ctest 11/11，`macromc_greedy_meshing_test` 38 条，`renderer_giga_voxel_streaming_test` 33 条，全部通过。
+* 实机记录（一次性世界 `%TEMP%\zcode_scratch\water_run\nv2\work`，ZMQ 端点 25978，没有碰真实存档。脚本 `%TEMP%\mi_water_arrange.py <out-dir> [--build] [--clear] [--views ...]` 用 `mc world setblock` 搭场景，导出 `color`、`liquid_layer`、`liquid_depth`、`depth`。每个数字来自一次运行，机器共享）：
+  * 海边，从 (−900, 516, 4050) 俯视 18°：液体层的 alpha 只有 0 和 0.7056 两种值，线性的层颜色约 (0.172, 0.319, 0.620)。`frame_radiance` 与 `liquid_radiance` 逐像素相同，等于 `L_taa.rgb + (1 − L_taa.a) · B_taa`，对导出表里第二个 `rdg:TAARadiance` 的最大误差是 0.002。对第一个 `rdg:TAARadiance` 不成立：一次导出请求会得到两个同名的资源，两者在大部分画面上差约半个半精度台阶，原因没有查。`liquid_depth` 不落在 `depth` 后面，没有画水的地方两者相等。
+  * 水方块的排列组合：石板上 14 组，单块、水柱、浅池、深池、靠岸、水位差、上方压石头、邻玻璃、只在一角接触、L 形、四周围死、悬空，和两种朝向的水梯田拐角。每组从自由一侧的低角和高角各拍一张，靠岸、玻璃、悬空另有第三个角度。目检了形状、水面和石头之间的凹陷、条带、悬空水块的底面、隔着玻璃的水面，都和预期一致。拼图在 `%TEMP%\zcode_scratch\water_run\arrange\sheets\`。
+  * 水梯田拐角是读焊接代码时发现的漏项。两格高的水柱、台阶上一格高的水、台阶脚下一格高的水绕着一个角时，条带的底角和下层水格顶面的顶角焊接键相同，后画的面被拉长一格。最初的 12 组里没有这个摆法。单元测试 `AStripAndTheTopOfALowerSurfaceCellKeepTheirOwnVertices` 覆盖两种绘制顺序，修复前失败，修复后通过。实机搭出这个摆法后目检，四个视角里没有被拉长的面。
+  * 验证层（修复后的构建，一次启动）：启动时有 10 条 `VUID-VkRayTracingPipelineCreateInfoKHR` 错误和 20 条警告，见「其他」。之后的 71 次编辑、重网格、BLAS 构建和拍照没有产生新的验证消息。应用日志没有 `[Error]`。`mc quit` 后正常退出，退出码 0。
+  * 折射检查：在石板排列外搭了水下棋盘、带水中立柱的两层水池、侧面水墙和架高水层。默认参数下能看到水下棋盘的位移与轻微波纹扭动、立柱在水下的部分和它在沙底上的影子，水墙侧面透出背后的棋盘。从下方看架高水层时水面透出天空，没有退化成纯色。`r.postprocessing.enable_taa=false` 的路径也拍过，没有空洞或黑块。`wave_strength=0` 时水下边缘笔直，0.04 有轻微扭动，0.2 扭曲过强并露出采样边缘，保留 0.04。各次导出的液体像素都没有 NaN/Inf，通道没有被跳过。
+  * 公共抽象与淡出的最终对照：DXC（`-Ges -WX`）、`macromc_app` 构建和 CTest 的 `renderer_giga_voxel_streaming` 通过。同一水下棋盘和屏幕边缘机位比较 fade 0/64 与 TAA 开关，最终版本没有第一版固定蓝噪产生的颗粒，液体通道没有 NaN/Inf。TAA 关闭时连取两帧，fade 0 和 64 的液体区平均差分别为 0.1150/0.1214（棋盘）和 0.1259/0.1122（边缘），打开 fade 没有增加这项帧间变化；这些数字只来自本次运行。本次还观察到关闭 TAA 后 `color` 的天空变黑，fade 0 和 64 都出现，而 `frame_radiance` 的天空正常，原因未定位。
+  * 最终验证层运行（公共抽象与淡出后的构建）：启动时仍只有那 10 条 `VUID-VkRayTracingPipelineCreateInfoKHR` 错误和 20 条警告。热重载、fade 64 的棋盘视角、TAA 关闭后再开启和屏幕边缘视角之后没有新增验证消息，应用日志没有 `[Error]`，液体通道没有 NaN/Inf。`mc quit` 后 2.3 秒正常退出，退出码 0。此前周期修改后的海面视角跨过 z=4096，没有看到波纹接缝，棋盘和仰视也复查过。
+  * 第一版反射检查（同一一次性世界，脚本 `%TEMP%\zcode_scratch\liquid_reflection\capture.py` 和 `extra.py`，每次结果来自一次运行）：低视角、高视角、强度为 0、完整关闭和纯天空机位的 raw 与 pass-through 都逐元素一致，所有反射通道为有限值，非水像素的反射和共享法线为 0。完整关闭后 raw 全 0，纯天空机位也没有液体射线。低视角目检能看到石块、平台和天空的反射，波纹会扭曲反射；高视角的反射贡献减弱。DXC（`-Ges -WX`）、`macromc_app`、`3d_viewer` 构建和 CTest `renderer_giga_voxel_streaming` 通过。验证层仍只有启动时已有的 10 条 `VUID-VkRayTracingPipelineCreateInfoKHR` 错误和 20 条警告，没有新增应用错误或液体着色器警告；实例在 `mc quit` 后 4.6 秒正常退出。远处反射仍有高频锯齿，真实降噪尚未开始。
+  * 反射展示场景（同一一次性世界）：`%TEMP%\zcode_scratch\liquid_reflection\showcase.py` 搭了浅水池、石塔、玻璃亭、原木树叶、栅栏和不同高度的立柱，`detail.py` 另取一个较远机位。低机位、默认波纹、反射关闭和高机位全景在 `%TEMP%\zcode_scratch\liquid_reflection\captures\showcase_*.png`，`showcase_on_off.png` 和 `showcase_flat_waves.png` 是并排对照。后续降噪可复用这些机位。此次运行没有新增验证消息、应用错误或邻域 mesh 告警，实例正常退出。
+  * 高机位折射伪影修复（用户在高机位全景里标出建筑后方的青色边块）：旧实现用偏移采样点的 `shown_depth` 重算吸收光程，采样被建筑截断时又回到原像素的深水光程，于是同一片水沿轮廓发生颜色跳变。Photon 的 `c1_blend_layers.fsh` 只把用于偏移的 `layer_dist` 钳到 8 米，吸收始终使用原像素的前后深度，失败时仅回退背景 UV。现在 `LiquidShading` 同样固定原像素光程，并用 `r.liquid.refraction_depth_cap=8` 单独限制偏移。只加厚度上限不能消除色块，本次 cap 4 的对照反而扩大了色块，说明关键修正的是采样点光程重算。最终默认波纹与淡出下重拍高机位和低机位，标记处的轮廓色块消失，水体颜色不再随截断跳变。`refraction_before_after.png` 是前后对照；DXC、两个应用的构建和 `renderer_giga_voxel_streaming` 通过，验证层没有新增消息，实例正常退出。
+  * 退出有间歇性挂起：两次实例分别在 2.6 秒和 3.4 秒正常退出，退出码 0，重建的道具能从归档读回；另两次在 `mc quit` 后 60 秒未退出，被看护脚本终止，其中一次做过热重载，另一次没有。挂起时的日志都停在 `ReleaseCompiledShaders` 之后、RHI 销毁日志之前，原因没有定位。结束后没有 macromc 进程残留。
+  * 同一机位曾拍到一张缺少排列组合和道具的图，重启后那批道具也不在归档中。重放视角切换和编辑顺序未复现。重建并正常退出后归档内容正确，原因没有定位。
+* 下一步，按先后：
+  1. 水面直接光照和太阳高光；专用反射降噪暂缓，保留当前 pass-through，远处高频锯齿作为已知限制。
+  2. 透明层，先做玻璃。
+  3. 相机浸入水中时的吸收、散射和全反射。
+  4. 量一次帧时间分布，看最慢帧。液体层每帧多两次全屏拷贝、一次清屏、一次表面 resolve、一次反射 denoise、一次折射着色、一次 TAA 和一次合成，反射追踪与命中解析的成本也尚未测量。
+* 没有做：
+  * 反射 denoiser 仍是 pass-through，没有反射历史、时间累积或空间滤波，远处反射保留高频锯齿。水面的直接光照和太阳高光没有接，散射目前与场景光照无关。水下全反射未处理。
+  * 相机完全在水下时，视线没有经过液体表面的像素没有水体衰减和色调。
+  * 折射厚度沿视线取到二值层的距离，没有光栅化液体背面。Photon 和 Complementary 也取第一张不透明深度图，调查后决定沿用这个近似。悬空水体侧面的厚度会受远处地面影响。屏幕边缘和被遮挡的采样仍会截断，当前用连续权重和蓝噪淡出降低相干性，不补回缺失的辐射。
+  * 远处水面贴天空的细边缘有 TAA 残留闪动，水面内部稳定。反射加入后边缘对比度会变化，这次没有改 TAA。
+  * LFC 的水是不透明的蓝色，近处的水透出水底，两种外观在 LFC 的接缝处切换。
+  * 水位差是竖直的台阶加一条条带，原版是斜面。surface 行的侧面和它下面的 full 行不合并。
+  * `kTranslucentSolid` 的绘制命令已经生成，没有画它的 pass。
+  * `BlockDefinition` 的 `transparent` 和 `alpha_mask` 还是手填的。
 
 ### 地形生成管线（qoduck-develop 分支）
 

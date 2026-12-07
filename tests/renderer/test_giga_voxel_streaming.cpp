@@ -482,7 +482,7 @@ void RunStreamingScenario(bool force_transfer_queue_fallback) {
     // A cold VC edit promotes the chunk to hot and refreshes the host mirror.
     // Moving into the TFC band must demote it before changing the partition.
     ASSERT_EQ(GigaVoxelUpdateResult::kSuccess, asset.UpdateSubchunk_Async(
-        kLifecycleChunk, 0, true,
+        kLifecycleChunk, 0, true, {},
         std::vector<GigaVoxelVertex>(original_mesh.vertices.begin(), original_mesh.vertices.begin() + 4),
         std::vector<uint32_t>(original_mesh.indices.begin(), original_mesh.indices.begin() + 6),
         std::vector<uint32_t>(original_mesh.triangle_materials.begin(), original_mesh.triangle_materials.begin() + 2)));
@@ -1865,6 +1865,138 @@ void RunRTInstanceLifecycleScenario(bool force_transfer_queue_fallback) {
     second_instance.SafeRelease();
 }
 
+// =============================================================================
+// Draw groups. A chunk whose subchunks hold triangles of several groups takes
+// one draw range per group, its subchunks with binary triangles come first in
+// the metadata list, and a chunk with nothing but liquid has no BLAS.
+// =============================================================================
+void RunDrawGroupScenario(bool force_transfer_queue_fallback) {
+    GigaVoxelStreamingHarness harness(force_transfer_queue_fallback);
+    ASSERT_TRUE(harness.IsValid()) << "harness initialization failed";
+    auto & asset = harness.asset();
+
+    constexpr GigaVoxelChunkId kMixedChunk = 500;
+    constexpr GigaVoxelChunkId kLiquidChunk = 600;
+    auto is_resident = [&](GigaVoxelChunkId id) {
+        return asset.GetChunkDebugInfo(id).stream_state
+            == GigaVoxelDeviceStreamState::kResident;
+    };
+
+    const uint32_t quad_indices[6] = {0, 1, 2, 0, 2, 3};
+    // Three subchunks of one quad each. The first is opaque, the second holds
+    // one masked and one liquid triangle, the third liquid triangles only.
+    TestChunkMesh mesh;
+    mesh.subchunk_vertex_offsets = {0, 4, 8};
+    mesh.subchunk_index_offsets = {0, 6, 12};
+    for (uint32_t quad = 0; quad < 3; ++quad) {
+        const float z = 2.0f + 8.0f * quad;
+        mesh.vertices.push_back({glm::vec3(1.0f, 1.0f, z)});
+        mesh.vertices.push_back({glm::vec3(3.0f, 1.0f, z)});
+        mesh.vertices.push_back({glm::vec3(3.0f, 3.0f, z)});
+        mesh.vertices.push_back({glm::vec3(1.0f, 3.0f, z)});
+        mesh.indices.insert(mesh.indices.end(), quad_indices, quad_indices + 6);
+    }
+    mesh.triangle_materials = {1u, 1u, 2u, 3u, 4u, 4u};
+    GigaVoxelSubchunkTriangleGroups mixed {};
+    mixed.masked = 1;
+    mixed.liquid = 1;
+    GigaVoxelSubchunkTriangleGroups liquid {};
+    liquid.liquid = 2;
+    mesh.subchunk_metadata = {
+        GigaVoxelSubchunkMetadata {0u, 1u},
+        GigaVoxelSubchunkMetadata {3u, 0u, mixed},
+        GigaVoxelSubchunkMetadata {5u, 0u, liquid}};
+
+    // Counts that do not describe the triangles are refused, and nothing is
+    // stored for the chunk.
+    {
+        auto too_many_liquid = mesh;
+        too_many_liquid.subchunk_metadata[2].triangle_groups.liquid = 3;
+        EXPECT_EQ(GigaVoxelUpdateResult::kInvalidArgument, asset.UploadChunk_Async(
+            700, {0, 0, 0}, too_many_liquid.subchunk_vertex_offsets,
+            too_many_liquid.subchunk_index_offsets, too_many_liquid.subchunk_metadata,
+            too_many_liquid.vertices, too_many_liquid.indices, too_many_liquid.triangle_materials));
+        auto grouped_opaque = mesh;
+        grouped_opaque.subchunk_metadata[0].triangle_groups = mixed;
+        EXPECT_EQ(GigaVoxelUpdateResult::kInvalidArgument, asset.UploadChunk_Async(
+            701, {0, 0, 0}, grouped_opaque.subchunk_vertex_offsets,
+            grouped_opaque.subchunk_index_offsets, grouped_opaque.subchunk_metadata,
+            grouped_opaque.vertices, grouped_opaque.indices, grouped_opaque.triangle_materials));
+        EXPECT_FALSE(asset.GetChunkDebugInfo(700).valid);
+        EXPECT_FALSE(asset.GetChunkDebugInfo(701).valid);
+    }
+
+    ASSERT_EQ(GigaVoxelUpdateResult::kSuccess, asset.UploadChunk_Async(
+        kMixedChunk, {0, 0, 0}, mesh.subchunk_vertex_offsets, mesh.subchunk_index_offsets,
+        mesh.subchunk_metadata, mesh.vertices, mesh.indices, mesh.triangle_materials));
+    ASSERT_TRUE(harness.PumpUntil(kMaxWaitFrames, [&] { return is_resident(kMixedChunk); }))
+        << "the mixed chunk never became resident";
+
+    struct RangeSummary {
+        uint32_t subchunk;
+        uint32_t first_triangle;
+        uint32_t triangle_count;
+        GigaVoxelDrawGroup group;
+    };
+    std::vector<RangeSummary> ranges;
+    std::vector<uint32_t> listed_subchunks;
+    asset.ForEachRasterChunk([&](GigaVoxelChunkId id, const GigaVoxelChunkHandle &,
+                                 const std::vector<GigaVoxelSubchunkDrawRange> & draw_ranges,
+                                 const auto & subchunks) {
+        if (id != kMixedChunk) return;
+        for (const auto & range : draw_ranges) {
+            ASSERT_TRUE(range.subchunk_index < subchunks.size());
+            ranges.push_back({subchunks[range.subchunk_index].subchunk_index,
+                              range.first_triangle, range.index_count / 3, range.group});
+        }
+        for (const auto & subchunk : subchunks) listed_subchunks.push_back(subchunk.subchunk_index);
+    });
+    // The subchunks that hold binary triangles come first: the hit decode
+    // reads a subchunk by the index of its BLAS geometry.
+    EXPECT_EQ((std::vector<uint32_t> {0u, 3u, 5u}), listed_subchunks);
+    const std::vector<RangeSummary> expected {
+        {0u, 0u, 2u, GigaVoxelDrawGroup::kOpaque},
+        {3u, 0u, 1u, GigaVoxelDrawGroup::kMasked},
+        {3u, 1u, 1u, GigaVoxelDrawGroup::kLiquid},
+        {5u, 0u, 2u, GigaVoxelDrawGroup::kLiquid}};
+    ASSERT_EQ(expected.size(), ranges.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_EQ(expected[i].subchunk, ranges[i].subchunk);
+        EXPECT_EQ(expected[i].first_triangle, ranges[i].first_triangle);
+        EXPECT_EQ(expected[i].triangle_count, ranges[i].triangle_count);
+        EXPECT_EQ(expected[i].group, ranges[i].group);
+    }
+    ASSERT_EQ(1u, harness.instance().GetPartitionedBLASInstances().size());
+    EXPECT_NE(nullptr, harness.instance().GetPartitionedBLASInstances()[0].blas);
+
+    // A chunk with nothing but liquid has nothing a ray can hit: it has no
+    // BLAS and stays out of the top level structure.
+    TestChunkMesh liquid_mesh;
+    liquid_mesh.subchunk_vertex_offsets = {0};
+    liquid_mesh.subchunk_index_offsets = {0};
+    liquid_mesh.vertices.assign(mesh.vertices.begin(), mesh.vertices.begin() + 4);
+    liquid_mesh.indices.assign(quad_indices, quad_indices + 6);
+    liquid_mesh.triangle_materials = {1u, 1u};
+    liquid_mesh.subchunk_metadata = {GigaVoxelSubchunkMetadata {2u, 0u, liquid}};
+    ASSERT_EQ(GigaVoxelUpdateResult::kSuccess, asset.UploadChunk_Async(
+        kLiquidChunk, {1, 0, 0}, liquid_mesh.subchunk_vertex_offsets,
+        liquid_mesh.subchunk_index_offsets, liquid_mesh.subchunk_metadata,
+        liquid_mesh.vertices, liquid_mesh.indices, liquid_mesh.triangle_materials));
+    ASSERT_TRUE(harness.PumpUntil(kMaxWaitFrames, [&] { return is_resident(kLiquidChunk); }))
+        << "the liquid chunk never became resident";
+    EXPECT_EQ(1u, harness.instance().GetPartitionedBLASInstances().size());
+    bool liquid_listed = false;
+    asset.ForEachRasterChunk([&](GigaVoxelChunkId id, const GigaVoxelChunkHandle &,
+                                 const std::vector<GigaVoxelSubchunkDrawRange> & draw_ranges,
+                                 const auto &) {
+        if (id != kLiquidChunk) return;
+        liquid_listed = true;
+        ASSERT_EQ(1u, draw_ranges.size());
+        EXPECT_EQ(GigaVoxelDrawGroup::kLiquid, draw_ranges[0].group);
+    });
+    EXPECT_TRUE(liquid_listed);
+}
+
 } // namespace
 
 TEST(RendererGigaVoxelStreamingTest, RTInstanceLifecycleDedicatedTransferQueue) {
@@ -1881,6 +2013,14 @@ TEST(RendererGigaVoxelStreamingTest, StreamingLifecycleDedicatedTransferQueue) {
 
 TEST(RendererGigaVoxelStreamingTest, StreamingLifecycleForcedTransferFallback) {
     RunStreamingScenario(true);
+}
+
+TEST(RendererGigaVoxelStreamingTest, DrawGroupsDedicatedTransferQueue) {
+    RunDrawGroupScenario(false);
+}
+
+TEST(RendererGigaVoxelStreamingTest, DrawGroupsForcedTransferFallback) {
+    RunDrawGroupScenario(true);
 }
 
 TEST(RendererGigaVoxelStreamingTest, LFCLifecycleDedicatedTransferQueue) {

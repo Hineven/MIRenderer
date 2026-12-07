@@ -1,5 +1,7 @@
 # GigaVoxel 半透明材质处理
 
+> 2026-12-06：材质分类改为 opaque、masked、translucent（反射型和非反射型），见 [TRANSLUCENT_PIPELINE_PLAN.md](TRANSLUCENT_PIPELINE_PLAN.md) 第 1 节。本文第 1、2 节把树叶、玻璃、水放在同一个 semi-transparent 类里，是旧的划分。第 5.1 节的排序通道有了新的建议，在同一份文档的第 5 节。
+
 ## 1. 核心设计原则
 
 **三个分离 + LFC 简化：**

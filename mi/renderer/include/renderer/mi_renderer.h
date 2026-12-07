@@ -119,8 +119,9 @@ public:
     // Subchunk draws of the GigaVoxel raster pass of this frame: the opaque
     // ones, and the ones that test an alpha mask. Render thread only.
     FORCEINLINE void GetGigaVoxelVCDrawCounts (uint32_t & opaque, uint32_t & masked) const {
-        opaque = ctx.giga_voxel_vc.visible_opaque_command_count;
-        masked = ctx.giga_voxel_vc.visible_masked_command_count;
+        using VC = FrameContext::GigaVoxelVC;
+        opaque = ctx.giga_voxel_vc.visible_command_count[VC::kOpaqueDrawGroup];
+        masked = ctx.giga_voxel_vc.visible_command_count[VC::kMaskedDrawGroup];
     }
 
 protected:
@@ -165,6 +166,8 @@ protected:
     void Render_PrepareGigaVoxel(RendererView * view, RenderGraphBuilder & builder);
     void Render_UploadGigaVoxelTransforms(RendererView * view, RenderGraphBuilder & builder);
     void Render_DrawGigaVoxelVC(RendererView * view, RenderGraphBuilder & builder);
+    // The raster pass of the liquid layer, after the visibility decode.
+    void Render_DrawGigaVoxelLiquid(RendererView * view, RenderGraphBuilder & builder);
 
     // Unified visibility-buffer decode -> G-buffer. Runs AFTER both the static
     // mesh deferred raster and the GigaVoxel VC raster (both write G_visibility_
@@ -280,6 +283,18 @@ protected:
     void Render_DenoiseSpecularIndirectLighting (
         RendererView * view, RenderGraphBuilder & builder
     ) ;
+    // Perfect-mirror liquid reflections reuse the secondary-hit resolve of
+    // specular indirect lighting. Their denoiser is a pass-through until the
+    // raw reflection has been validated.
+    void Render_UpdateLiquidReflection (
+        RendererView * view, RenderGraphBuilder & builder
+    ) ;
+    void Render_FinishLiquidReflection (
+        RendererView * view, RenderGraphBuilder & builder
+    ) ;
+    void Render_DenoiseLiquidReflection (
+        RendererView * view, RenderGraphBuilder & builder
+    ) ;
 
     void Render_DenoiseLighting (
         RendererView * view, RenderGraphBuilder & builder
@@ -309,6 +324,39 @@ protected:
 
     void Render_LightingComposition (
         RendererView * view, RenderGraphBuilder & builder
+    ) ;
+    // Resolves `source` by temporal anti-aliasing and returns the texture that
+    // holds the result. `liquid_layer` resolves the liquid layer of the frame
+    // instead of the radiance of the binary layer. Render thread only.
+    RDGTexture * Render_TemporalAntiAliasing (
+        RendererView * view, RenderGraphBuilder & builder,
+        RDGTexture * source, bool liquid_layer
+    ) ;
+    // Initializes the liquid G-buffer shared by every renderable: the depth
+    // and motion vectors start from the binary layer, the coverage and normal
+    // start empty. Liquid raster passes run after it and load their targets.
+    // Render thread only.
+    void Render_PrepareLiquidLayer (
+        RendererView * view, RenderGraphBuilder & builder
+    ) ;
+    // Resolves the wave normal and coverage shared by liquid reflection and
+    // refraction after every renderable has drawn its liquid surfaces.
+    void Render_ResolveLiquidSurface (
+        RendererView * view, RenderGraphBuilder & builder
+    ) ;
+    // Shades the liquid of every pixel over `binary_radiance`, the resolved
+    // radiance of the binary layer, into the shaded texture of the liquid
+    // layer. `temporally_resolved` selects the animated blue-noise fade that
+    // the liquid TAA will accumulate. Render thread only.
+    void Render_LiquidShading (
+        RendererView * view, RenderGraphBuilder & builder, RDGTexture * binary_radiance,
+        bool temporally_resolved
+    ) ;
+    // The liquid layer of the frame over `binary_radiance`, and returns the
+    // texture that holds the frame. Render thread only.
+    RDGTexture * Render_LiquidLayerOverFrame (
+        RendererView * view, RenderGraphBuilder & builder,
+        RDGTexture * binary_radiance, bool temporally_resolved
     ) ;
     void Render_DrawToOutput (
         RendererView * view, RenderGraphBuilder & builder,
@@ -443,15 +491,23 @@ protected:
         } deferred_static_meshes, forward_static_meshes;
 
         struct GigaVoxelVC {
+            // The draw groups in the order of GigaVoxelDrawGroup
+            // (mi_giga_voxel.h): opaque, masked, translucent, liquid.
+            constexpr static uint32_t kDrawGroupCount = 4;
+            constexpr static uint32_t kOpaqueDrawGroup = 0;
+            constexpr static uint32_t kMaskedDrawGroup = 1;
+
             std::vector<GigaVoxelDrawHeader> draw_invocation_sorting_headers;
             std::vector<RHIDrawIndexedIndirectCommand> draw_indirect_commands;
-            // The opaque subchunks come first in both lists. The entries from
-            // this index on hold a non-opaque triangle and are drawn, without
-            // back-face culling, by the pass that tests the atlas texel of
-            // each pixel.
-            uint32_t opaque_command_count = 0;
-            uint32_t visible_opaque_command_count = 0;
-            uint32_t visible_masked_command_count = 0;
+            // The commands are laid out by draw group: those of a group start
+            // at first_command[g] and number command_capacity[g]. The opaque
+            // and the masked group are drawn into the depth buffer of the
+            // binary layer, the liquid group into the liquid layer after it.
+            // The translucent group has no pass yet.
+            std::array<uint32_t, kDrawGroupCount> first_command {};
+            std::array<uint32_t, kDrawGroupCount> command_capacity {};
+            std::array<uint32_t, kDrawGroupCount> visible_command_count {};
+            // Capacity of the command buffer when the GPU culls; 0 otherwise.
             uint32_t gpu_command_capacity = 0;
             // Indirect draw commands (device side), bound to a single global index uber buffer.
             TRef<RDGBuffer> d_draw_commands;

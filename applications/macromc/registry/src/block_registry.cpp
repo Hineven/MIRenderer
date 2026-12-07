@@ -197,7 +197,10 @@ void BlockRegistry::RegisterBuiltinBlocks() {
     water.render = true;
     water.block_class = BlockClass::kLiquid;
     water.SetUniformTexture(AtlasTiles::kWater);
-    // Water faces are not solid (allows seeing through adjacent water)
+    // No face of water is solid, so it hides no face of the blocks in front
+    // of it. Water against water merges: the faces between two water blocks
+    // are culled, as between two blocks of one fluid in Minecraft.
+    water.mergeable = true;
     for (int i = 0; i < static_cast<int>(BlockFace::kCount); ++i) {
         water.face_solid[i] = false;
         water.face_render[i] = true;
@@ -291,6 +294,27 @@ void BlockRegistry::RegisterBuiltinBlocks() {
         oak_fence.shape_set = RegisterShapeSet(MakeCrossCollisionShapes(fence_shape));
         RegisterBlock("oak_fence", oak_fence);
     }
+
+    // Glass: a cutout texture, like leaves. Its frame streaks are opaque and
+    // its interior is fully transparent. No face is solid, so a block in
+    // front shows through the transparent texels, and glass against glass
+    // merges. It blocks movement, and dampens light by one step, like water.
+    BlockDefinition glass;
+    glass.id = BuiltinBlocks::kGlassId;
+    glass.name = "glass";
+    glass.solid = false;
+    glass.transparent = true;
+    glass.render = true;
+    glass.alpha_mask = true;
+    glass.mergeable = true;
+    glass.block_class = BlockClass::kMaskedSolid;
+    glass.SetUniformTexture(AtlasTiles::kGlass);
+    for (int i = 0; i < static_cast<int>(BlockFace::kCount); ++i) {
+        glass.face_solid[i] = false;
+        glass.face_render[i] = true;
+    }
+    glass.lod_opacity = 1;
+    RegisterBlock("glass", glass);
 }
 
 // Global registry singleton

@@ -145,6 +145,25 @@ public:
 IMPLEMENT_RDG_COMPUTE_SHADER(SpecularAtrousBlurShader,
     "mi/renderer/shaders/DenoiseSpecularLighting.hlsl", "SpecularAtrousBlur");
 
+// Isolation path for liquid reflections: preserve the raw trace exactly until
+// its generation and hit resolve have been validated.
+class LiquidReflectionDenoiseShader : public RDGShader {
+public:
+    BEGIN_SHADER_PARAMETERS(Params)
+        SHADER_UNIFORM_BUFFER(ViewCommonShaderParameters, View)
+        SHADER_RESOURCE_PARAMETER(Texture2D, InRadianceTexture)
+        SHADER_RESOURCE_PARAMETER(RWTexture2D, RWBlurOutputTexture)
+    END_SHADER_PARAMETERS()
+    RDG_SHADER_USE_PARAMETERS(Params)
+    DECLARE_SHADER()
+    constexpr static uint32_t kTileSize = 16;
+    static std::vector<std::string> GetShaderDefaultMacros() {
+        return {"TILE_SIZE=" + std::to_string(kTileSize)};
+    }
+};
+IMPLEMENT_RDG_COMPUTE_SHADER(LiquidReflectionDenoiseShader,
+    "mi/renderer/shaders/DenoiseSpecularLighting.hlsl", "LiquidReflectionDenoise");
+
 static TRef<RDGTexture> CreateRadianceTexture(RenderGraphBuilder &builder, RendererView *view, const char *name) {
     auto texture = builder.CreateTexture2D(
         view->film_width_, view->film_height_, PixelFormatType::kR16G16B16A16_FLOAT,
@@ -173,6 +192,10 @@ void SpecularDenoiserData::Allocate(RenderGraphBuilder &builder, RendererView *v
     blur_temporaries[0] = CreateRadianceTexture(builder, view, "SpecularBlurTemporaryA");
     blur_temporaries[1] = CreateRadianceTexture(builder, view, "SpecularBlurTemporaryB");
     history_length = CreateHistoryLengthTexture(builder, view, "CurrentSpecularHistoryLength");
+}
+
+void LiquidReflectionDenoiserData::Allocate(RenderGraphBuilder &builder, RendererView *view) {
+    denoised_radiance = CreateRadianceTexture(builder, view, "DenoisedLiquidReflection");
 }
 
 bool SpecularDenoiserPersistentData::MakeSureExists(RendererView *view, RenderGraphBuilder &builder) {
@@ -301,6 +324,20 @@ void Renderer::Render_DenoiseSpecularIndirectLighting(RendererView *view, Render
         );
         input_texture = output_texture;
     }
+}
+
+void Renderer::Render_DenoiseLiquidReflection(RendererView * view, RenderGraphBuilder & builder) {
+    RDGSectionGuard section(builder, "Render_DenoiseLiquidReflection");
+    auto shader = RDGShaderLibrary::Get().GetShader<LiquidReflectionDenoiseShader>();
+    auto params = builder.Allocate<LiquidReflectionDenoiseShader::ShaderParameters>();
+    params->View = view->view_common_params_;
+    params->InRadianceTexture = view->liquid_reflection_->radiance.Raw();
+    params->RWBlurOutputTexture = view->liquid_reflection_denoiser_->denoised_radiance.Raw();
+    Helpers::AddComputePass(
+        builder, shader, params,
+        DivideAndRoundUp(view->film_width_, LiquidReflectionDenoiseShader::kTileSize),
+        DivideAndRoundUp(view->film_height_, LiquidReflectionDenoiseShader::kTileSize)
+    );
 }
 
 MI_NAMESPACE_END

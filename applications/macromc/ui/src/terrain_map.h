@@ -158,7 +158,7 @@ private:
     int level_a_ = 0;
     int level_b_ = 2;
     float level_blend_ = 0.0f;
-    float sea_level_ = 500.0f;
+    float sea_level_ = 512.0f;
     float river_threshold_m2_ = 0.0f;
     // Row caches of the height field, one extra column for the slope.
     std::vector<float> row_a_;

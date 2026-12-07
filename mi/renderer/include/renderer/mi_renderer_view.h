@@ -246,8 +246,13 @@ struct RendererView {
     TRef<DiffuseIndirectLightingData> diffuse_indirect_lighting_;
     // Shared data from specular indirect lighting (reflections)
     TRef<SpecularIndirectLightingData> specular_indirect_lighting_;
+    // Perfect-mirror reflection of the shared liquid layer. It reuses the
+    // specular ray batch and secondary-hit resolve data layout.
+    TRef<SpecularIndirectLightingData> liquid_reflection_;
     // Shared data from the specular denoiser
     TRef<SpecularDenoiserData> specular_denoiser_;
+    // Pass-through output of the liquid reflection denoiser.
+    TRef<LiquidReflectionDenoiserData> liquid_reflection_denoiser_;
     // Shared data from denoiser
     TRef<DenoiserViewData> denoiser_;
 

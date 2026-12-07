@@ -376,6 +376,9 @@ GigaVoxelUpdateResult GigaVoxel::UploadChunkInternal(GigaVoxelChunkId id,
         }
         const uint32_t v_count = next_voffset - subchunk_vertex_offsets[i];
         const uint32_t i_count = next_ioffset - subchunk_index_offsets[i];
+        if (!in_subchunk_metadata[i].triangle_groups.Fits(in_subchunk_metadata[i].opaque, i_count / 3)) {
+            return GigaVoxelUpdateResult::kInvalidArgument;
+        }
         if (v_count == 0 || i_count == 0) continue;
 
         ChunkNonEmptySubchunkMetadataList::ChunkNonEmptySubchunkMetadata meta {};
@@ -383,6 +386,7 @@ GigaVoxelUpdateResult GigaVoxel::UploadChunkInternal(GigaVoxelChunkId id,
         meta.subchunk_index_count = i_count;
         meta.subchunk_index = in_subchunk_metadata[i].subchunk_index;
         meta.opaque = in_subchunk_metadata[i].opaque;
+        meta.triangle_groups = in_subchunk_metadata[i].triangle_groups;
         if (hot) {
             if (hot_vertex_capacity > UINT32_MAX || hot_index_capacity > UINT32_MAX) {
                 return GigaVoxelUpdateResult::kInvalidArgument;
@@ -528,6 +532,10 @@ GigaVoxelUpdateResult GigaVoxel::UploadChunkInternal(GigaVoxelChunkId id,
         .subchunks = subchunk_meta_structs,
         .last_update_frame = RHI::Get().GetFrameIndex(),
     };
+    // The list order is the order of the device array and of the BLAS
+    // geometries; the uploads below keep pairing the source ranges with
+    // `subchunk_meta_structs`.
+    OrderTracedSubchunksFirst(meta_list);
     // Allocate a per-chunk non-empty subchunk metadata list. An empty chunk has
     // no metadata; a null allocation then means "nothing to upload".
     using SubchunkMetaDevice = GigaVoxelChunkNonEmptySubchunkMetadata;
@@ -577,14 +585,7 @@ GigaVoxelUpdateResult GigaVoxel::UploadChunkInternal(GigaVoxelChunkId id,
                 triangle_materials.data(), triangle_materials.size() * sizeof(uint32_t));
         }
     }
-    meta_list.draw_ranges.reserve(meta_list.subchunks.size());
-    for (size_t i = 0; i < meta_list.subchunks.size(); ++i) {
-        const auto & s = meta_list.subchunks[i];
-        meta_list.draw_ranges.push_back(GigaVoxelSubchunkDrawRange{
-            s.subchunk_vertex_offset, s.subchunk_vertex_count,
-            s.subchunk_index_offset, s.subchunk_index_count,
-            static_cast<uint32_t>(i)});
-    }
+    RebuildDrawRanges(meta_list);
     auto [record_it, inserted] = chunk_records_.try_emplace(id);
     ChunkRecord & record = record_it->second;
     if (inserted) {
@@ -618,18 +619,59 @@ GigaVoxelUpdateResult GigaVoxel::UploadChunkInternal(GigaVoxelChunkId id,
     return GigaVoxelUpdateResult::kSuccess;
 }
 
+void GigaVoxel::RebuildDrawRanges(ChunkNonEmptySubchunkMetadataList & meta_list) {
+    meta_list.draw_ranges.clear();
+    meta_list.draw_ranges.reserve(meta_list.subchunks.size() * 2);
+    for (uint32_t i = 0; i < meta_list.subchunks.size(); ++i) {
+        const auto & s = meta_list.subchunks[i];
+        const uint32_t total = s.subchunk_index_count / 3;
+        const auto & groups = s.triangle_groups;
+        // Counts that do not fit the subchunk leave it whole, as masked.
+        const bool groups_fit = !s.opaque
+            && groups.translucent <= total && groups.liquid <= total - groups.translucent;
+        const uint32_t binary = groups_fit ? total - groups.translucent - groups.liquid : total;
+        uint32_t first = 0;
+        const auto add = [&](uint32_t triangles, GigaVoxelDrawGroup group) {
+            if (triangles == 0) return;
+            meta_list.draw_ranges.push_back(GigaVoxelSubchunkDrawRange{
+                s.subchunk_vertex_offset, s.subchunk_vertex_count,
+                s.subchunk_index_offset + first * 3, triangles * 3, i, first, group});
+            first += triangles;
+        };
+        if (s.opaque) {
+            add(total, GigaVoxelDrawGroup::kOpaque);
+            continue;
+        }
+        add(binary, GigaVoxelDrawGroup::kMasked);
+        if (groups_fit) {
+            add(groups.translucent, GigaVoxelDrawGroup::kTranslucent);
+            add(groups.liquid, GigaVoxelDrawGroup::kLiquid);
+        }
+    }
+}
+
+uint32_t GigaVoxel::BinaryIndexCountOf(
+    const ChunkNonEmptySubchunkMetadataList::ChunkNonEmptySubchunkMetadata & s) {
+    const uint32_t total = s.subchunk_index_count / 3;
+    const auto & groups = s.triangle_groups;
+    if (s.opaque || groups.translucent > total || groups.liquid > total - groups.translucent) {
+        return s.subchunk_index_count;
+    }
+    return (total - groups.translucent - groups.liquid) * 3;
+}
+
+void GigaVoxel::OrderTracedSubchunksFirst(ChunkNonEmptySubchunkMetadataList & meta_list) {
+    std::stable_partition(meta_list.subchunks.begin(), meta_list.subchunks.end(),
+        [](const ChunkNonEmptySubchunkMetadataList::ChunkNonEmptySubchunkMetadata & s) {
+            return BinaryIndexCountOf(s) != 0;
+        });
+}
+
 void GigaVoxel::UploadSubchunkMetadata(ChunkNonEmptySubchunkMetadataList & meta_list,
                                        RHICommandQueueGraphics & queue) {
     using SubchunkMetaDevice = GigaVoxelChunkNonEmptySubchunkMetadata;
-    meta_list.draw_ranges.clear();
-    meta_list.draw_ranges.reserve(meta_list.subchunks.size());
-    for (size_t i = 0; i < meta_list.subchunks.size(); ++i) {
-        const auto & s = meta_list.subchunks[i];
-        meta_list.draw_ranges.push_back(GigaVoxelSubchunkDrawRange{
-            s.subchunk_vertex_offset, s.subchunk_vertex_count,
-            s.subchunk_index_offset, s.subchunk_index_count,
-            static_cast<uint32_t>(i)});
-    }
+    OrderTracedSubchunksFirst(meta_list);
+    RebuildDrawRanges(meta_list);
     if (meta_list.subchunks.empty() || !meta_list.subchunks_device) return;
     std::vector<SubchunkMetaDevice> device(meta_list.subchunks.size());
     for (size_t i = 0; i < meta_list.subchunks.size(); ++i) {
@@ -646,6 +688,7 @@ GigaVoxelUpdateResult GigaVoxel::RebuildHotChunk(
     GigaVoxelChunkId id,
     uint32_t subchunk_index,
     bool opaque,
+    GigaVoxelSubchunkTriangleGroups triangle_groups,
     std::vector<GigaVoxelVertex> vertices,
     std::vector<uint32_t> indices,
     std::vector<uint32_t> triangle_materials) {
@@ -668,6 +711,7 @@ GigaVoxelUpdateResult GigaVoxel::RebuildHotChunk(
     struct Entry {
         uint32_t subchunk_index {};
         bool opaque {};
+        GigaVoxelSubchunkTriangleGroups triangle_groups {};
         bool gpu_source {};
         uint32_t v_count {};
         uint32_t i_count {};
@@ -688,6 +732,7 @@ GigaVoxelUpdateResult GigaVoxel::RebuildHotChunk(
         Entry e;
         e.subchunk_index = subchunk_index;
         e.opaque = opaque;
+        e.triangle_groups = triangle_groups;
         e.gpu_source = false;
         e.v_count = static_cast<uint32_t>(vertices.size());
         e.i_count = static_cast<uint32_t>(indices.size());
@@ -707,6 +752,7 @@ GigaVoxelUpdateResult GigaVoxel::RebuildHotChunk(
         Entry e;
         e.subchunk_index = s.subchunk_index;
         e.opaque = s.opaque;
+        e.triangle_groups = s.triangle_groups;
         e.gpu_source = true;
         e.v_count = s.subchunk_vertex_count;
         e.i_count = s.subchunk_index_count;
@@ -842,6 +888,7 @@ GigaVoxelUpdateResult GigaVoxel::RebuildHotChunk(
         s.subchunk_index_capacity = e.i_cap;
         s.subchunk_index = e.subchunk_index;
         s.opaque = e.opaque;
+        s.triangle_groups = e.triangle_groups;
         meta.subchunks.push_back(s);
     }
     meta.subchunks_device = new_subchunks_device;
@@ -858,7 +905,7 @@ GigaVoxelUpdateResult GigaVoxel::RebuildHotChunk(
         return !entry.gpu_source;
     });
     mi_assert(edited != entries.end(), "Missing hot-edit host payload.");
-    ReplaceHostSubchunk(record, subchunk_index, opaque, edited->vertices,
+    ReplaceHostSubchunk(record, subchunk_index, opaque, triangle_groups, edited->vertices,
                         edited->indices, edited->materials);
 
     chunk_blas_dirty_.insert(id);
@@ -872,12 +919,14 @@ GigaVoxelUpdateResult GigaVoxel::UpdateSubchunk_Async(
     GigaVoxelChunkId id,
     uint32_t subchunk_index,
     bool opaque,
+    GigaVoxelSubchunkTriangleGroups triangle_groups,
     std::vector<GigaVoxelVertex> vertices,
     std::vector<uint32_t> indices,
     std::vector<uint32_t> triangle_materials) {
     if (vertices.empty() || indices.empty() || indices.size() % 3 != 0 ||
         triangle_materials.size() != indices.size() / 3 ||
-        subchunk_index >= GIGA_VOXEL_MAX_SUBCHUNKS_PER_CHUNK) {
+        subchunk_index >= GIGA_VOXEL_MAX_SUBCHUNKS_PER_CHUNK ||
+        !triangle_groups.Fits(opaque, static_cast<uint32_t>(indices.size() / 3))) {
         return GigaVoxelUpdateResult::kInvalidArgument;
     }
     DebugAssertSubchunkGeometryValid(vertices, indices, triangle_materials);
@@ -898,7 +947,7 @@ GigaVoxelUpdateResult GigaVoxel::UpdateSubchunk_Async(
     // from the cold source; promoting first would allocate a second full layout
     // only to replace it immediately.
     if (hit->second.residency == GigaVoxelChunkResidency::kCold) {
-        return RebuildHotChunk(id, subchunk_index, opaque,
+        return RebuildHotChunk(id, subchunk_index, opaque, triangle_groups,
                                std::move(vertices), std::move(indices),
                                std::move(triangle_materials));
     }
@@ -910,7 +959,7 @@ GigaVoxelUpdateResult GigaVoxel::UpdateSubchunk_Async(
     if (sub_it == record.current->subchunks.subchunks.end() ||
         vertices.size() > sub_it->subchunk_vertex_capacity ||
         indices.size() > sub_it->subchunk_index_capacity) {
-        return RebuildHotChunk(id, subchunk_index, opaque,
+        return RebuildHotChunk(id, subchunk_index, opaque, triangle_groups,
                                std::move(vertices), std::move(indices),
                                std::move(triangle_materials));
     }
@@ -960,12 +1009,14 @@ GigaVoxelUpdateResult GigaVoxel::UpdateSubchunk_Async(
     sub_it->subchunk_vertex_count = static_cast<uint32_t>(vertices.size());
     sub_it->subchunk_index_count = static_cast<uint32_t>(indices.size());
     sub_it->opaque = opaque;
+    sub_it->triangle_groups = triangle_groups;
     meta.last_update_frame = RHI::Get().GetFrameIndex();
     UploadSubchunkMetadata(meta, queue);
     heap->UpdateChunkHeader(h, meta.subchunks_device.Raw(),
                             meta.materials_device.Raw(), &queue);
 
-    ReplaceHostSubchunk(record, subchunk_index, opaque, vertices, indices, triangle_materials);
+    ReplaceHostSubchunk(record, subchunk_index, opaque, triangle_groups,
+                        vertices, indices, triangle_materials);
 
     chunk_blas_dirty_.insert(id);
     MarkRasterDrawDirty(id);
@@ -1167,10 +1218,17 @@ void GigaVoxel::BuildDirtyChunkBLAS_Async(DeviceBindlessResourceAllocator * allo
             TRef<RHIAccelerationStructure> & blas_slot = payload.blas;
             auto num_subchunks = static_cast<uint32_t>(subchunk_meta.size());
             auto as_geom = queue.Allocate<RHIASGeometry[]>(num_subchunks);
+            uint32_t as_geom_count = 0;
             // Each subchunk is a geometry.
             for (uint32_t i = 0; i < num_subchunks; i++) {
                 auto cur_subchunk_meta = subchunk_meta[i];
-                as_geom[i] = RHIASGeometry{
+                // Only the opaque and masked triangles are traced. They come
+                // first in a subchunk; the translucent and the liquid ones are
+                // drawn after the opaque lighting and let every ray through.
+                const uint32_t traced_index_count = BinaryIndexCountOf(cur_subchunk_meta);
+                if (traced_index_count == 0) continue;
+                const uint32_t geometry_index = as_geom_count++;
+                as_geom[geometry_index] = RHIASGeometry{
                     RHIASGeometryType::kTriangles,
                     cur_subchunk_meta.opaque ? (uint32_t)RHIASGeometryFlagBits::kOpaque : 0,
                     {
@@ -1181,11 +1239,20 @@ void GigaVoxel::BuildDirtyChunkBLAS_Async(DeviceBindlessResourceAllocator * allo
                         cur_subchunk_meta.subchunk_vertex_count,
                         RHIVertexAttributeFormatType::k3xFp32,
                         RHIBufferSpan{gpu_ibuf, (h.index_offset + cur_subchunk_meta.subchunk_index_offset) * sizeof(uint32_t),
-                                      cur_subchunk_meta.subchunk_index_count * sizeof(uint32_t)},
-                        cur_subchunk_meta.subchunk_index_count,
+                                      traced_index_count * sizeof(uint32_t)},
+                        traced_index_count,
                         RHIIndexType::kUint32
                     }
                 };
+            }
+            if (as_geom_count == 0) {
+                // The chunk holds nothing that a ray can hit: it stays out of
+                // the top level structure.
+                blas_slot = nullptr;
+                MarkRTInstanceDirty(id);
+                SyncExactLFCCoverage(id);
+                regular_rt_changed = true;
+                continue;
             }
             float size_query_ms = 0.0f;
             RHIAccelerationStructureBuildSizesInfo sizes;
@@ -1194,7 +1261,7 @@ void GigaVoxel::BuildDirtyChunkBLAS_Async(DeviceBindlessResourceAllocator * allo
                 sizes = RHI::Get().GetAccelerationStructureBuildSizes({
                     RHIAccelerationStructureType::kBottomLevel,
                     RHIAccelerationStructureBuildFlagBits::kPreferFastTrace,
-                    std::span<const RHIASGeometry>(as_geom, num_subchunks),
+                    std::span<const RHIASGeometry>(as_geom, as_geom_count),
                     0
                 });
             }
@@ -1223,7 +1290,7 @@ void GigaVoxel::BuildDirtyChunkBLAS_Async(DeviceBindlessResourceAllocator * allo
                 RHIAccelerationStructureBuildMode::kBuild,
                 {},
                 blas_slot.Raw(),
-                {as_geom, num_subchunks}, {}, {}
+                {as_geom, as_geom_count}, {}, {}
             };
             float command_record_ms = 0.0f;
             {

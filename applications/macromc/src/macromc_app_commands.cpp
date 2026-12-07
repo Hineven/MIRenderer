@@ -84,44 +84,53 @@ std::optional<std::array<int, 3>> ParseBlockCoords(const mi::CommandMatchResult&
     return out;
 }
 
-// Body of mc.world.place and mc.world.break. The command runs on the gameplay
-// thread, which owns the world. Without coordinates the crosshair pick names
-// the block: the one in front of the picked block for a placement. Without a
-// block name a placement puts the block in hand.
-mi::CommandExecuteResult RunWorldEdit(MacroMCApp& app, const mi::CommandMatchResult& match, bool place) {
+// The edits behind mc.world. A placement puts a block into air, a break sets
+// air, a setblock replaces whatever the position holds. The commands run on
+// the gameplay thread, which owns the world. Without coordinates a placement
+// or a break takes the block the crosshair pick names: for a placement, the
+// one in front of the picked block. Without a block name a placement puts the
+// block in hand.
+enum class WorldEdit : uint8_t { kPlace, kBreak, kSetblock };
+
+mi::CommandExecuteResult RunWorldEdit(MacroMCApp& app, const mi::CommandMatchResult& match, WorldEdit edit) {
+    const bool place = edit == WorldEdit::kPlace;
+    const bool setblock = edit == WorldEdit::kSetblock;
+    const char* usage = place ? "usage: mc world place [x y z] [block]"
+                       : setblock ? "usage: mc world setblock <x y z> <block>"
+                                  : "usage: mc world break [x y z]";
     glm::ivec3 block;
     bool from_pick = false;
-    if (match.args[3] == "pick" && match.args[4] == "pick" && match.args[5] == "pick") {
+    if (!setblock && match.args[3] == "pick" && match.args[4] == "pick" && match.args[5] == "pick") {
         const PlayerPickSnapshot pick = app.GetPickSnapshot();
         if (!pick.has_hit) return {false, "no block within reach", {}};
         block = place ? pick.hit.block + pick.hit.normal : pick.hit.block;
         from_pick = true;
     } else {
         const auto coords = ParseBlockCoords(match);
-        if (!coords) {
-            return {false, place ? "usage: mc world place [x y z] [block]" : "usage: mc world break [x y z]", {}};
-        }
+        if (!coords) return {false, usage, {}};
         block = glm::ivec3((*coords)[0], (*coords)[1], (*coords)[2]);
     }
-    // What a placement puts: the block in hand, or the one the command names.
+    // What the edit puts: the block in hand or the one the command names. A
+    // break puts air.
     BlockId block_id = kAirBlockId;
-    if (place) {
+    if (place || setblock) {
         const std::string& wanted = match.args[6];
         const BlockDefinition* named = wanted == "hand"
             ? GetGlobalBlockRegistry().GetDefinition(app.HeldBlock())
             : GetGlobalBlockRegistry().GetDefinition(wanted);
         if (!named) {
-            return {false, std::format("unknown block {}. usage: mc world place [x y z] [block]", wanted), {}};
+            return {false, std::format("unknown block {}. {}", wanted, usage), {}};
         }
         block_id = named->id;
     }
     std::string reason;
+    // A placement is the use of a block in hand: where it goes must be air.
     const bool edited = app.EditBlock(block, block_id, place, reason);
     const BlockDefinition* def = GetGlobalBlockRegistry().GetDefinition(block_id);
-    const std::string name = def ? def->name : std::format("block {}", static_cast<int>(block_id));
+    const std::string& name = def ? def->name : std::format("block {}", static_cast<int>(block_id));
+    const char* verb = place ? "placed" : setblock ? "set" : "broke";
     return {edited,
-            edited ? std::format("{} {} at ({}, {}, {})", place ? "placed" : "broke", name,
-                                 block.x, block.y, block.z)
+            edited ? std::format("{} {} at ({}, {}, {})", verb, name, block.x, block.y, block.z)
                    : reason,
             std::format(R"({{"ok":{},"block":[{},{},{}],"from_pick":{},"block_id":{},"block_name":{}}})",
                         edited, block.x, block.y, block.z, from_pick, block_id, JsonString(name))};
@@ -442,7 +451,7 @@ void RegisterMacroMCCommands(MacroMCApp& app) {
          mi::CommandTokenSpec::Free("pick", "y"),
          mi::CommandTokenSpec::Free("pick", "z"),
          mi::CommandTokenSpec::Free("hand", "block")},
-        [&app](const mi::CommandMatchResult& match) { return RunWorldEdit(app, match, true); },
+        [&app](const mi::CommandMatchResult& match) { return RunWorldEdit(app, match, WorldEdit::kPlace); },
         "Place a block: mc world place [x y z] [block]. The block is the one in hand unless the\n"
         "command names one. Without coordinates the block takes the position in front of the one\n"
         "the crosshair points at. The target must be air.");
@@ -454,9 +463,21 @@ void RegisterMacroMCCommands(MacroMCApp& app) {
          mi::CommandTokenSpec::Free("pick", "x"),
          mi::CommandTokenSpec::Free("pick", "y"),
          mi::CommandTokenSpec::Free("pick", "z")},
-        [&app](const mi::CommandMatchResult& match) { return RunWorldEdit(app, match, false); },
+        [&app](const mi::CommandMatchResult& match) { return RunWorldEdit(app, match, WorldEdit::kBreak); },
         "Set a block to air: mc world break [x y z]. Without coordinates the block the crosshair\n"
         "points at is broken.");
+    mi::CommandRegistry::Get().MakeAndRegisterWithResult(
+        "mc.world.setblock",
+        {mi::CommandTokenSpec::KeywordSet({"mc"}),
+         mi::CommandTokenSpec::KeywordSet({"world"}),
+         mi::CommandTokenSpec::KeywordSet({"setblock"}),
+         mi::CommandTokenSpec::Free({}, "x"),
+         mi::CommandTokenSpec::Free({}, "y"),
+         mi::CommandTokenSpec::Free({}, "z"),
+         mi::CommandTokenSpec::Free({}, "block")},
+        [&app](const mi::CommandMatchResult& match) { return RunWorldEdit(app, match, WorldEdit::kSetblock); },
+        "Set the block at a position, whatever it holds: mc world setblock <x y z> <block>.\n"
+        "The block air clears the position. The chunk must be loaded. For debugging and tests.");
 
     mi::CommandRegistry::Get().MakeAndRegisterWithResult(
         "mc.player.hand",

@@ -116,7 +116,9 @@ bool ValidHostMesh(const GigaVoxelHostMesh & mesh) {
         if (v_begin > v_end || v_end > mesh.vertices.size()
             || i_begin > i_end || i_end > mesh.indices.size()
             || i_begin % 3 != 0 || (i_end - i_begin) % 3 != 0
-            || mesh.subchunk_metadata[i].subchunk_index >= GIGA_VOXEL_MAX_SUBCHUNKS_PER_CHUNK) {
+            || mesh.subchunk_metadata[i].subchunk_index >= GIGA_VOXEL_MAX_SUBCHUNKS_PER_CHUNK
+            || !mesh.subchunk_metadata[i].triangle_groups.Fits(
+                mesh.subchunk_metadata[i].opaque, (i_end - i_begin) / 3)) {
             return false;
         }
 #ifndef NDEBUG

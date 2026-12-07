@@ -111,6 +111,14 @@ static_assert(sizeof(GigaVoxelChunkHeader) == 40);
 // the GPU layout is unchanged by the chunk-size migration.
 #define GIGA_VOXEL_MAX_SUBCHUNKS_PER_CHUNK 16u
 
+// The third word of the binding row of a GigaVoxel raster draw (the
+// RenderableIndexAndChunkIndexBuffer.z the vertex shader reads) packs two
+// values: the subchunk, an index into the chunk's subchunk metadata list, in
+// the low bits, and the first triangle of the drawn range above them. A draw
+// covers one range, so its primitive id counts from that triangle.
+#define GIGA_VOXEL_DRAW_BINDING_SUBCHUNK_BITS 4u
+#define GIGA_VOXEL_DRAW_BINDING_SUBCHUNK_MASK 0xFu
+
 FORCEINLINE uint PackNonEmptySubchunkMetadataListOffset_Count(uint Offset, uint Count) {
     return ((Count & 0x1FFu) << 23) | (Offset & 0x7FFFFFu);
 }

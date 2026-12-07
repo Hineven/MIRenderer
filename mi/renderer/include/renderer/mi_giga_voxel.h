@@ -227,16 +227,52 @@ enum class GigaVoxelUpdateResult : uint8_t {
     kInvalidArgument,
 };
 
-// One raster draw range for a non-empty subchunk. Offsets are relative to the
-// chunk handle's vertex/index bases. `subchunk_index` indexes the GPU subchunk
-// metadata list (and is carried in the visibility payload for decode).
+// The draw groups of the triangles of a subchunk, in the order an application
+// stores them. Opaque and masked are resolved by the depth buffer (the binary
+// group) and are the only ones in the ray tracing structures. The others are
+// drawn after the opaque lighting, each by its own pass.
+enum class GigaVoxelDrawGroup : uint32_t {
+    kOpaque = 0,
+    kMasked,
+    kTranslucent,
+    kLiquid,
+    kCount
+};
+
+// One raster draw range: the triangles of one draw group of a non-empty
+// subchunk. Offsets are relative to the chunk handle's vertex/index bases.
+// The vertex range is that of the whole subchunk: its vertices are welded
+// across the groups. `subchunk_index` indexes the GPU subchunk metadata list
+// (and is carried in the visibility payload for decode). `first_triangle` is
+// the first triangle of the range within the subchunk: the primitive id of a
+// draw counts from the first index of the range.
 struct GigaVoxelSubchunkDrawRange {
     uint32_t vertex_offset {};
     uint32_t vertex_count {};
     uint32_t index_offset {};
     uint32_t index_count {};
     uint32_t subchunk_index {};
+    uint32_t first_triangle {};
+    GigaVoxelDrawGroup group {GigaVoxelDrawGroup::kOpaque};
 };
+
+inline constexpr uint32_t kGigaVoxelDrawGroupCount =
+    static_cast<uint32_t>(GigaVoxelDrawGroup::kCount);
+// Opaque and masked, the groups resolved by the depth buffer. Only they go
+// into the ray tracing structures and the shadow map.
+inline constexpr uint32_t kGigaVoxelBinaryDrawGroupCount =
+    static_cast<uint32_t>(GigaVoxelDrawGroup::kMasked) + 1;
+
+// The third word of the binding row of a raster draw, the one the vertex
+// shader reads as the subchunk, packs two values: the subchunk in the low
+// bits and the first triangle of the range above them. A subchunk index is an
+// index into the chunk's subchunk metadata list.
+inline constexpr uint32_t kGigaVoxelDrawBindingSubchunkBits = 4;
+static_assert((1u << kGigaVoxelDrawBindingSubchunkBits) == GIGA_VOXEL_MAX_SUBCHUNKS_PER_CHUNK);
+
+FORCEINLINE uint32_t PackGigaVoxelDrawRangeBinding(const GigaVoxelSubchunkDrawRange & range) {
+    return range.subchunk_index | (range.first_triangle << kGigaVoxelDrawBindingSubchunkBits);
+}
 
 // (Chunk layout convention: size constants, GigaVoxelChunkCoord, and the
 //  GigaVoxelChunkWorldOrigin / GigaVoxelChunkLocalAABB helpers are defined in
@@ -347,8 +383,9 @@ public:
     // (nothing is destroyed on failure). On success the old version is retired
     // through the delayed geometry keeper and the chunk's BLAS is marked dirty.
     // The data is per-subchunk packed; indices are subchunk-local. `subchunk_meta`
-    // supplies each subchunk's linear index and opaque flag; `triangle_materials` is
-    // the per-triangle material table (see GigaVoxelChunkHeader.MaterialTableOffset).
+    // supplies each subchunk's linear index, opaque flag and the triangle
+    // counts of its draw groups (GigaVoxelSubchunkMetadata); `triangle_materials`
+    // is the per-triangle material table (see GigaVoxelChunkHeader.MaterialTableOffset).
     // Uploads are recorded directly on the graphics queue: BatchedUploadContext
     // spans capture an absolute destination offset, which would go stale if the
     // cold buffer grew before the batch fired.
@@ -379,11 +416,14 @@ public:
     // Apply one subchunk update. Indices are subchunk-local. A cold VC chunk is
     // rebuilt directly in the hot layout; a hot chunk updates in place when its
     // reserved slot fits and rebuilds otherwise. On failure the chunk keeps its
-    // previous contents (see GigaVoxelUpdateResult).
+    // previous contents (see GigaVoxelUpdateResult). `triangle_groups` counts
+    // the triangles of the subchunk after the opaque ones, by draw group; they
+    // are all zero when `opaque` holds.
     GigaVoxelUpdateResult UpdateSubchunk_Async(
         GigaVoxelChunkId id,
         uint32_t subchunk_index,
         bool opaque,
+        GigaVoxelSubchunkTriangleGroups triangle_groups,
         std::vector<GigaVoxelVertex> vertices,
         std::vector<uint32_t> indices,
         std::vector<uint32_t> triangle_materials);
@@ -427,9 +467,10 @@ public:
 
     // Calls `fn(id, handle, draw_ranges, subchunks)` for every chunk that the
     // raster pass draws: the exact chunks that no LFC ancestor covers and the
-    // LFC nodes of the published raster coverage. `subchunks` is in GPU
-    // metadata order like `draw_ranges`, so entry i of the ranges describes
-    // subchunks[i], with its opaque flag. The records are read in place;
+    // LFC nodes of the published raster coverage. `draw_ranges` holds one
+    // entry per draw group that has a triangle in a subchunk; its
+    // `subchunk_index` indexes `subchunks`, which is in GPU metadata order
+    // and carries the opaque flag. The records are read in place;
     // looking each chunk up by its id costs more than building the draw list.
     template<typename Fn>
     void ForEachRasterChunk(Fn && fn) const {
@@ -517,6 +558,7 @@ protected:
     GigaVoxelUpdateResult RebuildHotChunk(GigaVoxelChunkId id,
                                           uint32_t subchunk_index,
                                           bool opaque,
+                                          GigaVoxelSubchunkTriangleGroups triangle_groups,
                                           std::vector<GigaVoxelVertex> vertices,
                                           std::vector<uint32_t> indices,
                                           std::vector<uint32_t> triangle_materials);
@@ -540,6 +582,9 @@ protected:
             uint32_t subchunk_index_capacity;
             uint32_t subchunk_index : 31;
             uint32_t opaque : 1;
+            // The triangles of the subchunk after the opaque ones, by draw
+            // group. All zero when the subchunk is opaque.
+            GigaVoxelSubchunkTriangleGroups triangle_groups;
         };
         std::vector<ChunkNonEmptySubchunkMetadata> subchunks;
         std::vector<GigaVoxelSubchunkDrawRange> draw_ranges;
@@ -547,6 +592,10 @@ protected:
         TRef<DeviceUberBufferArrayAllocation> materials_device;
         uint64_t last_update_frame {};
     };
+
+    // The index count of the binary triangles of a subchunk: the opaque and
+    // masked ones, which come first. This is what its BLAS geometry covers.
+    static uint32_t BinaryIndexCountOf(const ChunkNonEmptySubchunkMetadataList::ChunkNonEmptySubchunkMetadata & s);
 
     struct BLASDownload {
         TRef<GigaVoxelHostCacheEntry> entry;
@@ -798,6 +847,7 @@ protected:
     void EvictDevice(GigaVoxelChunkId id, ChunkRecord & record);
     void UpdateStreamingStats();
     void ReplaceHostSubchunk(ChunkRecord & record, uint32_t subchunk_index, bool opaque,
+                             GigaVoxelSubchunkTriangleGroups triangle_groups,
                              const std::vector<GigaVoxelVertex> & vertices,
                              const std::vector<uint32_t> & indices,
                              const std::vector<uint32_t> & triangle_materials);
@@ -810,8 +860,17 @@ protected:
     bool TryRestoreBLAS(ChunkRecord & record, DevicePayload & payload);
     bool IsChunkUploadComplete(const ChunkRecord & record) const;
     void UpdateBLASCacheStagingBytes();
+    // Uploads the device metadata of the chunk and rebuilds its draw ranges.
     void UploadSubchunkMetadata(ChunkNonEmptySubchunkMetadataList & meta_list,
                                 RHICommandQueueGraphics & queue);
+    // Replaces the draw ranges of the chunk with one per draw group that has
+    // a triangle in a subchunk, in metadata order.
+    static void RebuildDrawRanges(ChunkNonEmptySubchunkMetadataList & meta_list);
+    // Moves the subchunks that hold binary triangles to the front of the list.
+    // The ray tracing hit decode reads the subchunk of a BLAS geometry by the
+    // geometry index, and a BLAS holds one geometry per subchunk with binary
+    // triangles, in list order.
+    static void OrderTracedSubchunksFirst(ChunkNonEmptySubchunkMetadataList & meta_list);
 
     std::unordered_map<GigaVoxelChunkId, ChunkRecord> chunk_records_;
     GigaVoxelHostCache host_cache_;

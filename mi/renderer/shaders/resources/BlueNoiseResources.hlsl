@@ -1,7 +1,6 @@
 #ifndef BLUE_NOISE_SAMPLER_HLSL
 #define BLUE_NOISE_SAMPLER_HLSL
 
-[[vk::image_format(r32f)]]
 Texture2D<float> BlueNoiseTexture;
 
 #define GOLDEN_RATIO 1.61803398874989484820f

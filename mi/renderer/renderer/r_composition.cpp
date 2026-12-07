@@ -98,6 +98,57 @@ static CVar<bool> CVar_UseDenoisedSpecularIndirect(
 // 2=current sample raw, 3=history sample raw, 4=NaN/Inf/negative heatmap (finds bad pixels).
 static CVar<int> CVar_TAADebugMode("r.taa.debug_mode", "TAA debug visualization mode", 0);
 
+// The shading of the liquid layer (LiquidShading.hlsl).
+static CVar<glm::vec3> CVar_LiquidAbsorption(
+    "r.liquid.absorption",
+    "Absorption coefficient of the liquid per metre, rgb.",
+    glm::vec3{0.35f, 0.07f, 0.04f}
+);
+static CVar<glm::vec3> CVar_LiquidScattering(
+    "r.liquid.scattering",
+    "Radiance of the light scattered inside the liquid, rgb.",
+    glm::vec3{0.02f, 0.10f, 0.16f}
+);
+static CVar<float> CVar_LiquidWaveStrength(
+    "r.liquid.wave_strength",
+    "Strength of the waves in the normal of the surface of the liquid.",
+    0.04f
+);
+static CVar<float> CVar_LiquidWaveSpeed(
+    "r.liquid.wave_speed",
+    "Speed of the waves of the liquid surface. 0 keeps the pattern of the waves still.",
+    0.0f
+);
+static CVar<float> CVar_LiquidRefractionStrength(
+    "r.liquid.refraction_strength",
+    "Strength of the refraction through the liquid, as a fraction of the offset of its samples.",
+    1.0f
+);
+static CVar<float> CVar_LiquidRefractionMaxOffset(
+    "r.liquid.refraction_max_offset",
+    "Largest offset of the samples of the refraction through the liquid, in pixels.",
+    256.0f
+);
+static CVar<float> CVar_LiquidRefractionDepthCap(
+    "r.liquid.refraction_depth_cap",
+    "Largest water-layer distance used to displace refraction samples, in metres. "
+    "Absorption still uses the uncapped distance, matching Photon's silhouette control.",
+    8.0f
+);
+static CVar<float> CVar_LiquidSurfaceThickness(
+    "r.liquid.surface_thickness",
+    "Thickness taken for a surface of the liquid that is seen from below with nothing behind it, in metres.",
+    1.0f
+);
+static CVar<float> CVar_LiquidRefractionFadeWidth(
+    "r.liquid.refraction_fade_width",
+    "Width of the blue-noise fade of the refraction at the film edge and where occlusion truncates it, in pixels. 0 disables the fade.",
+    64.0f
+);
+
+// The time of the waves of the liquid. It moves on by every frame a view renders.
+static double liquid_wave_time = 0.0;
+
 class LightingCompositionShader : public RDGShader {
 public:
     struct LightingCompositionUB {
@@ -268,8 +319,267 @@ public:
     END_SHADER_PARAMETERS()
     RDG_SHADER_USE_PARAMETERS(P)
     DECLARE_SHADER()
+    // TAA_PREMULTIPLIED_LAYER: the pass for a layer composited over another
+    // by its alpha. See TAA.hlsl.
+    static std::vector<std::string> GetShaderOptionalMacros () {
+        return {"TAA_PREMULTIPLIED_LAYER"};
+    }
 };
 IMPLEMENT_RDG_COMPUTE_SHADER(TAAShader, "mi/renderer/shaders/TAA.hlsl", "TAA_Main");
+
+// The liquid layer over the radiance behind it. See LiquidComposite.hlsl.
+class LiquidCompositeShader : public RDGShader {
+public:
+    BEGIN_SHADER_PARAMETERS(P)
+        SHADER_RESOURCE_PARAMETER(Texture2D, LiquidLayerTexture)
+        SHADER_RESOURCE_PARAMETER(Texture2D, RadianceTexture)
+        SHADER_RESOURCE_PARAMETER(RWTexture2D, RWRadianceTexture)
+    END_SHADER_PARAMETERS()
+    RDG_SHADER_USE_PARAMETERS(P)
+    DECLARE_SHADER()
+};
+IMPLEMENT_RDG_COMPUTE_SHADER(LiquidCompositeShader, "mi/renderer/shaders/LiquidComposite.hlsl", "LiquidComposite");
+
+// Scalars and vectors only: shared by the surface resolve and liquid shading.
+struct LiquidShadingUB {
+    glm::vec4 Absorption;     // xyz: absorption coefficient, per metre
+    glm::vec4 Scattering;     // xyz: radiance of the light scattered inside the liquid
+    glm::vec4 Waves;          // x: wave strength, y: refraction strength, z: wave time, w: reflection strength
+    glm::vec4 Limits;         // x: offset cap; y: underside thickness; z: fade width; w: animate the fade for TAA
+    glm::vec4 WaveOrigin;     // xy: render-origin wave offset; z: distance cap for the refraction offset
+};
+static_assert(sizeof(LiquidShadingUB) % 16 == 0, "The uniform buffer of the liquid shading is a multiple of 16 bytes.");
+
+// The shared wave normal and coverage of the liquid surface.
+class LiquidSurfaceResolveShader : public RDGShader {
+public:
+    BEGIN_SHADER_PARAMETERS(Params)
+        SHADER_UNIFORM_BUFFER(ViewCommonShaderParameters, View)
+        SHADER_UNIFORM_BUFFER(LiquidShadingUB, UB)
+        SHADER_RESOURCE_PARAMETER(Texture2D, LayerTexture)
+        SHADER_RESOURCE_PARAMETER(Texture2D, LiquidNormalTexture)
+        SHADER_RESOURCE_PARAMETER(Texture2D, LiquidDepthTexture)
+        SHADER_RESOURCE_PARAMETER(RWTexture2D, RWLiquidShadingNormalTexture)
+    END_SHADER_PARAMETERS()
+    RDG_SHADER_USE_PARAMETERS(Params)
+    DECLARE_SHADER()
+};
+IMPLEMENT_RDG_COMPUTE_SHADER(LiquidSurfaceResolveShader,
+    "mi/renderer/shaders/LiquidSurfaceResolve.hlsl", "LiquidSurfaceResolve");
+
+// The liquid of a pixel over the radiance behind it. See LiquidShading.hlsl.
+class LiquidShadingShader : public RDGShader {
+public:
+    BEGIN_SHADER_PARAMETERS(Params)
+        SHADER_UNIFORM_BUFFER(ViewCommonShaderParameters, View)
+        SHADER_UNIFORM_BUFFER(LiquidShadingUB, UB)
+        SHADER_RESOURCE_PARAMETER(Texture2D, LayerTexture)
+        SHADER_RESOURCE_PARAMETER(Texture2D, LiquidNormalTexture)
+        SHADER_RESOURCE_PARAMETER(Texture2D, LiquidShadingNormalTexture)
+        SHADER_RESOURCE_PARAMETER(Texture2D, ReflectionRadianceTexture)
+        SHADER_RESOURCE_PARAMETER(Texture2D, LiquidDepthTexture)
+        SHADER_RESOURCE_PARAMETER(Texture2D, DepthTexture)
+        SHADER_RESOURCE_PARAMETER(Texture2D, RadianceTexture)
+        SHADER_RESOURCE_PARAMETER(Texture2D, BlueNoiseTexture)
+        SHADER_RESOURCE_PARAMETER(RWTexture2D, RWShadedTexture)
+        SHADER_RESOURCE_PARAMETER(SamplerState, LinearEdgeSampler)
+    END_SHADER_PARAMETERS()
+    RDG_SHADER_USE_PARAMETERS(Params)
+    DECLARE_SHADER()
+};
+IMPLEMENT_RDG_COMPUTE_SHADER(LiquidShadingShader, "mi/renderer/shaders/LiquidShading.hlsl", "LiquidShading");
+
+// =============================================================================
+// Render_TemporalAntiAliasing
+//
+// Resolves `source` into the TAA texture of the frame and returns it. The
+// binary layer reads the depth and the motion vectors of its G-buffer. A
+// premultiplied layer (the liquid layer) reads its own, keeps its alpha
+// through the pass and keeps the history of the frame before in its own
+// texture.
+// =============================================================================
+RDGTexture * Renderer::Render_TemporalAntiAliasing (
+    RendererView * view, RenderGraphBuilder & builder, RDGTexture * source, bool liquid_layer
+) {
+    auto * g_buffer = view->g_buffer_.Raw();
+    mi_assert(g_buffer && source, "Temporal anti-aliasing needs a source and the G-buffer of the view.");
+    if (!g_buffer || !source) return source;
+    const TRef<RDGTexture> previous = liquid_layer
+        ? view->persistent_data_->prev_liquid_taa_layer_ : view->persistent_data_->prev_taa_radiance_;
+    RDGTexture * destination = liquid_layer ? g_buffer->L_taa_layer_.Raw() : view->taa_radiance_.Raw();
+
+    // Reset history when it is unusable: first frame (no previous texture), or
+    // a dimension change (film resized). On reset the shader bypasses the
+    // history texture entirely and just forwards the current sample, which
+    // avoids reading uninitialized/recycled GPU memory that otherwise
+    // produces NaN/black specks.
+    const bool reset = !previous
+        || previous->GetDesc().dimensions.width != view->film_width_
+        || previous->GetDesc().dimensions.height != view->film_height_;
+
+    RDGShaderInitializationInfo ini {};
+    if (liquid_layer) ini.optional_macros.push_back("TAA_PREMULTIPLIED_LAYER");
+    auto taa = RDGShaderLibrary::Get().GetShader<TAAShader>(ini);
+    auto params = builder.Allocate<TAAShader::ShaderParameters>();
+    auto UB = builder.Allocate<TAAShader::TAAShaderUB>();
+    UB->FilmDimensions = glm::vec2(view->film_width_, view->film_height_);
+    UB->Reset = reset ? 1 : 0;
+    // The debug modes inspect the resolve of the binary layer.
+    UB->DebugMode = liquid_layer ? 0 : static_cast<uint32_t>(std::clamp(CVar_TAADebugMode.Get(), 0, 4));
+    params->UB = UB;
+    params->View = view->view_common_params_;
+    params->CurrentRadianceTexture = source;
+    // On reset, bind a valid dummy (current texture) instead of the empty/null history so the
+    // SRV is never null. The shader won't read it in the reset branch, but a null SRV can trip
+    // validation layers / undefined behavior.
+    params->PreviousRadianceTexture = reset ? source : previous.Raw();
+    params->G_MotionVector = (liquid_layer ? g_buffer->L_motion_vector_ : g_buffer->G_motion_vector_).Raw();
+    params->G_Depth = (liquid_layer ? g_buffer->L_depth_ : g_buffer->G_depth_).Raw();
+    params->G_Normal = g_buffer->G_normal_.Raw();
+    params->RWRadianceTexture = destination;
+    params->PointEdgeSampler = RHI::Get().GetGlobalSamplers().point_edge;
+    params->LinearEdgeSampler = RHI::Get().GetGlobalSamplers().linear_edge;
+    auto groups_x = DivideAndRoundUp(view->film_width_, 8u);
+    auto groups_y = DivideAndRoundUp(view->film_height_, 8u);
+    Helpers::AddComputePass(builder, taa, params, groups_x, groups_y, 1, RDGPassFlagBits::kNeverCull);
+    return destination;
+}
+
+// =============================================================================
+// Render_PrepareLiquidLayer
+//
+// Initializes the liquid G-buffer shared by every renderable. The liquid is
+// tested against the binary layer and a pixel without liquid keeps the motion
+// of the binary surface behind it. Every liquid raster pass loads its targets;
+// none of them owns the initialization of the layer.
+// =============================================================================
+void Renderer::Render_PrepareLiquidLayer(RendererView * view, RenderGraphBuilder & builder) {
+    auto * g_buffer = view->g_buffer_.Raw();
+    if (!g_buffer || !g_buffer->L_layer_) return;
+
+    RDGSectionGuard section_guard(builder, "Render_PrepareLiquidLayer");
+    Helpers::CopyTexture(builder, g_buffer->G_depth_.Raw(), g_buffer->L_depth_.Raw());
+    Helpers::CopyTexture(builder, g_buffer->G_motion_vector_.Raw(), g_buffer->L_motion_vector_.Raw());
+    Helpers::Clear(builder, g_buffer->L_layer_.Raw(), glm::vec4(0.0f));
+    Helpers::Clear(builder, g_buffer->L_normal_.Raw(), glm::vec4(0.0f));
+}
+
+// =============================================================================
+// Render_ResolveLiquidSurface
+//
+// Resolves the wave normal once after every renderable has written its liquid
+// surfaces. Reflection and refraction consume the same resolved texture.
+// =============================================================================
+static LiquidShadingUB * AllocateLiquidShadingUB(RendererView * view, RenderGraphBuilder & builder) {
+    auto UB = builder.Allocate<LiquidShadingUB>();
+    UB->Absorption = glm::vec4(CVar_LiquidAbsorption.Get(), 0.0f);
+    UB->Scattering = glm::vec4(CVar_LiquidScattering.Get(), 0.0f);
+    UB->Waves = glm::vec4(CVar_LiquidWaveStrength.Get(), CVar_LiquidRefractionStrength.Get(),
+                          static_cast<float>(liquid_wave_time), GetLiquidReflectionStrength());
+    UB->Limits = glm::vec4(std::max(CVar_LiquidRefractionMaxOffset.Get(), 0.0f),
+                           std::max(CVar_LiquidSurfaceThickness.Get(), 0.0f),
+                           std::max(CVar_LiquidRefractionFadeWidth.Get(), 0.0f),
+                           0.0f);
+    // The pattern of the waves repeats every 4096 m in both horizontal axes.
+    // Pass the render origin modulo that period: the shader wraps the sum
+    // with the render-space position, so world coordinates stay small and
+    // the pattern stays continuous when the render origin moves.
+    constexpr double wave_period = 4096.0;
+    const auto wrap_wave = [](double value) {
+        return value - std::floor(value / wave_period) * wave_period;
+    };
+    UB->WaveOrigin = glm::vec4(static_cast<float>(wrap_wave(view->render_origin_.x)),
+                               static_cast<float>(wrap_wave(view->render_origin_.z)),
+                               std::max(CVar_LiquidRefractionDepthCap.Get(), 0.0f), 0.0f);
+    return UB;
+}
+
+void Renderer::Render_ResolveLiquidSurface(RendererView * view, RenderGraphBuilder & builder) {
+    auto * g_buffer = view->g_buffer_.Raw();
+    if (!g_buffer || !g_buffer->L_layer_) return;
+    RDGSectionGuard section_guard(builder, "Render_ResolveLiquidSurface");
+
+    // The waves move on by a 60th of a second a frame, the way the wind of the
+    // clouds does: the passes have no time of a frame yet.
+    liquid_wave_time += static_cast<double>(CVar_LiquidWaveSpeed.Get()) / 60.0;
+
+    auto shader = RDGShaderLibrary::Get().GetShader<LiquidSurfaceResolveShader>();
+    auto params = builder.Allocate<LiquidSurfaceResolveShader::ShaderParameters>();
+    params->View = view->view_common_params_;
+    params->UB = AllocateLiquidShadingUB(view, builder);
+    params->LayerTexture = g_buffer->L_layer_.Raw();
+    params->LiquidNormalTexture = g_buffer->L_normal_.Raw();
+    params->LiquidDepthTexture = g_buffer->L_depth_.Raw();
+    params->RWLiquidShadingNormalTexture = g_buffer->L_shading_normal_.Raw();
+    auto groups_x = DivideAndRoundUp(view->film_width_, 8u);
+    auto groups_y = DivideAndRoundUp(view->film_height_, 8u);
+    Helpers::AddComputePass(builder, shader, params, groups_x, groups_y, 1);
+}
+
+// =============================================================================
+// Render_LiquidShading
+//
+// Shades the liquid of every pixel over `binary_radiance`, the resolved
+// radiance of the binary layer, into the shaded texture of the liquid layer.
+// =============================================================================
+void Renderer::Render_LiquidShading (
+    RendererView * view, RenderGraphBuilder & builder, RDGTexture * binary_radiance,
+    bool temporally_resolved
+) {
+    auto * g_buffer = view->g_buffer_.Raw();
+    auto shader = RDGShaderLibrary::Get().GetShader<LiquidShadingShader>();
+    auto params = builder.Allocate<LiquidShadingShader::ShaderParameters>();
+    auto UB = AllocateLiquidShadingUB(view, builder);
+    UB->Limits.w = temporally_resolved ? 1.0f : 0.0f;
+    params->UB = UB;
+    params->View = view->view_common_params_;
+    params->LayerTexture = g_buffer->L_layer_.Raw();
+    params->LiquidNormalTexture = g_buffer->L_normal_.Raw();
+    params->LiquidShadingNormalTexture = g_buffer->L_shading_normal_.Raw();
+    params->ReflectionRadianceTexture = view->liquid_reflection_denoiser_->denoised_radiance.Raw();
+    params->LiquidDepthTexture = g_buffer->L_depth_.Raw();
+    params->DepthTexture = g_buffer->G_depth_.Raw();
+    params->RadianceTexture = binary_radiance;
+    params->BlueNoiseTexture = blue_noise_128x128_ ? builder.Import(blue_noise_128x128_.Raw()) : nullptr;
+    params->RWShadedTexture = g_buffer->L_shaded_.Raw();
+    params->LinearEdgeSampler = RHI::Get().GetGlobalSamplers().linear_edge;
+    auto groups_x = DivideAndRoundUp(view->film_width_, 8u);
+    auto groups_y = DivideAndRoundUp(view->film_height_, 8u);
+    Helpers::AddComputePass(builder, shader, params, groups_x, groups_y, 1);
+}
+
+// =============================================================================
+// Render_LiquidLayerOverFrame
+//
+// The liquid layer over `binary_radiance`, and returns the texture that holds
+// the frame. The liquid is shaded over the binary layer first. With temporal
+// anti-aliasing the shaded layer is resolved by its own pass next;
+// `binary_radiance` is then the resolved binary layer.
+// =============================================================================
+RDGTexture * Renderer::Render_LiquidLayerOverFrame (
+    RendererView * view, RenderGraphBuilder & builder, RDGTexture * binary_radiance, bool temporally_resolved
+) {
+    auto * g_buffer = view->g_buffer_.Raw();
+    // The shared layer is allocated with the G-buffer. Its producers fill it
+    // after Render_PrepareLiquidLayer; its validity does not depend on any
+    // particular renderable type.
+    if (!g_buffer || !g_buffer->L_layer_ || !binary_radiance) return binary_radiance;
+    Render_LiquidShading(view, builder, binary_radiance, temporally_resolved);
+    RDGTexture * shaded = g_buffer->L_shaded_.Raw();
+    if (temporally_resolved) {
+        Render_TemporalAntiAliasing(view, builder, shaded, true);
+        shaded = g_buffer->L_taa_layer_.Raw();
+    }
+    auto shader = RDGShaderLibrary::Get().GetShader<LiquidCompositeShader>();
+    auto params = builder.Allocate<LiquidCompositeShader::ShaderParameters>();
+    params->LiquidLayerTexture = shaded;
+    params->RadianceTexture = binary_radiance;
+    params->RWRadianceTexture = g_buffer->L_radiance_.Raw();
+    auto groups_x = DivideAndRoundUp(view->film_width_, 8u);
+    auto groups_y = DivideAndRoundUp(view->film_height_, 8u);
+    Helpers::AddComputePass(builder, shader, params, groups_x, groups_y, 1);
+    return g_buffer->L_radiance_.Raw();
+}
 
 void Renderer::Render_DrawToOutput(
     [[maybe_unused]] RendererView * view, RenderGraphBuilder & builder,
@@ -283,38 +593,8 @@ void Renderer::Render_DrawToOutput(
     }
     // Optional TAA pre-pass before tonemapping/mapping
     if ((flags & PostProcessingFlagBits::eEnableTAA)) {
-        auto prev_taa = view->persistent_data_->prev_taa_radiance_;
-        // Reset history when it is unusable: first frame (empty prev_taa_radiance_),
-        // or a dimension change (film resized). On reset the shader bypasses the
-        // history texture entirely and just forwards the current sample, which avoids
-        // reading uninitialized/recycled GPU memory that otherwise produces NaN/black specks.
-        bool reset = !prev_taa
-            || prev_taa->GetDesc().dimensions.width != view->film_width_
-            || prev_taa->GetDesc().dimensions.height != view->film_height_;
-        auto taa = RDGShaderLibrary::Get().GetShader<TAAShader>();
-        auto params = builder.Allocate<TAAShader::ShaderParameters>();
-        auto UB = builder.Allocate<TAAShader::TAAShaderUB>();
-        UB->FilmDimensions = glm::vec2(view->film_width_, view->film_height_);
-        UB->Reset = reset ? 1 : 0;
-        UB->DebugMode = static_cast<uint32_t>(std::clamp(CVar_TAADebugMode.Get(), 0, 4));
-        params->UB = UB;
-        params->View = view->view_common_params_;
-        params->CurrentRadianceTexture = texture;
-        // On reset, bind a valid dummy (current texture) instead of the empty/null history so the
-        // SRV is never null. The shader won't read it in the reset branch, but a null SRV can trip
-        // validation layers / undefined behavior.
-        params->PreviousRadianceTexture = reset ? texture : prev_taa.Raw();
-        params->G_MotionVector = view->g_buffer_->G_motion_vector_.Raw();
-        params->G_Depth = view->g_buffer_->G_depth_.Raw();
-        params->G_Normal = view->g_buffer_->G_normal_.Raw();
-        params->RWRadianceTexture = view->taa_radiance_.Raw();
-        params->PointEdgeSampler = RHI::Get().GetGlobalSamplers().point_edge;
-        params->LinearEdgeSampler = RHI::Get().GetGlobalSamplers().linear_edge;
-        auto groups_x = DivideAndRoundUp(view->film_width_, 8u);
-        auto groups_y = DivideAndRoundUp(view->film_height_, 8u);
-        Helpers::AddComputePass(builder, taa, params, groups_x, groups_y, 1, RDGPassFlagBits::kNeverCull);
         // Redirect to TAA output for onscreen mapping
-        texture = view->taa_radiance_.Raw();
+        texture = Render_TemporalAntiAliasing(view, builder, texture, false);
     }
     auto & lib = RDGShaderLibrary::Get();
     auto shader = lib.GetShader<DrawToOutputShader>();

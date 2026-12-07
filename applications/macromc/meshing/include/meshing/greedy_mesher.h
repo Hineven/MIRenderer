@@ -78,8 +78,15 @@ enum class GreedyModelMode : uint8_t {
     kModel,
     // Unit cube: the block is a cube that fills its cell and hides faces like
     // a solid one. For an LFC node of a folded level: the fold kept the block
-    // and dropped its shape.
+    // and dropped its shape. A liquid cell fills its cell in this mode too.
     kUnitCube,
+};
+
+// The shape of a liquid cell (BlockClass::kLiquid).
+enum class LiquidCell : uint8_t {
+    kNone = 0, // not a liquid block
+    kFull,     // a liquid above it: the cell is filled
+    kSurface,  // no liquid above it: BlockDefinition::liquid_surface_height tall
 };
 
 // GreedyMesher: stateless greedy meshing over a 16x16x16 subchunk or a whole
@@ -90,9 +97,9 @@ enum class GreedyModelMode : uint8_t {
 //   - For each direction, build a mask of "visible face" flags: a face of
 //     block B is visible iff B renders that face AND the block across does
 //     not hide it. A face-solid block hides it (stone); so does a block of
-//     B's own kind when B is mergeable (leaves against leaves merge). Air,
-//     water and leaves hide no face of another kind: the face behind shows
-//     through their holes.
+//     B's own kind when B is mergeable (leaves, water, glass against their
+//     own kind). Air, water and leaves hide no face of another kind: the face
+//     behind shows through their holes.
 //   - Greedily merge contiguous visible faces of one block type that show the
 //     same atlas tile on that face. An axis-oriented block picks its tile by
 //     its state, so two logs along different axes stay apart.
@@ -108,6 +115,14 @@ enum class GreedyModelMode : uint8_t {
 //     positions and unwelded. A face on the cell boundary is left out when
 //     the neighbor in front of it hides it. In the unit cube mode the block
 //     takes the cube path like a solid block.
+//   - A liquid has two shapes (LiquidCell). The top face and the upper edge
+//     of the side faces of a surface cell lie at liquid_surface_height; the
+//     block of the shore next to it shows its own side above them. Cells of
+//     different shapes never merge. A full cell that has a surface cell of
+//     the same liquid at its side shows the strip of its side face above it.
+//     The top of a surface cell and the strip at the level above it can meet
+//     at one corner of the grid a cell apart in height: their vertices are
+//     welded each with the faces of its own cell only.
 //
 // The mesher is constructed with the BlockRegistry (to resolve per-face
 // solid/render flags and texture indices, also by block state) and reused
@@ -175,6 +190,28 @@ private:
     // Should this block be rendered at all?
     bool IsRenderable(MACROMC_REGISTRY_NAMESPACE::BlockId block_id) const;
 
+    // The block at `local`, which may lie outside of the chunk.
+    MACROMC_REGISTRY_NAMESPACE::BlockId BlockAt(const ChunkData& chunk,
+                                                const VoxelSource& source,
+                                                const glm::ivec3& local) const;
+
+    // The shape of the liquid cell at `local`, which may lie outside of the
+    // chunk; kNone for every block that is no liquid.
+    LiquidCell LiquidCellAt(const ChunkData& chunk,
+                            const VoxelSource& source,
+                            const glm::ivec3& local) const;
+
+    // The side face of a full liquid cell shows above a surface cell of the
+    // same liquid: the face between the two is lower than the full cell.
+    // `owner_shape` is the shape of the cell that owns the face, `front_cell`
+    // the cell in front of it, at its side.
+    bool ShowsLiquidStrip(const ChunkData& chunk,
+                          const VoxelSource& source,
+                          MACROMC_REGISTRY_NAMESPACE::BlockId owner,
+                          LiquidCell owner_shape,
+                          MACROMC_REGISTRY_NAMESPACE::BlockId front,
+                          const glm::ivec3& front_cell) const;
+
     // True when a uniform subchunk cannot contribute a face: its block shows
     // none of the six faces, or every cell across each face it does show is
     // face-solid. Mirrors the per-cell rule of MeshFaceDirection exactly.
@@ -190,7 +227,10 @@ private:
     // sweep_base/count : sweep range along d, in chunk-local block coords.
     // normal_sign  : +1 (positive face) or -1 (negative face).
     // weld_map     : packed chunk-local position -> welded vertex index.
-    //                Key = (y << 12) | (x << 6) | z (x/z <= 32, y <= 64).
+    //                Key = (y << 12) | (x << 6) | z (x/z <= 32, y <= 64), plus
+    //                the block << 20 for a vertex at the height of a liquid and
+    //                bit 19 when that vertex is the bottom of a strip (the top
+    //                of a surface cell has bit 19 clear).
     void MeshFaceDirection(const ChunkData& chunk,
                            const VoxelSource& source,
                            int d, int u, int v,
@@ -215,7 +255,7 @@ private:
                          MeshSink& sink) const;
 
     // The class of the triangles a face of the block becomes. Rendered opaque
-    // (`masked_opaque`), a masked solid block is meshed like an opaque one.
+    // (`masked_opaque`), every block is meshed as an opaque one.
     BlockClass GetMeshClass(BlockId block_id, bool masked_opaque) const;
 
     // Groups the triangles of `sink.mesh` by class in BlockClass enum order

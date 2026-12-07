@@ -16,6 +16,10 @@
  *
  * Light sources seen in a reflection (the emission of the hit) are not part of this pass: they
  * belong to the glossy response to direct lighting.
+ *
+ * The liquid entry points reuse the same ray batch and secondary-hit resolve. They generate a
+ * unit-weight perfect-mirror ray from the resolved liquid wave normal and skip the GGX and screen
+ * probe terms. Fresnel is applied later by liquid shading.
  */
 
 #include "headers/Conventions.hlsl"
@@ -47,6 +51,12 @@ Texture2D<uint>    G_GeometryNormal;
 Texture2D<float4>  G_RenderPosition;
 Texture2D<float4>  G_Albedo;
 Texture2D<float2>  G_MetallicRoughness;
+
+// Liquid reflection inputs. The shared hit resolve below does not read them.
+Texture2D<float4>  LiquidLayer;
+Texture2D<float4>  LiquidFaceNormal;
+// xyz: resolved wave normal; a: liquid coverage.
+Texture2D<float4>  LiquidShadingNormal;
 
 // --- Previous frame ---
 Texture2D<float>   PreviousDepthTexture;
@@ -187,6 +197,31 @@ float3 UnpackUpdateRayRadianceFlag (uint2 Packed, out bool bBypass) {
     return v.xyz;
 }
 
+// Compacts one ray per active lane into the shared secondary-hit batch. The
+// caller leaves all lanes that have no ray before reaching this function.
+void EmitReflectionRay(
+    CameraParameters C, uint2 DispatchID, float LinearDepth, float3 RenderPosition,
+    float3 GeometryNormal, float3 RayDirection, float3 SampleWeight, float2 Lobe
+) {
+    uint RayRank = WavePrefixCountBits(true);
+    uint WaveRayCount = WaveActiveCountBits(true);
+    uint RayIndexBase = 0;
+    if(WaveIsFirstLane()) {
+        InterlockedAdd(RWReflectionRayCount[0], WaveRayCount, RayIndexBase);
+    }
+    RayIndexBase = WaveReadLaneFirst(RayIndexBase);
+    uint RayIndex = RayIndexBase + RayRank;
+
+    RWReflectionRayDirectionBuffer[RayIndex] = RayDirection;
+    RWReflectionRayStateBuffer[RayIndex] = 0;
+    RWReflectionRayOriginBuffer[RayIndex] = OffsetWorldPositionFromScreenPixel(
+        C, DispatchID, LinearDepth, GeometryNormal, 0.45, RenderPosition);
+    RWReflectionRayOriginPixelBuffer[RayIndex] = PackUint2x16(DispatchID);
+    RWReflectionRayWeightBuffer[RayIndex] = SampleWeight;
+    RWReflectionRayLobeBuffer[RayIndex] = Lobe;
+    RWReflectionRayIndexTexture[DispatchID] = RayIndex;
+}
+
 // Sample one reflection direction per pixel and compact the rays into the ray buffers.
 [numthreads(TILE_SIZE, TILE_SIZE, 1)]
 void GenerateReflectionRays (uint2 DispatchID : SV_DispatchThreadID)
@@ -220,27 +255,38 @@ void GenerateReflectionRays (uint2 DispatchID : SV_DispatchThreadID)
     if (all(SampleWeight == 0)) return;
     float3 RayDirection = LocalLight.x * Tangent + LocalLight.y * Bitangent + LocalLight.z * Normal;
 
-    // Compact the rays of the active lanes into the ray buffers. The wave count must be taken
-    // before the first lane branch: inside it, the first lane is the only active lane.
-    uint RayRank = WavePrefixCountBits(true);
-    uint WaveRayCount = WaveActiveCountBits(true);
-    uint RayIndexBase = 0;
-    if(WaveIsFirstLane()) {
-        InterlockedAdd(RWReflectionRayCount[0], WaveRayCount, RayIndexBase);
-    }
-    RayIndexBase = WaveReadLaneFirst(RayIndexBase);
-    uint RayIndex = RayIndexBase + RayRank;
-
     float LinearDepth = ReversedZDepthToLinearDepth(C, ReversedZDepth);
-    RWReflectionRayDirectionBuffer[RayIndex] = RayDirection;
-    RWReflectionRayStateBuffer[RayIndex] = 0; // TMin = 0, not traced yet
-    // Offset the origin along the geometry normal by a fraction of the pixel footprint
-    RWReflectionRayOriginBuffer[RayIndex] = OffsetWorldPositionFromScreenPixel(
-        C, DispatchID, LinearDepth, GeometryNormal, 0.45, RenderPosition);
-    RWReflectionRayOriginPixelBuffer[RayIndex] = PackUint2x16(DispatchID);
-    RWReflectionRayWeightBuffer[RayIndex] = SampleWeight;
-    RWReflectionRayLobeBuffer[RayIndex] = float2(MetallicRoughness.y, TraceWeight);
-    RWReflectionRayIndexTexture[DispatchID] = RayIndex;
+    EmitReflectionRay(C, DispatchID, LinearDepth, RenderPosition, GeometryNormal,
+        RayDirection, SampleWeight, float2(MetallicRoughness.y, TraceWeight));
+}
+
+// The liquid surface is a perfect mirror. Its ray direction comes directly
+// from the same resolved wave normal that refraction uses, with unit weight.
+[numthreads(TILE_SIZE, TILE_SIZE, 1)]
+void GenerateLiquidReflectionRays (uint2 DispatchID : SV_DispatchThreadID)
+{
+    CameraParameters C = GetActiveCamera();
+    if (any(DispatchID >= C.FilmDimensions)) return;
+    RWReflectionRayIndexTexture[DispatchID] = INVALID_UINT;
+
+    if (LiquidLayer.Load(uint3(DispatchID, 0)).a <= 0.0f) return;
+    float ReversedZDepth = G_Depth.Load(uint3(DispatchID, 0)).x;
+    if (ReversedZDepth <= 0.0f) return;
+
+    float2 UV = (float2(DispatchID) + 0.5f) * C.InvFilmDimensions;
+    float LinearDepth = ReversedZDepthToLinearDepth(C, ReversedZDepth);
+    float3 RenderPosition = RecoverRenderPositionNDC2(C, UVToNDC2(UV), LinearDepth);
+    float3 View = normalize(RenderPosition - C.RenderPosition);
+    float3 Normal = normalize(LiquidShadingNormal.Load(uint3(DispatchID, 0)).xyz);
+    if (dot(Normal, -View) <= 0.0f) return;
+    float3 RayDirection = reflect(View, Normal);
+
+    // Offset along the raster face rather than the wave normal, matching the
+    // glossy path's separation of shading and geometric normals.
+    float3 GeometryNormal = normalize(LiquidFaceNormal.Load(uint3(DispatchID, 0)).xyz * 2.0f - 1.0f);
+    if (dot(GeometryNormal, View) > 0.0f) GeometryNormal = -GeometryNormal;
+    EmitReflectionRay(C, DispatchID, LinearDepth, RenderPosition, GeometryNormal,
+        RayDirection, 1.0f.xxx, float2(0.0f, 1.0f));
 }
 
 // First layer of the hit resolve: the outgoing radiance of the hit surface, reprojected from the
@@ -492,4 +538,31 @@ void ComposeSpecularIndirect (uint2 DispatchID : SV_DispatchThreadID)
     float OutTraceWeight = (ReversedZDepth != 0) ? TraceWeight : 0;
     RWSpecularRadianceTexture[DispatchID] = float4(clamp(Radiance, 0.0f.xxx, UB.RadianceClamp.xxx), OutTraceWeight);
     RWSpecularRayInfoTexture[DispatchID] = float4(min(HitDistance, FP16_MAX), OutTraceWeight, 0, 0);
+}
+
+// Resolves the mirror reflection without applying Fresnel. Liquid shading
+// combines this radiance with transmission after the denoiser.
+[numthreads(TILE_SIZE, TILE_SIZE, 1)]
+void ComposeLiquidReflection (uint2 DispatchID : SV_DispatchThreadID)
+{
+    CameraParameters C = GetActiveCamera();
+    if (any(DispatchID >= C.FilmDimensions)) return;
+
+    float3 Radiance = 0.0f.xxx;
+    float HitDistance = 0.0f;
+    float TraceWeight = 0.0f;
+    if (LiquidLayer.Load(uint3(DispatchID, 0)).a > 0.0f) {
+        uint RayIndex = RWReflectionRayIndexTexture[DispatchID];
+        if (IsValid(RayIndex)) {
+            bool bBypass;
+            float3 HitRadiance = UnpackUpdateRayRadianceFlag(RWReflectionRayRadianceBuffer[RayIndex], bBypass);
+            float3 SampleWeight = RWReflectionRayWeightBuffer[RayIndex];
+            bool bHit;
+            HitDistance = UnpackRayToTraceState(RWReflectionRayStateBuffer[RayIndex], bHit);
+            Radiance = HitRadiance * SampleWeight;
+            TraceWeight = 1.0f;
+        }
+    }
+    RWSpecularRadianceTexture[DispatchID] = float4(clamp(Radiance, 0.0f.xxx, UB.RadianceClamp.xxx), TraceWeight);
+    RWSpecularRayInfoTexture[DispatchID] = float4(min(HitDistance, FP16_MAX), TraceWeight, 0, 0);
 }

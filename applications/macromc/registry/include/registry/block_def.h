@@ -36,13 +36,23 @@ struct BlockDefinition {
     // Faces between two blocks of this kind are culled, as between two solid
     // blocks, so a mesh merges them. It matters for a block whose faces hide
     // no face: a mergeable one shows its faces towards other kinds only
-    // (leaves), one that is not shows a face on both sides of the boundary
-    // between two of its own kind (water).
+    // (leaves, water, glass). The rule compares the block kinds only. Water
+    // has a single state today; levels or flow directions in the state need
+    // the rule to compare the state as well.
     bool mergeable = false;
 
     // The class of the block (see BlockClass): how the mesher groups its
-    // faces, whether it blocks movement, and which ray queries reach it.
+    // faces, how they are drawn, whether the block blocks movement, and
+    // which ray queries reach it.
     BlockClass block_class = BlockClass::kOpaque;
+
+    // The height of a liquid block (BlockClass::kLiquid) that has no liquid
+    // above it: the top cell of a body of liquid. Its top face and the upper
+    // edge of its side faces lie at this height, so a gap stays open between
+    // the surface and the shore. A cell with a liquid above it fills its cell.
+    // The unit cube mode of the mesher draws every cell full. A vanilla source
+    // block is 8/9 of a block.
+    float liquid_surface_height = 8.0f / 9.0f;
 
     // An axis-oriented block, such as a log. The state holds a BlockAxis: the
     // two faces along that axis show axis_end_texture, the other four
@@ -146,6 +156,7 @@ namespace BuiltinBlocks {
     static constexpr BlockId kOakLogId = 9;
     static constexpr BlockId kOakLeavesId = 10;
     static constexpr BlockId kOakFenceId = 11;
+    static constexpr BlockId kGlassId = 12;
 }
 
 // The connection groups of the builtin blocks (BlockDefinition::connection_group).

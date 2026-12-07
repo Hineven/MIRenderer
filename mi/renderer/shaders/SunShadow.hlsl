@@ -65,6 +65,7 @@ struct SunShadowGigaVoxelVSOut {
     uint RenderableIndex : TEXCOORD0;
     uint GlobalChunkIndex : TEXCOORD1;
     uint SubchunkIndex : TEXCOORD2;
+    uint FirstTriangle : TEXCOORD3;
 };
 
 SunShadowGigaVoxelVSOut SunShadowGigaVoxelVS(
@@ -82,7 +83,10 @@ SunShadowGigaVoxelVSOut SunShadowGigaVoxelVS(
     Output.Position = mul(LightView.RenderToNDCReversedZ, float4(RenderPosition, 1));
     Output.RenderableIndex = RenderableIndex;
     Output.GlobalChunkIndex = RenderableChunk.w;
-    Output.SubchunkIndex = RenderableChunk.z;
+    // The binding word packs the subchunk and the first triangle of the range
+    // the draw covers (see DrawGigaVoxel.hlsl).
+    Output.SubchunkIndex = RenderableChunk.z & GIGA_VOXEL_DRAW_BINDING_SUBCHUNK_MASK;
+    Output.FirstTriangle = RenderableChunk.z >> GIGA_VOXEL_DRAW_BINDING_SUBCHUNK_BITS;
     return Output;
 }
 
@@ -105,9 +109,10 @@ void SunShadowGigaVoxelMaskedPS(
             CH.NonEmptySubchunkMetadataListOffset_Count, SubchunkMetadataOffset, SubchunkMetadataCount);
         GigaVoxelChunkNonEmptySubchunkMetadata Subchunk =
             GigaVoxelChunkNonEmptySubchunkMetadataBuffer[SubchunkMetadataOffset + Input.SubchunkIndex];
+        uint PrimitiveIndex = Input.FirstTriangle + ChunkPrimitiveIndex;
         uint MaterialEntry = GigaVoxelMaterialBuffer[
-            CH.MaterialTableOffset + Subchunk.SubchunkIndexOffset / 3 + ChunkPrimitiveIndex];
-        uint IndexOffset = CH.IndexOffset + Subchunk.SubchunkIndexOffset + ChunkPrimitiveIndex * 3;
+            CH.MaterialTableOffset + Subchunk.SubchunkIndexOffset / 3 + PrimitiveIndex];
+        uint IndexOffset = CH.IndexOffset + Subchunk.SubchunkIndexOffset + PrimitiveIndex * 3;
         uint VertexBase = CH.VertexOffset + Subchunk.SubchunkVertexOffset;
         float3 P0 = GigaVoxelVertexBuffer[VertexBase + GigaVoxelIndexBuffer[IndexOffset + 0]].position;
         float3 P1 = GigaVoxelVertexBuffer[VertexBase + GigaVoxelIndexBuffer[IndexOffset + 1]].position;

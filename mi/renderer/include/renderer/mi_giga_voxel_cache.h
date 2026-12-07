@@ -20,9 +20,35 @@ MI_NAMESPACE_BEGIN
 using GigaVoxelChunkId = uint64_t;
 static constexpr GigaVoxelChunkId kInvalidGigaVoxelChunkId = UINT64_MAX;
 
+// The triangles of a subchunk after the opaque ones, counted by the draw group
+// they take (GigaVoxelDrawGroup in mi_giga_voxel.h). An application stores the
+// triangles of a subchunk group by group, in the order opaque, masked,
+// translucent, liquid; the opaque group is what remains. The first two groups
+// are drawn into the depth buffer and go into the ray tracing structures, the
+// other two are drawn after the opaque lighting.
+struct GigaVoxelSubchunkTriangleGroups {
+    uint32_t masked {0};
+    uint32_t translucent {0};
+    uint32_t liquid {0};
+
+    bool IsAllZero() const { return masked == 0 && translucent == 0 && liquid == 0; }
+
+    // Whether the counts describe the triangles of a subchunk: an opaque
+    // subchunk has no group after the opaque one, and in the others the
+    // translucent and the liquid triangles are part of the subchunk.
+    bool Fits(bool opaque, uint32_t triangle_count) const {
+        if (opaque) return IsAllZero();
+        return translucent <= triangle_count && liquid <= triangle_count - translucent;
+    }
+};
+
+// What the renderer needs to know about a subchunk of an uploaded mesh.
+// `opaque` holds when every triangle of the subchunk is opaque; then
+// `triangle_groups` is all zero.
 struct GigaVoxelSubchunkMetadata {
     uint32_t subchunk_index: 31;
     uint32_t opaque : 1;
+    GigaVoxelSubchunkTriangleGroups triangle_groups {};
 };
 
 struct GigaVoxelHostMesh {

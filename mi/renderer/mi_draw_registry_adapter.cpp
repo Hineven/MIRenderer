@@ -25,8 +25,23 @@ namespace {
 
 constexpr uint32_t kGigaVoxelOpaquePipeline = 0;
 constexpr uint32_t kGigaVoxelMaskedPipeline = 1;
+constexpr uint32_t kGigaVoxelTranslucentPipeline = 2;
+constexpr uint32_t kGigaVoxelLiquidPipeline = 3;
+// One raster pipeline per GigaVoxel draw group.
+constexpr uint32_t kGigaVoxelPipelineOfGroup[kGigaVoxelDrawGroupCount] = {
+    kGigaVoxelOpaquePipeline, kGigaVoxelMaskedPipeline,
+    kGigaVoxelTranslucentPipeline, kGigaVoxelLiquidPipeline};
 constexpr uint32_t kStaticMeshDeferredPipeline = 0;
 constexpr uint32_t kStaticMeshForwardPipeline = 1;
+
+// A GigaVoxel node holds one draw range per subchunk and draw group. The key
+// of a range places the group in its low bits.
+constexpr uint32_t kGigaVoxelRangeKeyGroupBits = 2;
+static_assert((1u << kGigaVoxelRangeKeyGroupBits) == kGigaVoxelDrawGroupCount);
+
+constexpr uint64_t MakeGigaVoxelRangeKey(uint32_t subchunk, uint32_t group) {
+    return (static_cast<uint64_t>(subchunk) << kGigaVoxelRangeKeyGroupBits) | group;
+}
 
 struct BatchKey {
     DrawSourceType source_type = DrawSourceType::kGeneric;
@@ -59,8 +74,8 @@ struct DrawRegistryAdapter::Impl : public RefCounted<> {
         DrawVariantId variant_id = kInvalidDrawVariantId;
         DrawVariantId shadow_variant_id = kInvalidDrawVariantId;
         GigaVoxelLFCNodeKey logical_key {};
-        std::unordered_map<uint32_t, DrawRangeId> ranges;
-        std::unordered_map<uint32_t, DrawRangeId> shadow_ranges;
+        std::unordered_map<uint64_t, DrawRangeId> ranges;
+        std::unordered_map<uint64_t, DrawRangeId> shadow_ranges;
     };
 
     struct GigaVoxelInstanceState {
@@ -194,25 +209,30 @@ struct DrawRegistryAdapter::Impl : public RefCounted<> {
                 registry.SetItemActive(node.item_id,
                     state.visible && state.asset->IsChunkRasterVisible(id));
 
-                std::unordered_set<uint32_t> seen_ranges;
+                // A node holds one range per subchunk and draw group. The key
+                // takes the subchunk as the mesh names it, which the ordering
+                // of the metadata list does not change.
+                std::unordered_set<uint64_t> seen_ranges;
+                std::unordered_set<uint64_t> seen_shadow_ranges;
                 seen_ranges.reserve(draw_ranges.size());
                 for (const auto & source_range : draw_ranges) {
                     if (source_range.vertex_count == 0 || source_range.index_count == 0
-                        || source_range.subchunk_index >= subchunks.size()) continue;
+                        || source_range.subchunk_index >= subchunks.size()
+                        || source_range.group >= GigaVoxelDrawGroup::kCount) continue;
                     const auto & subchunk = subchunks[source_range.subchunk_index];
                     const uint32_t logical_subchunk = subchunk.subchunk_index;
-                    seen_ranges.insert(logical_subchunk);
-                    const uint32_t pipeline = subchunk.opaque
-                        ? kGigaVoxelOpaquePipeline : kGigaVoxelMaskedPipeline;
-                    const auto cull_mode = subchunk.opaque ? RHICullModeType::kBack : RHICullModeType::kNone;
+                    const uint64_t range_key = MakeGigaVoxelRangeKey(
+                        logical_subchunk, static_cast<uint32_t>(source_range.group));
+                    seen_ranges.insert(range_key);
+                    const uint32_t pipeline = kGigaVoxelPipelineOfGroup[
+                        static_cast<uint32_t>(source_range.group)];
+                    // The opaque group is closed; the others are drawn two-sided.
+                    const auto cull_mode = source_range.group == GigaVoxelDrawGroup::kOpaque
+                        ? RHICullModeType::kBack : RHICullModeType::kNone;
                     const BatchKey batch_key {
                         DrawSourceType::kGigaVoxelExactChunk, pipeline, cull_mode};
-                    const BatchKey shadow_batch_key {
-                        DrawSourceType::kGigaVoxelExactChunk, pipeline, cull_mode,
-                        DrawPassFlags(DrawPassFlagBits::kShadowDepth)};
                     const DrawBatchId batch_id = GetOrCreateBatch(batch_key);
-                    const DrawBatchId shadow_batch_id = GetOrCreateBatch(shadow_batch_key);
-                    if (batch_id == kInvalidDrawBatchId || shadow_batch_id == kInvalidDrawBatchId) continue;
+                    if (batch_id == kInvalidDrawBatchId) continue;
 
                     RHIDrawIndexedIndirectCommand command {};
                     command.index_count = source_range.index_count;
@@ -222,9 +242,9 @@ struct DrawRegistryAdapter::Impl : public RefCounted<> {
                         handle.vertex_offset + source_range.vertex_offset);
                     const std::array<uint32_t, 4> binding {
                         state.instance->GetIndex(), node.item_id,
-                        source_range.subchunk_index, handle.chunk_header_index};
+                        PackGigaVoxelDrawRangeBinding(source_range), handle.chunk_header_index};
 
-                    auto found = node.ranges.find(logical_subchunk);
+                    auto found = node.ranges.find(range_key);
                     DrawRangeId range_id = found == node.ranges.end() ? kInvalidDrawRangeId : found->second;
                     const auto * existing = registry.GetRange(range_id);
                     if (existing && !existing->retired && existing->batch_id != batch_id) {
@@ -233,7 +253,7 @@ struct DrawRegistryAdapter::Impl : public RefCounted<> {
                     }
                     if (range_id == kInvalidDrawRangeId) {
                         range_id = registry.AddRange(node.variant_id, batch_id, command);
-                        node.ranges[logical_subchunk] = range_id;
+                        node.ranges[range_key] = range_id;
                     } else {
                         registry.UpdateRangeGeometry(range_id, command);
                     }
@@ -241,7 +261,19 @@ struct DrawRegistryAdapter::Impl : public RefCounted<> {
                         registry.UpdateBindingData(batch_id, registry.GetRange(range_id)->binding_id, AsBytes(binding));
                     }
 
-                    auto shadow_found = node.shadow_ranges.find(logical_subchunk);
+                    // The shadow map and every traced ray see the binary group
+                    // only.
+                    const bool casts_shadow = source_range.group == GigaVoxelDrawGroup::kOpaque
+                        || source_range.group == GigaVoxelDrawGroup::kMasked;
+                    if (!casts_shadow) continue;
+                    seen_shadow_ranges.insert(range_key);
+                    const BatchKey shadow_batch_key {
+                        DrawSourceType::kGigaVoxelExactChunk, pipeline, cull_mode,
+                        DrawPassFlags(DrawPassFlagBits::kShadowDepth)};
+                    const DrawBatchId shadow_batch_id = GetOrCreateBatch(shadow_batch_key);
+                    if (shadow_batch_id == kInvalidDrawBatchId) continue;
+
+                    auto shadow_found = node.shadow_ranges.find(range_key);
                     DrawRangeId shadow_range_id = shadow_found == node.shadow_ranges.end()
                         ? kInvalidDrawRangeId : shadow_found->second;
                     existing = registry.GetRange(shadow_range_id);
@@ -251,7 +283,7 @@ struct DrawRegistryAdapter::Impl : public RefCounted<> {
                     }
                     if (shadow_range_id == kInvalidDrawRangeId) {
                         shadow_range_id = registry.AddRange(node.shadow_variant_id, shadow_batch_id, command);
-                        node.shadow_ranges[logical_subchunk] = shadow_range_id;
+                        node.shadow_ranges[range_key] = shadow_range_id;
                     } else {
                         registry.UpdateRangeGeometry(shadow_range_id, command);
                     }
@@ -269,7 +301,7 @@ struct DrawRegistryAdapter::Impl : public RefCounted<> {
                     it = node.ranges.erase(it);
                 }
                 for (auto it = node.shadow_ranges.begin(); it != node.shadow_ranges.end();) {
-                    if (seen_ranges.contains(it->first)) {
+                    if (seen_shadow_ranges.contains(it->first)) {
                         ++it;
                         continue;
                     }

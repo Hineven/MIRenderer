@@ -37,7 +37,10 @@ namespace AtlasTiles {
     inline constexpr uint16_t kOakLogTop = 14;
     inline constexpr uint16_t kOakLeaves = 15;
     inline constexpr uint16_t kOakPlanks = 16;
-    inline constexpr uint16_t kBuiltinTileCount = 17;
+    // Glass keeps the alpha of its texture: the frame streaks are opaque and
+    // the interior is fully transparent.
+    inline constexpr uint16_t kGlass = 17;
+    inline constexpr uint16_t kBuiltinTileCount = 18;
 } // namespace AtlasTiles
 
 MACROMC_REGISTRY_NAMESPACE_END

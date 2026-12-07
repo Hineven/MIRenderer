@@ -6,7 +6,9 @@
 
 #include <gtest/gtest.h>
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <memory>
 #include <vector>
 #include <glm/glm.hpp>
 #include <glm/geometric.hpp>
@@ -65,8 +67,7 @@ static void ValidateMesh(const VoxelMesh& m) {
         classed += count;
     }
     EXPECT_EQ(classed, TriCount(m)) << "every triangle belongs to one class group";
-    EXPECT_EQ(m.opaque,
-              m.GetTriangleCount(BlockClass::kMaskedSolid) + m.GetTriangleCount(BlockClass::kLiquid) == 0);
+    EXPECT_EQ(m.opaque, classed == m.GetTriangleCount(BlockClass::kOpaque));
 }
 
 // The block at a chunk-local position; air outside the chunk.
@@ -740,31 +741,15 @@ TEST_F(GreedyMeshingTest, UniformLeavesShowTheirOutsideOnly) {
     EXPECT_FALSE(mesh.opaque);
 }
 
-// Water is not mergeable: both water blocks show their side of the face
-// between them.
-TEST_F(GreedyMeshingTest, WaterKeepsTheFacesBetweenTwoWaterBlocks) {
-    const ChunkCoord coord{0, 0, 0};
-    auto chunk = mi::Create<ChunkData>(coord);
-    chunk->SetBlock(0, 0, 0, BuiltinBlocks::kWaterId);
-    chunk->SetBlock(1, 0, 0, BuiltinBlocks::kWaterId);
-    SingleChunkVoxelSource source(*chunk, coord);
-    VoxelMesh mesh;
-    mesher_->MeshSubChunk(*chunk, coord, 0, source, mesh);
-    ValidateMesh(mesh);
-    EXPECT_EQ(TriCount(mesh), 16u);
-    EXPECT_EQ(CountTrianglesWithNormal(mesh, glm::vec3(1, 0, 0)), 4u);
-    EXPECT_EQ(CountTrianglesWithNormal(mesh, glm::vec3(-1, 0, 0)), 4u);
-    EXPECT_FALSE(mesh.opaque);
-}
-
-// Stone, leaves and water, apart from each other. Every triangle belongs to
-// the class of its block, the triangles are grouped by class in enum order,
-// and the whole-chunk path groups the same way.
+// Stone, leaves, glass and water, apart from each other. Every triangle
+// belongs to the class of its block, the triangles are grouped by class in
+// enum order, and the whole-chunk path groups the same way.
 TEST_F(GreedyMeshingTest, TrianglesAreGroupedByBlockClass) {
     const ChunkCoord coord{0, 0, 0};
     auto chunk = mi::Create<ChunkData>(coord);
     chunk->SetBlock(0, 0, 0, BuiltinBlocks::kStoneId);
     chunk->SetBlock(3, 0, 0, BuiltinBlocks::kOakLeavesId);
+    chunk->SetBlock(9, 0, 0, BuiltinBlocks::kGlassId);
     chunk->SetBlock(6, 0, 0, BuiltinBlocks::kWaterId);
     SingleChunkVoxelSource source(*chunk, coord);
 
@@ -774,7 +759,8 @@ TEST_F(GreedyMeshingTest, TrianglesAreGroupedByBlockClass) {
     for (const VoxelMesh* mesh : {&subchunk, &whole}) {
         ValidateMesh(*mesh);
         EXPECT_EQ(mesh->GetTriangleCount(BlockClass::kOpaque), 12u);
-        EXPECT_EQ(mesh->GetTriangleCount(BlockClass::kMaskedSolid), 12u);
+        EXPECT_EQ(mesh->GetTriangleCount(BlockClass::kTranslucentSolid), 0u);
+        EXPECT_EQ(mesh->GetTriangleCount(BlockClass::kMaskedSolid), 24u);
         EXPECT_EQ(mesh->GetTriangleCount(BlockClass::kLiquid), 12u);
         EXPECT_FALSE(mesh->opaque);
 
@@ -798,10 +784,9 @@ TEST_F(GreedyMeshingTest, TrianglesAreGroupedByBlockClass) {
     }
 }
 
-// Rendered opaque, the leaves of an LFC node are meshed like stone: they join
-// the opaque class. Water keeps its own class, and it alone keeps the mesh
-// from being opaque.
-TEST_F(GreedyMeshingTest, OpaqueModeClassesLeavesAsOpaqueAndKeepsWaterLiquid) {
+// Rendered opaque, every block of an LFC node is meshed like stone: leaves,
+// glass and water join the opaque class, and the mesh is opaque.
+TEST_F(GreedyMeshingTest, OpaqueModeClassesEveryBlockAsOpaque) {
     const ChunkCoord coord{0, 0, 0};
     auto chunk = mi::Create<ChunkData>(coord);
     chunk->SetBlock(0, 0, 0, BuiltinBlocks::kStoneId);
@@ -812,16 +797,468 @@ TEST_F(GreedyMeshingTest, OpaqueModeClassesLeavesAsOpaqueAndKeepsWaterLiquid) {
     VoxelMesh dry, wet;
     opaque_mesher.MeshSubChunk(*chunk, coord, 0, source, dry);
     chunk->SetBlock(6, 0, 0, BuiltinBlocks::kWaterId);
+    chunk->SetBlock(9, 0, 0, BuiltinBlocks::kGlassId);
     opaque_mesher.MeshSubChunk(*chunk, coord, 0, source, wet);
     for (const VoxelMesh* mesh : {&dry, &wet}) {
         ValidateMesh(*mesh);
         EXPECT_EQ(mesh->GetTriangleCount(BlockClass::kMaskedSolid), 0u);
-        EXPECT_EQ(mesh->GetTriangleCount(BlockClass::kOpaque), 24u);
+        EXPECT_EQ(mesh->GetTriangleCount(BlockClass::kTranslucentSolid), 0u);
+        EXPECT_EQ(mesh->GetTriangleCount(BlockClass::kLiquid), 0u);
+        EXPECT_TRUE(mesh->opaque);
     }
-    EXPECT_EQ(dry.GetTriangleCount(BlockClass::kLiquid), 0u);
-    EXPECT_TRUE(dry.opaque);
-    EXPECT_EQ(wet.GetTriangleCount(BlockClass::kLiquid), 12u);
-    EXPECT_FALSE(wet.opaque);
+    EXPECT_EQ(dry.GetTriangleCount(BlockClass::kOpaque), 24u);
+    EXPECT_EQ(wet.GetTriangleCount(BlockClass::kOpaque), 48u);
+}
+
+// Water against water merges. A lone water block shows its six faces, two
+// neighbours form a bar with six merged faces, and a 2x2x2 body shows its six
+// merged faces.
+TEST_F(GreedyMeshingTest, WaterAgainstWaterMerges) {
+    const ChunkCoord coord{0, 0, 0};
+    auto chunk = mi::Create<ChunkData>(coord);
+    SingleChunkVoxelSource source(*chunk, coord);
+
+    VoxelMesh mesh;
+    chunk->SetBlock(0, 0, 0, BuiltinBlocks::kWaterId);
+    mesher_->MeshSubChunk(*chunk, coord, 0, source, mesh);
+    ValidateMesh(mesh);
+    EXPECT_EQ(mesh.GetTriangleCount(BlockClass::kLiquid), 12u);
+
+    chunk->SetBlock(1, 0, 0, BuiltinBlocks::kWaterId);
+    mesher_->MeshSubChunk(*chunk, coord, 0, source, mesh);
+    ValidateMesh(mesh);
+    // The faces along Z and Y merge into one quad each; the two ends along X
+    // stay separate.
+    EXPECT_EQ(mesh.GetTriangleCount(BlockClass::kLiquid), 12u);
+    EXPECT_EQ(CountTrianglesWithNormal(mesh, glm::vec3(1, 0, 0)), 2u);
+    EXPECT_EQ(CountTrianglesWithNormal(mesh, glm::vec3(-1, 0, 0)), 2u);
+    EXPECT_EQ(CountTrianglesWithNormal(mesh, glm::vec3(0, 0, 1)), 2u);
+    EXPECT_EQ(CountTrianglesWithNormal(mesh, glm::vec3(0, 1, 0)), 2u);
+
+    chunk->SetBlock(0, 0, 0, kAirBlockId);
+    chunk->SetBlock(1, 0, 0, kAirBlockId);
+    for (int y = 4; y < 6; ++y) {
+        for (int z = 4; z < 6; ++z) {
+            for (int x = 4; x < 6; ++x) chunk->SetBlock(x, y, z, BuiltinBlocks::kWaterId);
+        }
+    }
+    mesher_->MeshSubChunk(*chunk, coord, 0, source, mesh);
+    ValidateMesh(mesh);
+    // The top cell of the body is a surface cell: its sides are shorter than
+    // those of the full cells below and do not merge with them. Bottom, top
+    // and two layers of four sides: ten quads.
+    EXPECT_EQ(mesh.GetTriangleCount(BlockClass::kLiquid), 20u);
+    EXPECT_EQ(CountTrianglesWithNormal(mesh, glm::vec3(0, 1, 0)), 2u);
+}
+
+namespace {
+// A voxel source that answers water for every position outside the chunk.
+struct AllWater final : VoxelSource {
+    BlockId GetBlockIdAtWorld(int32_t, int32_t, int32_t) const override {
+        return BuiltinBlocks::kWaterId;
+    }
+};
+} // namespace
+
+// The faces between two water blocks are culled. A subchunk of a sea that
+// water surrounds on every side contributes no triangle. With air around the
+// chunk, the corner subchunk shows its three outer faces only.
+TEST_F(GreedyMeshingTest, WaterSurroundedByWaterShowsNothing) {
+    const ChunkCoord coord{0, 0, 0};
+    auto chunk = mi::Create<ChunkData>(coord);
+    const uint8_t water = chunk->GetPalette().FindOrAdd(BuiltinBlocks::kWaterId);
+    for (uint32_t s = 0; s < kSubChunksPerChunk; ++s) {
+        chunk->GetSubChunk(static_cast<uint8_t>(s)).Fill(water);
+    }
+
+    VoxelMesh interior, corner;
+    mesher_->MeshSubChunk(*chunk, coord, ChunkLocalToSubChunkIndex(16, 16, 16), AllWater {}, interior);
+    EXPECT_EQ(TriCount(interior), 0u);
+
+    SingleChunkVoxelSource air_around(*chunk, coord);
+    mesher_->MeshSubChunk(*chunk, coord, 0, air_around, corner);
+    ValidateMesh(corner);
+    EXPECT_EQ(TriCount(corner), 6u);
+}
+
+// The height of the surface of a water block: a vanilla source block.
+constexpr float kWaterSurface = 8.0f / 9.0f;
+
+using Triangle = std::array<glm::vec3, 3>;
+
+// The triangles of class `cls` whose face normal points along `n`. With
+// `axis` below 3, only those whose vertices lie in the plane axis == `value`.
+static std::vector<Triangle> TrianglesWithNormal(const VoxelMesh& m, BlockClass cls,
+                                                 const glm::vec3& n, int axis = 3, float value = 0.0f) {
+    std::vector<Triangle> result;
+    for (uint32_t t = 0; t < m.GetTriangleCount(cls); ++t) {
+        const uint32_t i = (m.GetFirstTriangle(cls) + t) * 3;
+        Triangle tri {m.vertices[m.indices[i + 0]].position,
+                      m.vertices[m.indices[i + 1]].position,
+                      m.vertices[m.indices[i + 2]].position};
+        const glm::vec3 tri_n = glm::cross(tri[1] - tri[0], tri[2] - tri[0]);
+        const float len = glm::length(tri_n);
+        if (len <= 1e-6f || glm::dot(tri_n, n) <= 0.5f * len) continue;
+        if (axis < 3 && (tri[0][axis] != value || tri[1][axis] != value || tri[2][axis] != value)) {
+            continue;
+        }
+        result.push_back(tri);
+    }
+    return result;
+}
+
+// The heights of the vertices of some triangles, sorted, each once.
+static std::vector<float> VertexHeights(const std::vector<Triangle>& triangles) {
+    std::vector<float> heights;
+    for (const Triangle& tri : triangles) {
+        for (const glm::vec3& p : tri) heights.push_back(p.y);
+    }
+    std::sort(heights.begin(), heights.end());
+    heights.erase(std::unique(heights.begin(), heights.end()), heights.end());
+    return heights;
+}
+
+// The four horizontal normals.
+constexpr glm::vec3 kSides[4] = {
+    glm::vec3(1, 0, 0), glm::vec3(-1, 0, 0), glm::vec3(0, 0, 1), glm::vec3(0, 0, -1)};
+
+// A water block with air above it is a surface cell: its top and the upper
+// edge of its sides lie at 8/9 of the cell, and its bottom on the floor of
+// the cell. The mesher of the exact level of the LFC gives it the same shape,
+// as an opaque block. In the unit cube mode the cell is full.
+TEST_F(GreedyMeshingTest, WaterWithAirAboveIsASurfaceCell) {
+    const ChunkCoord coord{0, 0, 0};
+    auto chunk = mi::Create<ChunkData>(coord);
+    chunk->SetBlock(0, 0, 0, BuiltinBlocks::kWaterId);
+    SingleChunkVoxelSource source(*chunk, coord);
+
+    VoxelMesh surface, exact_lfc, cube;
+    mesher_->MeshSubChunk(*chunk, coord, 0, source, surface);
+    GreedyMesher lfc_mesher(GetGlobalBlockRegistry(), GreedyMaskedBlockMode::kOpaque);
+    lfc_mesher.MeshSubChunk(*chunk, coord, 0, source, exact_lfc);
+    for (const VoxelMesh* mesh : {&surface, &exact_lfc}) {
+        ValidateMesh(*mesh);
+        EXPECT_EQ(TriCount(*mesh), 12u);
+        const BlockClass cls = mesh == &surface ? BlockClass::kLiquid : BlockClass::kOpaque;
+        for (const glm::vec3& side : kSides) {
+            const auto faces = TrianglesWithNormal(*mesh, cls, side);
+            EXPECT_EQ(faces.size(), 2u);
+            EXPECT_EQ(VertexHeights(faces), (std::vector<float>{0.0f, kWaterSurface}));
+        }
+        const auto top = TrianglesWithNormal(*mesh, cls, glm::vec3(0, 1, 0));
+        EXPECT_EQ(top.size(), 2u);
+        EXPECT_EQ(VertexHeights(top), (std::vector<float>{kWaterSurface}));
+        const auto bottom = TrianglesWithNormal(*mesh, cls, glm::vec3(0, -1, 0));
+        EXPECT_EQ(bottom.size(), 2u);
+        EXPECT_EQ(VertexHeights(bottom), (std::vector<float>{0.0f}));
+    }
+
+    GreedyMesher cube_mesher(GetGlobalBlockRegistry(), GreedyMaskedBlockMode::kCutout,
+                             GreedyModelMode::kUnitCube);
+    cube_mesher.MeshSubChunk(*chunk, coord, 0, source, cube);
+    EXPECT_EQ(TriCount(cube), 12u);
+    EXPECT_EQ(VertexHeights(TrianglesWithNormal(cube, BlockClass::kLiquid, glm::vec3(0, 1, 0))),
+              (std::vector<float>{1.0f}));
+}
+
+// A water block with water above it fills its cell. Of a column of two, the
+// lower cell is full and the upper one is a surface cell: the side of the
+// column is the full face of the lower cell under the shorter face of the
+// upper one, and no face lies between the two cells.
+TEST_F(GreedyMeshingTest, WaterUnderWaterFillsItsCell) {
+    const ChunkCoord coord{0, 0, 0};
+    auto chunk = mi::Create<ChunkData>(coord);
+    chunk->SetBlock(0, 0, 0, BuiltinBlocks::kWaterId);
+    chunk->SetBlock(0, 1, 0, BuiltinBlocks::kWaterId);
+    SingleChunkVoxelSource source(*chunk, coord);
+
+    VoxelMesh mesh;
+    mesher_->MeshSubChunk(*chunk, coord, 0, source, mesh);
+    ValidateMesh(mesh);
+    EXPECT_EQ(mesh.GetTriangleCount(BlockClass::kLiquid), 20u);
+    for (const glm::vec3& side : kSides) {
+        const auto faces = TrianglesWithNormal(mesh, BlockClass::kLiquid, side);
+        EXPECT_EQ(faces.size(), 4u);
+        EXPECT_EQ(VertexHeights(faces), (std::vector<float>{0.0f, 1.0f, 1.0f + kWaterSurface}));
+    }
+    const auto top = TrianglesWithNormal(mesh, BlockClass::kLiquid, glm::vec3(0, 1, 0));
+    EXPECT_EQ(top.size(), 2u);
+    EXPECT_EQ(VertexHeights(top), (std::vector<float>{1.0f + kWaterSurface}));
+    const auto bottom = TrianglesWithNormal(mesh, BlockClass::kLiquid, glm::vec3(0, -1, 0));
+    EXPECT_EQ(bottom.size(), 2u);
+    EXPECT_EQ(VertexHeights(bottom), (std::vector<float>{0.0f}));
+}
+
+// Water lies lower than the shore next to it. The block of the shore shows
+// its whole side towards the water, the part above the surface included, and
+// the water shows no side towards the shore.
+TEST_F(GreedyMeshingTest, TheShoreShowsItsSideAboveTheWater) {
+    const ChunkCoord coord{0, 0, 0};
+    auto chunk = mi::Create<ChunkData>(coord);
+    chunk->SetBlock(0, 0, 0, BuiltinBlocks::kWaterId);
+    chunk->SetBlock(1, 0, 0, BuiltinBlocks::kStoneId);
+    SingleChunkVoxelSource source(*chunk, coord);
+
+    VoxelMesh mesh;
+    mesher_->MeshSubChunk(*chunk, coord, 0, source, mesh);
+    ValidateMesh(mesh);
+    EXPECT_EQ(mesh.GetTriangleCount(BlockClass::kOpaque), 12u);
+    // Four sides and the top: the side towards the stone is culled.
+    EXPECT_EQ(mesh.GetTriangleCount(BlockClass::kLiquid), 10u);
+
+    const auto shore_side = TrianglesWithNormal(mesh, BlockClass::kOpaque, glm::vec3(-1, 0, 0));
+    EXPECT_EQ(shore_side.size(), 2u);
+    EXPECT_EQ(VertexHeights(shore_side), (std::vector<float>{0.0f, 1.0f}));
+    EXPECT_TRUE(TrianglesWithNormal(mesh, BlockClass::kLiquid, glm::vec3(1, 0, 0)).empty());
+    const auto top = TrianglesWithNormal(mesh, BlockClass::kLiquid, glm::vec3(0, 1, 0));
+    EXPECT_EQ(top.size(), 2u);
+    EXPECT_EQ(VertexHeights(top), (std::vector<float>{kWaterSurface}));
+}
+
+// Two columns of water of different depths. A full cell that has a surface
+// cell of the same water at its side shows the strip of its side above the
+// surface cell, and the surface cell shows no side towards the full cell.
+TEST_F(GreedyMeshingTest, AFullWaterCellShowsAStripAboveASurfaceCell) {
+    const ChunkCoord coord{0, 0, 0};
+    auto chunk = mi::Create<ChunkData>(coord);
+    chunk->SetBlock(0, 0, 0, BuiltinBlocks::kWaterId);
+    chunk->SetBlock(0, 1, 0, BuiltinBlocks::kWaterId);
+    chunk->SetBlock(1, 0, 0, BuiltinBlocks::kWaterId);
+    SingleChunkVoxelSource source(*chunk, coord);
+
+    VoxelMesh mesh;
+    mesher_->MeshSubChunk(*chunk, coord, 0, source, mesh);
+    ValidateMesh(mesh);
+    // Three cells of five faces each; the two bottoms on the floor of the
+    // cells merge into one quad.
+    EXPECT_EQ(mesh.GetTriangleCount(BlockClass::kLiquid), 28u);
+
+    // On the face between the columns: the strip of the full cell from the
+    // surface of its neighbour to its top, and the side of the upper cell of
+    // the tall column above it. Nothing below the surface.
+    const auto between = TrianglesWithNormal(mesh, BlockClass::kLiquid, glm::vec3(1, 0, 0), 0, 1.0f);
+    EXPECT_EQ(between.size(), 4u);
+    EXPECT_EQ(VertexHeights(between),
+              (std::vector<float>{kWaterSurface, 1.0f, 1.0f + kWaterSurface}));
+    int strip_triangles = 0;
+    for (const Triangle& tri : between) {
+        const bool in_strip = std::all_of(tri.begin(), tri.end(), [](const glm::vec3& p) {
+            return p.y >= kWaterSurface - 1e-6f && p.y <= 1.0f + 1e-6f;
+        });
+        strip_triangles += in_strip ? 1 : 0;
+    }
+    EXPECT_EQ(strip_triangles, 2);
+    // The side of the shallow column towards the tall one is culled: two of
+    // the three cells show a side towards -x, and none towards +x beyond the
+    // three listed above.
+    EXPECT_EQ(TrianglesWithNormal(mesh, BlockClass::kLiquid, glm::vec3(-1, 0, 0)).size(), 4u);
+}
+
+// The strip of a full cell and the top of a surface cell of the level below
+// meet at one corner of the grid at heights a block apart: the bottom of the
+// strip is the surface of the upper level, the top of the lower cell its own
+// surface. Water steps down around a corner: a column two deep, a cell one
+// deep on a ledge next to it, and a cell one deep at the foot of the ledge.
+// The two faces keep a vertex each; no face is stretched to the other's
+// height, whichever of them the mesher draws first.
+TEST_F(GreedyMeshingTest, AStripAndTheTopOfALowerSurfaceCellKeepTheirOwnVertices) {
+    const ChunkCoord coord{0, 0, 0};
+    auto chunk = mi::Create<ChunkData>(coord);
+    // The strip faces +x: the mesher draws it before the top faces.
+    chunk->SetBlock(1, 1, 1, BuiltinBlocks::kStoneId);
+    chunk->SetBlock(2, 1, 1, BuiltinBlocks::kStoneId);
+    chunk->SetBlock(2, 0, 2, BuiltinBlocks::kStoneId);
+    chunk->SetBlock(1, 2, 1, BuiltinBlocks::kWaterId);
+    chunk->SetBlock(1, 3, 1, BuiltinBlocks::kWaterId);
+    chunk->SetBlock(2, 2, 1, BuiltinBlocks::kWaterId);
+    chunk->SetBlock(2, 1, 2, BuiltinBlocks::kWaterId);
+    // The same around the other corner, with the strip facing +z: the mesher
+    // draws it after the top faces.
+    chunk->SetBlock(6, 1, 1, BuiltinBlocks::kStoneId);
+    chunk->SetBlock(6, 1, 2, BuiltinBlocks::kStoneId);
+    chunk->SetBlock(7, 0, 2, BuiltinBlocks::kStoneId);
+    chunk->SetBlock(6, 2, 1, BuiltinBlocks::kWaterId);
+    chunk->SetBlock(6, 3, 1, BuiltinBlocks::kWaterId);
+    chunk->SetBlock(6, 2, 2, BuiltinBlocks::kWaterId);
+    chunk->SetBlock(7, 1, 2, BuiltinBlocks::kWaterId);
+    SingleChunkVoxelSource source(*chunk, coord);
+
+    VoxelMesh mesh;
+    mesher_->MeshSubChunk(*chunk, coord, 0, source, mesh);
+    ValidateMesh(mesh);
+    const BlockClass liquid = BlockClass::kLiquid;
+
+    // Every top face lies at the surface of its own cell.
+    const auto tops = TrianglesWithNormal(mesh, liquid, glm::vec3(0, 1, 0));
+    for (const Triangle& tri : tops) {
+        EXPECT_NEAR(tri[0].y, tri[1].y, 1e-6f);
+        EXPECT_NEAR(tri[0].y, tri[2].y, 1e-6f);
+    }
+    EXPECT_EQ(VertexHeights(tops), (std::vector<float>{1.0f + kWaterSurface, 2.0f + kWaterSurface,
+                                                       3.0f + kWaterSurface}));
+
+    // A side covers a whole row of cells, the side of a surface cell, or the
+    // strip above one: nothing taller than a cell or other than these three.
+    for (const glm::vec3& side : kSides) {
+        for (const Triangle& tri : TrianglesWithNormal(mesh, liquid, side)) {
+            const std::vector<float> heights = VertexHeights({tri});
+            ASSERT_LE(heights.size(), 2u);
+            if (heights.size() != 2) continue;
+            const float span = heights[1] - heights[0];
+            const bool known = std::abs(span - 1.0f) < 1e-5f || std::abs(span - kWaterSurface) < 1e-5f
+                            || std::abs(span - (1.0f - kWaterSurface)) < 1e-5f;
+            EXPECT_TRUE(known) << "a side " << span << " tall towards " << side.x << ' ' << side.z;
+        }
+    }
+
+    // The two strips, each from the surface of the cell it faces to the top of
+    // the full cell. Below a strip the side of the full cell shows nothing.
+    const auto strip_on = [&](const glm::vec3& side, int axis, float x_low, float x_high) {
+        std::vector<Triangle> result;
+        for (const Triangle& tri : TrianglesWithNormal(mesh, liquid, side, axis, 2.0f)) {
+            const bool inside = std::all_of(tri.begin(), tri.end(), [&](const glm::vec3& p) {
+                return p.x >= x_low - 1e-5f && p.x <= x_high + 1e-5f;
+            });
+            if (inside) result.push_back(tri);
+        }
+        return result;
+    };
+    const auto in_strip = [](const Triangle& tri) {
+        return std::all_of(tri.begin(), tri.end(), [](const glm::vec3& p) {
+            return p.y >= 2.0f + kWaterSurface - 1e-5f && p.y <= 3.0f + 1e-5f;
+        });
+    };
+    for (const auto& strip : {strip_on(glm::vec3(1, 0, 0), 0, 2.0f, 2.0f),
+                              strip_on(glm::vec3(0, 0, 1), 2, 6.0f, 7.0f)}) {
+        ASSERT_EQ(strip.size(), 4u);
+        EXPECT_EQ(std::count_if(strip.begin(), strip.end(), in_strip), 2);
+        for (const Triangle& tri : strip) {
+            for (const glm::vec3& p : tri) EXPECT_GE(p.y, 2.0f + kWaterSurface - 1e-5f);
+        }
+    }
+}
+
+// The early out for uniform subchunks knows the shapes of the liquid cells.
+// With a surface cell at the side of a full one, on a border of subchunks or
+// under a uniform neighbour of the same water, it keeps the subchunk, and its
+// mesh is that of the full sweep.
+TEST_F(GreedyMeshingTest, UniformSubchunkEarlyOutMatchesTheFullSweepForWater) {
+    const ChunkCoord coord{3, 2, -5};
+    // Meshes every subchunk of a chunk and of a copy whose subchunks are
+    // forced to the non-uniform layout, each through its own source from
+    // `make_source`. The chunk is created here and left in `fast_chunk`.
+    const auto compare = [&](const auto& make_source, const auto& build, const char* what,
+                             mi::TRef<ChunkData>& fast_chunk) {
+        fast_chunk = mi::Create<ChunkData>(coord);
+        auto reference_chunk = mi::Create<ChunkData>(coord);
+        build(*fast_chunk);
+        build(*reference_chunk);
+        for (uint8_t index = 0; index < kSubChunksPerChunk; ++index) {
+            if (reference_chunk->GetSubChunk(index).IsUniform()) {
+                reference_chunk->GetSubChunk(index).Allocate();
+            }
+        }
+        auto fast_source = make_source(*fast_chunk);
+        auto reference_source = make_source(*reference_chunk);
+        for (uint32_t subchunk = 0; subchunk < kSubChunksPerChunk; ++subchunk) {
+            VoxelMesh fast, reference;
+            mesher_->MeshSubChunk(*fast_chunk, coord, static_cast<uint8_t>(subchunk),
+                                  *fast_source, fast);
+            mesher_->MeshSubChunk(*reference_chunk, coord, static_cast<uint8_t>(subchunk),
+                                  *reference_source, reference);
+            ASSERT_EQ(fast.indices, reference.indices) << what << ", subchunk " << subchunk;
+            ASSERT_EQ(fast.triangle_materials, reference.triangle_materials) << what;
+            ASSERT_EQ(fast.opaque, reference.opaque) << what;
+            ASSERT_EQ(fast.vertices.size(), reference.vertices.size()) << what;
+            for (size_t i = 0; i < fast.vertices.size(); ++i) {
+                ASSERT_EQ(fast.vertices[i].position, reference.vertices[i].position)
+                    << what << ", subchunk " << subchunk;
+            }
+        }
+    };
+
+    // Two bodies of water of different depths, the step on a border of
+    // subchunks: x < 16 is 48 deep and x >= 16 is 40 deep. Air around the
+    // chunk.
+    const auto stepped_body = [](ChunkData& chunk) {
+        for (int y = 0; y < 48; ++y) {
+            for (int z = 0; z < static_cast<int>(kChunkSizeZ); ++z) {
+                for (int x = 0; x < (y < 40 ? 32 : 16); ++x) {
+                    chunk.SetBlock(x, y, z, BuiltinBlocks::kWaterId);
+                }
+            }
+        }
+    };
+    const auto own_source = [&](const ChunkData& chunk) {
+        return std::make_unique<SingleChunkVoxelSource>(chunk, coord);
+    };
+    mi::TRef<ChunkData> stepped;
+    compare(own_source, stepped_body, "the step on a border of subchunks", stepped);
+
+    // The side of the deep body towards the shallower one, in the subchunk
+    // below the top of the deep body: the strip above the surface cell of the
+    // shallow body, the full faces up to the surface row of the deep body,
+    // and that row.
+    VoxelMesh mesh;
+    mesher_->MeshSubChunk(*stepped, coord, ChunkLocalToSubChunkIndex(8, 40, 8),
+                          SingleChunkVoxelSource(*stepped, coord), mesh);
+    ValidateMesh(mesh);
+    const auto border = TrianglesWithNormal(mesh, BlockClass::kLiquid, glm::vec3(1, 0, 0), 0, 16.0f);
+    EXPECT_EQ(border.size(), 6u);
+    EXPECT_EQ(VertexHeights(border),
+              (std::vector<float>{39.0f + kWaterSurface, 40.0f, 47.0f, 47.0f + kWaterSurface}));
+
+    // A body of water with air over one subchunk of it, in water on every
+    // side of the chunk. The subchunk beside the air has a uniform neighbour
+    // of the same water under the air, whose top row is a surface row where
+    // its own is not.
+    const auto body_with_hole = [](ChunkData& chunk) {
+        const uint8_t water = chunk.GetPalette().FindOrAdd(BuiltinBlocks::kWaterId);
+        for (uint32_t s = 0; s < kSubChunksPerChunk; ++s) {
+            chunk.GetSubChunk(static_cast<uint8_t>(s)).Fill(water);
+        }
+        chunk.GetSubChunk(ChunkLocalToSubChunkIndex(16, 48, 16))
+            .Fill(chunk.GetPalette().FindOrAdd(kAirBlockId));
+    };
+    const auto in_water = [](const ChunkData&) { return std::make_unique<AllWater>(); };
+    mi::TRef<ChunkData> holed;
+    compare(in_water, body_with_hole, "under a uniform neighbour", holed);
+
+    // That subchunk shows the strips above the surface row of the neighbour,
+    // merged along z, and nothing else.
+    mesher_->MeshSubChunk(*holed, coord, ChunkLocalToSubChunkIndex(8, 40, 24), AllWater {}, mesh);
+    ValidateMesh(mesh);
+    EXPECT_EQ(TriCount(mesh), 2u);
+    const auto strips = TrianglesWithNormal(mesh, BlockClass::kLiquid, glm::vec3(1, 0, 0), 0, 16.0f);
+    EXPECT_EQ(strips.size(), 2u);
+    EXPECT_EQ(VertexHeights(strips), (std::vector<float>{47.0f + kWaterSurface, 48.0f}));
+}
+
+// Glass is a cutout like leaves. Glass against glass merges, and no face of
+// it is solid, so the stone next to it keeps its own face. The face of the
+// glass towards the stone is culled by the solid face of the stone.
+TEST_F(GreedyMeshingTest, GlassMergesWithGlassAndHidesNoFace) {
+    const ChunkCoord coord{0, 0, 0};
+    auto chunk = mi::Create<ChunkData>(coord);
+    chunk->SetBlock(3, 0, 0, BuiltinBlocks::kGlassId);
+    chunk->SetBlock(4, 0, 0, BuiltinBlocks::kGlassId);
+    SingleChunkVoxelSource source(*chunk, coord);
+
+    VoxelMesh mesh;
+    mesher_->MeshSubChunk(*chunk, coord, 0, source, mesh);
+    ValidateMesh(mesh);
+    // Two blocks in a row: six merged faces, like the two water blocks.
+    EXPECT_EQ(mesh.GetTriangleCount(BlockClass::kMaskedSolid), 12u);
+
+    chunk->SetBlock(2, 0, 0, BuiltinBlocks::kStoneId);
+    mesher_->MeshSubChunk(*chunk, coord, 0, source, mesh);
+    ValidateMesh(mesh);
+    EXPECT_EQ(mesh.GetTriangleCount(BlockClass::kOpaque), 12u);
+    // The end of the glass towards the stone is culled: five faces remain.
+    EXPECT_EQ(mesh.GetTriangleCount(BlockClass::kMaskedSolid), 10u);
+    // The stone's face towards the glass, and the far face of the glass.
+    EXPECT_EQ(CountTrianglesWithNormal(mesh, glm::vec3(1, 0, 0)), 4u);
+    EXPECT_EQ(CountTrianglesWithNormal(mesh, glm::vec3(-1, 0, 0)), 2u);
 }
 
 // ============================================================================

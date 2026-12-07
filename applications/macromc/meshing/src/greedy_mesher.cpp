@@ -66,8 +66,10 @@ bool GreedyMesher::HidesFace(BlockId owner, BlockId front, BlockFace front_face,
 
 BlockClass GreedyMesher::GetMeshClass(BlockId block_id, bool masked_opaque) const {
     const BlockDefinition* def = registry_.GetDefinition(block_id);
-    const BlockClass block_class = def ? def->block_class : BlockClass::kOpaque;
-    return masked_opaque && block_class == BlockClass::kMaskedSolid ? BlockClass::kOpaque : block_class;
+    // Rendered opaque, every block is meshed like an opaque one: the mesh of
+    // an LFC node draws every block as an opaque cube.
+    if (masked_opaque) return BlockClass::kOpaque;
+    return def ? def->block_class : BlockClass::kOpaque;
 }
 
 bool GreedyMesher::IsRenderable(BlockId block_id) const {
@@ -77,20 +79,61 @@ bool GreedyMesher::IsRenderable(BlockId block_id) const {
     return def->render;
 }
 
+BlockId GreedyMesher::BlockAt(const ChunkData& chunk, const VoxelSource& source,
+                              const glm::ivec3& local) const {
+    if (local.x >= 0 && local.x < static_cast<int>(kChunkSizeX) &&
+        local.y >= 0 && local.y < static_cast<int>(kChunkSizeY) &&
+        local.z >= 0 && local.z < static_cast<int>(kChunkSizeZ)) {
+        return chunk.GetBlockId(static_cast<uint32_t>(local.x), static_cast<uint32_t>(local.y),
+                                static_cast<uint32_t>(local.z));
+    }
+    const glm::ivec3 world = ChunkCoordToBlockOrigin(chunk.GetCoord()) + local;
+    return source.GetBlockIdAtWorld(world.x, world.y, world.z);
+}
+
+LiquidCell GreedyMesher::LiquidCellAt(const ChunkData& chunk, const VoxelSource& source,
+                                      const glm::ivec3& local) const {
+    const BlockDefinition* def = registry_.GetDefinition(BlockAt(chunk, source, local));
+    if (!def || def->block_class != BlockClass::kLiquid) return LiquidCell::kNone;
+    if (model_blocks_ == GreedyModelMode::kUnitCube) return LiquidCell::kFull;
+    glm::ivec3 above(local);
+    ++above.y;
+    const BlockDefinition* above_def = registry_.GetDefinition(BlockAt(chunk, source, above));
+    return above_def && above_def->block_class == BlockClass::kLiquid ? LiquidCell::kFull
+                                                                      : LiquidCell::kSurface;
+}
+
+bool GreedyMesher::ShowsLiquidStrip(const ChunkData& chunk, const VoxelSource& source,
+                                    BlockId owner, LiquidCell owner_shape, BlockId front,
+                                    const glm::ivec3& front_cell) const {
+    return owner_shape == LiquidCell::kFull && front == owner
+        && LiquidCellAt(chunk, source, front_cell) == LiquidCell::kSurface;
+}
+
 namespace {
-// Which block owns a visible face of the mask, the atlas tile the face shows
-// and the class its triangles belong to. Cells merge into one quad only when
-// all three agree. kAirBlockId (0) as the owner means no face.
+// Which block owns a visible face of the mask, the atlas tile the face shows,
+// the class its triangles belong to, and how much of the cell's face it covers.
+// Cells merge into one quad only when all four agree. kAirBlockId (0) as the
+// owner means no face.
+enum class FaceExtent : uint8_t {
+    kFull,     // the whole face of the cell
+    kSurface,  // from the bottom of the cell to liquid_surface_height
+    kStrip,    // from liquid_surface_height to the top of the cell
+};
+
 struct MaskEntry {
     BlockId owner = kAirBlockId;
     uint32_t texture = 0;
     BlockClass mesh_class = BlockClass::kOpaque;
+    FaceExtent extent = FaceExtent::kFull;
 
     bool operator==(const MaskEntry&) const = default;
 };
 
 // Pack a chunk-local block corner into a weld key. x/z lie in [0,32] and y in
-// [0,64], including positive face planes.
+// [0,64], including positive face planes. The bits from 19 up stay free: they
+// tell which cell a vertex that lies at the height of a liquid inside a cell
+// belongs to instead of on the corner.
 FORCEINLINE uint32_t PackWeldKey(const glm::ivec3 & p) {
     return (static_cast<uint32_t>(p.y) << 12)
          | (static_cast<uint32_t>(p.x) << 6)
@@ -124,6 +167,9 @@ bool GreedyMesher::IsUniformSubchunkHidden(const ChunkData& chunk, uint8_t subch
                          static_cast<int>(kChunkSizeZ)};
     const glm::ivec3 origin = SubChunkIndexToChunkLocalOrigin(subchunk_index);
     const glm::ivec3 world_origin = ChunkCoordToBlockOrigin(chunk.GetCoord());
+    // The side of a liquid cell can show a strip above a surface cell of the
+    // same liquid. That rule needs the two cells.
+    const bool liquid = def->block_class == BlockClass::kLiquid;
     for (int axis = 0; axis < 3; ++axis) {
         const int u = (axis + 1) % 3;
         const int v = (axis + 2) % 3;
@@ -133,12 +179,17 @@ bool GreedyMesher::IsUniformSubchunkHidden(const ChunkData& chunk, uint8_t subch
             if (!def->IsFaceRendered(owner_face)) continue;
             const BlockFace front_face = OppositeFace(owner_face);
             // Interior cells face the block the subchunk itself is made of.
+            // Side by side, the two have the same shape.
             if (!HidesFace(block, block, front_face, masked_opaque)) return false;
 
             // The boundary layer. Inside the chunk it is the outermost layer of
             // the adjacent subchunk, which is usually empty or uniform itself.
             const int shell = origin[axis] + (positive ? n : -1);
             const bool inside = shell >= 0 && shell < size[axis];
+            const bool liquid_sides = liquid && axis != 1;
+            // Where the loops over the boundary layer start along u and v.
+            int a_begin = 0;
+            int b_begin = 0;
             if (inside) {
                 glm::ivec3 neighbour_origin(0);
                 neighbour_origin[axis] = shell;
@@ -153,11 +204,17 @@ bool GreedyMesher::IsUniformSubchunkHidden(const ChunkData& chunk, uint8_t subch
                     const BlockId front = chunk.GetPalette().GetBlockData(
                         neighbour.GetUniformIndex()).id;
                     if (!HidesFace(block, front, front_face, masked_opaque)) return false;
-                    continue;
+                    if (!liquid_sides || front != block) continue;
+                    // Below its top row every cell of the neighbour has the
+                    // uniform liquid above it and is full, as the cells of
+                    // this subchunk in front of them: only the top row can
+                    // show a strip. Y is u for the X sides and v for the Z sides.
+                    if (axis == 0) a_begin = n - 1;
+                    else b_begin = n - 1;
                 }
             }
-            for (int a = 0; a < n; ++a) {
-                for (int b = 0; b < n; ++b) {
+            for (int a = a_begin; a < n; ++a) {
+                for (int b = b_begin; b < n; ++b) {
                     glm::ivec3 local(0);
                     local[axis] = shell;
                     local[u] = origin[u] + a;
@@ -172,6 +229,14 @@ bool GreedyMesher::IsUniformSubchunkHidden(const ChunkData& chunk, uint8_t subch
                         front = source.GetBlockIdAtWorld(world.x, world.y, world.z);
                     }
                     if (!HidesFace(block, front, front_face, masked_opaque)) return false;
+                    if (liquid_sides) {
+                        glm::ivec3 owner_cell(local);
+                        owner_cell[axis] += positive ? -1 : 1;
+                        if (ShowsLiquidStrip(chunk, source, block,
+                                             LiquidCellAt(chunk, source, owner_cell), front, local)) {
+                            return false;
+                        }
+                    }
                 }
             }
         }
@@ -377,7 +442,21 @@ void GreedyMesher::MeshFaceDirection(const ChunkData& chunk,
                     front_id = source.GetBlockIdAtWorld(world.x, world.y, world.z);
                 }
 
-                if (HidesFace(owner.id, front_id, neighbor_face, masked_opaque)) continue;
+                // The shape of a liquid cell. The side of a full one shows
+                // above a surface cell of the same liquid.
+                const LiquidCell owner_shape = odef->block_class == BlockClass::kLiquid
+                    ? LiquidCellAt(chunk, source, local) : LiquidCell::kNone;
+
+                if (HidesFace(owner.id, front_id, neighbor_face, masked_opaque)) {
+                    if (d == 1 || !ShowsLiquidStrip(chunk, source, owner.id, owner_shape, front_id, nlp)) {
+                        continue;
+                    }
+                    me.extent = FaceExtent::kStrip;
+                } else if (owner_shape == LiquidCell::kSurface && !(d == 1 && normal_sign < 0)) {
+                    // The top and the sides of a surface cell end at its
+                    // height; its bottom face lies on the bottom of the cell.
+                    me.extent = FaceExtent::kSurface;
+                }
                 me.owner = owner.id;
                 me.texture = GetTextureIndex(owner.id, owner.state, owner_face);
                 me.mesh_class = GetMeshClass(owner.id, masked_opaque);
@@ -428,12 +507,43 @@ void GreedyMesher::MeshFaceDirection(const ChunkData& chunk,
 
                 const uint32_t tex = entry.texture;
 
+                // A surface face ends at the height of its liquid and a strip
+                // starts there. Each covers one row of cells along Y: the cell
+                // above a surface cell holds no liquid of the same kind. Y is
+                // the swept layer, u for the X sides and v for the Z sides.
+                const bool partial = entry.extent != FaceExtent::kFull;
+                int bottom_y = sweep_base + L;
+                float liquid_height = 1.0f;
+                uint32_t liquid_key = 0;
+                if (partial) {
+                    if (d == 0) bottom_y = u_base + iu;
+                    else if (d == 2) bottom_y = v_base + iv;
+                    const BlockDefinition* shape_def = registry_.GetDefinition(entry.owner);
+                    if (shape_def) liquid_height = shape_def->liquid_surface_height;
+                    // A vertex at the height of the liquid is not the corner of
+                    // the cell it lies in. The top corners of a surface cell and
+                    // the bottom corners of a strip at the level above share
+                    // their integer corner and lie a cell apart: the strip's
+                    // vertex belongs to the cell above the corner (bit 19), the
+                    // surface's to the cell below it.
+                    const bool top_at_liquid = entry.extent == FaceExtent::kSurface;
+                    liquid_key = static_cast<uint32_t>(entry.owner) << 20
+                              | (top_at_liquid ? 0u : (1u << 19));
+                }
+                const int top_y = bottom_y + 1;
+                const bool top_at_liquid = entry.extent == FaceExtent::kSurface;
+
                 auto weld = [&](const glm::ivec3& p) -> uint32_t {
-                    const uint32_t key = PackWeldKey(p);
+                    // The top corners of a surface face, the bottom corners of
+                    // a strip.
+                    const bool at_liquid = partial && p.y == (top_at_liquid ? top_y : bottom_y);
+                    const uint32_t key = PackWeldKey(p) | (at_liquid ? liquid_key : 0u);
                     auto it = weld_map.find(key);
                     if (it != weld_map.end()) return it->second;
                     const uint32_t idx = static_cast<uint32_t>(sink.mesh.vertices.size());
-                    sink.mesh.vertices.emplace_back(glm::vec3(p));
+                    glm::vec3 position(p);
+                    if (at_liquid) position.y = static_cast<float>(bottom_y) + liquid_height;
+                    sink.mesh.vertices.emplace_back(position);
                     weld_map.emplace(key, idx);
                     return idx;
                 };

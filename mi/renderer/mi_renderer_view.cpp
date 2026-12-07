@@ -456,11 +456,13 @@ void RendererViewPersistentData::FinalUpdate(RendererView *view) {
 
     prev_radiance_ = view->radiance_;
     prev_taa_radiance_ = view->taa_radiance_;
+    if (view->g_buffer_) prev_liquid_taa_layer_ = view->g_buffer_->L_taa_layer_;
     prev_shaded_radiance_no_emission_ = view->shaded_radiance_no_emission_;
     prev_shaded_surface_radiance_ = view->shaded_surface_radiance_;
     prev_shaded_volume_radiance_ = view->shaded_volume_radiance_;
     if (prev_radiance_) prev_radiance_->SetExport();
     if (prev_taa_radiance_) prev_taa_radiance_->SetExport();
+    if (prev_liquid_taa_layer_) prev_liquid_taa_layer_->SetExport();
     if (prev_shaded_radiance_no_emission_) prev_shaded_radiance_no_emission_->SetExport();
     if (prev_shaded_surface_radiance_) prev_shaded_surface_radiance_->SetExport();
     if (prev_shaded_volume_radiance_) prev_shaded_volume_radiance_->SetExport();

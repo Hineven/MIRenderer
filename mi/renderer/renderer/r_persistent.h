@@ -52,6 +52,8 @@ struct RendererViewPersistentData {
     TRef<RDGTexture> prev_shaded_volume_radiance_;
     // TAA-resolved radiance from last frame
     TRef<RDGTexture> prev_taa_radiance_;
+    // TAA-resolved liquid layer of the last frame
+    TRef<RDGTexture> prev_liquid_taa_layer_;
 
     // --- Persistent sky / atmosphere textures ---
     // Created once in Init() and reused every frame. They MUST NOT be recreated per frame:

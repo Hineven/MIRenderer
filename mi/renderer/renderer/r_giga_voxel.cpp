@@ -99,6 +99,53 @@ public:
 IMPLEMENT_RDG_GRAPHICS_SHADER(DrawGigaVoxelMaskedShader,
     "mi/renderer/shaders/DrawGigaVoxel.hlsl", "DrawGigaVoxelVCVS", "DrawGigaVoxelMaskedPS");
 
+// HW raster pass for the liquid triangles of the VC chunks. Draws over a copy
+// of the depth of the binary layer and writes the liquid layer, its motion
+// vectors and the normal of the liquid surface.
+class DrawGigaVoxelLiquidShader : public RDGShader {
+public:
+    BEGIN_SHADER_PARAMETERS(Params)
+        SHADER_UNIFORM_BUFFER(ViewCommonShaderParameters, View)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, RenderableIndexAndChunkIndexBuffer)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, GigaVoxelChunkHeaderBuffer)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, GigaVoxelChunkTransformBuffer)
+        // Read by the PS only: the renderable's asset leads to the atlas, the
+        // subchunk metadata and the material table to the triangle and its tile.
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, RenderableHeaderBuffer)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, PrevGigaVoxelChunkTransformBuffer)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, RenderableHashBuffer)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, PrevRenderableHashBuffer)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, GigaVoxelHeaderBuffer)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, GigaVoxelVertexBuffer)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, GigaVoxelIndexBuffer)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, GigaVoxelChunkNonEmptySubchunkMetadataBuffer)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, GigaVoxelMaterialBuffer)
+        SHADER_RESOURCE_PARAMETER(SamplerState, PointWrapSampler)
+
+        SHADER_VERTEX_BUFFER(sizeof(GigaVoxelVertex), VertexBuffer)
+        SHADER_VERTEX_ATTRIBUTE(0, offsetof(GigaVoxelVertex, position),
+                                RHIVertexAttributeFormatType::k3xFp32, position)
+
+        // The liquid layer: rgb = color * coverage, a = coverage.
+        SHADER_RENDER_TARGET(PixelFormatType::kR16G16B16A16_FLOAT, Layer, {})
+        SHADER_RENDER_TARGET(PixelFormatType::kR32G32_FLOAT, MotionVector, {})
+        // xyz = the normal of the liquid surface in 0..1.
+        SHADER_RENDER_TARGET(PixelFormatType::kR8G8B8A8_UNORM, Normal, {})
+        SHADER_RENDER_TARGET(PixelFormatType::kD32_FLOAT, Depth, {})
+    END_SHADER_PARAMETERS()
+    RDG_SHADER_USE_PARAMETERS(Params)
+    DECLARE_SHADER()
+
+    static RDGShaderPipelineConfig GetShaderPipelineConfig() {
+        RDGShaderPipelineConfig config {};
+        config.depth_compare_op = RHIDepthCompareOpType::kGreater;
+        return config;
+    }
+};
+
+IMPLEMENT_RDG_GRAPHICS_SHADER(DrawGigaVoxelLiquidShader,
+    "mi/renderer/shaders/DrawGigaVoxel.hlsl", "DrawGigaVoxelLiquidVS", "DrawGigaVoxelLiquidPS");
+
 // =============================================================================
 // Publish DrawItemId-indexed transforms through ordinary RDG resources.
 // =============================================================================
@@ -188,17 +235,22 @@ void Renderer::Render_UploadGigaVoxelTransforms(RendererView * view, RenderGraph
 // A companion GigaVoxelDrawHeader is written per draw for the VS and the visibility payload.
 // =============================================================================
 void Renderer::Render_PrepareGigaVoxel(RendererView * view, [[maybe_unused]] RenderGraphBuilder & builder) {
+    using VC = FrameContext::GigaVoxelVC;
+    static_assert(VC::kDrawGroupCount == kGigaVoxelDrawGroupCount
+        && VC::kOpaqueDrawGroup == static_cast<uint32_t>(GigaVoxelDrawGroup::kOpaque)
+        && VC::kMaskedDrawGroup == static_cast<uint32_t>(GigaVoxelDrawGroup::kMasked));
     auto & data = ctx.giga_voxel_vc;
     data.draw_invocation_sorting_headers.clear();
     data.draw_indirect_commands.clear();
     data.lod_debug_rows.clear();
     data.d_lod_debug_rows = nullptr;
-    data.visible_opaque_command_count = 0;
-    data.visible_masked_command_count = 0;
+    data.visible_command_count = {};
     data.gpu_command_capacity = 0;
     const bool collect_lod_debug = IsGigaVoxelLODDebugViewEnabled();
-    if (CVar_DrawRegistryEnable.Get() && CVar_DrawRegistryGPUCulling.Get()) {
-        std::array<const DrawBatch *, 2> batches {};
+    // One raster batch per draw group. The commands of a group follow those
+    // of the groups before it in the command buffer.
+    using PipelineBatches = std::array<const DrawBatch *, kGigaVoxelDrawGroupCount>;
+    const auto collect_batches = [&](PipelineBatches & batches) {
         for (const DrawBatchId batch_id : draw_registry_.GetOrderedBatchIds()) {
             const auto & batch = *draw_registry_.GetBatch(batch_id);
             if (!batch.active || batch.retired || batch.source_type != DrawSourceType::kGigaVoxelExactChunk
@@ -206,14 +258,21 @@ void Renderer::Render_PrepareGigaVoxel(RendererView * view, [[maybe_unused]] Ren
                 || batch.pipeline_key >= batches.size()) continue;
             batches[batch.pipeline_key] = &batch;
         }
-        const uint32_t opaque_capacity = batches[0]
-            ? static_cast<uint32_t>(batches[0]->ranges_by_binding.size()) : 0;
-        const uint32_t masked_capacity = batches[1]
-            ? static_cast<uint32_t>(batches[1]->ranges_by_binding.size()) : 0;
-        data.opaque_command_count = opaque_capacity;
-        data.gpu_command_capacity = opaque_capacity + masked_capacity;
-        if (batches[0]) data.visible_opaque_command_count = batches[0]->active_range_count;
-        if (batches[1]) data.visible_masked_command_count = batches[1]->active_range_count;
+        uint32_t total = 0;
+        for (uint32_t group = 0; group < batches.size(); ++group) {
+            data.command_capacity[group] = batches[group]
+                ? static_cast<uint32_t>(batches[group]->ranges_by_binding.size()) : 0;
+            data.first_command[group] = total;
+            total += data.command_capacity[group];
+        }
+        return total;
+    };
+    if (CVar_DrawRegistryEnable.Get() && CVar_DrawRegistryGPUCulling.Get()) {
+        PipelineBatches batches {};
+        data.gpu_command_capacity = collect_batches(batches);
+        for (uint32_t group = 0; group < batches.size(); ++group) {
+            data.visible_command_count[group] = batches[group] ? batches[group]->active_range_count : 0;
+        }
 
         if (collect_lod_debug) {
             for (const auto & item : draw_registry_.GetItems()) {
@@ -252,7 +311,8 @@ void Renderer::Render_PrepareGigaVoxel(RendererView * view, [[maybe_unused]] Ren
             sizeof(RHIDrawIndexedIndirectCommand) * data.gpu_command_capacity);
         data.d_draw_commands->SetName("GigaVoxelVCDrawCommandsBuffer");
         data.d_draw_command_counts = RDGBuffer::Create(
-            RHIBufferUsageFlagBits::kStorage | RHIBufferUsageFlagBits::kIndirect, sizeof(uint32_t) * 2);
+            RHIBufferUsageFlagBits::kStorage | RHIBufferUsageFlagBits::kIndirect,
+            sizeof(uint32_t) * kGigaVoxelDrawGroupCount);
         data.d_draw_command_counts->SetName("GigaVoxelVCDrawCommandCountsBuffer");
         data.d_renderable_chunk_indices = RDGBuffer::Create(
             RHIBufferUsageFlagBits::kStorage, sizeof(uint32_t) * 4 * data.gpu_command_capacity);
@@ -261,7 +321,7 @@ void Renderer::Render_PrepareGigaVoxel(RendererView * view, [[maybe_unused]] Ren
         for (uint32_t pipeline = 0; pipeline < batches.size(); ++pipeline) {
             const auto * batch = batches[pipeline];
             if (!batch) continue;
-            const uint32_t first_output = pipeline == 0 ? 0 : opaque_capacity;
+            const uint32_t first_output = data.first_command[pipeline];
             view->upload_context_.Add(data.d_renderable_chunk_indices.Raw(), batch->binding_table.data(),
                 batch->binding_table.size(), static_cast<size_t>(first_output) * sizeof(uint32_t) * 4);
             Render_CullDrawBatch(builder, view->main_cull_view_, view->render_base_, *batch, ctx.d_draw_item_cull_data.Raw(),
@@ -281,20 +341,8 @@ void Renderer::Render_PrepareGigaVoxel(RendererView * view, [[maybe_unused]] Ren
         return;
     }
     if (CVar_DrawRegistryEnable.Get()) {
-        std::array<const DrawBatch *, 2> batches {};
-        for (const DrawBatchId batch_id : draw_registry_.GetOrderedBatchIds()) {
-            const auto & batch = *draw_registry_.GetBatch(batch_id);
-            if (!batch.active || batch.retired || batch.source_type != DrawSourceType::kGigaVoxelExactChunk
-                || batch.pass_family != DrawPassFlags(DrawPassFlagBits::kMainRaster)
-                || batch.pipeline_key >= batches.size()) continue;
-            batches[batch.pipeline_key] = &batch;
-        }
-        const uint32_t opaque_capacity = batches[0]
-            ? static_cast<uint32_t>(batches[0]->ranges_by_binding.size()) : 0;
-        const uint32_t masked_capacity = batches[1]
-            ? static_cast<uint32_t>(batches[1]->ranges_by_binding.size()) : 0;
-        data.opaque_command_count = opaque_capacity;
-        const uint32_t command_capacity = opaque_capacity + masked_capacity;
+        PipelineBatches batches {};
+        const uint32_t command_capacity = collect_batches(batches);
         if (command_capacity == 0) {
             data.d_draw_commands = nullptr;
             data.d_renderable_chunk_indices = nullptr;
@@ -307,7 +355,7 @@ void Renderer::Render_PrepareGigaVoxel(RendererView * view, [[maybe_unused]] Ren
         for (uint32_t pipeline = 0; pipeline < batches.size(); ++pipeline) {
             const auto * batch = batches[pipeline];
             if (!batch) continue;
-            const uint32_t first_output = pipeline == 0 ? 0 : opaque_capacity;
+            const uint32_t first_output = data.first_command[pipeline];
             for (uint32_t binding_id = 0; binding_id < batch->ranges_by_binding.size(); ++binding_id) {
                 const uint32_t output_index = first_output + binding_id;
                 auto & header = data.draw_invocation_sorting_headers[output_index];
@@ -327,7 +375,7 @@ void Renderer::Render_PrepareGigaVoxel(RendererView * view, [[maybe_unused]] Ren
                     || !ctx.main_visible_set.IsItemVisible(range->item_id)) continue;
                 header.indirect_command = draw_registry_.MakeRangeCommand(*range);
                 header.indirect_command.first_instance = output_index;
-                ++(pipeline == 0 ? data.visible_opaque_command_count : data.visible_masked_command_count);
+                ++data.visible_command_count[pipeline];
                 if (collect_lod_debug && debug_items.insert(range->item_id).second) {
                     const auto * item = draw_registry_.GetItem(range->item_id);
                     data.lod_debug_rows.emplace_back(header.global_chunk_index,
@@ -384,8 +432,9 @@ void Renderer::Render_PrepareGigaVoxel(RendererView * view, [[maybe_unused]] Ren
             | item.desc.source_header_id;
         draw_items_by_source[key] = item.id;
     }
-    // The subchunks that hold a non-opaque triangle are appended after the opaque ones.
-    std::vector<GigaVoxelDrawHeader> masked_headers;
+    // The commands are laid out by draw group, like the command buffer of the
+    // draw registry paths.
+    std::array<std::vector<GigaVoxelDrawHeader>, kGigaVoxelDrawGroupCount> group_headers;
     auto SpawnDraws = [&] {
         for (auto & e : ctx.visible_renderables) {
             auto gv_inst = e->As<GigaVoxelInstance>();
@@ -395,7 +444,7 @@ void Renderer::Render_PrepareGigaVoxel(RendererView * view, [[maybe_unused]] Ren
             uint32_t renderable_index = e->GetIndex();
             gv->ForEachRasterChunk([&](GigaVoxelChunkId id, const GigaVoxelChunkHandle & h,
                                        const std::vector<GigaVoxelSubchunkDrawRange> & ranges,
-                                       const auto & subchunks) {
+                                       const auto &) {
                 if (!h.valid || h.IsEmpty()) return;
                 if (collect_lod_debug) {
                     const int32_t level = gv->GetLFCLevel(id);
@@ -424,23 +473,25 @@ void Renderer::Render_PrepareGigaVoxel(RendererView * view, [[maybe_unused]] Ren
                     hdr.renderable_index = renderable_index;
                     hdr.global_chunk_index = h.chunk_header_index;
                     hdr.draw_item_id = draw_item->second;
-                    hdr.subchunk_index = subchunk.subchunk_index;
+                    hdr.subchunk_index = PackGigaVoxelDrawRangeBinding(subchunk);
                     hdr.indirect_command = cmd;
-                    if (subchunks[subchunk.subchunk_index].opaque) {
-                        data.draw_invocation_sorting_headers.push_back(hdr);
-                    } else {
-                        masked_headers.push_back(hdr);
-                    }
+                    const uint32_t group = static_cast<uint32_t>(subchunk.group);
+                    group_headers[group < group_headers.size() ? group
+                        : static_cast<uint32_t>(GigaVoxelDrawGroup::kMasked)].push_back(hdr);
                 }
             });
         }
     };
     SpawnDraws();
-    data.opaque_command_count = static_cast<uint32_t>(data.draw_invocation_sorting_headers.size());
-    data.visible_opaque_command_count = data.opaque_command_count;
-    data.visible_masked_command_count = static_cast<uint32_t>(masked_headers.size());
-    data.draw_invocation_sorting_headers.insert(data.draw_invocation_sorting_headers.end(),
-                                                 masked_headers.begin(), masked_headers.end());
+    uint32_t command_count = 0;
+    for (uint32_t group = 0; group < group_headers.size(); ++group) {
+        data.first_command[group] = command_count;
+        data.command_capacity[group] = static_cast<uint32_t>(group_headers[group].size());
+        data.visible_command_count[group] = data.command_capacity[group];
+        command_count += data.command_capacity[group];
+        data.draw_invocation_sorting_headers.insert(data.draw_invocation_sorting_headers.end(),
+                                                     group_headers[group].begin(), group_headers[group].end());
+    }
 
     // No visible GigaVoxel geometry: skip the per-frame indirect buffers entirely.
     if (data.draw_invocation_sorting_headers.empty()) {
@@ -510,7 +561,10 @@ void Renderer::Render_DrawGigaVoxelVC(RendererView * view, RenderGraphBuilder & 
     auto * gpu_ibuf = heap->GetGPUIndexBuffer();
 
     // Draw opaque subchunks first.
-    if (data.opaque_command_count > 0) {
+    const uint32_t opaque_count = data.command_capacity[static_cast<uint32_t>(GigaVoxelDrawGroup::kOpaque)];
+    const uint32_t masked_first = data.first_command[static_cast<uint32_t>(GigaVoxelDrawGroup::kMasked)];
+    const uint32_t masked_count = data.command_capacity[static_cast<uint32_t>(GigaVoxelDrawGroup::kMasked)];
+    if (opaque_count > 0) {
         auto params = builder.Allocate<DrawGigaVoxelVCShader::Params>();
         params->View = view->view_common_params_;
         params->RenderableIndexAndChunkIndexBuffer = data.d_renderable_chunk_indices.Raw();
@@ -529,7 +583,7 @@ void Renderer::Render_DrawGigaVoxelVC(RendererView * view, RenderGraphBuilder & 
         auto shader = RDGShaderLibrary::Get().GetShader<DrawGigaVoxelVCShader>();
 
         auto raster_pass = builder.AddPass<DrawGigaVoxelVCShader>({}, shader, params,
-            [params, shader, count = data.opaque_command_count, gpu_vbuf, gpu_ibuf, gpu_culling,
+            [params, shader, count = opaque_count, gpu_vbuf, gpu_ibuf, gpu_culling,
              rdg_draw_cmd = data.d_draw_commands.Raw(), rdg_draw_count = data.d_draw_command_counts.Raw()]
             ([[maybe_unused]] RDGPass * pass, RHICommandQueueGraphics & queue) {
                 auto tid = pass->GetParameterTableId();
@@ -555,7 +609,6 @@ void Renderer::Render_DrawGigaVoxelVC(RendererView * view, RenderGraphBuilder & 
         raster_pass->AddBufferH(data.d_draw_command_counts.Raw(), RHIGPUAccessFlagBits::kIndirectCommandRead);
     }
 
-    const uint32_t masked_count = command_capacity - data.opaque_command_count;
     if (masked_count == 0) return;
 
     // Non-opaque subchunks.
@@ -582,7 +635,7 @@ void Renderer::Render_DrawGigaVoxelVC(RendererView * view, RenderGraphBuilder & 
 
     auto masked_shader = RDGShaderLibrary::Get().GetShader<DrawGigaVoxelMaskedShader>();
     auto masked_pass = builder.AddPass<DrawGigaVoxelMaskedShader>({}, masked_shader, masked_params,
-        [masked_params, masked_shader, first = data.opaque_command_count, count = masked_count,
+        [masked_params, masked_shader, first = masked_first, count = masked_count,
          gpu_vbuf, gpu_ibuf, gpu_culling, rdg_draw_cmd = data.d_draw_commands.Raw(),
          rdg_draw_count = data.d_draw_command_counts.Raw()]
         ([[maybe_unused]] RDGPass * pass, RHICommandQueueGraphics & queue) {
@@ -609,6 +662,92 @@ void Renderer::Render_DrawGigaVoxelVC(RendererView * view, RenderGraphBuilder & 
     );
     masked_pass->AddBufferH(data.d_draw_commands.Raw(), RHIGPUAccessFlagBits::kIndirectCommandRead);
     masked_pass->AddBufferH(data.d_draw_command_counts.Raw(), RHIGPUAccessFlagBits::kIndirectCommandRead);
+}
+
+// =============================================================================
+// Render_DrawGigaVoxelLiquid — the GigaVoxel triangles of the liquid layer.
+//
+// Render_PrepareLiquidLayer has initialized the shared targets from the
+// binary layer. This pass loads them and draws only the liquid group of the
+// GigaVoxel chunks. Other renderables can add their own liquid raster passes
+// against the same contract. The liquid is shaded later, over the lighting
+// of the binary layer.
+// =============================================================================
+void Renderer::Render_DrawGigaVoxelLiquid(RendererView * view, RenderGraphBuilder & builder) {
+    auto * g_buffer = view->g_buffer_.Raw();
+    if (!g_buffer || !g_buffer->L_layer_) return;
+
+    RDGSectionGuard section_guard(builder, "Render_DrawGigaVoxelLiquid");
+
+    auto & data = ctx.giga_voxel_vc;
+    const uint32_t group = static_cast<uint32_t>(GigaVoxelDrawGroup::kLiquid);
+    const uint32_t count = data.command_capacity[group];
+    if (count == 0) return;
+    const bool gpu_culling = CVar_DrawRegistryEnable.Get() && CVar_DrawRegistryGPUCulling.Get();
+    if (gpu_culling && !CVar_DrawRegistryGPUDraw.Get()) return;
+
+    auto * heap = GigaVoxel::GetGlobalGeometryHeap();
+    auto * gpu_vbuf = heap->GetGPUVertexBuffer();
+    auto * gpu_ibuf = heap->GetGPUIndexBuffer();
+    auto * scene = view->scene_->GetDeviceScene();
+
+    auto params = builder.Allocate<DrawGigaVoxelLiquidShader::Params>();
+    params->View = view->view_common_params_;
+    params->RenderableIndexAndChunkIndexBuffer = data.d_renderable_chunk_indices.Raw();
+    params->GigaVoxelChunkHeaderBuffer = builder.Import(heap->GetGPUChunkHeaderBuffer());
+    params->GigaVoxelChunkTransformBuffer = giga_voxel_draw_transforms_buffer_
+        ? builder.Import(giga_voxel_draw_transforms_buffer_.Raw()) : nullptr;
+    params->PrevGigaVoxelChunkTransformBuffer = prev_giga_voxel_draw_transforms_buffer_
+        ? builder.Import(prev_giga_voxel_draw_transforms_buffer_.Raw()) : nullptr;
+    params->RenderableHeaderBuffer = builder.Import(scene->d_renderable_headers_.Raw());
+    params->RenderableHashBuffer = builder.Import(device_allocator_->GetRenderableHashBuffer());
+    params->PrevRenderableHashBuffer = builder.Import(device_allocator_->GetPrevRenderableHashBuffer());
+    params->GigaVoxelHeaderBuffer = builder.Import(device_allocator_->GetGigaVoxelHeaderBuffer());
+    params->GigaVoxelVertexBuffer = builder.Import(gpu_vbuf);
+    params->GigaVoxelIndexBuffer = builder.Import(gpu_ibuf);
+    params->GigaVoxelChunkNonEmptySubchunkMetadataBuffer = builder.Import(
+        device_allocator_->GetGigaVoxelChunkNonEmptySubchunkMetadataBuffer()->GetRHI(0));
+    params->GigaVoxelMaterialBuffer = builder.Import(
+        device_allocator_->GetGigaVoxelChunkMaterialBuffer()->GetRHI(0));
+    params->PointWrapSampler = RHI::Get().GetGlobalSamplers().point_wrap;
+    params->Layer = g_buffer->L_layer_.Raw();
+    params->Layer.load_op = RHILoadOpType::kLoad;
+    params->MotionVector = g_buffer->L_motion_vector_.Raw();
+    params->MotionVector.load_op = RHILoadOpType::kLoad;
+    params->Normal = g_buffer->L_normal_.Raw();
+    params->Normal.load_op = RHILoadOpType::kLoad;
+    params->Depth = g_buffer->L_depth_.Raw();
+    params->Depth.load_op = RHILoadOpType::kLoad;
+
+    auto shader = RDGShaderLibrary::Get().GetShader<DrawGigaVoxelLiquidShader>();
+    auto liquid_pass = builder.AddPass<DrawGigaVoxelLiquidShader>({}, shader, params,
+        [params, shader, group, first = data.first_command[group], count,
+         gpu_vbuf, gpu_ibuf, gpu_culling, rdg_draw_cmd = data.d_draw_commands.Raw(),
+         rdg_draw_count = data.d_draw_command_counts.Raw()]
+        ([[maybe_unused]] RDGPass * pass, RHICommandQueueGraphics & queue) {
+            auto tid = pass->GetParameterTableId();
+            RDGCommandHelper::BeginGraphicsRender(queue, shader, tid,
+                &DrawGigaVoxelLiquidShader::GetShaderParamStructInfo()->render_pass_info_, params);
+            // Two-sided rasterization.
+            queue.SetCullMode(RHICullModeType::kNone);
+            queue.BindVertexBuffer(0, gpu_vbuf->GetSpan());
+            RHIBufferSpan cmd_span = rdg_draw_cmd->GetRHI();
+            cmd_span.offset += first * sizeof(RHIDrawIndexedIndirectCommand);
+            cmd_span.size = count * sizeof(RHIDrawIndexedIndirectCommand);
+            if (gpu_culling) {
+                RHIBufferSpan count_span = rdg_draw_count->GetRHI();
+                count_span.offset += group * sizeof(uint32_t);
+                count_span.size = sizeof(uint32_t);
+                queue.DrawIndexedIndirectCount(
+                    RHIBufferSpan{gpu_ibuf, 0, 0}, cmd_span, count_span, count);
+            } else {
+                queue.DrawIndexedIndirect(RHIBufferSpan{gpu_ibuf, 0, 0}, cmd_span, count);
+            }
+            RDGCommandHelper::EndGraphicsRender(queue);
+        }
+    );
+    liquid_pass->AddBufferH(data.d_draw_commands.Raw(), RHIGPUAccessFlagBits::kIndirectCommandRead);
+    liquid_pass->AddBufferH(data.d_draw_command_counts.Raw(), RHIGPUAccessFlagBits::kIndirectCommandRead);
 }
 
 MI_NAMESPACE_END

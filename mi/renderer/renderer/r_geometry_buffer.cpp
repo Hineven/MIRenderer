@@ -82,6 +82,48 @@ void GeometryBufferData::Allocate([[maybe_unused]] RenderGraphBuilder &builder, 
         RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kUnorderedAccess
         | RHITextureUsageFlagBits::kTransfer);
     G_transmittance_->SetName("GBuffer Transmittance");
+
+    // The liquid layer.
+    L_depth_ = RDGTexture::Create2D(
+        width, height, PixelFormatType::kD32_FLOAT,
+        RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kDepthStencil
+        | RHITextureUsageFlagBits::kTransfer);
+    L_depth_->SetName("Liquid Depth");
+
+    L_motion_vector_ = RDGTexture::Create2D(width, height, PixelFormatType::kR32G32_FLOAT,
+        RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kRenderTarget
+        | RHITextureUsageFlagBits::kTransfer);
+    L_motion_vector_->SetName("Liquid MotionVector");
+
+    L_layer_ = RDGTexture::Create2D(width, height, PixelFormatType::kR16G16B16A16_FLOAT,
+        RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kRenderTarget
+        | RHITextureUsageFlagBits::kTransfer);
+    L_layer_->SetName("Liquid Layer");
+
+    L_normal_ = RDGTexture::Create2D(width, height, PixelFormatType::kR8G8B8A8_UNORM,
+        RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kRenderTarget
+        | RHITextureUsageFlagBits::kTransfer);
+    L_normal_->SetName("Liquid Normal");
+
+    L_shading_normal_ = RDGTexture::Create2D(width, height, PixelFormatType::kR16G16B16A16_FLOAT,
+        RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kUnorderedAccess
+        | RHITextureUsageFlagBits::kTransfer);
+    L_shading_normal_->SetName("Liquid ShadingNormal");
+
+    L_shaded_ = RDGTexture::Create2D(width, height, PixelFormatType::kR16G16B16A16_FLOAT,
+        RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kUnorderedAccess
+        | RHITextureUsageFlagBits::kTransfer);
+    L_shaded_->SetName("Liquid ShadedLayer");
+
+    L_taa_layer_ = RDGTexture::Create2D(width, height, PixelFormatType::kR16G16B16A16_FLOAT,
+        RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kUnorderedAccess
+        | RHITextureUsageFlagBits::kTransfer);
+    L_taa_layer_->SetName("Liquid TAALayer");
+
+    L_radiance_ = RDGTexture::Create2D(width, height, PixelFormatType::kR16G16B16A16_FLOAT,
+        RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kUnorderedAccess
+        | RHITextureUsageFlagBits::kTransfer);
+    L_radiance_->SetName("Liquid Radiance");
 }
 
 GeometryBufferPersistentData::GeometryBufferPersistentData() {

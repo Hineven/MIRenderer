@@ -86,7 +86,7 @@ CVar<bool> CVar_DrawRegistryHistoryHiZ(
 CVar<bool> CVar_SunShadowEnable(
     "r.sun_shadow.enable",
     "Generate sun-shadow clipmap depth through the shared GPU culling path.",
-    false
+    true
 );
 CVar<bool> CVar_SunShadowDebugCulling(
     "r.sun_shadow.debug_culling",
@@ -590,6 +590,15 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
         exports->RegisterResource("normal", view->g_buffer_->G_normal_.Raw());
         exports->RegisterResource("geometry_normal", view->g_buffer_->G_geometry_normal_.Raw());
         exports->RegisterResource("motion_vector", view->g_buffer_->G_motion_vector_.Raw());
+        if (view->g_buffer_->L_layer_) {
+            exports->RegisterResource("liquid_depth", view->g_buffer_->L_depth_.Raw());
+            exports->RegisterResource("liquid_motion_vector", view->g_buffer_->L_motion_vector_.Raw());
+            exports->RegisterResource("liquid_layer", view->g_buffer_->L_layer_.Raw());
+            exports->RegisterResource("liquid_normal", view->g_buffer_->L_normal_.Raw());
+            exports->RegisterResource("liquid_shaded", view->g_buffer_->L_shaded_.Raw());
+            exports->RegisterResource("liquid_taa_layer", view->g_buffer_->L_taa_layer_.Raw());
+            exports->RegisterResource("liquid_radiance", view->g_buffer_->L_radiance_.Raw());
+        }
     }
 
     // Build light structure for light sampling.
@@ -631,6 +640,11 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
     Render_DrawSunShadow(view, builder);
     // Unified visibility decode -> G-buffer.
     Render_DecodeVisibility(view, builder);
+    // The shared liquid G-buffer starts from the binary depth and motion
+    // vectors. Each renderable's liquid raster pass loads and fills it.
+    Render_PrepareLiquidLayer(view, builder);
+    Render_DrawGigaVoxelLiquid(view, builder);
+    Render_ResolveLiquidSurface(view, builder);
 
     // Volume primitives
     if (should_render_volume_lighting) {
@@ -660,13 +674,16 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
         // Reflections share the world cache with the diffuse indirect lighting: their hits are
         // shaded before the cache update and read back from the cache after it.
         Render_UpdateSpecularIndirectLighting(view, builder);
+        Render_UpdateLiquidReflection(view, builder);
 
         Render_UpdateHashGridCache(view, builder);
 
         Render_FinishDiffuseIndirectLighting(view, builder);
         Render_FinishSpecularIndirectLighting(view, builder);
+        Render_FinishLiquidReflection(view, builder);
         // Denoising of the reflections (the composition reads the denoised result)
         Render_DenoiseSpecularIndirectLighting(view, builder);
+        Render_DenoiseLiquidReflection(view, builder);
     }
 
     // Stage light structure history
@@ -705,6 +722,16 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
     if (view->specular_denoiser_) {
         exports->RegisterResource("specular_indirect", view->specular_denoiser_->denoised_radiance.Raw());
     }
+    if (view->liquid_reflection_) {
+        exports->RegisterResource("liquid_reflection_raw", view->liquid_reflection_->radiance.Raw());
+        exports->RegisterResource("liquid_reflection_ray_info", view->liquid_reflection_->ray_info.Raw());
+    }
+    if (view->liquid_reflection_denoiser_) {
+        exports->RegisterResource("liquid_reflection", view->liquid_reflection_denoiser_->denoised_radiance.Raw());
+    }
+    if (view->g_buffer_ && view->g_buffer_->L_shading_normal_) {
+        exports->RegisterResource("liquid_shading_normal", view->g_buffer_->L_shading_normal_.Raw());
+    }
 
     // Procedural clouds: re-bake the density field when its generation cvars changed
     // (and upload the CPU coverage map on demand), then ray-march the cloud layer into
@@ -726,8 +753,16 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
     auto type = CVar_FinalOutputType.Get();
     PostProcessingFlags flags = PostProcessingFlagBits::eOverrideAlphaMaskTo1;
     if (type == 0) {
-        flags |= CVar_EnableTAA.Get() ? PostProcessingFlagBits::eEnableTAA : PostProcessingFlagBits::eNone;
-        Render_DrawToOutput(view, builder, view->radiance_.Raw(), DrawToOutputMappingType::eRadianceToSRGB, flags);
+        // Each layer is resolved by its own temporal anti-aliasing; the liquid
+        // layer goes over the binary layer after both.
+        const bool taa = CVar_EnableTAA.Get();
+        RDGTexture * frame = view->radiance_.Raw();
+        if (taa) frame = Render_TemporalAntiAliasing(view, builder, frame, false);
+        frame = Render_LiquidLayerOverFrame(view, builder, frame, taa);
+        // The frame as the output draws it, for the exports of the application.
+        exports->RegisterResource("frame_radiance", frame);
+        Render_DrawToOutput(view, builder, frame, DrawToOutputMappingType::eRadianceToSRGB,
+            PostProcessingFlagBits::eOverrideAlphaMaskTo1);
     }
     else if (type == 1)
         Render_DrawToOutput(view, builder, view->g_buffer_->G_albedo_.Raw(), {}, flags);

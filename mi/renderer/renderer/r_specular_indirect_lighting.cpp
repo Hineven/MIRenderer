@@ -56,6 +56,17 @@ static CVar<bool> CVar_ResetSpecularIndirectLighting(
     false
 );
 
+static CVar<bool> CVar_EnableLiquidReflection(
+    "r.liquid.reflection.enable",
+    "Trace perfect-mirror reflections for the shared liquid layer.",
+    true
+);
+static CVar<float> CVar_LiquidReflectionStrength(
+    "r.liquid.reflection.strength",
+    "Multiplier of the dielectric Fresnel reflection of the liquid surface.",
+    1.0f
+);
+
 // Scalars only: keeps the C++ and HLSL layouts identical.
 struct SpecularIndirectLightingUB {
     float TraceMaxRoughness;
@@ -94,6 +105,12 @@ BEGIN_SHADER_PARAMETERS(SpecularIndirectLightingParams)
     SHADER_RESOURCE_PARAMETER(Texture2D, G_RenderPosition)
     SHADER_RESOURCE_PARAMETER(Texture2D, G_Albedo)
     SHADER_RESOURCE_PARAMETER(Texture2D, G_MetallicRoughness)
+
+    // Liquid reflection inputs. They are bound only by the liquid variants;
+    // the hit resolve below is shared with glossy reflections.
+    SHADER_RESOURCE_PARAMETER(Texture2D, LiquidLayer)
+    SHADER_RESOURCE_PARAMETER(Texture2D, LiquidFaceNormal)
+    SHADER_RESOURCE_PARAMETER(Texture2D, LiquidShadingNormal)
 
     // Previous frame
     SHADER_RESOURCE_PARAMETER(Texture2D, PreviousDepthTexture)
@@ -152,6 +169,14 @@ namespace SpecularIndirectLightingShaders {
     IMPLEMENT_RDG_COMPUTE_SHADER_SHADER_SHARED_PARAMETER(GenerateReflectionRaysShader,
         "mi/renderer/shaders/SpecularIndirectLighting.hlsl", "GenerateReflectionRays");
 
+    class GenerateLiquidReflectionRaysShader : public SpecularIndirectLightingShader {
+    public:
+        RDG_SHADER_USE_PARAMETERS(SpecularIndirectLightingParams)
+        DECLARE_SHADER(SpecularIndirectLightingShader)
+    };
+    IMPLEMENT_RDG_COMPUTE_SHADER_SHADER_SHARED_PARAMETER(GenerateLiquidReflectionRaysShader,
+        "mi/renderer/shaders/SpecularIndirectLighting.hlsl", "GenerateLiquidReflectionRays");
+
     class ResolveReflectionHitsFromScreenHistoryShader : public SpecularIndirectLightingShader {
     public:
         RDG_SHADER_USE_PARAMETERS(SpecularIndirectLightingParams)
@@ -169,6 +194,14 @@ namespace SpecularIndirectLightingShaders {
 
     IMPLEMENT_RDG_COMPUTE_SHADER_SHADER_SHARED_PARAMETER(ComposeSpecularIndirectShader,
         "mi/renderer/shaders/SpecularIndirectLighting.hlsl", "ComposeSpecularIndirect");
+
+    class ComposeLiquidReflectionShader : public SpecularIndirectLightingShader {
+    public:
+        RDG_SHADER_USE_PARAMETERS(SpecularIndirectLightingParams)
+        DECLARE_SHADER(SpecularIndirectLightingShader)
+    };
+    IMPLEMENT_RDG_COMPUTE_SHADER_SHADER_SHARED_PARAMETER(ComposeLiquidReflectionShader,
+        "mi/renderer/shaders/SpecularIndirectLighting.hlsl", "ComposeLiquidReflection");
 }
 
 using namespace SpecularIndirectLightingShaders;
@@ -180,6 +213,14 @@ bool IsSpecularIndirectLightingEnabled() {
 bool IsSpecularIndirectLightingHistoryResetRequested() {
     // The specular lighting reads the screen probes: rebuilding them changes its input
     return CVar_ResetSpecularIndirectLighting.Get() || IsDiffuseIndirectLightingResetRequested();
+}
+
+bool IsLiquidReflectionEnabled() {
+    return CVar_EnableLiquidReflection.Get();
+}
+
+float GetLiquidReflectionStrength() {
+    return IsLiquidReflectionEnabled() ? glm::clamp(CVar_LiquidReflectionStrength.Get(), 0.0f, 1.0f) : 0.0f;
 }
 
 void SpecularIndirectLightingData::Allocate(RenderGraphBuilder &builder, RendererView *view) {
@@ -199,15 +240,14 @@ void SpecularIndirectLightingData::Allocate(RenderGraphBuilder &builder, Rendere
     ray_info->SetName("SpecularIndirectRayInfo");
 }
 
-void Renderer::Render_UpdateSpecularIndirectLighting(RendererView * view, RenderGraphBuilder & builder) {
-    RDGSectionGuard section(builder, "Render_UpdateSpecularIndirectLighting");
-    auto data = view->specular_indirect_lighting_.Raw();
-    if (!CVar_EnableSpecularIndirectLighting.Get()) return;
-    auto & lib = RDGShaderLibrary::Get();
-
-    // At most one reflection ray per pixel
-    uint32_t num_pixels = view->film_width_ * view->film_height_;
-    auto & batch = data->ray_batch;
+// Glossy and liquid reflections share ray storage and all three secondary-hit
+// resolve layers. Only the receiver-specific ray generation and final compose
+// differ between them.
+static void AllocateReflectionRayBatch(
+    RenderGraphBuilder & builder, RendererView * view, SpecularIndirectLightingData & data
+) {
+    const uint32_t num_pixels = view->film_width_ * view->film_height_;
+    auto & batch = data.ray_batch;
     batch.count = builder.CreateBuffer<uint32_t>();
     batch.count->SetName("ReflectionRayCount");
     batch.direction = builder.CreateBuffer<glm::vec3>(num_pixels);
@@ -226,89 +266,107 @@ void Renderer::Render_UpdateSpecularIndirectLighting(RendererView * view, Render
     batch.scratch->Allocate(builder, num_pixels);
     batch.sample_seed = view->persistent_data_->frame_index_ + 7198272u;
 
-    // Buffers of the rays that are not part of the shared resolve
-    data->weight_buffer = builder.CreateBuffer<glm::vec3>(num_pixels);
-    data->weight_buffer->SetName("ReflectionRaySampleWeight");
-    data->lobe_buffer = builder.CreateBuffer<glm::vec2>(num_pixels);
-    data->lobe_buffer->SetName("ReflectionRayLobe");
-    data->ray_index_texture = builder.CreateTexture2D(
+    data.weight_buffer = builder.CreateBuffer<glm::vec3>(num_pixels);
+    data.weight_buffer->SetName("ReflectionRaySampleWeight");
+    data.lobe_buffer = builder.CreateBuffer<glm::vec2>(num_pixels);
+    data.lobe_buffer->SetName("ReflectionRayLobe");
+    data.ray_index_texture = builder.CreateTexture2D(
         view->film_width_, view->film_height_, PixelFormatType::kR32_UINT,
         RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kUnorderedAccess
     );
-    data->ray_index_texture->SetName("ReflectionRayIndex");
+    data.ray_index_texture->SetName("ReflectionRayIndex");
+}
+
+static SpecularIndirectLightingUB * AllocateReflectionUB(
+    RenderGraphBuilder & builder, RendererView * view
+) {
+    auto UB = builder.Allocate<SpecularIndirectLightingUB>();
+    float trace_max_roughness = glm::clamp(CVar_TraceMaxRoughness.Get(), 0.0f, 1.0f);
+    UB->TraceMaxRoughness = trace_max_roughness;
+    UB->ProbeMinRoughness = glm::max(glm::clamp(CVar_ProbeMinRoughness.Get(), 0.0f, 1.0f), trace_max_roughness);
+    UB->RadianceClamp = glm::max(CVar_RadianceClamp.Get(), 0.0f);
+    UB->EnvironmentMapLODBias = CVar_EnvironmentMapLODBias.Get();
+
+    auto environment_map = GetSceneEnvironmentMap(view->scene_, view, builder);
+    uint32_t environment_map_mip_levels = GetSceneEnvironmentMapMipLevels(view->scene_, view);
+    UB->EnvironmentMapResolution = environment_map ? float(environment_map->GetDesc().dimensions.width) : 1.0f;
+    UB->EnvironmentMapMaxLOD = float(std::max(environment_map_mip_levels, 1u) - 1u);
+    glm::vec3 environment_light_multiplier = glm::max(glm::vec3(0.f), CVar_EnvironmentLightMultiplier.Get());
+    UB->EnvironmentMapMultiplierR = environment_light_multiplier.x;
+    UB->EnvironmentMapMultiplierG = environment_light_multiplier.y;
+    UB->EnvironmentMapMultiplierB = environment_light_multiplier.z;
+
+    UB->FrameIndex = view->persistent_data_->frame_index_;
+    UB->ResetHistory = view->persistent_data_->prev_shaded_surface_radiance_ ? 0 : 1;
+    UB->Padding0 = 0;
+
+    auto probe_atlas = GetScreenProbeAtlas(view);
+    UB->ProbeTileDimensions = probe_atlas.tile_dimensions;
+    UB->ProbeHeaderTileDimension = probe_atlas.header_tile_dimension;
+    UB->ProbeHeaderMipLevelCount = probe_atlas.header_mip_level_count;
+    UB->ProbeReprojectionSearchSize = probe_atlas.reprojection_search_size;
+    UB->Padding1 = 0;
+    return UB;
+}
+
+static void FillSharedReflectionParams(
+    RenderGraphBuilder & builder, RendererView * view,
+    SpecularIndirectLightingData & data, SpecularIndirectLightingParams * params
+) {
+    params->View = view->view_common_params_;
+    params->UB = AllocateReflectionUB(builder, view);
+    auto HashGrid_UB = builder.Allocate<HashGridWorldCacheUB>();
+    FillUniformBufferForHashGridCache(view, HashGrid_UB);
+    params->HashGrids_UB = HashGrid_UB;
+
+    params->PreviousDepthTexture = view->persistent_data_->g_buffer_data_->prev_G_depth_.Raw();
+    params->PreviousNormalTexture = view->persistent_data_->g_buffer_data_->prev_G_normal_.Raw();
+    params->PreviousShadedSurfaceRadiance = view->persistent_data_->prev_shaded_surface_radiance_.Raw();
+    params->EnvironmentMap = GetSceneEnvironmentMap(view->scene_, view, builder);
+
+    auto & batch = data.ray_batch;
+    params->RWReflectionRayCount = batch.count.Raw();
+    params->RWReflectionRayDirectionBuffer = batch.direction.Raw();
+    params->RWReflectionRayStateBuffer = batch.state.Raw();
+    params->RWReflectionRayOriginBuffer = batch.origin.Raw();
+    params->RWReflectionRayOriginPixelBuffer = batch.origin_screen_coords.Raw();
+    params->RWReflectionRayWeightBuffer = data.weight_buffer.Raw();
+    params->RWReflectionRayLobeBuffer = data.lobe_buffer.Raw();
+    params->RWReflectionRayResultBuffer = batch.result.Raw();
+    params->RWReflectionRayRadianceBuffer = batch.radiance.Raw();
+    params->RWReflectionHitShadingPointAllocator = batch.scratch->hit_shading_point_allocator.Raw();
+    params->RWReflectionHitShadingPointListBuffer = batch.scratch->hit_shading_point_list.Raw();
+    params->RWReflectionRayIndexTexture = data.ray_index_texture.Raw();
+    params->RWSpecularRayInfoTexture = data.ray_info.Raw();
+    params->RWSpecularRadianceTexture = data.radiance.Raw();
+    params->PointEdgeSampler = RHI::Get().GetGlobalSamplers().point_edge;
+    params->LinearWrapSampler = RHI::Get().GetGlobalSamplers().linear_wrap;
+}
+
+void Renderer::Render_UpdateSpecularIndirectLighting(RendererView * view, RenderGraphBuilder & builder) {
+    RDGSectionGuard section(builder, "Render_UpdateSpecularIndirectLighting");
+    auto data = view->specular_indirect_lighting_.Raw();
+    if (!CVar_EnableSpecularIndirectLighting.Get()) return;
+    auto & lib = RDGShaderLibrary::Get();
+
+    // At most one reflection ray per pixel.
+    const uint32_t num_pixels = view->film_width_ * view->film_height_;
+    AllocateReflectionRayBatch(builder, view, *data);
+    auto & batch = data->ray_batch;
 
     auto params = builder.Allocate<SpecularIndirectLightingParams>();
-    {
-        params->View = view->view_common_params_;
-        auto UB = builder.Allocate<SpecularIndirectLightingUB>();
-        {
-            float trace_max_roughness = glm::clamp(CVar_TraceMaxRoughness.Get(), 0.0f, 1.0f);
-            UB->TraceMaxRoughness = trace_max_roughness;
-            UB->ProbeMinRoughness = glm::max(glm::clamp(CVar_ProbeMinRoughness.Get(), 0.0f, 1.0f), trace_max_roughness);
-            UB->RadianceClamp = glm::max(CVar_RadianceClamp.Get(), 0.0f);
-            UB->EnvironmentMapLODBias = CVar_EnvironmentMapLODBias.Get();
-
-            auto environment_map = GetSceneEnvironmentMap(view->scene_, view, builder);
-            uint32_t environment_map_mip_levels = GetSceneEnvironmentMapMipLevels(view->scene_, view);
-            UB->EnvironmentMapResolution = environment_map ? float(environment_map->GetDesc().dimensions.width) : 1.0f;
-            UB->EnvironmentMapMaxLOD = float(std::max(environment_map_mip_levels, 1u) - 1u);
-            glm::vec3 environment_light_multiplier = glm::max(glm::vec3(0.f), CVar_EnvironmentLightMultiplier.Get());
-            UB->EnvironmentMapMultiplierR = environment_light_multiplier.x;
-            UB->EnvironmentMapMultiplierG = environment_light_multiplier.y;
-            UB->EnvironmentMapMultiplierB = environment_light_multiplier.z;
-
-            UB->FrameIndex = view->persistent_data_->frame_index_;
-            UB->ResetHistory = view->persistent_data_->prev_shaded_surface_radiance_ ? 0 : 1;
-            UB->Padding0 = 0;
-
-            auto probe_atlas = GetScreenProbeAtlas(view);
-            UB->ProbeTileDimensions = probe_atlas.tile_dimensions;
-            UB->ProbeHeaderTileDimension = probe_atlas.header_tile_dimension;
-            UB->ProbeHeaderMipLevelCount = probe_atlas.header_mip_level_count;
-            UB->ProbeReprojectionSearchSize = probe_atlas.reprojection_search_size;
-            UB->Padding1 = 0;
-        }
-        params->UB = UB;
-        {
-            auto HashGrid_UB = builder.Allocate<HashGridWorldCacheUB>();
-            FillUniformBufferForHashGridCache(view, HashGrid_UB);
-            params->HashGrids_UB = HashGrid_UB;
-        }
-        // G-buffer
-        params->G_Depth = view->g_buffer_->G_depth_.Raw();
-        params->G_Normal = view->g_buffer_->G_normal_.Raw();
-        params->G_GeometryNormal = view->g_buffer_->G_geometry_normal_.Raw();
-        params->G_RenderPosition = view->g_buffer_->G_render_position_.Raw();
-        params->G_Albedo = view->g_buffer_->G_albedo_.Raw();
-        params->G_MetallicRoughness = view->g_buffer_->G_metallic_roughness_.Raw();
-        // Previous frame
-        params->PreviousDepthTexture = view->persistent_data_->g_buffer_data_->prev_G_depth_.Raw();
-        params->PreviousNormalTexture = view->persistent_data_->g_buffer_data_->prev_G_normal_.Raw();
-        params->PreviousShadedSurfaceRadiance = view->persistent_data_->prev_shaded_surface_radiance_.Raw();
-        params->EnvironmentMap = GetSceneEnvironmentMap(view->scene_, view, builder);
-        // Screen probes
-        params->ScreenProbeFilteredRadianceDepthTexture = GetScreenProbeAtlas(view).radiance_depth_atlas;
-        params->TileScreenProbeHeaderTexture = GetScreenProbeAtlas(view).probe_headers;
-        // Reflection rays
-        params->RWReflectionRayCount = batch.count.Raw();
-        params->RWReflectionRayDirectionBuffer = batch.direction.Raw();
-        params->RWReflectionRayStateBuffer = batch.state.Raw();
-        params->RWReflectionRayOriginBuffer = batch.origin.Raw();
-        params->RWReflectionRayOriginPixelBuffer = batch.origin_screen_coords.Raw();
-        params->RWReflectionRayWeightBuffer = data->weight_buffer.Raw();
-        params->RWReflectionRayLobeBuffer = data->lobe_buffer.Raw();
-        params->RWReflectionRayResultBuffer = batch.result.Raw();
-        params->RWReflectionRayRadianceBuffer = batch.radiance.Raw();
-        params->RWReflectionHitShadingPointAllocator = batch.scratch->hit_shading_point_allocator.Raw();
-        params->RWReflectionHitShadingPointListBuffer = batch.scratch->hit_shading_point_list.Raw();
-        params->RWReflectionRayIndexTexture = data->ray_index_texture.Raw();
-        // Results
-        params->RWSpecularRayInfoTexture = data->ray_info.Raw();
-        params->RWSpecularRadianceTexture = data->radiance.Raw();
-        // Samplers
-        params->PointEdgeSampler = RHI::Get().GetGlobalSamplers().point_edge;
-        params->LinearWrapSampler = RHI::Get().GetGlobalSamplers().linear_wrap;
-    }
+    FillSharedReflectionParams(builder, view, *data, params);
+    params->G_Depth = view->g_buffer_->G_depth_.Raw();
+    params->G_Normal = view->g_buffer_->G_normal_.Raw();
+    params->G_GeometryNormal = view->g_buffer_->G_geometry_normal_.Raw();
+    params->G_RenderPosition = view->g_buffer_->G_render_position_.Raw();
+    params->G_Albedo = view->g_buffer_->G_albedo_.Raw();
+    params->G_MetallicRoughness = view->g_buffer_->G_metallic_roughness_.Raw();
+    params->LiquidLayer = nullptr;
+    params->LiquidFaceNormal = nullptr;
+    params->LiquidShadingNormal = nullptr;
+    params->ScreenProbeFilteredRadianceDepthTexture = GetScreenProbeAtlas(view).radiance_depth_atlas;
+    params->TileScreenProbeHeaderTexture = GetScreenProbeAtlas(view).probe_headers;
     data->shader_params = params;
 
     uint32_t wave_size = RHI::Get().GetDeviceProperties().wave_size;
@@ -371,6 +429,91 @@ void Renderer::Render_FinishSpecularIndirectLighting(RendererView * view, Render
     auto shader = lib.GetShader<ComposeSpecularIndirectShader>();
     Helpers::AddComputePass<ComposeSpecularIndirectShader>(
         builder, shader, params,
+        DivideAndRoundUp(view->film_width_, SpecularIndirectLightingShader::kTileSize),
+        DivideAndRoundUp(view->film_height_, SpecularIndirectLightingShader::kTileSize)
+    );
+}
+
+void Renderer::Render_UpdateLiquidReflection(RendererView * view, RenderGraphBuilder & builder) {
+    RDGSectionGuard section(builder, "Render_UpdateLiquidReflection");
+    auto data = view->liquid_reflection_.Raw();
+    if (!IsLiquidReflectionEnabled()) return;
+    auto & lib = RDGShaderLibrary::Get();
+
+    // A liquid pixel reflects along one mirror direction. There is no BSDF
+    // sample, roughness blend or screen-probe term in this path.
+    const uint32_t num_pixels = view->film_width_ * view->film_height_;
+    AllocateReflectionRayBatch(builder, view, *data);
+    auto & batch = data->ray_batch;
+    auto params = builder.Allocate<SpecularIndirectLightingParams>();
+    FillSharedReflectionParams(builder, view, *data, params);
+    auto & g_buffer = *view->g_buffer_;
+    params->G_Depth = g_buffer.L_depth_.Raw();
+    params->G_Normal = nullptr;
+    params->G_GeometryNormal = nullptr;
+    params->G_RenderPosition = nullptr;
+    params->G_Albedo = nullptr;
+    params->G_MetallicRoughness = nullptr;
+    params->ScreenProbeFilteredRadianceDepthTexture = nullptr;
+    params->TileScreenProbeHeaderTexture = nullptr;
+    params->LiquidLayer = g_buffer.L_layer_.Raw();
+    params->LiquidFaceNormal = g_buffer.L_normal_.Raw();
+    params->LiquidShadingNormal = g_buffer.L_shading_normal_.Raw();
+    data->shader_params = params;
+
+    const uint32_t wave_size = RHI::Get().GetDeviceProperties().wave_size;
+    Helpers::Clear(builder, batch.count.Raw());
+    {
+        auto shader = lib.GetShader<GenerateLiquidReflectionRaysShader>();
+        Helpers::AddComputePass<GenerateLiquidReflectionRaysShader>(
+            builder, shader, params,
+            DivideAndRoundUp(view->film_width_, SpecularIndirectLightingShader::kTileSize),
+            DivideAndRoundUp(view->film_height_, SpecularIndirectLightingShader::kTileSize)
+        );
+    }
+
+    Render_HardwareVisibilityRayTracing(
+        view, builder,
+        batch.count.Raw(),
+        nullptr,
+        batch.direction.Raw(),
+        batch.state.Raw(),
+        nullptr,
+        batch.origin.Raw(),
+        nullptr,
+        batch.result.Raw(),
+        view->persistent_data_->frame_index_ * 718 + 157,
+        VisibilityTraceType::kCoarseWithExactVolumeScattering,
+        true
+    );
+
+    // The three resolve layers are identical to glossy reflections. The
+    // liquid lobe is a zero-roughness mirror, so a miss samples environment
+    // mip 0 and a hit uses the same shaded-surface history and direct lighting.
+    {
+        auto cmd = Helpers::SpawnDispatchIndirectCommand1D(builder, batch.count.Raw(), num_pixels, wave_size);
+        auto shader = lib.GetShader<ResolveReflectionHitsFromScreenHistoryShader>();
+        Helpers::AddComputeIndirectPass<ResolveReflectionHitsFromScreenHistoryShader>(
+            builder, shader, params, cmd.Raw()
+        );
+    }
+    Render_ShadeSecondaryHitsWithDirectLighting(view, builder, batch);
+}
+
+void Renderer::Render_FinishLiquidReflection(RendererView * view, RenderGraphBuilder & builder) {
+    RDGSectionGuard section(builder, "Render_FinishLiquidReflection");
+    auto data = view->liquid_reflection_.Raw();
+    if (!IsLiquidReflectionEnabled()) {
+        Helpers::Clear(builder, data->radiance.Raw());
+        Helpers::Clear(builder, data->ray_info.Raw());
+        return;
+    }
+    Render_ResolveSecondaryHitsFromWorldCache(view, builder, data->ray_batch);
+
+    auto & lib = RDGShaderLibrary::Get();
+    auto shader = lib.GetShader<ComposeLiquidReflectionShader>();
+    Helpers::AddComputePass<ComposeLiquidReflectionShader>(
+        builder, shader, data->shader_params,
         DivideAndRoundUp(view->film_width_, SpecularIndirectLightingShader::kTileSize),
         DivideAndRoundUp(view->film_height_, SpecularIndirectLightingShader::kTileSize)
     );

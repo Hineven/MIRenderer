@@ -16,6 +16,11 @@ bool IsSpecularIndirectLightingEnabled ();
 // Whether the specular lighting history (denoiser) has to be rebuilt from scratch
 bool IsSpecularIndirectLightingHistoryResetRequested();
 
+// Perfect-mirror reflections of the shared liquid layer. The strength folds
+// the enable switch into the Fresnel multiplier used by liquid shading.
+bool IsLiquidReflectionEnabled();
+float GetLiquidReflectionStrength();
+
 struct SpecularIndirectLightingData : public RefCounted<> {
     // Outgoing specular radiance of the reflection sampled this frame (rgb). Noisy: one sample
     // per pixel and frame until denoised. A = weight of the traced part in the result.

@@ -291,6 +291,9 @@ void Renderer::Render_DrawSunShadow(RendererView * view, RenderGraphBuilder & bu
     for (const auto & output : ctx.sun_shadow.batches) {
         const auto * batch = draw_registry_.GetBatch(output.batch_id);
         if (!batch || !batch->active || batch->retired) continue;
+        // The translucent and the liquid GigaVoxel groups cast no shadow.
+        if (batch->source_type != DrawSourceType::kStaticMesh
+            && batch->pipeline_key >= kGigaVoxelBinaryDrawGroupCount) continue;
         const uint32_t command_capacity = static_cast<uint32_t>(batch->range_cull_data.size());
         auto * vertex_buffer = batch->vertex_buffer.Raw();
         auto * index_buffer = batch->index_buffer.Raw();

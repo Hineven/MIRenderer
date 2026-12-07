@@ -100,7 +100,7 @@ constexpr float kPickReach = 5.0f;
 
 // The blocks the wheel steps through, in order; the first one is in hand at
 // startup. A block joins the hand by its registry name here.
-constexpr const char* kHandBlockNames[] = {"grass", "oak_fence"};
+constexpr const char* kHandBlockNames[] = {"grass", "oak_fence", "glass"};
 
 class MacroMCSuspendedDisplayShader : public RDGShader {
     DECLARE_SHADER()
@@ -154,7 +154,7 @@ int ResolveFrameRateHz(GLFWwindow* window) {
     return 60;
 }
 
-// Spawn pose for the bring-up player: above sea level (500m) so the fly camera
+// Spawn pose for the bring-up player: above sea level (512m) so the fly camera
 // never starts underwater while the macro terrain is still generating. The
 // terrain-aware spawn replaces it in S0 once the macro data is published.
 constexpr glm::dvec3 kInitialPlayerPosition {0.0, 600.0, 0.0};
@@ -1453,7 +1453,20 @@ bool MacroMCApp::RenderFrame() {
             return name == "color";
         });
         if (wants_color) {
-            if (auto* radiance = exports->GetTexture("radiance")) {
+            // The frame as the output draws it: resolved by the temporal
+            // anti-aliasing and with the liquid layer composited. Without it
+            // (a frame of another final output type) the binary radiance alone
+            // is resolved here.
+            RDGTexture * frame = exports->GetTexture("frame_radiance");
+            PostProcessingFlags flags = PostProcessingFlagBits::eNone;
+            if (!frame) {
+                frame = exports->GetTexture("radiance");
+                if (auto* taa = CVarRegistry::GetInstance().GetCVar<bool>("r.postprocessing.enable_taa");
+                    taa && taa->Get()) {
+                    flags = flags | PostProcessingFlagBits::eEnableTAA;
+                }
+            }
+            if (frame) {
                 tonemapped_color_export_ = builder.CreateTexture2D(
                     view_->film_width_, view_->film_height_, PixelFormatType::kB8G8R8A8_SRGB,
                     RHITextureUsageFlagBits::kRenderTarget | RHITextureUsageFlagBits::kShaderResource
@@ -1461,14 +1474,9 @@ bool MacroMCApp::RenderFrame() {
                 );
                 tonemapped_color_export_->SetName("MacroMCTonemappedColorExport");
                 tonemapped_color_export_->SetExport();
-                PostProcessingFlags flags = PostProcessingFlagBits::eNone;
-                if (auto* taa = CVarRegistry::GetInstance().GetCVar<bool>("r.postprocessing.enable_taa");
-                    taa && taa->Get()) {
-                    flags = flags | PostProcessingFlagBits::eEnableTAA;
-                }
                 auto& renderer = Renderer::Get();
                 renderer.DrawTextureToOutput(
-                    view_.get(), builder, radiance, Renderer::DrawToOutputMappingType::eRadianceToSRGB,
+                    view_.get(), builder, frame, Renderer::DrawToOutputMappingType::eRadianceToSRGB,
                     flags, tonemapped_color_export_.Raw(), RHILoadOpType::kClear
                 );
                 renderer.DrawTextureToOutput(

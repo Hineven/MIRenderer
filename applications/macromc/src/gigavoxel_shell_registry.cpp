@@ -87,7 +87,7 @@ void GigaVoxelShellRegistry::HandleCommand(UpdateSubchunkMeshCmd & cmd) {
     auto it = shells_.find(cmd.shell);
     if (it == shells_.end()) return;
     const auto result = it->second->GetGigaVoxel()->UpdateSubchunk_Async(
-        EncodeGigaVoxelChunkId(cmd.coord), cmd.subchunk_index, cmd.opaque,
+        EncodeGigaVoxelChunkId(cmd.coord), cmd.subchunk_index, cmd.opaque, cmd.triangle_groups,
         std::move(cmd.vertices), std::move(cmd.indices),
         std::move(cmd.triangle_materials));
     if (result != mi::GigaVoxelUpdateResult::kSuccess) {

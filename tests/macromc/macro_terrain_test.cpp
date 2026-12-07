@@ -110,7 +110,9 @@ TEST(MacroTerrainWorldgen, ProvisionalNodeSamplesItsOwnRegion) {
                         static_cast<float>(horizontal.z * static_cast<int>(kChunkSizeZ))
                             + (static_cast<float>(lz) + 0.5f) * static_cast<float>(scale));
                     // The column model of ResolveColumnStrata: solid up to the
-                    // height, water up to the water level.
+                    // height, and water in the cells whose midpoint lies below
+                    // the water surface. A cell of `scale` blocks covers
+                    // [y0, y0 + scale).
                     const int64_t top = static_cast<int64_t>(kWorldHeightY) - 1;
                     const int64_t height = std::clamp(
                         static_cast<int64_t>(std::lround(sample.height)), int64_t {0}, top);
@@ -122,7 +124,7 @@ TEST(MacroTerrainWorldgen, ProvisionalNodeSamplesItsOwnRegion) {
                     int32_t actual = -1;
                     for (uint32_t ly = 0; ly < kChunkSizeY; ++ly) {
                         const int64_t y0 = origin_y + static_cast<int64_t>(ly) * scale;
-                        const float y_mid = static_cast<float>(y0) + static_cast<float>(scale - 1) * 0.5f;
+                        const float y_mid = static_cast<float>(y0) + static_cast<float>(scale) * 0.5f;
                         if (y0 <= height || y_mid <= static_cast<float>(water)) {
                             expected = static_cast<int32_t>(ly);
                         }

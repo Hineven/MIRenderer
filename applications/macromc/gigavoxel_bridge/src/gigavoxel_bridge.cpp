@@ -67,6 +67,7 @@ constexpr std::array<NamedTileColor, MACROMC_REGISTRY_NAMESPACE::AtlasTiles::kBu
         {MACROMC_REGISTRY_NAMESPACE::AtlasTiles::kOakLog, {109, 85, 50, 255}},
         {MACROMC_REGISTRY_NAMESPACE::AtlasTiles::kOakLogTop, {151, 121, 73, 255}},
         {MACROMC_REGISTRY_NAMESPACE::AtlasTiles::kOakLeaves, {67, 95, 26, 255}},
+        {MACROMC_REGISTRY_NAMESPACE::AtlasTiles::kGlass, {190, 215, 225, 255}},
     }};
 
 constexpr Color kDefaultTileColor {128, 128, 128, 255};
@@ -99,7 +100,15 @@ FlattenedChunkMesh FlattenChunkMesh(
         if (sub.IsEmpty()) continue;
         out.subchunk_vertex_offsets.push_back(static_cast<uint32_t>(out.vertices.size()));
         out.subchunk_index_offsets.push_back(static_cast<uint32_t>(out.indices.size()));
-        out.subchunk_metadata.emplace_back(static_cast<uint32_t>(subchunk_index), sub.opaque);
+        mi::GigaVoxelSubchunkMetadata metadata {static_cast<uint32_t>(subchunk_index), sub.opaque};
+        // The triangles of a mesh are stored by block class, in BlockClass
+        // order. The renderer splits them into its draw groups: the opaque and
+        // the masked triangles go into the depth buffer, the others follow.
+        metadata.triangle_groups = {
+            sub.GetTriangleCount(BlockClass::kMaskedSolid),
+            sub.GetTriangleCount(BlockClass::kTranslucentSolid),
+            sub.GetTriangleCount(BlockClass::kLiquid)};
+        out.subchunk_metadata.push_back(metadata);
         for (const auto & v : sub.vertices) out.vertices.push_back(ToGigaVoxelVertex(v));
         for (auto index : sub.indices) out.indices.push_back(index);
         assert(sub.triangle_materials.size() == sub.indices.size() / 3
@@ -125,6 +134,12 @@ FlattenedChunkMesh FlattenLFCMesh(
     FlattenedChunkMesh out = FlattenChunkMesh(result);
     for (auto & material : out.triangle_materials) {
         material = GetTileRepresentativeDirectColor(material);
+    }
+    // An LFC node draws and traces every block as an opaque one. A node that
+    // the mesher grouped by block class is declared opaque whole.
+    for (auto & metadata : out.subchunk_metadata) {
+        metadata.opaque = true;
+        metadata.triangle_groups = {};
     }
     return out;
 }
@@ -193,6 +208,12 @@ constexpr uint32_t kGrassTint = 0x91BD59u;
 // oak_leaves is grayscale with an alpha mask and gets multiplied by this color
 // at bake time.
 constexpr uint32_t kFoliageTint = 0x77AB2Fu;
+
+// Vanilla plains biome water color (the water color of the biome, sRGB 0x3F76E4).
+// water_still is grayscale with a per-texel alpha; its RGB gets multiplied by
+// this color at bake time and the alpha is kept: the liquid layer composites
+// the tile by it.
+constexpr uint32_t kWaterTint = 0x3F76E4u;
 
 // Resource-relative directory of the extracted vanilla block PNGs. Resolved
 // against Infra's resource directory: the source tree via MI_PROJECT_ROOT in
@@ -429,6 +450,9 @@ mi::TRef<mi::Texture> BuildBlockAtlas() {
     bake_direct(reg::AtlasTiles::kOakLogTop, "oak_log_top.png");
     // The oak fence is made of planks.
     bake_direct(reg::AtlasTiles::kOakPlanks, "oak_planks.png");
+    // Glass: the per-texel alpha is kept, and the masked raster pass and the
+    // RT any-hit shaders cut the texels below the alpha threshold.
+    bake_direct(reg::AtlasTiles::kGlass, "glass.png");
 
     // Oak leaves: grayscale cutout texture with the plains foliage tint. The
     // per-texel alpha is kept; the VC raster pass and the RT any-hit shaders
@@ -476,13 +500,15 @@ mi::TRef<mi::Texture> BuildBlockAtlas() {
     }
 
     // Water: an animated vertical strip (16x(16*N)); bake frame 0 (the top
-    // 16x16 rows). The PNG carries per-texel alpha which is preserved as-is —
-    // transparency handling stays with the existing water block path.
+    // 16x16 rows), tinted. The PNG carries a per-texel alpha which is
+    // preserved as-is: it is the coverage of the liquid layer.
     if (auto water = LoadBlockPNG("water_still.png");
         water && water->width == kAtlasTileTexelSize
         && water->height >= kAtlasTileTexelSize
         && water->height % kAtlasTileTexelSize == 0) {
-        blit_tile(reg::AtlasTiles::kWater, CropTopRows(*water, kAtlasTileTexelSize));
+        RGBAImage frame = CropTopRows(*water, kAtlasTileTexelSize);
+        TintImage(frame, kWaterTint);
+        blit_tile(reg::AtlasTiles::kWater, frame);
     } else {
         if (water) {
             MI_WARN("MacroMC atlas: water_still.png is {}x{}, expected 16x(16*N).",

@@ -117,9 +117,23 @@ const std::vector<mi::AppZmqExportBinding>& GetMacroMCFrameExportBindings() {
     static const std::vector<mi::AppZmqExportBinding> bindings = {
         {"backbuffer", "backbuffer", nullptr, PixelFormatType::kUnknown, false},
         {"radiance", "radiance", nullptr, PixelFormatType::kUnknown, false},
+        // The frame after the temporal anti-aliasing and the composition of the liquid layer.
+        {"frame_radiance", "frame_radiance", nullptr, PixelFormatType::kUnknown, false},
         {"color", "tonemapped_color", "radiance", PixelFormatType::kB8G8R8A8_SRGB, true},
         {"overlay", "overlay", nullptr, PixelFormatType::kUnknown, false},
         {"depth", "depth", nullptr, PixelFormatType::kUnknown, false},
+        // The liquid layer and the textures it is shaded, resolved and composited with.
+        {"liquid_depth", "liquid_depth", nullptr, PixelFormatType::kUnknown, false},
+        {"liquid_motion_vector", "liquid_motion_vector", nullptr, PixelFormatType::kUnknown, false},
+        {"liquid_layer", "liquid_layer", nullptr, PixelFormatType::kUnknown, false},
+        {"liquid_normal", "liquid_normal", nullptr, PixelFormatType::kUnknown, false},
+        {"liquid_shading_normal", "liquid_shading_normal", nullptr, PixelFormatType::kUnknown, false},
+        {"liquid_reflection_raw", "liquid_reflection_raw", nullptr, PixelFormatType::kUnknown, false},
+        {"liquid_reflection_ray_info", "liquid_reflection_ray_info", nullptr, PixelFormatType::kUnknown, false},
+        {"liquid_reflection", "liquid_reflection", nullptr, PixelFormatType::kUnknown, false},
+        {"liquid_shaded", "liquid_shaded", nullptr, PixelFormatType::kUnknown, false},
+        {"liquid_taa_layer", "liquid_taa_layer", nullptr, PixelFormatType::kUnknown, false},
+        {"liquid_radiance", "liquid_radiance", nullptr, PixelFormatType::kUnknown, false},
         {"transmittance", "transmittance", nullptr, PixelFormatType::kUnknown, false},
         {"visibility", "visibility", nullptr, PixelFormatType::kUnknown, false},
         {"normal", "normal", nullptr, PixelFormatType::kUnknown, false},

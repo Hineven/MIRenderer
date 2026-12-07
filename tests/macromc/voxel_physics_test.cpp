@@ -163,6 +163,22 @@ TEST_F(VoxelPhysicsTest, LeavesAreHitByTheDefaultClasses) {
     EXPECT_NEAR(hit.distance, 3.5f, kDistanceTolerance);
 }
 
+// Glass blocks movement like leaves: the default classes reach it, in the
+// masked class.
+TEST_F(VoxelPhysicsTest, GlassIsHitByTheDefaultClasses) {
+    const ChunkCoord coord {3, 0, -1};
+    auto chunk = mi::Create<ChunkData>(coord);
+    chunk->SetBlock(5, 4, 5, BuiltinBlocks::kGlassId);
+    world_->SetChunkMesh(coord, MeshChunk(coord, *chunk));
+    VoxelPickHit hit;
+    ASSERT_TRUE(Cast(WorldOrigin(coord) + glm::dvec3(5.5, 10.0, 5.5), glm::vec3(0, -1, 0), 20.0f,
+                     kSolidBlockClassMask, &hit));
+    EXPECT_EQ(hit.block, WorldBlock(coord, 5, 4, 5));
+    EXPECT_EQ(hit.normal, glm::ivec3(0, 1, 0));
+    EXPECT_EQ(hit.block_class, BlockClass::kMaskedSolid);
+    EXPECT_NEAR(hit.distance, 5.0f, kDistanceTolerance);
+}
+
 // Water does not block movement. The default classes pass through the pool
 // and land on the floor under it; a query naming the liquid class stops on
 // the water surface, and one naming both takes the nearer of the two.
@@ -178,17 +194,22 @@ TEST_F(VoxelPhysicsTest, WaterIsReachedOnlyByAQueryThatNamesIt) {
     EXPECT_EQ(floor.block_class, BlockClass::kOpaque);
     EXPECT_NEAR(floor.distance, 5.5f, kDistanceTolerance);
 
+    // The top block of the pool is a surface cell: its top lies at 8/9 of the block.
+    const float surface_height = GetGlobalBlockRegistry()
+        .GetDefinition(BuiltinBlocks::kWaterId)->liquid_surface_height;
+    const float distance_to_surface = 6.5f - (2.0f + surface_height);
+
     VoxelPickHit surface;
     ASSERT_TRUE(Cast(origin, down, 10.0f, kLiquidOnly, &surface));
     EXPECT_EQ(surface.block, WorldBlock(coord, 11, 2, 11));
     EXPECT_EQ(surface.normal, glm::ivec3(0, 1, 0));
     EXPECT_EQ(surface.block_class, BlockClass::kLiquid);
-    EXPECT_NEAR(surface.distance, 3.5f, kDistanceTolerance);
+    EXPECT_NEAR(surface.distance, distance_to_surface, kDistanceTolerance);
 
     VoxelPickHit nearest;
     ASSERT_TRUE(Cast(origin, down, 10.0f, kEverything, &nearest));
     EXPECT_EQ(nearest.block, WorldBlock(coord, 11, 2, 11));
-    EXPECT_NEAR(nearest.distance, 3.5f, kDistanceTolerance);
+    EXPECT_NEAR(nearest.distance, distance_to_surface, kDistanceTolerance);
 
     EXPECT_FALSE(Cast(origin, down, 10.0f, 0));
     // Where there is no water, the liquid class has nothing to hit.

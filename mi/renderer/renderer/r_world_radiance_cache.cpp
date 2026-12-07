@@ -211,6 +211,10 @@ void RendererView::CreateSharedResources(RenderGraphBuilder & builder, bool shou
     diffuse_indirect_lighting_.Recreate()->Allocate(builder, this);
     specular_indirect_lighting_.Recreate()->Allocate(builder, this);
     specular_denoiser_.Recreate()->Allocate(builder, this);
+    liquid_reflection_.Recreate()->Allocate(builder, this);
+    liquid_reflection_->radiance->SetName("LiquidReflectionRadiance");
+    liquid_reflection_->ray_info->SetName("LiquidReflectionRayInfo");
+    liquid_reflection_denoiser_.Recreate()->Allocate(builder, this);
     // volume_gird_indirect_lighting_.Recreate()->Allocate(builder, this);
     denoiser_.Recreate()->Allocate(builder, this);
 }

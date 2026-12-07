@@ -334,3 +334,12 @@ void SpecularAtrousBlur (uint2 DispatchID : SV_DispatchThreadID)
     }
     RWBlurOutputTexture[DispatchID] = SumValue / SumWeight;
 }
+
+// Pass-through used while the liquid reflection trace is validated on its own.
+[numthreads(TILE_SIZE, TILE_SIZE, 1)]
+void LiquidReflectionDenoise (uint2 DispatchID : SV_DispatchThreadID)
+{
+    CameraParameters C = GetActiveCamera();
+    if(IsOutOfFilm(DispatchID)) return;
+    RWBlurOutputTexture[DispatchID] = InRadianceTexture.Load(uint3(DispatchID, 0));
+}

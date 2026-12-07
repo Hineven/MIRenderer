@@ -121,7 +121,8 @@ private:
     // by all vertical cells covering that column.
     struct ColumnStrata {
         int height = 0;        // top solid block y (clamped to world bounds)
-        int water_level = 0;   // top water block y, 0 = dry
+        int water_level = 0;   // height of the water surface: the blocks below
+                               // it and above the ground are water. 0 = dry
         int soil_line = 0;     // first soil block y (height - soil_depth)
         MACROMC_REGISTRY_NAMESPACE::BlockId stone = 0;
         MACROMC_REGISTRY_NAMESPACE::BlockId soil = 0;

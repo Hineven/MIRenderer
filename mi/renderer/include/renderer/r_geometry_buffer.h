@@ -42,6 +42,37 @@ struct GeometryBufferData : public RefCounted<> {
     // Transmittance for visible volume primitives in front of solid meshes
     TRef<RDGTexture> G_transmittance_;
 
+    // The liquid layer of the frame (water and the other liquids). These are
+    // renderer-owned targets shared by every renderable. Render_PrepareLiquidLayer
+    // initializes them after the binary G-buffer; each renderable's liquid
+    // raster pass then loads them and writes its own surfaces. The layer is
+    // shaded after the lighting of the binary layer and takes no part in it.
+    //
+    // The depth of the binary layer, then the liquid surface tested against
+    // it. Reversed-Z D32.
+    TRef<RDGTexture> L_depth_;
+    // Motion vectors of the liquid surface; those of the binary layer where
+    // no liquid was drawn. NDC delta (current - prev), without the jitter.
+    TRef<RDGTexture> L_motion_vector_;
+    // The liquid of the pixel as the raster pass writes it: rgb is the color
+    // of its texel times its coverage, alpha the coverage. Its alpha tells
+    // which pixels hold liquid.
+    TRef<RDGTexture> L_layer_;
+    // The normal of the face of the liquid surface in the render space, xyz
+    // mapped to 0..1. Cleared where no liquid was drawn.
+    TRef<RDGTexture> L_normal_;
+    // The wave normal resolved once for reflection and refraction, xyz in the
+    // render space. Alpha is the liquid coverage. Cleared where there is none.
+    TRef<RDGTexture> L_shading_normal_;
+    // The liquid of the pixel after its shading (LiquidShading.hlsl): the
+    // radiance of the liquid alone, alpha 1 where there is liquid. The layer
+    // goes over the radiance behind it as L.rgb + (1 - L.a) * B.
+    TRef<RDGTexture> L_shaded_;
+    // L_shaded_ after temporal accumulation.
+    TRef<RDGTexture> L_taa_layer_;
+    // The liquid layer over the radiance behind it.
+    TRef<RDGTexture> L_radiance_;
+
     GeometryBufferData();
     ~GeometryBufferData() override;
     void Allocate(

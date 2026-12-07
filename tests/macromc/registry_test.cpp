@@ -95,12 +95,14 @@ TEST_F(BlockRegistryTest, SandstoneTopSideBottomMapping) {
     EXPECT_EQ(def->GetFaceTexture(BlockFace::kNegZ), AtlasTiles::kSandstoneSide);
 
     // Appended ids keep the legacy slots stable and grow the builtin count
-    // (the oak log and leaves tiles took 13 to 15, oak planks took 16).
+    // (the oak log and leaves tiles took 13 to 15, oak planks took 16, glass
+    // took 17).
     EXPECT_EQ(AtlasTiles::kSandstone, 9);
     EXPECT_EQ(AtlasTiles::kSandstoneTop, 10);
     EXPECT_EQ(AtlasTiles::kSandstoneSide, 11);
     EXPECT_EQ(AtlasTiles::kSandstoneBottom, 12);
-    EXPECT_EQ(AtlasTiles::kBuiltinTileCount, 17);
+    EXPECT_EQ(AtlasTiles::kGlass, 17);
+    EXPECT_EQ(AtlasTiles::kBuiltinTileCount, 18);
 }
 
 // A log picks its tile by the axis in its state: end grain on the two faces
@@ -121,8 +123,8 @@ TEST_F(BlockRegistryTest, LogTexturesFollowTheAxisOfTheState) {
 }
 
 // Leaves carry an alpha mask and merge with leaves. Their faces hide no face
-// of another block in front of them, and they are not opaque. Water shows a
-// face on both sides of the boundary between two water blocks.
+// of another block in front of them, and they are not opaque. Water carries
+// no alpha mask, merges with water, and its top cell is 8/9 of a block tall.
 TEST_F(BlockRegistryTest, LeavesAreAMergeableAlphaMaskThatHidesNoFace) {
     auto& reg = GetGlobalBlockRegistry();
     const auto* leaves = reg.GetDefinition(BuiltinBlocks::kOakLeavesId);
@@ -137,21 +139,56 @@ TEST_F(BlockRegistryTest, LeavesAreAMergeableAlphaMaskThatHidesNoFace) {
     const auto* water = reg.GetDefinition(BuiltinBlocks::kWaterId);
     ASSERT_NE(water, nullptr);
     EXPECT_FALSE(water->alpha_mask);
-    EXPECT_FALSE(water->mergeable);
+    EXPECT_TRUE(water->mergeable);
+    // The top cell of a body of water is as tall as a vanilla source block.
+    EXPECT_FLOAT_EQ(water->liquid_surface_height, 8.0f / 9.0f);
 }
 
 // Stone is the opaque class, leaves the masked solid one and water the liquid
-// one. The first two block movement, so a default ray query tests them; water
-// does not.
+// one. Opaque, masked and translucent solid block movement, so a default ray
+// query tests them; water does not. The two classes that are resolved by the
+// depth buffer come first, as one contiguous range.
 TEST_F(BlockRegistryTest, BuiltinBlocksDeclareTheirClass) {
     auto& reg = GetGlobalBlockRegistry();
     EXPECT_EQ(reg.GetDefinition(BuiltinBlocks::kStoneId)->block_class, BlockClass::kOpaque);
     EXPECT_EQ(reg.GetDefinition(BuiltinBlocks::kOakLeavesId)->block_class, BlockClass::kMaskedSolid);
+    EXPECT_EQ(reg.GetDefinition(BuiltinBlocks::kGlassId)->block_class, BlockClass::kMaskedSolid);
     EXPECT_EQ(reg.GetDefinition(BuiltinBlocks::kWaterId)->block_class, BlockClass::kLiquid);
     EXPECT_TRUE(BlocksMovement(BlockClass::kOpaque));
     EXPECT_TRUE(BlocksMovement(BlockClass::kMaskedSolid));
+    EXPECT_TRUE(BlocksMovement(BlockClass::kTranslucentSolid));
     EXPECT_FALSE(BlocksMovement(BlockClass::kLiquid));
-    EXPECT_EQ(kSolidBlockClassMask, MakeBlockClassMask(BlockClass::kOpaque) | MakeBlockClassMask(BlockClass::kMaskedSolid));
+    EXPECT_EQ(kSolidBlockClassMask, MakeBlockClassMask(BlockClass::kOpaque)
+                                | MakeBlockClassMask(BlockClass::kMaskedSolid)
+                                | MakeBlockClassMask(BlockClass::kTranslucentSolid));
+    EXPECT_EQ(kSolidBlockClassMask, 0x7u);
+    EXPECT_EQ(kBinaryBlockClassCount, 2);
+    EXPECT_TRUE(IsBinaryBlockClass(BlockClass::kOpaque));
+    EXPECT_TRUE(IsBinaryBlockClass(BlockClass::kMaskedSolid));
+    EXPECT_FALSE(IsBinaryBlockClass(BlockClass::kTranslucentSolid));
+    EXPECT_FALSE(IsBinaryBlockClass(BlockClass::kLiquid));
+}
+
+// Glass is appended after the oak fence. It is a cutout like leaves: an alpha
+// mask, no solid face, and it merges with glass. It blocks movement and
+// dampens light by one step, like water.
+TEST_F(BlockRegistryTest, GlassIsAMaskedCutoutThatMergesWithGlass) {
+    auto& reg = GetGlobalBlockRegistry();
+    const auto* glass = reg.GetDefinition(BuiltinBlocks::kGlassId);
+    ASSERT_NE(glass, nullptr);
+    EXPECT_EQ(BuiltinBlocks::kGlassId, 12);
+    EXPECT_EQ(reg.GetBlockId(std::string("glass")), BuiltinBlocks::kGlassId);
+    EXPECT_EQ(glass->block_class, BlockClass::kMaskedSolid);
+    EXPECT_TRUE(glass->alpha_mask);
+    EXPECT_TRUE(glass->mergeable);
+    EXPECT_EQ(reg.GetLodOpacity(BuiltinBlocks::kGlassId), 1);
+    for (int face = 0; face < static_cast<int>(BlockFace::kCount); ++face) {
+        const auto block_face = static_cast<BlockFace>(face);
+        EXPECT_EQ(glass->GetFaceTexture(block_face), AtlasTiles::kGlass);
+        EXPECT_FALSE(glass->IsFaceSolid(block_face));
+        EXPECT_TRUE(glass->IsFaceRendered(block_face));
+        EXPECT_FALSE(reg.IsBlockOpaque(BuiltinBlocks::kGlassId, block_face));
+    }
 }
 
 // The oak fence is a block with a shape set. No face of its cell is solid, it

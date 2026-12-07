@@ -76,6 +76,8 @@ struct UpdateSubchunkMeshCmd {
     ChunkCoord coord {};
     uint32_t subchunk_index = 0;
     bool opaque = true;
+    // The triangles of the subchunk after the opaque ones, by class.
+    mi::GigaVoxelSubchunkTriangleGroups triangle_groups;
     std::vector<mi::GigaVoxelVertex> vertices;
     std::vector<uint32_t> indices;
     std::vector<uint32_t> triangle_materials;

@@ -252,10 +252,17 @@ BlockId MacroTerrainWorldgen::StrataBlockAt(const ColumnStrata& col,
     // air/water above the surface, then bedrock floor, surface cover, soil,
     // stone. Coarse cells additionally give the surface material to the one
     // cell containing the column's top solid block (the LOD mip rule keeps
-    // upper surface blocks too) and test water / soil at the cell midpoint.
+    // upper surface blocks too) and test the soil at the cell midpoint.
     if (y0 > col.height) {
-        return y_mid <= static_cast<float>(col.water_level) ? water_id_
-                                                            : air_id_;
+        // A cell is water when its midpoint lies below the water surface,
+        // which is its height in metres: the cell covers [y0, y1 + 1). A
+        // block is water when its top does, so the water ends one block below
+        // ColumnStrata::water_level. The sea surface is at a power of two,
+        // which every LFC cell size divides: no cell of any level straddles
+        // it, and a fold never lifts the sea.
+        const float cell_mid_height = static_cast<float>(y0 + y1 + 1) * 0.5f;
+        return cell_mid_height <= static_cast<float>(col.water_level) ? water_id_
+                                                                      : air_id_;
     }
     if (y0 <= 0) return bedrock_id_;
     if (static_cast<int64_t>(col.height) <= y1) return col.surface;
@@ -315,10 +322,12 @@ void MacroTerrainWorldgen::GenerateChunk(MACROMC_WORLD_NAMESPACE::WorldShellData
 
         bool uniform_air = true, uniform_water = true, uniform_stone = true;
         BlockId first_stone = 0;
+        // The section covers [sec_y0, sec_y1 + 1); the water surface is at
+        // col.water_level (see StrataBlockAt).
         for (const auto& col : columns) {
-            if (sec_y0 <= col.height || sec_y0 <= col.water_level) uniform_air = false;
+            if (sec_y0 <= col.height || sec_y0 < col.water_level) uniform_air = false;
             bool water_here = col.water_level > col.height &&
-                              sec_y0 > col.height && sec_y1 <= col.water_level;
+                              sec_y0 > col.height && sec_y1 + 1 <= col.water_level;
             if (!water_here) uniform_water = false;
             bool stone_here = sec_y1 < col.soil_line && sec_y0 > 0;
             if (!stone_here) uniform_stone = false;
