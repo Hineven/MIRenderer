@@ -219,6 +219,60 @@ TEST(GigaVoxelHostCacheTest, RetainedCapacityAndEntryCountAreBounded) {
     EXPECT_EQ(cache.GetStats().blas_bytes, 0u);
 }
 
+TEST(GigaVoxelHostCacheTest, FullyPinnedCapacityRejectsRetentionAndRecovers) {
+    GigaVoxelHostCache cache;
+    auto config = cache.GetConfig();
+    config.max_entry_count = 1;
+    cache.SetConfig(config);
+
+    const auto first_key = GigaVoxelHostCacheKey::Exact(1);
+    const auto second_key = GigaVoxelHostCacheKey::Exact(2);
+    const auto third_key = GigaVoxelHostCacheKey::Exact(3);
+    auto first = cache.Acquire(first_key);
+    auto second = cache.Acquire(second_key);
+    EXPECT_EQ(cache.GetStats().entry_count, 1u);
+    EXPECT_TRUE(cache.Find(first_key));
+    EXPECT_FALSE(cache.Find(second_key));
+
+    // Admission follows the same capacity rule and leaves the caller's entry
+    // usable when every retained entry is pinned.
+    cache.Admit(second);
+    EXPECT_EQ(cache.GetStats().entry_count, 1u);
+    EXPECT_FALSE(cache.Find(second_key));
+
+    first = {};
+    auto third = cache.Acquire(third_key);
+    EXPECT_EQ(cache.GetStats().entry_count, 1u);
+    EXPECT_FALSE(cache.Find(first_key));
+    EXPECT_TRUE(cache.Find(third_key));
+    EXPECT_FALSE(cache.Find(second_key));
+}
+
+TEST(GigaVoxelHostCacheTest, BoundedEvictionScansRotatePinnedEntries) {
+    GigaVoxelHostCache cache;
+    auto config = cache.GetConfig();
+    config.max_entry_count = 300;
+    config.budget_bytes = 0;
+    cache.SetConfig(config);
+
+    std::vector<TRef<GigaVoxelHostCacheEntry>> entries;
+    for (uint32_t i = 0; i < 300; ++i) {
+        auto entry = cache.Acquire(GigaVoxelHostCacheKey::Exact(i));
+        entry->serialized_blas.resize(1);
+        cache.RefreshAccounting(*entry);
+        entries.push_back(std::move(entry));
+    }
+    // Entry 299 begins at MRU, beyond the 256 entries visited from the tail.
+    // The first bounded scan rotates the pinned prefix and leaves it for the
+    // next call instead of scanning the whole list at once.
+    entries[299] = {};
+    cache.TrimToBudget();
+    EXPECT_EQ(cache.GetStats().entry_count, 300u);
+    cache.TrimToBudget();
+    EXPECT_EQ(cache.GetStats().entry_count, 299u);
+    EXPECT_FALSE(cache.Find(GigaVoxelHostCacheKey::Exact(299)));
+}
+
 // =============================================================================
 // and instance. Mirrors the init/teardown order of macromc_app (no window,
 // no swapchain, no task system).

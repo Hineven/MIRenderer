@@ -71,7 +71,12 @@ TRef<GigaVoxelHostCacheEntry> GigaVoxelHostCache::Acquire(GigaVoxelHostCacheKey 
     }
     TRef<GigaVoxelHostCacheEntry> entry(new GigaVoxelHostCacheEntry(key));
     if (!config_.enabled || config_.max_entry_count == 0) return entry;
-    if (entries_.size() >= config_.max_entry_count) EvictLRUEntries(1, false);
+    if (entries_.size() >= config_.max_entry_count) {
+        EvictLRUEntries(1, false);
+        // The caller can still use the entry. Keeping it outside the cache
+        // bounds retained memory when every cached entry is pinned.
+        if (entries_.size() >= config_.max_entry_count) return entry;
+    }
     entries_.emplace(key, entry);
     LinkMRU(*entry);
     stats_.entry_count = entries_.size();
@@ -81,7 +86,10 @@ TRef<GigaVoxelHostCacheEntry> GigaVoxelHostCache::Acquire(GigaVoxelHostCacheKey 
 void GigaVoxelHostCache::Admit(const TRef<GigaVoxelHostCacheEntry> & entry) {
     if (!config_.enabled || !entry || entries_.contains(entry->key)
         || config_.max_entry_count == 0) return;
-    if (entries_.size() >= config_.max_entry_count) EvictLRUEntries(1, false);
+    if (entries_.size() >= config_.max_entry_count) {
+        EvictLRUEntries(1, false);
+        if (entries_.size() >= config_.max_entry_count) return;
+    }
     entries_.emplace(entry->key, entry);
     LinkMRU(*entry);
     stats_.entry_count = entries_.size();
@@ -148,12 +156,20 @@ void GigaVoxelHostCache::Clear() {
 }
 
 uint32_t GigaVoxelHostCache::EvictLRUEntries(uint32_t max_evictions, bool require_budget_pressure) {
+    // Successful evictions and inspected entries need separate limits: a
+    // pinned LRU can otherwise turn every insertion at capacity into a full
+    // cache scan. Rotating skipped entries lets later calls inspect the rest.
+    constexpr uint32_t max_visits_per_call = 256;
     uint32_t evictions = 0;
+    uint32_t visits = 0;
     auto * entry = lru_tail_;
-    while (entry && evictions < max_evictions) {
+    auto * const last_unique = lru_head_;
+    while (entry && evictions < max_evictions && visits < max_visits_per_call) {
         if (require_budget_pressure
             && stats_.geometry_bytes + stats_.blas_bytes <= config_.budget_bytes
             && entries_.size() <= config_.max_entry_count) break;
+        ++visits;
+        const bool last_visit = entry == last_unique;
         auto * previous = entry->lru_previous;
         if (entry->GetRefCount() == 1 && !entry->blas_download_pending) {
             RefreshAccounting(*entry);
@@ -163,7 +179,11 @@ uint32_t GigaVoxelHostCache::EvictLRUEntries(uint32_t max_evictions, bool requir
             stats_.entry_count = entries_.size();
             ++stats_.evictions;
             ++evictions;
+        } else {
+            Unlink(*entry);
+            LinkMRU(*entry);
         }
+        if (last_visit) break;
         entry = previous;
     }
     return evictions;

@@ -133,9 +133,11 @@ public:
     const GigaVoxelHostCacheConfig & GetConfig() const { return config_; }
     bool IsEnabled() const { return config_.enabled; }
 
-    // Acquire creates an entry when absent. With caching disabled, the returned
-    // entry is owned only by its caller and disappears when the record drops it.
+    // Acquire creates an entry when absent. With caching disabled, or when the
+    // cache is full of pinned entries, the returned entry is owned only by its
+    // caller and disappears when the record drops it.
     TRef<GigaVoxelHostCacheEntry> Acquire(GigaVoxelHostCacheKey key);
+    // Retains an existing entry when capacity allows, under the same contract.
     void Admit(const TRef<GigaVoxelHostCacheEntry> & entry);
     TRef<GigaVoxelHostCacheEntry> Find(GigaVoxelHostCacheKey key);
     void Touch(GigaVoxelHostCacheEntry & entry);
@@ -145,6 +147,8 @@ public:
     // Re-read the entry's retained mesh/BLAS allocation sizes after a mutation.
     void RefreshAccounting(GigaVoxelHostCacheEntry & entry);
     void DiscardAccounting(GigaVoxelHostCacheEntry & entry);
+    // Each call visits a bounded number of LRU entries. Skipped pinned entries
+    // rotate toward MRU so later calls can reach the rest of the list.
     void TrimToBudget();
     void SetStagingBytes(size_t bytes) { stats_.staging_bytes = bytes; }
     GigaVoxelHostCacheStats & GetStats() { return stats_; }
