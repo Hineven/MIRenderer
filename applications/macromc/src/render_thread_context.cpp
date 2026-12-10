@@ -204,8 +204,7 @@ void RenderThreadContext::ApplyCommand(RenderCommand& cmd) {
         } else if constexpr (std::is_same_v<T, DestroyChunkMeshCmd>) {
             CancelDeferredChunkUpload(c.shell, c.coord);
             if (shell_registry_) shell_registry_->HandleCommand(c);
-        } else if constexpr (std::is_same_v<T, RegisterLFCNodeCmd>
-            || std::is_same_v<T, UploadLFCHostCmd>) {
+        } else if constexpr (std::is_same_v<T, UploadLFCHostCmd>) {
             if (shell_registry_) shell_registry_->HandleCommand(c);
         }
     }, cmd);

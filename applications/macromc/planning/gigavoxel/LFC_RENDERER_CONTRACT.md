@@ -42,8 +42,8 @@ GigaVoxelLFCNodeKey {
 近处每个父节点合并 2×2×2 个子节点。L6 已覆盖完整世界高度，L6 及以上节点只使用 `y=0`；L6 拆成 L5 时仍产生上下两层共 8 个儿子，L5 合并到 L6 时 Y 折叠到 0。更高层改为 2×2×1，避免继续扩张垂直范围。Renderer 节点描述包含：
 
 - `child_mask`：父节点的拓扑摘要，bit i 标记几何儿子 i（X/Y/Z 位布局）可能非空。未置位的儿子确定为空，Renderer 不访问、不请求、也不注册它，稀疏树因此不会把空气实体化。合法位由 `GetFullChildMask(level)` 决定（L0 无儿子；full-height 以上只含 Y 位清零的 4 个儿子）。它描述的是儿子，与下面的 `non_empty` 相互独立。
-- `source_revision`：逻辑版本，不使用 wall-clock 时间。
-- `source_fingerprint`：用于判断合并输入是否变化。
+- `mesh_revision`：该节点 meshing 输入（自身数据与跨边界的邻居影响）的版本，来自全世界唯一的持久 64bit 计数器。等号意味着等 mesh；`0` 专指 provisional，`UINT64_MAX` 专指 registry 不持有任何 payload。任何输入变化都必须拿到严格更大的号。
+- `source_fingerprint`：用于判断合并输入是否变化，和版本号相互独立。
 - `non_empty`：该节点自身逻辑覆盖是否为空，与 mesh 是否包含三角形相互独立。已注册节点可经同 key 更新变空，这种 KnownEmpty 版本是覆盖证明。它不作用于 `child_mask` 未置位的儿子——那些儿子根本不会被注册。
 
 generator、simplifier、registry 身份和来源类型属于 MacroMC 与 Archive 元数据。
@@ -78,7 +78,6 @@ Renderer 输出：
 ```text
 LFCRequest {
     node_key
-    minimum_revision
     priority
     reason_mask: Raster | RT | Fallback
     needs_payload: 是否缺少所需 host mesh 版本
@@ -87,7 +86,7 @@ LFCRequest {
 
 规则：
 
-- 同 key 请求合并，最新 revision、最高优先级和 reason 并集生效。
+- 同 key 请求合并，最高优先级和 reason 并集生效。请求不再携带版本号：节点是否新鲜由 MacroMC 按内容版本决定。
 - Render→gameplay 使用独立 SPSC 队列；gameplay 再调度 Archive 或 worker。
 - worker 不直接调用 Renderer，结果通过 gameplay→render 命令队列返回。
 - 队列满时显式背压，不能静默丢弃。
@@ -96,9 +95,10 @@ LFCRequest {
 - `needs_payload` 是持续状态，outbox 只在状态变化时发送。MacroMC 每 tick 检查仍缺 payload 的 active 节点，可以重发当前合法 mesh 恢复注册或 host；此时允许使用 neighbor fingerprint 较旧的上一版 mesh，后续 remesh 再替换。发送去重读取实际 mesh 的 source revision、neighbor fingerprint 和 source fingerprint，不能只记录最新邻居状态。
 - active 节点缺少首版数据时可以先生成 provisional，不等待 Archive 队列中的保存流量。尚未启动的 final job 可转为 provisional-first；同 source revision 下 final 数据优先，迟到的 provisional 不得覆盖 final。
 - 节点失去某种需求时清除对应 reason；已完成结果仍可写入 Archive。zero-reason 不表示 Renderer 已删除注册。
-- 种子根低频重发 `RegisterLFCNodeCmd`，只刷新拓扑，不增加 mesh revision。Renderer 回收根注册后，根可以重新进入 TargetPlan；host payload 仍通过 `needs_payload` 恢复。
-- Renderer 驱逐 host LOD 后，再次需要时通过 `needs_payload` 重新请求同版本或更新版本。
-- 节点描述和 mesh 以同一 `source_revision` 的版本单元发布。过期 worker 结果不得覆盖较新的描述或 mesh。
+- 节点更新只有一种命令：描述和 mesh 一起发布。旧的 desc-only 注册和根节点心跳已删除；Renderer 丢失 payload 时通过 `needs_payload` 请求整份重发。
+- Renderer 驱逐 host LOD 时把记住的版本置为 invalid；再次需要时通过 `needs_payload` 重新请求，同版本重发会被接受。
+- 节点描述和 mesh 以同一 `mesh_revision` 的版本单元发布。Renderer 只接受严格更新的版本；等于或更低意味着它已经持有这份内容（provisional 0 撞上正式 payload 时静默保留正式内容）。
+- 同一节点每 tick 至多发布一次：同 tick 内再次变化合并到下一 tick。因此 MacroMC 每 tick 只推进一次 mesh revision 计数器，tick 内所有变更共享同一个号。
 
 请求所需的节点状态来自 Draw／RT TargetPlan、PublishedPlan 及其依赖闭包。MacroMC 不只根据屏幕可见内容安排生成。
 
@@ -144,7 +144,7 @@ LFC 复用现有 DevicePayload、geometry heap、material buffer、AsyncStreamer
 
 每个节点维护独立的 host、current、pending、generation 和 stream state：
 
-- host revision 变化使旧 pending 失效；`source_revision`、mesh revision 和传输 generation 是独立的版本轴。
+- host revision 变化使旧 pending 失效；`mesh_revision` 标识 payload 内容，host revision 和传输 generation 是其余的独立版本轴。
 - stale generation 可以完成 GPU copy，但不能发布。
 - host 与 current 分别有明确有效状态。合法空 mesh 可以满足 Draw 覆盖；RT 对非空 current 额外要求同版本 BLAS。
 - Archive final 在 worker 中完成 mesh 后才由 gameplay 原子替换 data＋mesh。final meshing 或邻居准备期间继续保留当前可发布版本；与 provisional 并发的 Archive 结果可以留到后续 tick 重读。

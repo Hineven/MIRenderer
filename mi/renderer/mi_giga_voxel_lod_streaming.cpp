@@ -131,7 +131,7 @@ bool GigaVoxel::RegisterLFCNode(GigaVoxelLFCNodeKey key, const GigaVoxelLFCNodeD
     LFCNodeRecord * existing = FindLFCNodeByKey(key);
     const bool inserted = existing == nullptr;
     const bool was_empty = existing && !existing->desc.non_empty;
-    if (existing && desc.source_revision < existing->desc.source_revision) return true;
+    if (existing && desc.mesh_revision < existing->desc.mesh_revision) return true;
     // Content that appears or vanishes moves the node to the other table. The
     // record keeps its identity: the move precedes the lookup that hands out
     // the reference, and no reference may cross it.
@@ -198,7 +198,7 @@ GigaVoxelUpdateResult GigaVoxel::UploadLFC_Async(
     stream.Host().revision = host_revision;
     stream.Host().local_aabb = AABB::Empty();
     for (const auto & vertex : mesh.vertices) stream.Host().local_aabb.Encapsulate(vertex.position);
-    stream.cache_entry->source_revision = node.desc.source_revision;
+    stream.cache_entry->mesh_revision = node.desc.mesh_revision;
     stream.cache_entry->source_fingerprint = node.desc.source_fingerprint;
     stream.cache_entry->source_valid = true;
     OnHostMeshChanged(stream);
@@ -208,7 +208,7 @@ GigaVoxelUpdateResult GigaVoxel::UploadLFC_Async(
     stream.stream_state = stream.pending ? GigaVoxelDeviceStreamState::kUploading
         : node.current_mesh_valid ? GigaVoxelDeviceStreamState::kResident : GigaVoxelDeviceStreamState::kHostOnly;
     node.host_mesh_valid = true;
-    node.host_source_revision = node.desc.source_revision;
+    node.host_mesh_revision = node.desc.mesh_revision;
     node.host_source_fingerprint = node.desc.source_fingerprint;
     lfc_host_payload_keys_.insert(key);
     // A face of its own ends an emptiness that was inferred from its children.
@@ -219,7 +219,7 @@ GigaVoxelUpdateResult GigaVoxel::UploadLFC_Async(
         // must not replace it when its asynchronous request completes.
         stream.pending = {};
         stream.upload = {};
-        node.pending_source_revision = 0;
+        node.pending_mesh_revision = kInvalidMeshRevision;
         RetireDevicePayload(node.id, stream);
         SetLFCCurrentVersionEmpty(node);
         SyncLFCEvictable(key, node);
@@ -235,14 +235,30 @@ GigaVoxelUpdateResult GigaVoxel::UploadLFC_Async(
 GigaVoxelUpdateResult GigaVoxel::UploadLFC_Async(
     GigaVoxelLFCNodeKey key, const GigaVoxelLFCNodeDesc & desc, const GigaVoxelHostMesh & mesh) {
     const auto * existing = FindLFCNodeByKey(key);
-    if (existing && desc.source_revision < existing->desc.source_revision) {
-        MI_WARN("UploadLFC_Async: stale source revision for LFC node ({}, {}, {}, {}). "
-                "existing={} incoming={} host={} current={} pending={}",
-                key.level, key.base_leaf_coord.x, key.base_leaf_coord.y, key.base_leaf_coord.z,
-                existing->desc.source_revision, desc.source_revision,
-                existing->host_source_revision, existing->current_source_revision,
-                existing->pending_source_revision);
-        return GigaVoxelUpdateResult::kSuccess;
+    if (existing) {
+        // The newest revision the registry can still serve. Eviction resets
+        // the claims, which is what makes a re-send of the same revision legal.
+        uint64_t held = kInvalidMeshRevision;
+        const auto lift = [&held](uint64_t rev) {
+            if (rev != kInvalidMeshRevision && (held == kInvalidMeshRevision || rev > held)) {
+                held = rev;
+            }
+        };
+        if (existing->host_mesh_valid) lift(existing->host_mesh_revision);
+        if (existing->current_mesh_valid) lift(existing->resident_mesh_revision);
+        if (existing->stream.pending) lift(existing->pending_mesh_revision);
+        if (!IsNewerMeshRevision(desc.mesh_revision, held)) {
+            // A unit at the held revision is the same content and needs no
+            // work. Provisional data (0) never displaces a real payload. Only a
+            // substantive revision behind the payload is a producer bug.
+            if (desc.mesh_revision != 0 && desc.mesh_revision < held) {
+                MI_WARN("UploadLFC_Async: mesh revision behind the payload for LFC node "
+                        "({}, {}, {}, {}): incoming={} held={}",
+                        key.level, key.base_leaf_coord.x, key.base_leaf_coord.y,
+                        key.base_leaf_coord.z, desc.mesh_revision, held);
+            }
+            return GigaVoxelUpdateResult::kSuccess;
+        }
     }
     if (!ValidHostMesh(mesh)) {
         MI_WARN("UploadLFC_Async: invalid host mesh for LFC node ({}, {}, {}, {}).", key.level, key.base_leaf_coord.x, key.base_leaf_coord.y, key.base_leaf_coord.z);
@@ -258,8 +274,8 @@ GigaVoxelUpdateResult GigaVoxel::UploadLFC_Async(
 void GigaVoxel::SetLFCCurrentVersionEmpty(LFCNodeRecord & node) {
     node.current_mesh_valid = true;
     node.current_mesh_empty = true;
-    node.current_mesh_revision = node.stream.Host().revision;
-    node.current_source_revision = node.host_source_revision;
+    node.current_host_revision = node.stream.Host().revision;
+    node.resident_mesh_revision = node.host_mesh_revision;
     node.stream.stream_state = GigaVoxelDeviceStreamState::kResident;
     node.stream.residency_required = false;
 }
@@ -270,12 +286,14 @@ void GigaVoxel::RetireLFCHost(LFCNodeRecord & node) {
     node.stream.pending = {};
     node.stream.upload = {};
     node.stream.residency_required = false;
+    // The registry remembers only payloads it can serve. Host eviction drops
+    // that claim; a re-upload at the same revision is then accepted and
+    // replaces the remaining device payload with identical geometry.
     node.host_mesh_valid = false;
-    node.host_source_revision = 0;
+    node.host_mesh_revision = kInvalidMeshRevision;
     node.host_source_fingerprint = 0;
-    node.pending_source_revision = 0;
-    // Host eviction releases only the host representation. An older device
-    // payload remains drawable until the normal upload replacement publishes.
+    node.pending_mesh_revision = kInvalidMeshRevision;
+    node.resident_mesh_revision = kInvalidMeshRevision;
     node.stream.stream_state = node.current_mesh_valid ? GigaVoxelDeviceStreamState::kResident
         : GigaVoxelDeviceStreamState::kHostOnly;
     if (const auto key = lfc_id_to_key_.find(node.id); key != lfc_id_to_key_.end()) {
@@ -290,7 +308,7 @@ bool GigaVoxel::TryRestoreLFCHost(LFCNodeRecord & node) {
     auto & stream = node.stream;
     // A matching record-pinned host mesh needs no cache lookup.
     if (node.host_mesh_valid && stream.cache_entry
-        && node.host_source_revision == node.desc.source_revision
+        && node.host_mesh_revision == node.desc.mesh_revision
         && node.host_source_fingerprint == node.desc.source_fingerprint) {
         return true;
     }
@@ -302,7 +320,7 @@ bool GigaVoxel::TryRestoreLFCHost(LFCNodeRecord & node) {
     }
     auto & entry = *stream.cache_entry;
     const bool matches = entry.source_valid
-        && entry.source_revision == node.desc.source_revision
+        && entry.mesh_revision == node.desc.mesh_revision
         && entry.source_fingerprint == node.desc.source_fingerprint;
     if (!matches) {
         if (node.host_mesh_valid || stream.pending || entry.source_valid) {
@@ -319,9 +337,9 @@ bool GigaVoxel::TryRestoreLFCHost(LFCNodeRecord & node) {
             host_cache_.RefreshAccounting(entry);
         }
         node.host_mesh_valid = false;
-        node.host_source_revision = 0;
+        node.host_mesh_revision = 0;
         node.host_source_fingerprint = 0;
-        node.pending_source_revision = 0;
+        node.pending_mesh_revision = kInvalidMeshRevision;
         lfc_host_payload_keys_.erase(key->second);
         SyncLFCNodeStats(key->second);
         return false;
@@ -329,7 +347,7 @@ bool GigaVoxel::TryRestoreLFCHost(LFCNodeRecord & node) {
     host_cache_.Touch(entry);
     if (node.host_mesh_valid) return true;
     node.host_mesh_valid = true;
-    node.host_source_revision = entry.source_revision;
+    node.host_mesh_revision = entry.mesh_revision;
     node.host_source_fingerprint = entry.source_fingerprint;
     stream.host_revision_counter = std::max(stream.host_revision_counter, entry.mesh.revision);
     ++host_cache_.GetStats().geometry_cache_hits;
@@ -571,7 +589,8 @@ GigaVoxelLFCCoverageInput GigaVoxel::GetCoverageInput(
             && node->stream.current->has_traced_triangles;
         const bool blas_ready = !blas_required || node->stream.current->blas;
         input.ready = !input.non_empty || (node->current_mesh_valid && blas_ready
-            && node->current_source_revision >= node->desc.source_revision);
+            && node->resident_mesh_revision != kInvalidMeshRevision
+            && node->resident_mesh_revision >= node->desc.mesh_revision);
         input.drawable = input.non_empty && !input.externally_covered && node->current_mesh_valid
             && !node->current_mesh_empty && node->stream.current && blas_ready;
     }
@@ -610,9 +629,9 @@ void GigaVoxel::SetCoverageRequest(
 
     const bool registered = node != nullptr;
     const bool non_empty = !node || node->desc.non_empty;
-    const uint64_t source_revision = node ? node->desc.source_revision : 0;
+    const uint64_t mesh_revision = node ? node->desc.mesh_revision : 0;
     const uint64_t source_fingerprint = node ? node->desc.source_fingerprint : 0;
-    const uint64_t host_source_revision = node ? node->host_source_revision : 0;
+    const uint64_t host_mesh_revision = node ? node->host_mesh_revision : 0;
     const uint64_t host_source_fingerprint = node ? node->host_source_fingerprint : 0;
     const bool host_valid = node && node->host_mesh_valid;
     std::array<bool, 2> externally_covered {};
@@ -629,9 +648,9 @@ void GigaVoxel::SetCoverageRequest(
     }
     if (!needed_changed && state.signature_valid
         && state.registered == registered && state.non_empty == non_empty
-        && state.source_revision == source_revision
+        && state.mesh_revision == mesh_revision
         && state.source_fingerprint == source_fingerprint
-        && state.host_source_revision == host_source_revision
+        && state.host_mesh_revision == host_mesh_revision
         && state.host_source_fingerprint == host_source_fingerprint
         && state.host_valid == host_valid
         && state.externally_covered[0] == externally_covered[0]
@@ -648,15 +667,14 @@ void GigaVoxel::SetCoverageRequest(
 
     GigaVoxelLFCRequest next {key};
     if (reasons.flags != 0) {
-        next.minimum_revision = source_revision;
         next.priority = std::max(state.priority[0], state.priority[1]);
         next.reason_mask = reasons;
-        next.needs_payload = !host_valid || host_source_revision != source_revision
+        next.needs_payload = !host_valid || host_mesh_revision != mesh_revision
             || host_source_fingerprint != source_fingerprint;
     }
-    state.source_revision = source_revision;
+    state.mesh_revision = mesh_revision;
     state.source_fingerprint = source_fingerprint;
-    state.host_source_revision = host_source_revision;
+    state.host_mesh_revision = host_mesh_revision;
     state.host_source_fingerprint = host_source_fingerprint;
     state.registered = registered;
     state.host_valid = host_valid;
@@ -675,8 +693,7 @@ void GigaVoxel::SetCoverageRequest(
     const bool changed = previous == lfc_request_states_.end()
         ? reasons.flags != 0
         : previous->second.reason_mask.flags != reasons.flags
-            || previous->second.needs_payload != next.needs_payload
-            || previous->second.minimum_revision != next.minimum_revision;
+            || previous->second.needs_payload != next.needs_payload;
     if (reasons.flags == 0) {
         lfc_request_states_.erase(key);
         if (!node && !state.needed[0] && !state.needed[1]) lfc_coverage_requests_.erase(key);
@@ -898,7 +915,7 @@ void GigaVoxel::SetLFCNodeVisible(GigaVoxelLFCNodeKey key, LFCNodeRecord & node,
 
 bool GigaVoxel::IsLFCUploadUnsettled(const LFCNodeRecord & node) {
     return node.stream.pending || (node.stream.residency_required && node.host_mesh_valid
-        && (!node.current_mesh_valid || node.current_mesh_revision != node.stream.Host().revision));
+        && (!node.current_mesh_valid || node.current_host_revision != node.stream.Host().revision));
 }
 
 GigaVoxelLFCNodeKey GigaVoxel::FindRegisteredLFCAncestor(GigaVoxelLFCNodeKey key) const {
@@ -1274,7 +1291,7 @@ void GigaVoxel::StartLFCCoverageUploads(size_t & device_bytes, uint32_t & retire
     for (auto * node : candidates) {
         auto & stream = node->stream;
         if (stream.pending || !stream.residency_required || !node->host_mesh_valid
-            || (node->current_mesh_valid && node->current_mesh_revision == stream.Host().revision)) continue;
+            || (node->current_mesh_valid && node->current_host_revision == stream.Host().revision)) continue;
         if (!may_start || uploads >= lfc_config_.max_uploads_per_frame
             || upload_bytes >= lfc_config_.max_upload_bytes_per_frame) break;
         if (stream.Host().IsEmpty()) {
@@ -1298,7 +1315,7 @@ void GigaVoxel::StartLFCCoverageUploads(size_t & device_bytes, uint32_t & retire
         }
         const auto key = lfc_id_to_key_.find(node->id);
         if (key == lfc_id_to_key_.end()) continue;
-        node->pending_source_revision = node->host_source_revision;
+        node->pending_mesh_revision = node->host_mesh_revision;
         const auto result = StartChunkUpload(node->id, stream);
         NoteUploadResult(node->id, result);
         if (result == GigaVoxelUpdateResult::kStreamingGrowthBlocked

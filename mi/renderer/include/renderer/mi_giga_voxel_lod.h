@@ -110,7 +110,9 @@ struct GigaVoxelLFCNodeDesc {
     // Valid bits are exactly GetGigaVoxelLFCFullChildMask(level). This describes
     // the CHILDREN; non_empty below describes this node's own content.
     uint32_t child_mask = 0;
-    uint64_t source_revision = 0;
+    // Version of this node's meshing inputs. Equal revisions carry equal
+    // geometry; provisional data always carries 0.
+    uint64_t mesh_revision = 0;
     uint64_t source_fingerprint = 0;
     // Whether this node's own logical coverage is empty (independent of whether
     // its mesh has triangles). A registered node can become empty via a same-key
@@ -118,6 +120,15 @@ struct GigaVoxelLFCNodeDesc {
     // child_mask, which never registers mask-0 children at all.
     bool non_empty = true;
 };
+
+// The registry holds no payload for the node. Older than every real revision.
+static constexpr uint64_t kInvalidMeshRevision = UINT64_MAX;
+
+// Whether a payload at rev may replace one at held. An invalid held accepts
+// anything, including a provisional payload at revision 0.
+FORCEINLINE bool IsNewerMeshRevision(uint64_t rev, uint64_t held) {
+    return held == kInvalidMeshRevision || rev > held;
+}
 
 enum class GigaVoxelLFCRequestReasonFlagBits : uint32_t {
     kRaster = 1u << 0,
@@ -127,7 +138,6 @@ MAKE_FLAGS(GigaVoxelLFCRequestReason);
 
 struct GigaVoxelLFCRequest {
     GigaVoxelLFCNodeKey key {};
-    uint64_t minimum_revision = 0;
     float priority = 0.0f;
     GigaVoxelLFCRequestReasonFlags reason_mask {};
     // Selection reasons keep generation state alive; this bit additionally

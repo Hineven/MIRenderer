@@ -246,7 +246,7 @@ GigaVoxelChunkDebugInfo GigaVoxel::GetChunkDebugInfo(GigaVoxelChunkId id) const 
         info.partition_id = partition->second.id;
     }
     if (lfc_node && lfc_node->current_mesh_valid) {
-        info.device_revision = lfc_node->current_mesh_revision;
+        info.device_revision = lfc_node->current_host_revision;
     }
     if (record->current) {
         info.residency = record->current->handle.residency;
@@ -405,8 +405,8 @@ void GigaVoxel::RetireDevicePayload(GigaVoxelChunkId id, ChunkRecord & record) {
     if (lfc_node) {
         lfc_node->current_mesh_valid = false;
         lfc_node->current_mesh_empty = false;
-        lfc_node->current_mesh_revision = 0;
-        lfc_node->current_source_revision = 0;
+        lfc_node->current_host_revision = 0;
+        lfc_node->resident_mesh_revision = kInvalidMeshRevision;
     }
     record.stream_state = record.pending ? GigaVoxelDeviceStreamState::kEvicting
                                          : GigaVoxelDeviceStreamState::kHostOnly;
@@ -438,7 +438,8 @@ void GigaVoxel::EvictDevice(GigaVoxelChunkId id, ChunkRecord & record) {
 void GigaVoxel::PublishDevicePayload(
     GigaVoxelChunkId id, ChunkRecord & record, TRef<DevicePayload> payload) {
     auto * lfc_node = FindLFCNode(id);
-    const uint64_t lfc_source_revision = lfc_node ? lfc_node->pending_source_revision : 0;
+    const uint64_t lfc_mesh_revision = lfc_node ? lfc_node->pending_mesh_revision
+        : kInvalidMeshRevision;
     RetireDevicePayload(id, record);
     UpdateChunkPartition(id, record.coord, record.target_representation);
     record.current = std::move(payload);
@@ -447,13 +448,13 @@ void GigaVoxel::PublishDevicePayload(
     if (record.pending == record.current) {
         record.pending = {};
         record.upload = {};
-        if (lfc_node) lfc_node->pending_source_revision = 0;
+        if (lfc_node) lfc_node->pending_mesh_revision = kInvalidMeshRevision;
     }
     if (lfc_node) {
         lfc_node->current_mesh_valid = true;
         lfc_node->current_mesh_empty = false;
-        lfc_node->current_mesh_revision = record.current->revision;
-        lfc_node->current_source_revision = lfc_source_revision;
+        lfc_node->current_host_revision = record.current->revision;
+        lfc_node->resident_mesh_revision = lfc_mesh_revision;
     }
     record.stream_state = record.pending ? GigaVoxelDeviceStreamState::kUploading
                                          : GigaVoxelDeviceStreamState::kResident;

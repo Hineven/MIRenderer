@@ -37,7 +37,7 @@ LodNodeData MakeNode(ChunkCoord base, uint8_t level) {
     node.key = LodNodeKey{base, level};
     node.chunk = mi::Create<ChunkData>(base);
     node.source_kind = LodSourceKind::kChunkDerived;
-    node.source_revision = 1;
+    node.mesh_revision = 1;
     return node;
 }
 
@@ -218,7 +218,7 @@ TEST_F(LodTest, BuildParentIsDeterministicAcrossChildOrder) {
     const std::vector<LodNodeData> shuffled(children.rbegin(), children.rend());
     const LodNodeData b = LodSimplifier::BuildParent(parent_key, shuffled);
 
-    EXPECT_EQ(a.source_revision, b.source_revision);
+    EXPECT_EQ(a.mesh_revision, b.mesh_revision);
     EXPECT_EQ(a.source_kind, b.source_kind);
     EXPECT_EQ(a.child_mask, b.child_mask);
     EXPECT_EQ(a.source_fingerprint, b.source_fingerprint);

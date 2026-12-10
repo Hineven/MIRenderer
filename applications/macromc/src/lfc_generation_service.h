@@ -180,7 +180,7 @@ public:
 
     struct NodeDebugInfo {
         LodSourceKind source_kind {};
-        uint64_t source_revision = 0;
+        uint64_t mesh_revision = 0;
         bool has_data = false;
         bool active = false;
         bool final_pending = false;
@@ -247,7 +247,6 @@ private:
         bool distance_gated = false;
         // RequestsFinal at the node's last plan.
         bool final_earned = false;
-        uint64_t required_revision = 0;
         // Steady-clock time of the request that still awaits final data, 0 when
         // none does. Drives the lfc.final_latency timers.
         uint64_t final_wait_start_ns = 0;
@@ -261,11 +260,12 @@ private:
         // Mirrors whether `data` is final, for the per-level counters.
         bool final_data = false;
         // Bumped whenever `data` is replaced. A mesh belongs to the data it was
-        // built from; revisions alone cannot tell provisional from final data
-        // because both carry the required revision.
+        // built from; the revision does not change when only contacts do.
         uint32_t data_stamp = 0;
-        // Highest source revision sent to the renderer for this node.
-        uint64_t published_revision = 0;
+        // Highest mesh revision sent to the renderer for this node, and the
+        // tick it was sent in: one emission per node per tick.
+        uint64_t published_mesh_revision = 0;
+        uint64_t published_tick = UINT64_MAX;
         bool load_tried = false;       // the archive was asked once for this node
 
         // One queued entry per unit type, one running task per node.
@@ -362,6 +362,13 @@ private:
     // --- Node table ---
     Node& Materialize(LodNodeKey key);
     bool IsFinal(const Node& node) const;
+    // Every input change between two ticks shares the next counter value.
+    // CommitMeshRevision() moves the counter once, at the end of the tick.
+    uint64_t NextMeshRevision();
+    void CommitMeshRevision();
+    // The leaf's meshing-input revision: its last edit, or the revision it came
+    // back from the archive with, or the base revision for untouched worldgen.
+    uint64_t LeafMeshRevision(ChunkCoord coord) const;
     bool WantsMesh(const Node& node) const;
     // The request of the node earns it final data (Plan lists the other
     // sources of final data).
@@ -431,7 +438,6 @@ private:
     bool Publish(Node& node);
     // Refreshes the topology the renderer holds of a node whose payload it
     // already has, or asks for the payload through the normal path.
-    void RegisterNode(Node& node, bool non_empty);
     void FlushCommands();
 
     // --- Archive ---
@@ -531,6 +537,13 @@ private:
     bool closing_ = false;
     uint64_t tick_index_ = 0;
     uint64_t base_revision_ = 1;
+    // The single source of mesh revisions. Persisted with the world archive.
+    // 0 is reserved for provisional data, so the counter starts at the base
+    // revision and only ever grows.
+    uint64_t mesh_revision_counter_ = 0;
+    // Every change between two ticks shares the next value; the counter moves
+    // once at the end of the tick.
+    bool mesh_revision_used_ = false;
     uint32_t next_data_stamp_ = 1;
     glm::vec3 camera_ {0.0f};
     glm::vec3 last_key_camera_ {0.0f};

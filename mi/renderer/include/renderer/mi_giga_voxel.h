@@ -334,8 +334,8 @@ public:
     // already-simplified meshes; the renderer never reads voxel ChunkData.
     bool RegisterLFCNode(GigaVoxelLFCNodeKey key, const GigaVoxelLFCNodeDesc & desc);
     GigaVoxelUpdateResult UploadLFC_Async(GigaVoxelLFCNodeKey key, const GigaVoxelHostMesh & mesh);
-    // Publishes the description and mesh as one source-revision unit. A stale
-    // unit is ignored without changing the currently registered version.
+    // Publishes the description and mesh as one mesh-revision unit. A unit at a
+    // revision the registry already holds is ignored without changing anything.
     GigaVoxelUpdateResult UploadLFC_Async(
         GigaVoxelLFCNodeKey key, const GigaVoxelLFCNodeDesc & desc, const GigaVoxelHostMesh & mesh);
     void RemoveLFCNode(GigaVoxelLFCNodeKey key);
@@ -662,9 +662,9 @@ protected:
     struct LFCCoverageRequestState {
         bool needed[2] {};
         float priority[2] {};
-        uint64_t source_revision = 0;
+        uint64_t mesh_revision = kInvalidMeshRevision;
         uint64_t source_fingerprint = 0;
-        uint64_t host_source_revision = 0;
+        uint64_t host_mesh_revision = kInvalidMeshRevision;
         uint64_t host_source_fingerprint = 0;
         bool registered = false;
         bool host_valid = false;
@@ -680,11 +680,13 @@ protected:
         LFCCoverageRequestState coverage_request {};
         GigaVoxelChunkId id = kInvalidGigaVoxelChunkId;
         ChunkRecord stream;
-        uint64_t host_source_revision = 0;
+        // The payload revision of each representation. kInvalidMeshRevision
+        // means the registry cannot reconstruct the mesh from that one.
+        uint64_t host_mesh_revision = kInvalidMeshRevision;
         uint64_t host_source_fingerprint = 0;
-        uint64_t pending_source_revision = 0;
-        uint64_t current_source_revision = 0;
-        uint64_t current_mesh_revision = 0;
+        uint64_t pending_mesh_revision = kInvalidMeshRevision;
+        uint64_t resident_mesh_revision = kInvalidMeshRevision;
+        uint64_t current_host_revision = 0;
         uint32_t external_coverage[2] {};
         // Empty meshes are valid versions; payload size does not imply presence.
         bool host_mesh_valid = false;

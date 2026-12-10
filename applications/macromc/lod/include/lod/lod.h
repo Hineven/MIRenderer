@@ -105,7 +105,10 @@ struct LodNodeData {
     // provisional data.
     uint32_t solid_child_mask = 0;
     LodSourceKind source_kind = LodSourceKind::kChunkDerived;
-    uint64_t source_revision = 0;
+    // Version of the meshing inputs that produced this data. Leaves take it
+    // from the world's mesh revision counter; a parent carries the newest
+    // revision among its children. Equal revisions mean equal meshes.
+    uint64_t mesh_revision = 0;
     uint64_t source_fingerprint = 0;
     LodBoundaryAirMask boundary_air {};
 

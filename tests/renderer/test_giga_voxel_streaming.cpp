@@ -689,9 +689,9 @@ void RunLFCScenario(bool force_transfer_queue_fallback) {
     const GigaVoxelLFCNodeKey negative {{-8, 0, 0}, 0};
     GigaVoxelLFCNodeDesc root_desc;
     root_desc.child_mask = 0x0F;
-    root_desc.source_revision = 1;
+    root_desc.mesh_revision = 1;
     GigaVoxelLFCNodeDesc leaf_desc;
-    leaf_desc.source_revision = 1;
+    leaf_desc.mesh_revision = 1;
     ASSERT_TRUE(asset.RegisterLFCNode(root, root_desc));
     for (const auto & child : children) ASSERT_TRUE(asset.RegisterLFCNode(child, leaf_desc));
     ASSERT_TRUE(asset.RegisterLFCNode(positive, leaf_desc));
@@ -870,7 +870,7 @@ void RunLFCScenario(bool force_transfer_queue_fallback) {
     harness.ExpectChunkVerticesMatch(active_id, replacement_quad);
 
     asset.ConsumeLFCRequests();
-    active_desc.source_revision = 2;
+    active_desc.mesh_revision = 2;
     ASSERT_TRUE(asset.RegisterLFCNode(active_key, active_desc));
     harness.StepFrame();
     EXPECT_TRUE(asset.GetChunkDebugInfo(active_id).device_valid);
@@ -878,7 +878,6 @@ void RunLFCScenario(bool force_transfer_queue_fallback) {
     const auto revision_requests = asset.ConsumeLFCRequests();
     request = find_request(revision_requests, active_key);
     ASSERT_NE(request, nullptr);
-    EXPECT_EQ(request->minimum_revision, 2u);
     EXPECT_TRUE(request->needs_payload);
     ASSERT_EQ(asset.UploadLFC_Async(active_key, MakeLFCHostMesh(replacement_quad, 0xC0C0C0)),
         GigaVoxelUpdateResult::kSuccess);
@@ -932,9 +931,9 @@ void RunLFCUploadBacklogScenario(bool force_transfer_queue_fallback) {
     };
     GigaVoxelLFCNodeDesc root_desc;
     root_desc.child_mask = 0x0F;
-    root_desc.source_revision = 1;
+    root_desc.mesh_revision = 1;
     GigaVoxelLFCNodeDesc leaf_desc;
-    leaf_desc.source_revision = 1;
+    leaf_desc.mesh_revision = 1;
     ASSERT_TRUE(asset.RegisterLFCNode(root, root_desc));
     for (const auto & child : children) ASSERT_TRUE(asset.RegisterLFCNode(child, leaf_desc));
 
@@ -999,9 +998,9 @@ void RunLFCRequestBeforeRegistrationScenario(bool force_transfer_queue_fallback)
     std::array<std::array<GigaVoxelLFCNodeKey, 4>, 2> children {};
     GigaVoxelLFCNodeDesc parent_desc;
     parent_desc.child_mask = 0x0F;
-    parent_desc.source_revision = 1;
+    parent_desc.mesh_revision = 1;
     GigaVoxelLFCNodeDesc leaf_desc;
-    leaf_desc.source_revision = 1;
+    leaf_desc.mesh_revision = 1;
     for (uint32_t p = 0; p < parents.size(); ++p) {
         ASSERT_TRUE(asset.RegisterLFCNode(parents[p], parent_desc));
         for (uint32_t c = 0; c < 4; ++c) children[p][c] = GetGigaVoxelLFCChildKey(parents[p], c);
@@ -1055,7 +1054,7 @@ void RunLFCRollingMaintenanceScenario(bool force_transfer_queue_fallback) {
     std::array<GigaVoxelLFCNodeKey, 3> leaves {};
     for (uint32_t i = 0; i < leaves.size(); ++i) leaves[i] = GigaVoxelLFCNodeKey {{0, 0, int32_t(i) * 8}, 0};
     GigaVoxelLFCNodeDesc leaf_desc;
-    leaf_desc.source_revision = 1;
+    leaf_desc.mesh_revision = 1;
     for (uint32_t i = 0; i < leaves.size(); ++i) {
         const auto mesh = MakeLFCHostMesh(MakeQuadChunk(float(i), 0), 0x40C040 + i);
         ASSERT_EQ(asset.UploadLFC_Async(leaves[i], leaf_desc, mesh), GigaVoxelUpdateResult::kSuccess);
@@ -1155,14 +1154,14 @@ void RunLFCKnownEmptyChildScenario(bool force_transfer_queue_fallback) {
     const GigaVoxelLFCNodeKey root {{0, 0, 0}, 1};
     GigaVoxelLFCNodeDesc root_desc;
     root_desc.child_mask = 0x3;
-    root_desc.source_revision = 1;
+    root_desc.mesh_revision = 1;
     ASSERT_TRUE(asset.RegisterLFCNode(root, root_desc));
     ASSERT_EQ(asset.UploadLFC_Async(root, MakeLFCHostMesh(MakeQuadChunk(0.0f, 0), 0x804020)),
         GigaVoxelUpdateResult::kSuccess);
     const GigaVoxelLFCNodeKey content = GetGigaVoxelLFCChildKey(root, 0);
     const GigaVoxelLFCNodeKey known_empty = GetGigaVoxelLFCChildKey(root, 1);
     GigaVoxelLFCNodeDesc leaf_desc;
-    leaf_desc.source_revision = 1;
+    leaf_desc.mesh_revision = 1;
     ASSERT_EQ(asset.UploadLFC_Async(content, leaf_desc, MakeLFCHostMesh(MakeQuadChunk(1.0f, 0), 0x40C040)),
         GigaVoxelUpdateResult::kSuccess);
     auto empty_desc = leaf_desc;
@@ -1209,7 +1208,7 @@ void RunLFCEmptySubtreeScenario(bool force_transfer_queue_fallback) {
     const GigaVoxelLFCNodeKey root {{0, 0, 0}, 2};
     GigaVoxelLFCNodeDesc root_desc;
     root_desc.child_mask = 0x1;
-    root_desc.source_revision = 1;
+    root_desc.mesh_revision = 1;
     ASSERT_TRUE(asset.RegisterLFCNode(root, root_desc));
     ASSERT_EQ(asset.UploadLFC_Async(root, MakeLFCHostMesh(MakeQuadChunk(0.0f, 0), 0x804020)),
         GigaVoxelUpdateResult::kSuccess);
@@ -1217,13 +1216,13 @@ void RunLFCEmptySubtreeScenario(bool force_transfer_queue_fallback) {
     const GigaVoxelLFCNodeKey middle {{0, 0, 0}, 1};
     GigaVoxelLFCNodeDesc middle_desc;
     middle_desc.child_mask = 0x3;
-    middle_desc.source_revision = 1;
+    middle_desc.mesh_revision = 1;
     ASSERT_EQ(asset.UploadLFC_Async(middle, middle_desc, GigaVoxelHostMesh{}),
         GigaVoxelUpdateResult::kSuccess);
     const GigaVoxelLFCNodeKey content = GetGigaVoxelLFCChildKey(middle, 0);
     const GigaVoxelLFCNodeKey other = GetGigaVoxelLFCChildKey(middle, 1);
     GigaVoxelLFCNodeDesc leaf_desc;
-    leaf_desc.source_revision = 1;
+    leaf_desc.mesh_revision = 1;
     leaf_desc.non_empty = false;
     ASSERT_TRUE(asset.RegisterLFCNode(content, leaf_desc));
     ASSERT_TRUE(asset.RegisterLFCNode(other, leaf_desc));
@@ -1260,7 +1259,7 @@ void RunLFCExactCoverageWithoutLeafScenario(bool force_transfer_queue_fallback) 
     const GigaVoxelLFCNodeKey root {{0, 0, 0}, 1};
     GigaVoxelLFCNodeDesc root_desc;
     root_desc.child_mask = 1;
-    root_desc.source_revision = 1;
+    root_desc.mesh_revision = 1;
     ASSERT_TRUE(asset.RegisterLFCNode(root, root_desc));
     const auto root_mesh = MakeLFCHostMesh(MakeQuadChunk(0.0f, 0), 0x804020);
     ASSERT_EQ(asset.UploadLFC_Async(root, root_mesh), GigaVoxelUpdateResult::kSuccess);
@@ -1318,7 +1317,7 @@ void RunLFCEmptyVersionScenario(bool force_transfer_queue_fallback) {
 
     const GigaVoxelLFCNodeKey leaf {{0, 0, 0}, 0};
     GigaVoxelLFCNodeDesc desc;
-    desc.source_revision = 1;
+    desc.mesh_revision = 1;
     ASSERT_TRUE(asset.RegisterLFCNode(leaf, desc));
     const auto id = asset.GetLFCChunkId(leaf);
     const auto mesh = MakeLFCHostMesh(MakeQuadChunk(0.0f, 0), 0x804020);
@@ -1353,7 +1352,7 @@ void RunLFCEmptyVersionScenario(bool force_transfer_queue_fallback) {
 
     const auto before_stale = asset.GetChunkDebugInfo(id);
     auto stale_desc = desc;
-    stale_desc.source_revision = 0;
+    stale_desc.mesh_revision = 0;
     stale_desc.non_empty = false;
     EXPECT_EQ(asset.UploadLFC_Async(leaf, stale_desc, GigaVoxelHostMesh{}),
         GigaVoxelUpdateResult::kSuccess);
@@ -1362,7 +1361,7 @@ void RunLFCEmptyVersionScenario(bool force_transfer_queue_fallback) {
     EXPECT_EQ(after_stale.device_revision, before_stale.device_revision);
     EXPECT_FALSE(after_stale.device_empty);
 
-    desc.source_revision = 2;
+    desc.mesh_revision = 2;
     ASSERT_EQ(asset.UploadLFC_Async(leaf, desc, GigaVoxelHostMesh{}),
         GigaVoxelUpdateResult::kSuccess);
     const auto latest = asset.GetChunkDebugInfo(id);
@@ -1394,6 +1393,7 @@ void RunLFCEmptyVersionScenario(bool force_transfer_queue_fallback) {
     }
     auto liquid_desc = registered_empty_desc;
     liquid_desc.non_empty = true;
+    liquid_desc.mesh_revision = 3;
     ASSERT_EQ(asset.UploadLFC_Async(leaf, liquid_desc, liquid_mesh), GigaVoxelUpdateResult::kSuccess);
     ASSERT_TRUE(harness.PumpUntil(kMaxWaitFrames, [&] {
         return ContainsLFCKey(asset.GetLFCRasterVisible(), leaf);
@@ -1423,10 +1423,10 @@ void RunLFCDependencyRetentionScenario(bool force_transfer_queue_fallback) {
     const GigaVoxelLFCNodeKey root {{0, 0, 0}, 1};
     GigaVoxelLFCNodeDesc root_desc;
     root_desc.child_mask = 0x0F;
-    root_desc.source_revision = 1;
+    root_desc.mesh_revision = 1;
     ASSERT_TRUE(asset.RegisterLFCNode(root, root_desc));
     GigaVoxelLFCNodeDesc child_desc;
-    child_desc.source_revision = 1;
+    child_desc.mesh_revision = 1;
     for (uint32_t index = 0; index < 4; ++index) {
         const auto child = GetGigaVoxelLFCChildKey(root, index);
         child_desc.non_empty = index == 0;
@@ -1491,7 +1491,7 @@ void RunLFCRequestAfterRegistrationScenario(bool force_transfer_queue_fallback) 
     const GigaVoxelLFCNodeKey root {{0, 0, 0}, 1};
     GigaVoxelLFCNodeDesc root_desc;
     root_desc.child_mask = 0x0F;
-    root_desc.source_revision = 1;
+    root_desc.mesh_revision = 1;
     ASSERT_TRUE(asset.RegisterLFCNode(root, root_desc));
     std::array<GigaVoxelLFCNodeKey, 4> children {
         GetGigaVoxelLFCChildKey(root, 0), GetGigaVoxelLFCChildKey(root, 1),
@@ -1507,20 +1507,18 @@ void RunLFCRequestAfterRegistrationScenario(bool force_transfer_queue_fallback) 
     }
 
     // One child registers with content but without a mesh; another registers
-    // empty and leaves the ideal cut.
+    // empty and leaves the ideal cut. The content child's request state did not
+    // change (still raster, still waiting for the payload), so only the empty
+    // child produces an update.
     GigaVoxelLFCNodeDesc content_desc;
-    content_desc.source_revision = 1;
+    content_desc.mesh_revision = 1;
     ASSERT_TRUE(asset.RegisterLFCNode(children[0], content_desc));
     auto empty_desc = content_desc;
     empty_desc.non_empty = false;
     ASSERT_TRUE(asset.RegisterLFCNode(children[1], empty_desc));
     harness.StepFrame();
     const auto registered_requests = asset.ConsumeLFCRequests();
-    const auto * content = find_request(registered_requests, children[0]);
-    ASSERT_NE(content, nullptr);
-    EXPECT_TRUE(has_reason(*content, GigaVoxelLFCRequestReasonFlagBits::kRaster));
-    EXPECT_TRUE(content->needs_payload);
-    EXPECT_EQ(content->minimum_revision, 1u);
+    EXPECT_EQ(find_request(registered_requests, children[0]), nullptr);
     const auto * empty = find_request(registered_requests, children[1]);
     ASSERT_NE(empty, nullptr);
     EXPECT_EQ(empty->reason_mask.flags, 0u);
@@ -1566,9 +1564,9 @@ void RunLFCDeviceEvictionScenario(bool force_transfer_queue_fallback) {
 
     GigaVoxelLFCNodeDesc parent_desc;
     parent_desc.child_mask = 0x3;
-    parent_desc.source_revision = 1;
+    parent_desc.mesh_revision = 1;
     GigaVoxelLFCNodeDesc leaf_desc;
-    leaf_desc.source_revision = 1;
+    leaf_desc.mesh_revision = 1;
     // Every mesh has the same size, so payloads replace each other one to one.
     const auto upload = [&](GigaVoxelLFCNodeKey key, const GigaVoxelLFCNodeDesc & desc, float bias) {
         ASSERT_EQ(asset.UploadLFC_Async(key, desc, MakeLFCHostMesh(MakeQuadChunk(bias, 0), 0x40C040)),
@@ -1727,7 +1725,7 @@ void RunPayloadBoundsScenario(bool force_transfer_queue_fallback) {
     const GigaVoxelLFCNodeKey far_leaf {{40, 0, -40}, 0};
     const GigaVoxelLFCNodeKey empty_leaf {{100, 0, 100}, 0};
     GigaVoxelLFCNodeDesc desc;
-    desc.source_revision = 1;
+    desc.mesh_revision = 1;
     ASSERT_TRUE(asset.RegisterLFCNode(node, desc));
     ASSERT_TRUE(asset.RegisterLFCNode(empty_leaf, desc));
 

@@ -52,8 +52,8 @@ LODTree 是 Renderer 常驻持有的稀疏节点索引，也是节点逻辑状�
 | 状态类别 | 内容 |
 | --- | --- |
 | 逻辑状态 | Unknown、KnownEmpty、KnownNonEmpty、`child_mask` |
-| 内容版本 | `source_revision`、内容 fingerprint |
-| mesh 版本 | 包含邻居关系的 `mesh_revision`、empty mesh 标记、是否至少拥有一个合法 mesh |
+| 内容版本 | 内容 fingerprint |
+| mesh 版本 | 覆盖 meshing 输入的 `mesh_revision`、empty mesh 标记、是否至少拥有一个合法 mesh |
 | host 状态 | host 是否持有有效版本、mesh 数据、host 存续信息 |
 | 设备传输 | pending payload、上传请求、传输 generation |
 | 已发布版本 | current payload、current revision、current source revision |
@@ -139,11 +139,11 @@ Raster 与 RT 的 exact 覆盖和 suppression 独立计算。
 
 节点版本分为三个层次：
 
-- `source_revision`：体素和逻辑拓扑的内容版本。
-- `mesh_revision`：包含邻居覆盖关系的 mesh 版本。
+- `mesh_revision`：覆盖 meshing 输入的版本，来自持久 64bit 计数器；0 是 provisional，`UINT64_MAX` 是 registry 无数据。
+- 内容 fingerprint：合并输入的身份，和版本号正交。
 - 传输 generation：Renderer 用于拒绝过期 pending 的设备传输代际。
 
-节点描述和对应 mesh 应作为一个版本单元接收，避免在队列分帧或优先级重排后出现新描述搭配错误 mesh 的中间态。较早版本不能覆盖已经接受的较新版本。
+节点描述和对应 mesh 作为一个版本单元接收。Renderer 只接受严格更新的 `mesh_revision`；它记住的版本代表"当前可重建的 payload"，清空即置为 invalid，因此同版本重发是合法的恢复路径。
 
 pending 只有在传输完成、generation 相符且仍被需要时才能发布。设备 current 的更新与 LOD selection 的更新分别处理；节点具有可用 current 不代表它必然进入 PublishedPlan。
 

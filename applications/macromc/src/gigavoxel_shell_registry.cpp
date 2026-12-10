@@ -103,16 +103,6 @@ void GigaVoxelShellRegistry::HandleCommand(const DestroyChunkMeshCmd & cmd) {
     it->second->GetGigaVoxel()->RemoveChunk(EncodeGigaVoxelChunkId(cmd.coord));
 }
 
-void GigaVoxelShellRegistry::HandleCommand(const RegisterLFCNodeCmd & cmd) {
-    auto it = shells_.find(cmd.shell);
-    if (it == shells_.end()) return;
-    if (!it->second->GetGigaVoxel()->RegisterLFCNode(cmd.key, cmd.desc)) {
-        MI_WARN("Invalid LFC node registration: shell={} level={} coord=({}, {}, {})",
-            static_cast<uint32_t>(cmd.shell), cmd.key.level, cmd.key.base_leaf_coord.x,
-            cmd.key.base_leaf_coord.y, cmd.key.base_leaf_coord.z);
-    }
-}
-
 void GigaVoxelShellRegistry::HandleCommand(const UploadLFCHostCmd & cmd) {
     auto it = shells_.find(cmd.shell);
     if (it == shells_.end()) return;

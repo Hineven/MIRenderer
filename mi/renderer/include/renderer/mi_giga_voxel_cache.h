@@ -94,7 +94,7 @@ class GigaVoxelHostCacheEntry : public RefCounted<> {
 public:
     const GigaVoxelHostCacheKey key;
     GigaVoxelHostMesh mesh;
-    uint64_t source_revision = 0;
+    uint64_t mesh_revision = 0;
     uint64_t source_fingerprint = 0;
     bool source_valid = false;
 

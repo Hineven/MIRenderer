@@ -72,7 +72,7 @@ struct ArchiveLodKey {
 };
 
 struct ArchiveLodMetadata {
-    uint64_t source_revision = 0;
+    uint64_t mesh_revision = 0;
     uint64_t source_fingerprint = 0;
     ArchiveIdentity identity {};
     uint32_t simplifier_version = 0;
@@ -124,6 +124,14 @@ public:
 
     uint64_t RequestMetadataSave(std::string key, std::string value);
     uint64_t RequestMetadataLoad(std::string key);
+
+    // Blocking metadata read for startup state (the mesh revision counter).
+    // Returns kOk and fills `value`, or kNotFound when the world has no such key.
+    ArchiveStatus LoadMetadataValue(std::string key, std::string & value);
+
+    // Blocking scan of the largest revision stored in any table. Seeds the mesh
+    // revision counter when the metadata value is behind (an unclean shutdown).
+    ArchiveStatus LoadMeshRevisionFloor(uint64_t & max_revision);
 
     // Synchronous world-save operations for the one-time startup macro terrain
     // load/save. They block on the archive writer thread (like Flush) and are

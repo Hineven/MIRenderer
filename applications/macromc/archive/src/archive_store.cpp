@@ -91,17 +91,17 @@ ArchiveStatus ChunkArchive::Impl::SaveLod(const Request & request, ArchiveComple
     // A record in another payload format is a miss on every load, so it gives
     // way to the current one whatever the revisions (see SaveExact).
     Statement statement;
-    if (!Prepare("INSERT INTO lod_node(level,nx,ny,nz,source_kind,source_rev,source_fingerprint,generator_id,registry_id,"
+    if (!Prepare("INSERT INTO lod_node(level,nx,ny,nz,source_kind,mesh_rev,source_fingerprint,generator_id,registry_id,"
                  "simplifier_ver,child_mask,format_ver,codec,dirty,content_hash,boundary_air_valid,boundary_air_hash,boundary_air,payload) "
                  "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,0,?,?,?,?,?,?) "
-                 "ON CONFLICT(level,nx,ny,nz) DO UPDATE SET source_kind=excluded.source_kind,source_rev=excluded.source_rev,"
+                 "ON CONFLICT(level,nx,ny,nz) DO UPDATE SET source_kind=excluded.source_kind,mesh_rev=excluded.mesh_rev,"
                  "source_fingerprint=excluded.source_fingerprint,generator_id=excluded.generator_id,registry_id=excluded.registry_id,"
                  "simplifier_ver=excluded.simplifier_ver,child_mask=excluded.child_mask,format_ver=excluded.format_ver,codec=excluded.codec,dirty=excluded.dirty,"
                  "content_hash=excluded.content_hash,boundary_air_valid=excluded.boundary_air_valid,"
                  "boundary_air_hash=excluded.boundary_air_hash,boundary_air=excluded.boundary_air,payload=excluded.payload "
-                 "WHERE excluded.source_rev > lod_node.source_rev "
-                 "OR (excluded.source_rev = lod_node.source_rev AND excluded.simplifier_ver > lod_node.simplifier_ver) "
-                 "OR (excluded.source_rev = lod_node.source_rev AND excluded.content_hash = lod_node.content_hash) "
+                 "WHERE excluded.mesh_rev > lod_node.mesh_rev "
+                 "OR (excluded.mesh_rev = lod_node.mesh_rev AND excluded.simplifier_ver > lod_node.simplifier_ver) "
+                 "OR (excluded.mesh_rev = lod_node.mesh_rev AND excluded.content_hash = lod_node.content_hash) "
                  "OR lod_node.format_ver<>excluded.format_ver;", statement)) {
         return ArchiveStatus::kIoError;
     }
@@ -113,7 +113,7 @@ ArchiveStatus ChunkArchive::Impl::SaveLod(const Request & request, ArchiveComple
     sqlite3_bind_int(statement.value, 3, key.y);
     sqlite3_bind_int(statement.value, 4, key.z);
     sqlite3_bind_int(statement.value, 5, meta.source_kind);
-    sqlite3_bind_int64(statement.value, 6, static_cast<sqlite3_int64>(meta.source_revision));
+    sqlite3_bind_int64(statement.value, 6, static_cast<sqlite3_int64>(meta.mesh_revision));
     sqlite3_bind_int64(statement.value, 7, static_cast<sqlite3_int64>(meta.source_fingerprint));
     sqlite3_bind_int64(statement.value, 8, static_cast<sqlite3_int64>(meta.identity.generator));
     sqlite3_bind_int64(statement.value, 9, static_cast<sqlite3_int64>(meta.identity.registry));
@@ -137,7 +137,7 @@ ArchiveStatus ChunkArchive::Impl::SaveLod(const Request & request, ArchiveComple
 
 ArchiveStatus ChunkArchive::Impl::LoadLod(const Request & request, ArchiveCompletion & completion) {
     Statement statement;
-    if (!Prepare("SELECT source_kind,source_rev,source_fingerprint,generator_id,registry_id,simplifier_ver,child_mask,format_ver,codec,"
+    if (!Prepare("SELECT source_kind,mesh_rev,source_fingerprint,generator_id,registry_id,simplifier_ver,child_mask,format_ver,codec,"
                  "dirty,content_hash,payload,boundary_air_valid,boundary_air_hash,boundary_air FROM lod_node WHERE level=? AND nx=? AND ny=? AND nz=?;", statement)) {
         return ArchiveStatus::kIoError;
     }
@@ -153,7 +153,7 @@ ArchiveStatus ChunkArchive::Impl::LoadLod(const Request & request, ArchiveComple
     }
     auto & meta = completion.lod_metadata;
     meta.source_kind = static_cast<uint8_t>(sqlite3_column_int(statement.value, 0));
-    meta.source_revision = static_cast<uint64_t>(sqlite3_column_int64(statement.value, 1));
+    meta.mesh_revision = static_cast<uint64_t>(sqlite3_column_int64(statement.value, 1));
     meta.source_fingerprint = static_cast<uint64_t>(sqlite3_column_int64(statement.value, 2));
     meta.identity.generator = static_cast<uint64_t>(sqlite3_column_int64(statement.value, 3));
     meta.identity.registry = static_cast<uint64_t>(sqlite3_column_int64(statement.value, 4));

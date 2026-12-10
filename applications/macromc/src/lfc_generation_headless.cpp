@@ -234,7 +234,6 @@ int main(int argc, char ** argv) {
         auto & envelope = requests.emplace_back();
         envelope.shell = shell_id;
         envelope.request.key = node.key;
-        envelope.request.minimum_revision = 2;
         envelope.request.priority = node.priority;
         envelope.request.reason_mask.flags = node.reason_mask;
         envelope.request.needs_payload = true;

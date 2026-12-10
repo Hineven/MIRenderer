@@ -58,7 +58,7 @@ ArchiveStatus ChunkArchive::Impl::OpenDatabase(const std::filesystem::path & pat
             " PRIMARY KEY(cx, cy, cz));"
             "CREATE TABLE lod_node ("
             " level INTEGER NOT NULL, nx INTEGER NOT NULL, ny INTEGER NOT NULL, nz INTEGER NOT NULL,"
-            " source_kind INTEGER NOT NULL, source_rev INTEGER NOT NULL,"
+            " source_kind INTEGER NOT NULL, mesh_rev INTEGER NOT NULL,"
             " source_fingerprint INTEGER NOT NULL, generator_id INTEGER NOT NULL,"
             " registry_id INTEGER NOT NULL, simplifier_ver INTEGER NOT NULL,"
             " child_mask INTEGER NOT NULL DEFAULT 0, format_ver INTEGER NOT NULL, codec INTEGER NOT NULL,"
@@ -122,6 +122,10 @@ ArchiveStatus ChunkArchive::Impl::ProcessOne(const Request & request, ArchiveCom
             auto scope = ArchiveProfilingScope("archive.process.metadata_load");
             return LoadMetadata(request, completion);
         }
+        case RequestType::kMeshRevisionFloor: {
+            auto scope = ArchiveProfilingScope("archive.process.mesh_revision_floor");
+            return QueryMeshRevisionFloor(request);
+        }
         case RequestType::kFlush: return ArchiveStatus::kOk;
     }
     return ArchiveStatus::kIoError;
@@ -170,12 +174,29 @@ void ChunkArchive::Impl::ProcessBatch(std::vector<Request> & batch) {
             batch_completions.push_back(std::move(completion));
         }
     }
-    if (!batch_completions.empty()) {
+    {
         std::lock_guard lock(mutex);
-        for (auto & completion : batch_completions) completions.push_back(std::move(completion));
+        for (size_t i = 0; i < batch_completions.size(); ++i) {
+            if (batch[i].metadata_promise) continue;
+            completions.push_back(std::move(batch_completions[i]));
+        }
     }
-    for (const auto & request : batch) {
+    for (size_t i = 0; i < batch.size(); ++i) {
+        const auto & request = batch[i];
         if (request.flush_promise) request.flush_promise->set_value(batch_status);
+        if (request.floor_promise) {
+            request.floor_promise->set_value(i < batch_completions.size()
+                ? batch_completions[i].status : ArchiveStatus::kIoError);
+        }
+        if (request.metadata_promise) {
+            std::pair<ArchiveStatus, std::string> result;
+            result.first = i < batch_completions.size()
+                ? batch_completions[i].status : ArchiveStatus::kIoError;
+            if (result.first == ArchiveStatus::kOk) {
+                result.second = std::move(batch_completions[i].metadata_value);
+            }
+            request.metadata_promise->set_value(std::move(result));
+        }
         if (request.macro_promise) {
             MacroTerrainResult result;
             if (batch_status == ArchiveStatus::kOk) {
@@ -423,6 +444,54 @@ ArchiveStatus ChunkArchive::SaveMacroTerrain(const ArchiveMacroTerrain & record)
     request.macro_promise = promise;
     if (!impl_->Enqueue(std::move(request))) return ArchiveStatus::kBusy;
     return future.get().status;
+}
+
+ArchiveStatus ChunkArchive::Impl::QueryMeshRevisionFloor(const Request & request) {
+    uint64_t largest = 0;
+    Statement statement;
+    if (!Prepare("SELECT COALESCE(MAX(mesh_rev),0) FROM lod_node;", statement)) {
+        return ArchiveStatus::kIoError;
+    }
+    if (sqlite3_step(statement.value) == SQLITE_ROW) {
+        largest = static_cast<uint64_t>(sqlite3_column_int64(statement.value, 0));
+    }
+    Statement exact;
+    if (!Prepare("SELECT COALESCE(MAX(revision),0) FROM chunk_exact;", exact)) {
+        return ArchiveStatus::kIoError;
+    }
+    if (sqlite3_step(exact.value) == SQLITE_ROW) {
+        const auto revision = static_cast<uint64_t>(sqlite3_column_int64(exact.value, 0));
+        if (revision > largest) largest = revision;
+    }
+    *request.floor_result = largest;
+    return ArchiveStatus::kOk;
+}
+
+ArchiveStatus ChunkArchive::LoadMeshRevisionFloor(uint64_t & max_revision) {
+    Impl::Request request;
+    request.type = Impl::RequestType::kMeshRevisionFloor;
+    request.floor_result = std::make_shared<uint64_t>(0);
+    const auto result = request.floor_result;
+    auto promise = std::make_shared<std::promise<ArchiveStatus>>();
+    auto future = promise->get_future();
+    request.floor_promise = promise;
+    if (!impl_->Enqueue(std::move(request))) return ArchiveStatus::kBusy;
+    const auto status = future.get();
+    if (status == ArchiveStatus::kOk) max_revision = *result;
+    return status;
+}
+
+ArchiveStatus ChunkArchive::LoadMetadataValue(std::string key, std::string & value) {
+    Impl::Request request;
+    request.type = Impl::RequestType::kMetadataLoad;
+    request.key = std::move(key);
+    auto promise = std::make_shared<std::promise<std::pair<ArchiveStatus, std::string>>>();
+    auto future = promise->get_future();
+    request.metadata_promise = promise;
+    if (!impl_->Enqueue(std::move(request))) return ArchiveStatus::kBusy;
+    auto result = future.get();
+    if (result.first == ArchiveStatus::kOk) value = std::move(result.second);
+    return result.first;
 }
 
 ArchiveStatus ChunkArchive::LoadMacroTerrain(uint64_t expected_config_hash,

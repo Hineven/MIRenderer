@@ -232,7 +232,7 @@ mi::TRef<GigaVoxelInstance> CreateGigaVoxelLFCTest(
                               const glm::vec3 & extent, uint32_t color) {
         GigaVoxelLFCNodeDesc desc;
         desc.child_mask = child_mask;
-        desc.source_revision = 1;
+        desc.mesh_revision = 1;
         if (!gv->RegisterLFCNode(key, desc)) return false;
         return gv->UploadLFC_Async(key, make_cube(extent, color)) == GigaVoxelUpdateResult::kSuccess;
     };

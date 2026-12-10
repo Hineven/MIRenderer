@@ -94,12 +94,6 @@ struct DestroyChunkMeshCmd {
     ChunkCoord coord {};
 };
 
-struct RegisterLFCNodeCmd {
-    ShellId shell = kInvalidShellId;
-    mi::GigaVoxelLFCNodeKey key {};
-    mi::GigaVoxelLFCNodeDesc desc {};
-};
-
 struct UploadLFCHostCmd {
     ShellId shell = kInvalidShellId;
     mi::GigaVoxelLFCNodeKey key {};
@@ -118,7 +112,6 @@ using RenderCommand = std::variant<
     UploadChunkMeshCmd,
     UpdateSubchunkMeshCmd,
     DestroyChunkMeshCmd,
-    RegisterLFCNodeCmd,
     UploadLFCHostCmd>;
 
 // SPSC lock-free ring. gameplay = single producer, render = single consumer.

@@ -38,7 +38,7 @@
 MACROMC_NAMESPACE_BEGIN
 
 inline constexpr int kArchiveApplicationId = 0x4D4D4341; // 'MMCA'
-inline constexpr int kArchiveSchemaVersion = 3;
+inline constexpr int kArchiveSchemaVersion = 4;
 // Additive tables: created idempotently so databases opened before they existed
 // gain them on the next open instead of regenerating macro terrain every launch.
 inline constexpr const char * kMacroTerrainSchema =
@@ -124,6 +124,7 @@ struct ChunkArchive::Impl {
         kLodLoad,
         kMetadataSave,
         kMetadataLoad,
+        kMeshRevisionFloor,
         kMacroTerrainSave,
         kMacroTerrainLoad,
         kFlush,
@@ -151,6 +152,13 @@ struct ChunkArchive::Impl {
         uint64_t expected_config_hash = 0;
         std::shared_ptr<MacroTerrainResult> macro_result;
         std::shared_ptr<std::promise<MacroTerrainResult>> macro_promise;
+        // A blocking metadata read. When set, the completion is not posted to
+        // the streaming consumer; the waiter takes it directly.
+        std::shared_ptr<std::promise<std::pair<ArchiveStatus, std::string>>> metadata_promise;
+        // A blocking query of the largest revision ever stored, used to seed
+        // the mesh revision counter after an unclean shutdown.
+        std::shared_ptr<uint64_t> floor_result;
+        std::shared_ptr<std::promise<ArchiveStatus>> floor_promise;
     };
 
     struct OpenResult {
@@ -302,6 +310,7 @@ struct ChunkArchive::Impl {
     ArchiveStatus LoadLod(const Request & request, ArchiveCompletion & completion);
     ArchiveStatus SaveMetadata(const Request & request, ArchiveCompletion & completion);
     ArchiveStatus LoadMetadata(const Request & request, ArchiveCompletion & completion);
+    ArchiveStatus QueryMeshRevisionFloor(const Request & request);
     ArchiveStatus SaveMacroTerrainImpl(const Request & request);
     ArchiveStatus LoadMacroTerrainImpl(const Request & request);
 };

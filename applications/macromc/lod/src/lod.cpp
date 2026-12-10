@@ -37,7 +37,7 @@ uint64_t ComputeNodeFingerprint(const LodNodeData & node) {
     uint64_t hash = payload_hash;
     hash = XXH64(coord, sizeof(coord), hash);
     hash = XXH64(&node.key.level, sizeof(node.key.level), hash);
-    return XXH64(&node.source_revision, sizeof(node.source_revision), hash);
+    return XXH64(&node.mesh_revision, sizeof(node.mesh_revision), hash);
 }
 
 struct FaceLayout {
@@ -502,15 +502,16 @@ LodNodeData LodSimplifier::BuildParent(LodNodeKey parent, std::span<const LodNod
     for (const auto & child : children) {
         const uint32_t index = LodHierarchy::GetChildIndex(parent, child.key);
         by_index[index] = &child;
-        result.source_revision = std::max(result.source_revision, child.source_revision);
+        result.mesh_revision = std::max(result.mesh_revision, child.mesh_revision);
         if (child.source_kind != LodSourceKind::kChunkDerived) result.source_kind = LodSourceKind::kFallback;
     }
+    // A parent's content is its children's content: the newest input revision
+    // is the parent's revision, so equal numbers mean equal meshes everywhere.
     // Resolve emptiness once per child: IsEmpty() walks the subchunk table and
     // must not be repeated from the per-cell fold loop below.
     for (uint32_t child_index = 0; child_index < kLodChildCount; ++child_index) {
         nonempty[child_index] = by_index[child_index] != nullptr && !by_index[child_index]->IsEmpty();
     }
-    if (result.source_revision != UINT64_MAX) ++result.source_revision;
 
     // A child that is solid throughout has no face of its own. Whether a mesh
     // shows anything of it depends on the air across the parent's sides, which
@@ -573,11 +574,11 @@ LodNodeData LodSimplifier::BuildParent(LodNodeKey parent, std::span<const LodNod
         result.child_mask |= 1u << child_index;
         const auto encoded = EncodeChunk(*by_index[child_index]->chunk);
         const uint64_t child_hash = ComputeChunkPayloadHash(encoded);
-        const uint64_t source_revision = by_index[child_index]->source_revision;
+        const uint64_t mesh_revision = by_index[child_index]->mesh_revision;
         // Fixed ascending child order keeps the chained fingerprint
         // deterministic regardless of the input `children` order.
         result.source_fingerprint = XXH64(&child_index, sizeof(child_index), result.source_fingerprint);
-        result.source_fingerprint = XXH64(&source_revision, sizeof(source_revision), result.source_fingerprint);
+        result.source_fingerprint = XXH64(&mesh_revision, sizeof(mesh_revision), result.source_fingerprint);
         result.source_fingerprint = XXH64(&child_hash, sizeof(child_hash), result.source_fingerprint);
     }
     if (result.source_fingerprint == 0 && !result.IsEmpty()) result.source_fingerprint = ComputeNodeFingerprint(result);

@@ -56,7 +56,6 @@ public:
     bool HandleCommand(UploadChunkMeshCmd & cmd, bool log_failure = true);
     void HandleCommand(UpdateSubchunkMeshCmd & cmd);
     void HandleCommand(const DestroyChunkMeshCmd & cmd);
-    void HandleCommand(const RegisterLFCNodeCmd & cmd);
     void HandleCommand(const UploadLFCHostCmd & cmd);
     void ConsumeLFCRequests(std::vector<GigaVoxelLFCRequestEnvelope> & out);
 

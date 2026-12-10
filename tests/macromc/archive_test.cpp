@@ -107,7 +107,7 @@ TEST_F(ArchiveTest, ExactSaveCloseReopenAndLoad) {
 TEST_F(ArchiveTest, LodAndMetadataRoundTrip) {
     const ArchiveLodKey key {4, 5, 6, 2};
     ArchiveLodMetadata metadata;
-    metadata.source_revision = 9;
+    metadata.mesh_revision = 9;
     metadata.source_fingerprint = 0x12345678;
     metadata.identity = {33, 44};
     metadata.simplifier_version = 3;
@@ -128,7 +128,7 @@ TEST_F(ArchiveTest, LodAndMetadataRoundTrip) {
     ASSERT_EQ(lod.status, ArchiveStatus::kOk) << archive_.GetLastError();
     ASSERT_TRUE(lod.chunk);
     EXPECT_EQ(lod.chunk->GetBlock(2, 3, 4), BlockData(BuiltinBlocks::kStoneId, 7));
-    EXPECT_EQ(lod.lod_metadata.source_revision, 9u);
+    EXPECT_EQ(lod.lod_metadata.mesh_revision, 9u);
     EXPECT_EQ(lod.lod_metadata.source_fingerprint, 0x12345678u);
     EXPECT_EQ(lod.lod_metadata.simplifier_version, 3u);
     EXPECT_EQ(lod.lod_metadata.child_mask, 0x35u);
@@ -190,7 +190,7 @@ TEST_F(ArchiveTest, SameRevisionDifferentPayloadIsStale) {
 TEST_F(ArchiveTest, NewerSimplifierReplacesSameSourceRevision) {
     const ArchiveLodKey key {3, 0, 0, 2};
     ArchiveLodMetadata metadata;
-    metadata.source_revision = 5;
+    metadata.mesh_revision = 5;
     metadata.simplifier_version = 1;
     metadata.identity = {1, 2};
     ASSERT_NE(archive_.RequestLodSave(key, metadata, MakeChunk({key.x, key.y, key.z})), 0);
@@ -245,7 +245,7 @@ TEST_F(ArchiveTest, ModifiedDatabasePayloadFailsChecksum) {
 TEST_F(ArchiveTest, ModifiedLodPayloadFailsChecksum) {
     const ArchiveLodKey key {9, 0, 0, 2};
     ArchiveLodMetadata metadata;
-    metadata.source_revision = 1;
+    metadata.mesh_revision = 1;
     metadata.simplifier_version = 3;
     ASSERT_NE(archive_.RequestLodSave(key, metadata, MakeChunk({9, 0, 0})), 0);
     archive_.Close();
@@ -260,7 +260,7 @@ TEST_F(ArchiveTest, ModifiedLodPayloadFailsChecksum) {
 TEST_F(ArchiveTest, ModifiedBoundaryAirFailsChecksum) {
     const ArchiveLodKey key {9, 0, 0, 2};
     ArchiveLodMetadata metadata;
-    metadata.source_revision = 1;
+    metadata.mesh_revision = 1;
     metadata.simplifier_version = 3;
     metadata.boundary_air_valid_faces = 0x3F;
     metadata.boundary_air[12] = 0x1234;
@@ -293,7 +293,7 @@ TEST_F(ArchiveTest, RecordOfAnotherPayloadFormatIsReplaced) {
     ASSERT_NE(archive_.RequestExactSave(coord, exact, MakeChunk(coord)), 0);
     const ArchiveLodKey lod_key {13, 0, 0, 2};
     ArchiveLodMetadata lod;
-    lod.source_revision = 3;
+    lod.mesh_revision = 3;
     ASSERT_NE(archive_.RequestLodSave(lod_key, lod, MakeChunk({lod_key.x, lod_key.y, lod_key.z})), 0);
     Collect();
     archive_.Close();

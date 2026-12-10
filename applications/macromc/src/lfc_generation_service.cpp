@@ -10,6 +10,7 @@
 #include <bit>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <mutex>
 #include <thread>
 #include <utility>
@@ -36,8 +37,9 @@ constexpr std::array<uint32_t, 6> kOppositeDirection {{1, 0, 3, 2, 5, 4}};
 // Exact chunks of the envelope arrive in bursts. Meshes that read them are
 // re-evaluated at this interval so one burst causes one remesh, not dozens.
 constexpr uint64_t kCoverageFlushIntervalTicks = 8;
-constexpr uint64_t kRootRegistrationIntervalTicks = 60;
 constexpr uint64_t kStuckReplanIntervalTicks = 64;
+// Archive metadata key of the persisted mesh revision counter.
+constexpr const char * kMeshRevisionCounterKey = "mesh_revision_counter";
 // Every direction of a node's contact (bit per direction).
 constexpr uint8_t kAllDirections = 0x3F;
 constexpr size_t kMaxKnownFinal = size_t {1} << 20;
@@ -408,6 +410,23 @@ bool LFCGenerationService::Initialize(Config config, ChunkArchive* archive, Chun
     command_queue_ = command_queue;
     chunk_reads_ = config_.chunk_reads;
     base_revision_ = std::max<uint64_t>(config_.content_revision, 1);
+    // The mesh revision counter is world state: a new session must never hand
+    // out a number a previous one already used for different content.
+    mesh_revision_counter_ = base_revision_;
+    {
+        std::string stored;
+        if (archive_->LoadMetadataValue(kMeshRevisionCounterKey, stored) == ArchiveStatus::kOk
+            && !stored.empty()) {
+            const uint64_t parsed = std::strtoull(stored.c_str(), nullptr, 10);
+            mesh_revision_counter_ = std::max(mesh_revision_counter_, parsed);
+        }
+        // A crash between two counter saves leaves entries ahead of the stored
+        // value. The largest stored revision is the real floor.
+        uint64_t floor = 0;
+        if (archive_->LoadMeshRevisionFloor(floor) == ArchiveStatus::kOk) {
+            mesh_revision_counter_ = std::max(mesh_revision_counter_, floor);
+        }
+    }
     // Both tables reach their cap within the first minute of a session. A
     // growth rehash at that size costs tens of milliseconds on the gameplay
     // thread; reserving up front trades that for a few megabytes of buckets.
@@ -439,14 +458,33 @@ LFCGenerationService::Node& LFCGenerationService::Materialize(LodNodeKey key) {
         Node& node = it->second;
         node.key = key;
         node.extent = NodeExtent(key);
-        node.required_revision = base_revision_;
     }
     return it->second;
 }
 
+uint64_t LFCGenerationService::NextMeshRevision() {
+    mesh_revision_used_ = true;
+    return mesh_revision_counter_ + 1;
+}
+
+void LFCGenerationService::CommitMeshRevision() {
+    if (!mesh_revision_used_) return;
+    mesh_revision_used_ = false;
+    ++mesh_revision_counter_;
+}
+
+uint64_t LFCGenerationService::LeafMeshRevision(ChunkCoord coord) const {
+    if (const auto it = exact_edit_revisions_.find(coord); it != exact_edit_revisions_.end()) {
+        return it->second;
+    }
+    if (const auto it = exact_archived_revisions_.find(coord); it != exact_archived_revisions_.end()) {
+        return it->second;
+    }
+    return base_revision_;
+}
+
 bool LFCGenerationService::IsFinal(const Node& node) const {
-    return node.data.chunk && node.data.source_kind == LodSourceKind::kChunkDerived
-        && node.data.source_revision >= node.required_revision;
+    return node.data.chunk && node.data.source_kind == LodSourceKind::kChunkDerived;
 }
 
 bool LFCGenerationService::WantsMesh(const Node& node) const {
@@ -762,7 +800,6 @@ void LFCGenerationService::Expand(Node& node) {
     ForEachChild(node.key, [&](LodNodeKey child_key) {
         Node& child = Materialize(child_key);
         child.parent_needs = true;
-        child.required_revision = std::max(child.required_revision, node.required_revision);
         child.counted_missing = !IsFinal(child);
         if (child.counted_missing) ++node.missing_children;
         Plan(child);
@@ -1012,14 +1049,10 @@ void LFCGenerationService::ExpireRetiring() {
 
 void LFCGenerationService::InstallFinal(Node& node, LodNodeData data) {
     data.key = node.key;
-    const uint64_t revision = data.source_revision;
-    if (revision < node.required_revision
-        || (node.data.chunk && revision < node.data.source_revision)) {
-        MI_WARN("[lfc-rev] install-regress L{} ({},{},{}) data={} required={} current={}",
-                node.key.level, node.key.base_leaf_coord.x, node.key.base_leaf_coord.y,
-                node.key.base_leaf_coord.z, revision, node.required_revision,
-                node.data.chunk ? node.data.source_revision : 0);
-    }
+    const uint64_t revision = data.mesh_revision;
+    // A result can only move a node forward. An equal revision means the same
+    // meshing inputs, so the data already installed is the same content.
+    if (node.data.chunk && revision <= node.data.mesh_revision) return;
     if (known_final_.size() < kMaxKnownFinal) known_final_[node.key] = revision;
     // Whatever was queued for the missing data is moot now.
     node.queued = 0;
@@ -1320,7 +1353,6 @@ void LFCGenerationService::UpdateSeeds(const glm::vec3& camera) {
     }
     seed_keys_.swap(keys);
 
-    const bool refresh_registration = tick_index_ % kRootRegistrationIntervalTicks == 0;
     for (const auto& key : seed_keys_) {
         Node& node = Materialize(key);
         node.seeded = true;
@@ -1329,12 +1361,6 @@ void LFCGenerationService::UpdateSeeds(const glm::vec3& camera) {
             watched_.push_back(key);
         }
         MarkDirty(node);
-        // Renderer registration lifetime is independent of MacroMC host data.
-        // Refresh root topology without creating a new mesh revision; a root
-        // whose payload the renderer lost requests it through the normal path.
-        if (refresh_registration && node.data.chunk) {
-            RegisterNode(node, !node.data.IsEmpty() || node.data.child_mask != 0);
-        }
     }
 }
 
@@ -1351,17 +1377,12 @@ void LFCGenerationService::MergeRequest(const GigaVoxelLFCRequestEnvelope& envel
     // would spend the plan budget on nodes that need nothing.
     if (node.requested == active
         && node.request.reason_mask.flags == incoming.reason_mask.flags
-        && node.request.needs_payload == incoming.needs_payload
-        && node.request.minimum_revision == incoming.minimum_revision) {
+        && node.request.needs_payload == incoming.needs_payload) {
         return;
     }
-    const bool needs_new_payload = incoming.needs_payload
-        && (!node.request.needs_payload
-            || node.request.minimum_revision != envelope.request.minimum_revision);
+    const bool needs_new_payload = incoming.needs_payload && !node.request.needs_payload;
     node.request = envelope.request;
     SetRequested(node, active);
-    node.required_revision = std::max({node.required_revision, node.request.minimum_revision,
-                                       base_revision_});
     if (active && !IsFinal(node) && node.final_wait_start_ns == 0) {
         node.final_wait_start_ns = ProfilingNowNs();
     }
@@ -1374,53 +1395,31 @@ void LFCGenerationService::MergeRequest(const GigaVoxelLFCRequestEnvelope& envel
     MarkDirty(node);
 }
 
-// Refreshes the topology the renderer holds of a node whose payload it already
-// has. A seed root without a mesh revision goes through here as well.
-void LFCGenerationService::RegisterNode(Node& node, bool non_empty) {
-    RegisterLFCNodeCmd cmd;
-    cmd.shell = config_.shell;
-    cmd.key = ToRendererKey(node.key);
-    cmd.desc.child_mask = node.data.child_mask;
-    cmd.desc.source_revision = node.data.source_revision;
-    cmd.desc.source_fingerprint = node.data.source_fingerprint;
-    cmd.desc.non_empty = non_empty;
-    node.published_revision = std::max(node.published_revision, node.data.source_revision);
-    pending_commands_.emplace_back(std::move(cmd));
-}
-
 bool LFCGenerationService::Publish(Node& node) {
     if (!WantsMesh(node)) return false;
     // Zero-reason and shadowed nodes keep their data. They become publication
     // candidates again when the renderer asks for them.
     if (!node.data.chunk || node.mesh_data_stamp != node.data_stamp) return false;
-    if (node.data.source_revision < node.published_revision) {
-        MI_WARN("[lfc-rev] publish-regress L{} ({},{},{}) data={} published={} required={}",
-                node.key.level, node.key.base_leaf_coord.x, node.key.base_leaf_coord.y,
-                node.key.base_leaf_coord.z, node.data.source_revision,
-                node.published_revision, node.required_revision);
+    // One emission per node per tick. A node that changes again in the same
+    // tick publishes the newest mesh next tick.
+    if (node.published_tick == tick_index_) {
+        MarkDirty(node);
+        return false;
     }
     // A node shows its own faces, or what a mesh of one of its children shows.
     const bool non_empty = !node.mesh.IsEmpty() || node.data.child_mask != 0;
-    if (node.uploaded_data_stamp == node.data_stamp) {
-        // The renderer holds a mesh of this very data.
-        if (node.uploaded_source_fingerprint == node.data.source_fingerprint
-            && node.uploaded_child_mask == node.data.child_mask
-            && node.uploaded_contact_fingerprint == node.mesh_contact_fingerprint) {
-            return false;
-        }
-        if (node.uploaded_mesh_hash == node.mesh_hash) {
-            // A remesh that changed nothing. Every re-upload makes the renderer
-            // discard the node's in-flight transfer, so only the recorded
-            // inputs move on. A child selection that moved is a topology
-            // change alone: the renderer keeps the payload.
-            node.uploaded_contact_fingerprint = node.mesh_contact_fingerprint;
-            if (node.uploaded_child_mask != node.data.child_mask) {
-                node.uploaded_child_mask = node.data.child_mask;
-                RegisterNode(node, non_empty);
-            }
-            ProfilingLevelIncrement(node.key.level, "lfc.publish.skipped");
-            return false;
-        }
+    const bool mesh_changed = node.uploaded_mesh_hash != node.mesh_hash;
+    const bool mask_changed = node.uploaded_child_mask != node.data.child_mask;
+    const bool contact_changed = node.uploaded_contact_fingerprint != node.mesh_contact_fingerprint;
+    const bool revision_newer = node.data.mesh_revision > node.published_mesh_revision;
+    if (!mesh_changed && !mask_changed && !contact_changed && !revision_newer) {
+        return false;
+    }
+    if (node.data.source_kind == LodSourceKind::kChunkDerived && !revision_newer) {
+        // A neighbour's edit moved a contact: the mesh changed while the node's
+        // own data did not. The revision covers meshing inputs, so it advances.
+        node.data.mesh_revision = NextMeshRevision();
+        QueueSave(node.data, false);
     }
     node.uploaded_data_stamp = node.data_stamp;
     node.uploaded_contact_fingerprint = node.mesh_contact_fingerprint;
@@ -1431,11 +1430,12 @@ bool LFCGenerationService::Publish(Node& node) {
     cmd.shell = config_.shell;
     cmd.key = ToRendererKey(node.key);
     cmd.desc.child_mask = node.data.child_mask;
-    cmd.desc.source_revision = node.data.source_revision;
+    cmd.desc.mesh_revision = node.data.mesh_revision;
     cmd.desc.source_fingerprint = node.data.source_fingerprint;
     cmd.desc.non_empty = non_empty;
     cmd.mesh = node.mesh;
-    node.published_revision = std::max(node.published_revision, node.data.source_revision);
+    node.published_mesh_revision = node.data.mesh_revision;
+    node.published_tick = tick_index_;
     pending_commands_.emplace_back(std::move(cmd));
     ProfilingLevelIncrement(node.key.level, "lfc.publish");
     return true;
@@ -1492,7 +1492,7 @@ void LFCGenerationService::SaveExact(ChunkCoord coord, mi::TRef<ChunkData> chunk
     LodNodeData node;
     node.key = {coord, 0};
     node.chunk = std::move(chunk);
-    node.source_revision = std::max<uint64_t>(revision, 1);
+    node.mesh_revision = std::max<uint64_t>(revision, 1);
     node.source_kind = LodSourceKind::kChunkDerived;
     QueueSave(std::move(node), true, effective_revision);
     exact_save_records_[coord] = save_record;
@@ -1500,8 +1500,10 @@ void LFCGenerationService::SaveExact(ChunkCoord coord, mi::TRef<ChunkData> chunk
 
 void LFCGenerationService::SaveExactEdit(ChunkCoord coord, const mi::TRef<ChunkData>& chunk) {
     if (!initialized_ || !chunk) return;
-    uint64_t& revision = exact_edit_revisions_[coord];
-    revision = std::max({revision, config_.content_revision, exact_archived_revisions_[coord]}) + 1;
+    // Every chunk edited in one tick shares one revision. The published entry
+    // and the renderer both order content by this number alone.
+    const uint64_t revision = NextMeshRevision();
+    exact_edit_revisions_[coord] = revision;
     // SaveExact skips a chunk it installed from the archive in this version,
     // because the archive already holds it. After an edit it does not.
     archive_exact_installs_.erase(coord);
@@ -1518,7 +1520,7 @@ void LFCGenerationService::QueueSave(LodNodeData node, bool exact, uint64_t exac
         return;
     }
     ArchiveLodMetadata metadata;
-    metadata.source_revision = node.source_revision;
+    metadata.mesh_revision = node.mesh_revision;
     metadata.source_fingerprint = node.source_fingerprint;
     metadata.identity = config_.identity;
     metadata.simplifier_version = kLodSimplifierVersion;
@@ -1593,7 +1595,7 @@ void LFCGenerationService::HarvestArchive() {
             && metadata.simplifier_version == kLodSimplifierVersion
             && metadata.boundary_air_valid_faces == 0x3Fu
             && metadata.source_kind == static_cast<uint8_t>(LodSourceKind::kChunkDerived)
-            && metadata.source_revision >= node->second.required_revision) {
+            && metadata.mesh_revision >= LeafMeshRevision(key.base_leaf_coord)) {
             ++lod_hits_;
             LodNodeData data;
             data.key = key;
@@ -1601,14 +1603,10 @@ void LFCGenerationService::HarvestArchive() {
             data.child_mask = metadata.child_mask & 0xFFu;
             data.solid_child_mask = (metadata.child_mask >> 8) & 0xFFu;
             data.source_kind = static_cast<LodSourceKind>(metadata.source_kind);
-            data.source_revision = metadata.source_revision;
+            data.mesh_revision = metadata.mesh_revision;
             data.source_fingerprint = metadata.source_fingerprint;
             data.boundary_air.valid_faces = metadata.boundary_air_valid_faces;
             data.boundary_air.words = metadata.boundary_air;
-            MI_WARN("[lfc-rev] archive-install L{} ({},{},{}) data={} required={}",
-                    key.level, key.base_leaf_coord.x, key.base_leaf_coord.y,
-                    key.base_leaf_coord.z, metadata.source_revision,
-                    node->second.required_revision);
             InstallFinal(node->second, std::move(data));
         } else {
             // A readable record can still be stale for the requested content
@@ -1634,7 +1632,7 @@ void LFCGenerationService::DispatchPending() {
                 {std::max<uint64_t>(item.exact_revision, 1), config_.identity}, item.node.chunk);
         } else {
             ArchiveLodMetadata metadata;
-            metadata.source_revision = item.node.source_revision;
+            metadata.mesh_revision = item.node.mesh_revision;
             metadata.source_fingerprint = item.node.source_fingerprint;
             metadata.identity = config_.identity;
             metadata.simplifier_version = kLodSimplifierVersion;
@@ -1678,7 +1676,7 @@ void LFCGenerationService::LaunchChunk(Node& node, StreamKey key,
                                        mi::TRef<ChunkData> resident_copy) {
     node.queued &= ~UnitBit(Unit::kChunk);
     const LodNodeKey leaf_key = node.key;
-    const uint64_t revision = node.required_revision;
+    const uint64_t revision = LeafMeshRevision(node.key.base_leaf_coord);
     const auto* generator = config_.chunk_generator;
     const bool from_registry = resident_copy != nullptr;
     ProfilingLevelIncrement(0, "lfc.unit.launch");
@@ -1694,7 +1692,7 @@ void LFCGenerationService::LaunchChunk(Node& node, StreamKey key,
         result->data.chunk = source ? std::move(source)
                                     : RunChunkGenerator(*generator, leaf_key.base_leaf_coord);
         result->data.source_kind = LodSourceKind::kChunkDerived;
-        result->data.source_revision = revision;
+        result->data.mesh_revision = revision;
         FinalizeLeaf(result->data);
         std::lock_guard lock(results->mutex);
         results->results.push_back(std::move(result));
@@ -1768,7 +1766,8 @@ void LFCGenerationService::LaunchReduce(Node& node, StreamKey key) {
 void LFCGenerationService::LaunchProvisional(Node& node, StreamKey key) {
     node.queued &= ~UnitBit(Unit::kProvisional);
     const LodNodeKey node_key = node.key;
-    const uint64_t revision = node.required_revision;
+    // Provisional data never claims a content version.
+    const uint64_t revision = 0;
     const auto* generator = config_.provisional_generator;
     ProfilingLevelIncrement(node_key.level, "lfc.unit.launch");
     Fire(node, key, [node_key, revision, generator, results = work_results_]() mutable {
@@ -1793,7 +1792,7 @@ void LFCGenerationService::LaunchProvisional(Node& node, StreamKey key) {
             // child stays possibly non-empty.
             result->data.child_mask = LodHierarchy::GetFullChildMask(node_key.level);
             result->data.source_kind = LodSourceKind::kProvisional;
-            result->data.source_revision = revision;
+            result->data.mesh_revision = revision;
             result->data.source_fingerprint = ComputeChunkPayloadHash(
                 EncodeChunk(*result->data.chunk));
         }
@@ -1987,7 +1986,7 @@ void LFCGenerationService::HarvestWork() {
                     ProfilingIncrement("lfc.chunk.handed_over", 1);
                 }
                 if (config_.save_lod_source_chunks && !result->leaf_from_registry) {
-                    QueueSave(result->data, true, node.required_revision);
+                    QueueSave(result->data, true, result->data.mesh_revision);
                 }
                 InstallFinal(node, std::move(result->data));
                 break;
@@ -2002,10 +2001,6 @@ void LFCGenerationService::HarvestWork() {
                 // Final data got there first. Nothing changes, but the node
                 // still gets its plan below.
                 if (!node.data.chunk) {
-                    MI_WARN("[lfc-rev] provisional-install L{} ({},{},{}) data={} required={}",
-                            node.key.level, node.key.base_leaf_coord.x,
-                            node.key.base_leaf_coord.y, node.key.base_leaf_coord.z,
-                            result->data.source_revision, node.required_revision);
                     ProfilingLevelIncrement(node.key.level, "lod.job.provisional");
                     const bool masks_changed = SetNodeData(node, std::move(result->data));
                     OnDataChanged(node, masks_changed);
@@ -2267,6 +2262,8 @@ void LFCGenerationService::Tick(const glm::vec3& camera,
     }
     PublishProfiling();
     ReplanStuckWatched();
+    // Everything that changed in this tick shared the next counter value.
+    CommitMeshRevision();
 }
 
 // Safety net for the one-task-per-node rule. Planning a node that has a task
@@ -2308,7 +2305,7 @@ void LFCGenerationService::PublishNodeDebugInfo() {
         if (!node.requested && !node.seeded) continue;
         debug_node_info_.emplace(key, NodeDebugInfo {
             node.data.source_kind,
-            node.data.source_revision,
+            node.data.mesh_revision,
             node.data.chunk != nullptr,
             node.requested,
             node.requested && !IsFinal(node),
@@ -2401,6 +2398,9 @@ void LFCGenerationService::Close() {
             "Archive flush left {} queued and {} in-flight unsaved payloads.",
             pending_saves_.size(), inflight_saves_.size());
     }
+    CommitMeshRevision();
+    archive_->RequestMetadataSave(kMeshRevisionCounterKey, std::to_string(mesh_revision_counter_));
+    archive_->Flush();
     archive_ = nullptr;
     registry_ = nullptr;
     initialized_ = false;

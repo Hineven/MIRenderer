@@ -314,7 +314,7 @@ void MacroMCZmqServer::AppendApplicationRpcHandlers(std::vector<RpcHandler>& tab
                                 generation->uploaded_data_stamp, generation->mesh_data_stamp});
                             if (generation->has_data) {
                                 node["generation_source_kind"] = static_cast<uint8_t>(generation->source_kind);
-                                node["generation_source_revision"] = generation->source_revision;
+                                node["generation_mesh_revision"] = generation->mesh_revision;
                             }
                         }
                     }
