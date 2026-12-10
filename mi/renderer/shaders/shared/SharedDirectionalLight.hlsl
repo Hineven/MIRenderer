@@ -12,7 +12,7 @@ struct DirectionalLightUniform {
     uint Enabled;
     // Directional irradiance / radiance scale (RGB)
     float3 Irradiance;
-    uint Padding;
+    float ShadowStrength;
 };
 
 MI_SHARED_HLSL_END

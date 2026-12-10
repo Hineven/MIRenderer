@@ -17,4 +17,8 @@ float3 GetDirectionalLightIrradiance() {
     return DirectionalLight_UB.Irradiance;
 }
 
+float GetDirectionalLightShadowStrength() {
+    return saturate(DirectionalLight_UB.ShadowStrength);
+}
+
 #endif // DIRECTIONAL_LIGHT_RESOURCE_HLSL

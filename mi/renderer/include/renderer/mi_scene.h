@@ -132,6 +132,7 @@ public:
     void ForceFlushDelayedDestruction();
 
     DirectionalLight directional_light_{};
+    CelestialEnvironment celestial_environment_{};
 
     FORCEINLINE void SetStructuralHash (uint32_t hash) {
         structural_hash_ = hash;

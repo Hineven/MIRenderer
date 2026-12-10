@@ -201,7 +201,7 @@ struct LightSampleSrcLightRecord {
         return (Packed & 0xc0000000u) == LIGHT_SAMPLE_SRC_LIGHT_RECORD_TYPE_ENVIRONMENT;
     }
     bool IsDirectionalLight() {
-        return (Packed & 0xc0000000u) == LIGHT_SAMPLE_SRC_LIGHT_RECORD_TYPE_DIRECTIONAL;
+        return (Packed & 0xc0000000u) == (LIGHT_SAMPLE_SRC_LIGHT_RECORD_TYPE_DIRECTIONAL << 30);
     }
     uint Index () {
         return Packed & 0x3FFFFFFFu;

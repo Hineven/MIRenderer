@@ -17,6 +17,9 @@ struct ShadingMaterial {
 #define CACHED_HIT_MATERIAL_HIT_TYPE_VOLUME 1
 #define CACHED_HIT_MATERIAL_HIT_TYPE_GAUSSIAN 2
 #define CACHED_HIT_MATERIAL_HIT_TYPE_INVALID 0xF
+// Stored in bit 30 of the packed normal, whose 30-bit payload leaves the top two bits unused.
+// Allow a failed strict screen-history reprojection to use the coarse resolve in the reflection pass.
+#define CACHED_HIT_MATERIAL_COARSE_SCREEN_RESOLVE (1u << 30)
 
 uint GetCachedHitMaterialHitFlags (uint2 CM) {
     return CM.x >> 24;
@@ -34,6 +37,7 @@ struct CachedHitMaterial {
     float3 Albedo; // Valid for all hit types
     float3 Normal; // Valid for surface hits
     bool   bValid; // Whether the hit is valid
+    bool   bCoarseScreenResolve; // Whether the hit may use coarse screen-history reprojection
     bool IsSurface () {
         return HitType == CACHED_HIT_MATERIAL_HIT_TYPE_SURFACE;
     }
@@ -48,6 +52,7 @@ CachedHitMaterial UnpackCachedHitMaterial (uint2 Packed) {
     uint Flags = (Packed.x >> 24);
     M.HitType = Flags & 0xFF;
     M.bValid = (Flags != 0xFF);
+    M.bCoarseScreenResolve = (Packed.y & CACHED_HIT_MATERIAL_COARSE_SCREEN_RESOLVE) != 0;
     M.Normal = UnpackNormal(Packed.y);
     return M;
 }
@@ -57,6 +62,7 @@ uint2 PackCachedHitMaterial (CachedHitMaterial M) {
     HighByte |= (M.HitType & 0xFF);
     uint X = PackUnorm4x8(float4(M.Albedo, 0)) | (HighByte << 24);
     uint Y = PackNormal(M.Normal);
+    if (M.bCoarseScreenResolve) Y |= CACHED_HIT_MATERIAL_COARSE_SCREEN_RESOLVE;
     return uint2(X, Y);
 }
 
@@ -64,12 +70,15 @@ uint2 MakePackedInvalidCachedHitMaterial () {
     return uint2(0xFFFFFFFF, 0xFFFFFFFF);
 }
 
-CachedHitMaterial MakeCachedHitMaterial(float3 Albedo, uint HitType, float3 Normal = 0) {
+CachedHitMaterial MakeCachedHitMaterial(
+    float3 Albedo, uint HitType, float3 Normal = 0, bool CoarseScreenResolve = false
+) {
     CachedHitMaterial M;
     M.Albedo = Albedo;
     M.HitType = HitType;
     M.bValid = true;
     M.Normal = Normal;
+    M.bCoarseScreenResolve = CoarseScreenResolve;
     return M;
 }
 

@@ -115,11 +115,6 @@ void GeometryBufferData::Allocate([[maybe_unused]] RenderGraphBuilder &builder, 
         | RHITextureUsageFlagBits::kTransfer);
     L_shaded_->SetName("Liquid ShadedLayer");
 
-    L_taa_layer_ = RDGTexture::Create2D(width, height, PixelFormatType::kR16G16B16A16_FLOAT,
-        RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kUnorderedAccess
-        | RHITextureUsageFlagBits::kTransfer);
-    L_taa_layer_->SetName("Liquid TAALayer");
-
     L_radiance_ = RDGTexture::Create2D(width, height, PixelFormatType::kR16G16B16A16_FLOAT,
         RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kUnorderedAccess
         | RHITextureUsageFlagBits::kTransfer);

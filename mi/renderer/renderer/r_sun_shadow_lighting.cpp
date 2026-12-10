@@ -101,7 +101,7 @@ void FillSunShadowQueryUniformBuffer (RendererView * view, SunShadowLightingShad
     UB->RefineSteps = static_cast<uint32_t>(glm::clamp(CVar_SunShadowRefineSteps.Get(), 0, 16));
     UB->Flags = 0;
     UB->DepthBiasScale = std::max(0.0f, CVar_SunShadowDepthBiasScale.Get());
-    UB->Padding = 0;
+    UB->ShadowStrength = light.ShadowStrength;
 }
 
 void SunShadowLightingData::Allocate(RenderGraphBuilder & builder, RendererView * view) {

@@ -122,7 +122,7 @@ const std::vector<mi::AppZmqExportBinding>& GetMacroMCFrameExportBindings() {
         {"color", "tonemapped_color", "radiance", PixelFormatType::kB8G8R8A8_SRGB, true},
         {"overlay", "overlay", nullptr, PixelFormatType::kUnknown, false},
         {"depth", "depth", nullptr, PixelFormatType::kUnknown, false},
-        // The liquid layer and the textures it is shaded, resolved and composited with.
+        // The liquid layer and the textures it is shaded and composited with.
         {"liquid_depth", "liquid_depth", nullptr, PixelFormatType::kUnknown, false},
         {"liquid_motion_vector", "liquid_motion_vector", nullptr, PixelFormatType::kUnknown, false},
         {"liquid_layer", "liquid_layer", nullptr, PixelFormatType::kUnknown, false},
@@ -132,7 +132,6 @@ const std::vector<mi::AppZmqExportBinding>& GetMacroMCFrameExportBindings() {
         {"liquid_reflection_ray_info", "liquid_reflection_ray_info", nullptr, PixelFormatType::kUnknown, false},
         {"liquid_reflection", "liquid_reflection", nullptr, PixelFormatType::kUnknown, false},
         {"liquid_shaded", "liquid_shaded", nullptr, PixelFormatType::kUnknown, false},
-        {"liquid_taa_layer", "liquid_taa_layer", nullptr, PixelFormatType::kUnknown, false},
         {"liquid_radiance", "liquid_radiance", nullptr, PixelFormatType::kUnknown, false},
         {"translucent_under", "translucent_under", nullptr, PixelFormatType::kUnknown, false},
         {"translucent_front", "translucent_front", nullptr, PixelFormatType::kUnknown, false},
@@ -461,6 +460,15 @@ void MacroMCZmqServer::AppendApplicationRpcHandlers(std::vector<RpcHandler>& tab
             }
             json gameplay = {
                 {"tick_index", g.tick_index}, {"stream_age_ms", g.stream_age_ms},
+                {"time_absolute_days", g.time_absolute_days}, {"time_hours", g.time_hours},
+                {"time_scale", g.time_scale}, {"effective_time_scale", g.effective_time_scale},
+                {"day_length_seconds", g.day_length_seconds},
+                {"time_paused", g.time_paused}, {"time_auto", g.time_auto},
+                {"sun_elevation_degrees", g.sun_elevation_degrees},
+                {"moon_elevation_degrees", g.moon_elevation_degrees},
+                {"moon_illumination", g.moon_illumination}, {"moon_active", g.moon_active},
+                {"direct_light_intensity", g.direct_light_intensity},
+                {"shadow_strength", g.shadow_strength},
                 {"chunks_ready_total", g.chunks_ready_total},
                 {"registry_entries", g.registry_entries}, {"envelope", g.envelope},
                 {"pending_unloads", g.pending_unloads}, {"dirty", g.dirty},
@@ -493,6 +501,12 @@ void MacroMCZmqServer::AppendApplicationRpcHandlers(std::vector<RpcHandler>& tab
                 const auto & c = snapshot.shells.host_cache;
                 render = {
                     {"deferred_uploads", snapshot.deferred_chunk_uploads},
+                    {"auto_exposure_valid", snapshot.auto_exposure.valid},
+                    {"exposure_current", snapshot.auto_exposure.current_exposure},
+                    {"exposure_target", snapshot.auto_exposure.target_exposure},
+                    {"exposure_metered_luminance", snapshot.auto_exposure.metered_luminance},
+                    {"exposure_histogram_frame", snapshot.auto_exposure.last_histogram_frame},
+                    {"view_delta_time_seconds", snapshot.auto_exposure.delta_time_seconds},
                     {"vc_opaque_draws", snapshot.giga_voxel_opaque_draws},
                     {"vc_masked_draws", snapshot.giga_voxel_masked_draws},
                     {"host_only_chunks", s.host_only_chunks}, {"uploading_chunks", s.uploading_chunks},

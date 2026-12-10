@@ -189,6 +189,13 @@ struct RendererView {
 
     uint32_t film_width_ {};
     uint32_t film_height_ {};
+    // Wall-clock duration between successive Render calls for this view. The
+    // first frame uses 1/60 s. Temporal effects read this instead of owning clocks.
+    float delta_time_seconds_ {1.0f / 60.0f};
+    // Elapsed render time of this view, accumulated only by Renderer::Render.
+    // Rendering components use this shared timeline instead of frame-count clocks.
+    double time_seconds_ {0.0};
+    std::chrono::steady_clock::time_point last_render_time_ {};
 
     Scene * scene_ {};
 
@@ -196,6 +203,8 @@ struct RendererView {
     TRef<GeometryBufferData> g_buffer_;
     // Per-frame sorted translucent primitives and delayed capacity feedback.
     TRef<TranslucentViewData> translucent_;
+    // Delayed luminance statistics and CPU exposure adaptation for this view.
+    TRef<AutoExposureViewData> auto_exposure_;
 
     // Depth for forward rendering pass
     TRef<RDGTexture> forward_depth_;
@@ -300,6 +309,9 @@ struct RendererView {
         // Atmosphere fingerprint of the last integrate (see Renderer::Render_UpdateDynamicSky).
         glm::vec3 last_to_sun_ = glm::vec3(0.0f, -1.0f, 0.0f); // impossible default: dirty
         glm::vec3 last_solar_irradiance_ = glm::vec3(-1.0f);
+        glm::vec3 last_to_moon_ = glm::vec3(0.0f);
+        glm::vec3 last_moon_irradiance_ = glm::vec3(-1.0f);
+        glm::vec3 last_night_sky_radiance_ = glm::vec3(-1.0f);
         float last_aerosol_scale_ = -1.0f;
         uint32_t last_lut_flags_ = 0xFFFFFFFFu;
         // Frames remaining in which the integrate is forced after a fingerprint change

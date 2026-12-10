@@ -27,6 +27,18 @@
 
 MI_NAMESPACE_BEGIN
 
+// Used to prevent small pixel leaks in T-junctions of meshes produced by greedy meshing
+CVar<bool> CVar_GigaVoxelConservativeRaster(
+    "r.gigavoxel.conservative_raster",
+    "Rasterize the binary GigaVoxel layer conservatively: a pixel is drawn when a triangle touches any part of it.",
+    false
+);
+CVar<bool> CVar_GigaVoxelFixVisibilityHoles(
+    "r.gigavoxel.fix_visibility_holes",
+    "Fill the pixels that the GigaVoxel raster passes left empty although the centre of the pixel lies on a triangle.",
+    true
+);
+
 // HW raster pass for GigaVoxel VC chunk geometry. Opaque only.
 class DrawGigaVoxelVCShader : public RDGShader {
 public:
@@ -98,6 +110,38 @@ public:
 };
 
 IMPLEMENT_RDG_GRAPHICS_SHADER(DrawGigaVoxelMaskedShader,
+    "mi/renderer/shaders/DrawGigaVoxel.hlsl", "DrawGigaVoxelVCVS", "DrawGigaVoxelMaskedPS");
+
+// Conservative rasterization variants of the two passes above. A pixel is drawn
+// when a triangle touches any part of it, which closes the sub-pixel gaps that
+// the T junctions between the quads of two meshing units leave behind.
+static RDGShaderPipelineConfig WithConservativeRasterization(RDGShaderPipelineConfig config) {
+    config.conservative_rasterization = true;
+    return config;
+}
+
+class DrawGigaVoxelVCConservativeShader : public DrawGigaVoxelVCShader {
+public:
+    DECLARE_SHADER(DrawGigaVoxelVCShader)
+
+    static RDGShaderPipelineConfig GetShaderPipelineConfig() {
+        return WithConservativeRasterization(DrawGigaVoxelVCShader::GetShaderPipelineConfig());
+    }
+};
+
+IMPLEMENT_RDG_GRAPHICS_SHADER_SHADER_SHARED_PARAMETER(DrawGigaVoxelVCConservativeShader,
+    "mi/renderer/shaders/DrawGigaVoxel.hlsl", "DrawGigaVoxelVCVS", "DrawGigaVoxelVCPS");
+
+class DrawGigaVoxelMaskedConservativeShader : public DrawGigaVoxelMaskedShader {
+public:
+    DECLARE_SHADER(DrawGigaVoxelMaskedShader)
+
+    static RDGShaderPipelineConfig GetShaderPipelineConfig() {
+        return WithConservativeRasterization(DrawGigaVoxelMaskedShader::GetShaderPipelineConfig());
+    }
+};
+
+IMPLEMENT_RDG_GRAPHICS_SHADER_SHADER_SHARED_PARAMETER(DrawGigaVoxelMaskedConservativeShader,
     "mi/renderer/shaders/DrawGigaVoxel.hlsl", "DrawGigaVoxelVCVS", "DrawGigaVoxelMaskedPS");
 
 // HW raster pass for the liquid triangles of the VC chunks. Draws over a copy
@@ -581,7 +625,10 @@ void Renderer::Render_DrawGigaVoxelVC(RendererView * view, RenderGraphBuilder & 
         params->Depth = view->g_buffer_->G_depth_.Raw();
         params->Depth.load_op = RHILoadOpType::kLoad;
 
-        auto shader = RDGShaderLibrary::Get().GetShader<DrawGigaVoxelVCShader>();
+        auto shader = CVar_GigaVoxelConservativeRaster.Get()
+            ? static_cast<DrawGigaVoxelVCShader *>(
+                RDGShaderLibrary::Get().GetShader<DrawGigaVoxelVCConservativeShader>())
+            : RDGShaderLibrary::Get().GetShader<DrawGigaVoxelVCShader>();
 
         auto raster_pass = builder.AddPass<DrawGigaVoxelVCShader>({}, shader, params,
             [params, shader, count = opaque_count, gpu_vbuf, gpu_ibuf, gpu_culling,
@@ -634,7 +681,10 @@ void Renderer::Render_DrawGigaVoxelVC(RendererView * view, RenderGraphBuilder & 
     masked_params->Depth = view->g_buffer_->G_depth_.Raw();
     masked_params->Depth.load_op = RHILoadOpType::kLoad;
 
-    auto masked_shader = RDGShaderLibrary::Get().GetShader<DrawGigaVoxelMaskedShader>();
+    auto masked_shader = CVar_GigaVoxelConservativeRaster.Get()
+        ? static_cast<DrawGigaVoxelMaskedShader *>(
+            RDGShaderLibrary::Get().GetShader<DrawGigaVoxelMaskedConservativeShader>())
+        : RDGShaderLibrary::Get().GetShader<DrawGigaVoxelMaskedShader>();
     auto masked_pass = builder.AddPass<DrawGigaVoxelMaskedShader>({}, masked_shader, masked_params,
         [masked_params, masked_shader, first = masked_first, count = masked_count,
          gpu_vbuf, gpu_ibuf, gpu_culling, rdg_draw_cmd = data.d_draw_commands.Raw(),
@@ -663,6 +713,133 @@ void Renderer::Render_DrawGigaVoxelVC(RendererView * view, RenderGraphBuilder & 
     );
     masked_pass->AddBufferH(data.d_draw_commands.Raw(), RHIGPUAccessFlagBits::kIndirectCommandRead);
     masked_pass->AddBufferH(data.d_draw_command_counts.Raw(), RHIGPUAccessFlagBits::kIndirectCommandRead);
+}
+
+// =============================================================================
+// Visibility holes. Fills the pixels that Render_DrawGigaVoxelVC left empty
+// although the centre of the pixel lies on a triangle.
+// =============================================================================
+
+// Tests every empty pixel against the triangles under its eight neighbours
+// and appends a record for each pixel that one of them claims.
+class FindGigaVoxelVisibilityHolesShader : public RDGShader {
+public:
+    BEGIN_SHADER_PARAMETERS(Params)
+        SHADER_UNIFORM_BUFFER(ViewCommonShaderParameters, View)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, RenderableHeaderBuffer)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, GigaVoxelHeaderBuffer)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, GigaVoxelVertexBuffer)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, GigaVoxelIndexBuffer)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, GigaVoxelChunkHeaderBuffer)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, GigaVoxelChunkTransformBuffer)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, GigaVoxelChunkNonEmptySubchunkMetadataBuffer)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, GigaVoxelMaterialBuffer)
+        SHADER_RESOURCE_PARAMETER(SamplerState, PointWrapSampler)
+        SHADER_RESOURCE_PARAMETER(Texture2D, VisibilityTexture)
+        SHADER_RESOURCE_PARAMETER(Texture2D, DepthTexture)
+        SHADER_RESOURCE_PARAMETER(RWStructuredBuffer, RWGigaVoxelVisibilityHoles)
+        SHADER_RESOURCE_PARAMETER(RWStructuredBuffer, RWGigaVoxelVisibilityHoleCount)
+    END_SHADER_PARAMETERS()
+    RDG_SHADER_USE_PARAMETERS(Params)
+    DECLARE_SHADER()
+
+    constexpr static uint32_t kTileSize = 8;
+};
+
+IMPLEMENT_RDG_COMPUTE_SHADER(FindGigaVoxelVisibilityHolesShader,
+    "mi/renderer/shaders/DrawGigaVoxel.hlsl", "FindGigaVoxelVisibilityHoles");
+
+// Draws a quad over the pixel of every record, with the visibility of the
+// record and the depth of its triangle.
+class FillGigaVoxelVisibilityHolesShader : public RDGShader {
+public:
+    BEGIN_SHADER_PARAMETERS(Params)
+        SHADER_UNIFORM_BUFFER(ViewCommonShaderParameters, View)
+        SHADER_RESOURCE_PARAMETER(StructuredBuffer, GigaVoxelVisibilityHoles)
+
+        SHADER_RENDER_TARGET(PixelFormatType::kR32G32B32A32_UINT, Visibility, {})
+        SHADER_RENDER_TARGET(PixelFormatType::kD32_FLOAT, Depth, {})
+    END_SHADER_PARAMETERS()
+    RDG_SHADER_USE_PARAMETERS(Params)
+    DECLARE_SHADER()
+
+    static RDGShaderPipelineConfig GetShaderPipelineConfig() {
+        RDGShaderPipelineConfig config {};
+        // Reversed-z. The pixel is empty, so its depth of 0 passes the test.
+        config.depth_compare_op = RHIDepthCompareOpType::kGreater;
+        return config;
+    }
+};
+
+IMPLEMENT_RDG_GRAPHICS_SHADER(FillGigaVoxelVisibilityHolesShader, "mi/renderer/shaders/DrawGigaVoxel.hlsl",
+    "FillGigaVoxelVisibilityHolesVS", "FillGigaVoxelVisibilityHolesPS");
+
+void Renderer::Render_FixGigaVoxelVisibilityHoles(RendererView * view, RenderGraphBuilder & builder) {
+    if (!CVar_GigaVoxelFixVisibilityHoles.Get()) return;
+    // The conditions of Render_DrawGigaVoxelVC: there is nothing to repair when it drew nothing.
+    auto & data = ctx.giga_voxel_vc;
+    const bool gpu_culling = CVar_DrawRegistryEnable.Get() && CVar_DrawRegistryGPUCulling.Get();
+    if (gpu_culling && !CVar_DrawRegistryGPUDraw.Get()) return;
+    const uint32_t command_capacity = gpu_culling
+        ? data.gpu_command_capacity : static_cast<uint32_t>(data.draw_indirect_commands.size());
+    if (command_capacity == 0) return;
+
+    RDGSectionGuard section_guard(builder, "Render_FixGigaVoxelVisibilityHoles");
+    constexpr uint32_t max_holes = GIGA_VOXEL_MAX_VISIBILITY_HOLES;
+    auto holes = builder.CreateBuffer<GigaVoxelVisibilityHole>(max_holes);
+    auto count = builder.CreateBuffer<uint32_t>(1);
+    Helpers::Clear(builder, count.Raw(), 0);
+
+    {
+        auto shader = RDGShaderLibrary::Get().GetShader<FindGigaVoxelVisibilityHolesShader>();
+        auto params = builder.Allocate<FindGigaVoxelVisibilityHolesShader::Params>();
+        params->View = view->view_common_params_;
+        params->RenderableHeaderBuffer = builder.Import(
+            view->scene_->GetDeviceScene()->d_renderable_headers_.Raw());
+        params->GigaVoxelHeaderBuffer = builder.Import(device_allocator_->GetGigaVoxelHeaderBuffer());
+        params->GigaVoxelVertexBuffer = builder.Import(GigaVoxel::GetGlobalGeometryHeap()->GetGPUVertexBuffer());
+        params->GigaVoxelIndexBuffer = builder.Import(GigaVoxel::GetGlobalGeometryHeap()->GetGPUIndexBuffer());
+        params->GigaVoxelChunkHeaderBuffer = builder.Import(
+            GigaVoxel::GetGlobalGeometryHeap()->GetGPUChunkHeaderBuffer());
+        params->GigaVoxelChunkTransformBuffer = giga_voxel_draw_transforms_buffer_
+            ? builder.Import(giga_voxel_draw_transforms_buffer_.Raw()) : nullptr;
+        params->GigaVoxelChunkNonEmptySubchunkMetadataBuffer = builder.Import(
+            device_allocator_->GetGigaVoxelChunkNonEmptySubchunkMetadataBuffer()->GetRHI(0));
+        params->GigaVoxelMaterialBuffer = builder.Import(
+            device_allocator_->GetGigaVoxelChunkMaterialBuffer()->GetRHI(0));
+        params->PointWrapSampler = RHI::Get().GetGlobalSamplers().point_wrap;
+        params->VisibilityTexture = view->g_buffer_->G_visibility_.Raw();
+        params->DepthTexture = view->g_buffer_->G_depth_.Raw();
+        params->RWGigaVoxelVisibilityHoles = holes.Raw();
+        params->RWGigaVoxelVisibilityHoleCount = count.Raw();
+
+        auto tiles_x = DivideAndRoundUp(view->film_width_, FindGigaVoxelVisibilityHolesShader::kTileSize);
+        auto tiles_y = DivideAndRoundUp(view->film_height_, FindGigaVoxelVisibilityHolesShader::kTileSize);
+        Helpers::AddComputePass(builder, shader, params, tiles_x, tiles_y);
+    }
+
+    // Six vertices, a quad over the pixel, per record.
+    auto command = Helpers::SpawnDrawIndirectCommand(builder, 6u, count.Raw(), 6u, max_holes);
+
+    auto shader = RDGShaderLibrary::Get().GetShader<FillGigaVoxelVisibilityHolesShader>();
+    auto params = builder.Allocate<FillGigaVoxelVisibilityHolesShader::Params>();
+    params->View = view->view_common_params_;
+    params->GigaVoxelVisibilityHoles = holes.Raw();
+    params->Visibility = view->g_buffer_->G_visibility_.Raw();
+    params->Visibility.load_op = RHILoadOpType::kLoad;
+    params->Depth = view->g_buffer_->G_depth_.Raw();
+    params->Depth.load_op = RHILoadOpType::kLoad;
+
+    builder.AddPass<FillGigaVoxelVisibilityHolesShader>({}, shader, params,
+        [shader, params, command = command.Raw()](RDGPass * pass, RHICommandQueueGraphics & queue) {
+            auto tid = pass->GetParameterTableId();
+            RDGCommandHelper::BeginGraphicsRender(queue, shader, tid,
+                &FillGigaVoxelVisibilityHolesShader::GetShaderParamStructInfo()->render_pass_info_, params);
+            queue.SetCullMode(RHICullModeType::kNone);
+            queue.DrawIndirect(command->GetRHI(), 1);
+            RDGCommandHelper::EndGraphicsRender(queue);
+        }
+    )->AddBufferH(command.Raw(), RHIGPUAccessFlagBits::kIndirectCommandRead, RHIPipelineStageFlagBits::kIndirect);
 }
 
 // =============================================================================

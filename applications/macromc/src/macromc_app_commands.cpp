@@ -11,7 +11,9 @@
 #include "macromc_app.h"
 
 #include <array>
+#include <cmath>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -220,6 +222,44 @@ std::optional<std::vector<double>> ParseDoubles(
     return values;
 }
 
+mi::CommandExecuteResult TimeQueryResult(MacroMCApp& app, std::string prefix = "time") {
+    auto& cycle = app.GetDayNightCycle();
+    const auto state = cycle.Evaluate();
+    const double sun_degrees = glm::degrees(state.sun_elevation_radians);
+    const double moon_degrees = glm::degrees(state.moon_elevation_radians);
+    const char* source = state.moon_active ? "moon" : "sun";
+    return {true,
+        std::format("{}: day={} hour={:.6f} day_length={:.3f}min auto={} speed={:.3f} "
+                    "sun={:.3f}deg moon={:.3f}deg phase={:.4f} source={}",
+            prefix, cycle.GetDayIndex(), cycle.GetTimeOfDayHours(), cycle.GetDayLengthSeconds() / 60.0,
+            !cycle.IsPaused(), cycle.GetTimeScale(), sun_degrees, moon_degrees,
+            state.moon_illumination, source),
+        std::format(R"({{"day":{},"absolute_days":{:.12f},"hours":{:.9f},"scale":{:.6f},)"
+                    R"("effective_scale":{:.6f},"day_length_seconds":{:.3f},"auto":{},"paused":{},)"
+                    R"("sun_elevation_degrees":{:.6f},"moon_elevation_degrees":{:.6f},)"
+                    R"("moon_illumination":{:.8f},"source":{}}})",
+            cycle.GetDayIndex(), cycle.GetAbsoluteDays(), cycle.GetTimeOfDayHours(),
+            cycle.GetTimeScale(), cycle.GetEffectiveTimeScale(), cycle.GetDayLengthSeconds(),
+            !cycle.IsPaused(), cycle.IsPaused(), sun_degrees, moon_degrees,
+            state.moon_illumination, JsonString(source))};
+}
+
+std::optional<double> ParseTimeOfDay(std::string_view text) {
+    if (text == "midnight") return 0.0;
+    if (text == "sunrise") return 6.0;
+    if (text == "day") return 8.0;
+    if (text == "noon") return 12.0;
+    if (text == "sunset") return 18.0;
+    if (text == "night") return 20.0;
+    try {
+        size_t used = 0;
+        const double value = std::stod(std::string(text), &used);
+        if (used == text.size() && std::isfinite(value)) return value;
+    } catch (const std::exception&) {
+    }
+    return std::nullopt;
+}
+
 } // namespace
 
 void RegisterMacroMCCommands(MacroMCApp& app) {
@@ -254,6 +294,114 @@ void RegisterMacroMCCommands(MacroMCApp& app) {
                 MI_LOG(mi::MIInfraLogType::kInfo, "mc.profiler.reset: metrics cleared");
             }
         });
+
+    mi::CommandRegistry::Get().MakeAndRegisterWithResult(
+        "mc.time.set",
+        {mi::CommandTokenSpec::KeywordSet({"mc"}),
+         mi::CommandTokenSpec::KeywordSet({"time"}),
+         mi::CommandTokenSpec::KeywordSet({"set"}),
+         mi::CommandTokenSpec::Free({}, "hours|midnight|sunrise|day|noon|sunset|night",
+             CompleteWords({"midnight", "sunrise", "day", "noon", "sunset", "night"}))},
+        [&app](const mi::CommandMatchResult& match) -> mi::CommandExecuteResult {
+            const auto hours = ParseTimeOfDay(match.args[3]);
+            if (!hours) return {false, "usage: mc time set <hours|midnight|sunrise|day|noon|sunset|night>", {}};
+            app.GetDayNightCycle().SetTimeOfDayHours(*hours);
+            return TimeQueryResult(app, "time set");
+        },
+        "Set the local solar time in hours or with a named preset.");
+    mi::CommandRegistry::Get().MakeAndRegisterWithResult(
+        "mc.time.add",
+        {mi::CommandTokenSpec::KeywordSet({"mc"}),
+         mi::CommandTokenSpec::KeywordSet({"time"}),
+         mi::CommandTokenSpec::KeywordSet({"add"}),
+         mi::CommandTokenSpec::Free({}, "hours")},
+        [&app](const mi::CommandMatchResult& match) -> mi::CommandExecuteResult {
+            try {
+                const double hours = std::stod(match.args[3]);
+                if (!std::isfinite(hours)) throw std::invalid_argument("hours");
+                app.GetDayNightCycle().AddHours(hours);
+                return TimeQueryResult(app, "time add");
+            } catch (const std::exception&) {
+                return {false, "usage: mc time add <hours>", {}};
+            }
+        },
+        "Advance game time by a signed number of hours.");
+    mi::CommandRegistry::Get().MakeAndRegisterWithResult(
+        "mc.time.pause",
+        {mi::CommandTokenSpec::KeywordSet({"mc"}),
+         mi::CommandTokenSpec::KeywordSet({"time"}),
+         mi::CommandTokenSpec::KeywordSet({"pause"})},
+        [&app](const mi::CommandMatchResult&) {
+            app.GetDayNightCycle().SetPaused(true);
+            return TimeQueryResult(app, "time paused");
+        },
+        "Pause day-night progression.");
+    mi::CommandRegistry::Get().MakeAndRegisterWithResult(
+        "mc.time.resume",
+        {mi::CommandTokenSpec::KeywordSet({"mc"}),
+         mi::CommandTokenSpec::KeywordSet({"time"}),
+         mi::CommandTokenSpec::KeywordSet({"resume"})},
+        [&app](const mi::CommandMatchResult&) {
+            app.GetDayNightCycle().SetPaused(false);
+            return TimeQueryResult(app, "time resumed");
+        },
+        "Resume day-night progression.");
+    mi::CommandRegistry::Get().MakeAndRegisterWithResult(
+        "mc.time.day_length",
+        {mi::CommandTokenSpec::KeywordSet({"mc"}),
+         mi::CommandTokenSpec::KeywordSet({"time"}),
+         mi::CommandTokenSpec::KeywordSet({"day_length"}),
+         mi::CommandTokenSpec::Free({}, "minutes")},
+        [&app](const mi::CommandMatchResult& match) -> mi::CommandExecuteResult {
+            try {
+                const double minutes = std::stod(match.args[3]);
+                if (!app.GetDayNightCycle().SetDayLengthSeconds(minutes * 60.0)) {
+                    return {false, "day length must be a finite positive number of minutes", {}};
+                }
+                return TimeQueryResult(app, "time day_length");
+            } catch (const std::exception&) {
+                return {false, "usage: mc time day_length <minutes>", {}};
+            }
+        },
+        "Set real minutes of a complete day at 60 gameplay TPS; 90 selects an hour and a half.");
+    mi::CommandRegistry::Get().MakeAndRegisterWithResult(
+        "mc.time.auto",
+        {mi::CommandTokenSpec::KeywordSet({"mc"}),
+         mi::CommandTokenSpec::KeywordSet({"time"}),
+         mi::CommandTokenSpec::KeywordSet({"auto"}),
+         mi::CommandTokenSpec::Free("toggle", "on|off|toggle", OnOffCompletion())},
+        [&app](const mi::CommandMatchResult& match) {
+            auto& cycle = app.GetDayNightCycle();
+            const bool automatic = ParseOnOff(match.args, 3, !cycle.IsPaused());
+            cycle.SetPaused(!automatic);
+            return TimeQueryResult(app, automatic ? "time auto on" : "time auto off");
+        },
+        "Enable or disable automatic day-night progression: mc time auto [on|off|toggle].");
+    mi::CommandRegistry::Get().MakeAndRegisterWithResult(
+        "mc.time.speed",
+        {mi::CommandTokenSpec::KeywordSet({"mc"}),
+         mi::CommandTokenSpec::KeywordSet({"time"}),
+         mi::CommandTokenSpec::KeywordSet({"speed"}),
+         mi::CommandTokenSpec::Free({}, "scale")},
+        [&app](const mi::CommandMatchResult& match) -> mi::CommandExecuteResult {
+            try {
+                const double scale = std::stod(match.args[3]);
+                if (!app.GetDayNightCycle().SetTimeScale(scale)) {
+                    return {false, "time scale must be finite and non-negative", {}};
+                }
+                return TimeQueryResult(app, "time speed");
+            } catch (const std::exception&) {
+                return {false, "usage: mc time speed <non-negative scale>", {}};
+            }
+        },
+        "Set the day-night progression multiplier; zero stops time.");
+    mi::CommandRegistry::Get().MakeAndRegisterWithResult(
+        "mc.time.query",
+        {mi::CommandTokenSpec::KeywordSet({"mc"}),
+         mi::CommandTokenSpec::KeywordSet({"time"}),
+         mi::CommandTokenSpec::KeywordSet({"query"})},
+        [&app](const mi::CommandMatchResult&) { return TimeQueryResult(app); },
+        "Print the game date, solar time, celestial elevations and active light.");
 
     mi::CommandRegistry::Get().MakeAndRegisterWithResult(
         "mc.ui.console",

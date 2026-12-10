@@ -1013,6 +1013,13 @@ void LFCGenerationService::ExpireRetiring() {
 void LFCGenerationService::InstallFinal(Node& node, LodNodeData data) {
     data.key = node.key;
     const uint64_t revision = data.source_revision;
+    if (revision < node.required_revision
+        || (node.data.chunk && revision < node.data.source_revision)) {
+        MI_WARN("[lfc-rev] install-regress L{} ({},{},{}) data={} required={} current={}",
+                node.key.level, node.key.base_leaf_coord.x, node.key.base_leaf_coord.y,
+                node.key.base_leaf_coord.z, revision, node.required_revision,
+                node.data.chunk ? node.data.source_revision : 0);
+    }
     if (known_final_.size() < kMaxKnownFinal) known_final_[node.key] = revision;
     // Whatever was queued for the missing data is moot now.
     node.queued = 0;
@@ -1369,7 +1376,7 @@ void LFCGenerationService::MergeRequest(const GigaVoxelLFCRequestEnvelope& envel
 
 // Refreshes the topology the renderer holds of a node whose payload it already
 // has. A seed root without a mesh revision goes through here as well.
-void LFCGenerationService::RegisterNode(const Node& node, bool non_empty) {
+void LFCGenerationService::RegisterNode(Node& node, bool non_empty) {
     RegisterLFCNodeCmd cmd;
     cmd.shell = config_.shell;
     cmd.key = ToRendererKey(node.key);
@@ -1377,6 +1384,7 @@ void LFCGenerationService::RegisterNode(const Node& node, bool non_empty) {
     cmd.desc.source_revision = node.data.source_revision;
     cmd.desc.source_fingerprint = node.data.source_fingerprint;
     cmd.desc.non_empty = non_empty;
+    node.published_revision = std::max(node.published_revision, node.data.source_revision);
     pending_commands_.emplace_back(std::move(cmd));
 }
 
@@ -1385,6 +1393,12 @@ bool LFCGenerationService::Publish(Node& node) {
     // Zero-reason and shadowed nodes keep their data. They become publication
     // candidates again when the renderer asks for them.
     if (!node.data.chunk || node.mesh_data_stamp != node.data_stamp) return false;
+    if (node.data.source_revision < node.published_revision) {
+        MI_WARN("[lfc-rev] publish-regress L{} ({},{},{}) data={} published={} required={}",
+                node.key.level, node.key.base_leaf_coord.x, node.key.base_leaf_coord.y,
+                node.key.base_leaf_coord.z, node.data.source_revision,
+                node.published_revision, node.required_revision);
+    }
     // A node shows its own faces, or what a mesh of one of its children shows.
     const bool non_empty = !node.mesh.IsEmpty() || node.data.child_mask != 0;
     if (node.uploaded_data_stamp == node.data_stamp) {
@@ -1421,6 +1435,7 @@ bool LFCGenerationService::Publish(Node& node) {
     cmd.desc.source_fingerprint = node.data.source_fingerprint;
     cmd.desc.non_empty = non_empty;
     cmd.mesh = node.mesh;
+    node.published_revision = std::max(node.published_revision, node.data.source_revision);
     pending_commands_.emplace_back(std::move(cmd));
     ProfilingLevelIncrement(node.key.level, "lfc.publish");
     return true;
@@ -1590,6 +1605,10 @@ void LFCGenerationService::HarvestArchive() {
             data.source_fingerprint = metadata.source_fingerprint;
             data.boundary_air.valid_faces = metadata.boundary_air_valid_faces;
             data.boundary_air.words = metadata.boundary_air;
+            MI_WARN("[lfc-rev] archive-install L{} ({},{},{}) data={} required={}",
+                    key.level, key.base_leaf_coord.x, key.base_leaf_coord.y,
+                    key.base_leaf_coord.z, metadata.source_revision,
+                    node->second.required_revision);
             InstallFinal(node->second, std::move(data));
         } else {
             // A readable record can still be stale for the requested content
@@ -1983,6 +2002,10 @@ void LFCGenerationService::HarvestWork() {
                 // Final data got there first. Nothing changes, but the node
                 // still gets its plan below.
                 if (!node.data.chunk) {
+                    MI_WARN("[lfc-rev] provisional-install L{} ({},{},{}) data={} required={}",
+                            node.key.level, node.key.base_leaf_coord.x,
+                            node.key.base_leaf_coord.y, node.key.base_leaf_coord.z,
+                            result->data.source_revision, node.required_revision);
                     ProfilingLevelIncrement(node.key.level, "lod.job.provisional");
                     const bool masks_changed = SetNodeData(node, std::move(result->data));
                     OnDataChanged(node, masks_changed);

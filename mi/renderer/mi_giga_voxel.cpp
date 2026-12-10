@@ -1318,14 +1318,15 @@ void GigaVoxel::BuildDirtyChunkBLAS_Async(DeviceBindlessResourceAllocator * allo
                 cpu_profile->giga_voxel_blas_scratch_create_ms += scratch_create_ms;
                 cpu_profile->giga_voxel_blas_command_record_ms += command_record_ms;
             }
-            // The BLAS makes the node ready for the RT coverage.
+            // The BLAS completes the shared structural input for traced geometry.
             MarkRTInstanceDirty(id);
             if (FindLFCNode(id)) {
                 lfc_debug_lists_dirty_ = true;
                 if (const auto key = lfc_id_to_key_.find(id); key != lfc_id_to_key_.end()) {
                     SyncLFCNodeStats(key->second);
-                    // A node the RT cut publishes starts drawing now.
-                    if (lfc_coverage_[1].IsCut(key->second)) {
+                    // BLAS completion jointly publishes a shared-cut node to both consumers.
+                    if (lfc_coverage_.IsCut(key->second)) {
+                        MaintainLFCNode(key->second, *FindLFCNodeByKey(key->second), false);
                         MaintainLFCNode(key->second, *FindLFCNodeByKey(key->second), true);
                     }
                 }
@@ -1337,8 +1338,8 @@ void GigaVoxel::BuildDirtyChunkBLAS_Async(DeviceBindlessResourceAllocator * allo
         }
     }
     chunk_blas_dirty_.clear();
-    // Only BLASes participating in an RT coverage set invalidate the cached
-    // instances. Raster-only LFC uploads and raster cut changes stay out of PTLAS.
+    // Only BLASes participating in the RT projection invalidate the cached instances.
+    // Raster frustum visibility and draw-list changes stay out of PTLAS.
     if (regular_rt_changed) BumpInstancesRevision();
     SetDirty(false);
 }

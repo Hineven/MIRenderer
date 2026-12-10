@@ -82,7 +82,7 @@ struct SpecularIndirectLightingUB {
     float EnvironmentMapMultiplierB;
     uint32_t FrameIndex;
     uint32_t ResetHistory;
-    uint32_t Padding0;
+    uint32_t EnableAerialPerspective;
 
     // Screen probe atlas layout (see DiffuseIndirectLighting.hlsl)
     glm::uvec2 ProbeTileDimensions;
@@ -117,6 +117,8 @@ BEGIN_SHADER_PARAMETERS(SpecularIndirectLightingParams)
     SHADER_RESOURCE_PARAMETER(Texture2D, PreviousNormalTexture)
     SHADER_RESOURCE_PARAMETER(Texture2D, PreviousShadedSurfaceRadiance)
     SHADER_RESOURCE_PARAMETER(TextureCube, EnvironmentMap)
+    SHADER_RESOURCE_PARAMETER(Texture3D, LiquidReflectionAerialPerspectiveLUT)
+    SHADER_RESOURCE_PARAMETER(Texture3D, LiquidReflectionAerialPerspectiveTransmittanceLUT)
 
     // Screen probes (written by the diffuse indirect lighting)
     SHADER_RESOURCE_PARAMETER(Texture2D, ScreenProbeFilteredRadianceDepthTexture)
@@ -143,6 +145,7 @@ BEGIN_SHADER_PARAMETERS(SpecularIndirectLightingParams)
     // Samplers
     SHADER_RESOURCE_PARAMETER(SamplerState, PointEdgeSampler)
     SHADER_RESOURCE_PARAMETER(SamplerState, LinearWrapSampler)
+    SHADER_RESOURCE_PARAMETER(SamplerState, LinearEdgeSampler)
 END_SHADER_PARAMETERS()
 
 IMPLEMENT_SHADER_PARAMETERS(SpecularIndirectLightingParams)
@@ -244,10 +247,12 @@ void SpecularIndirectLightingData::Allocate(RenderGraphBuilder &builder, Rendere
 // resolve layers. Only the receiver-specific ray generation and final compose
 // differ between them.
 static void AllocateReflectionRayBatch(
-    RenderGraphBuilder & builder, RendererView * view, SpecularIndirectLightingData & data
+    RenderGraphBuilder & builder, RendererView * view, SpecularIndirectLightingData & data,
+    const char * debug_name
 ) {
     const uint32_t num_pixels = view->film_width_ * view->film_height_;
     auto & batch = data.ray_batch;
+    batch.debug_name = debug_name;
     batch.count = builder.CreateBuffer<uint32_t>();
     batch.count->SetName("ReflectionRayCount");
     batch.direction = builder.CreateBuffer<glm::vec3>(num_pixels);
@@ -298,7 +303,7 @@ static SpecularIndirectLightingUB * AllocateReflectionUB(
 
     UB->FrameIndex = view->persistent_data_->frame_index_;
     UB->ResetHistory = view->persistent_data_->prev_shaded_surface_radiance_ ? 0 : 1;
-    UB->Padding0 = 0;
+    UB->EnableAerialPerspective = (CVar_EnableDynamicSky.Get() && CVar_EnableAerialPerspective.Get()) ? 1u : 0u;
 
     auto probe_atlas = GetScreenProbeAtlas(view);
     UB->ProbeTileDimensions = probe_atlas.tile_dimensions;
@@ -323,6 +328,10 @@ static void FillSharedReflectionParams(
     params->PreviousNormalTexture = view->persistent_data_->g_buffer_data_->prev_G_normal_.Raw();
     params->PreviousShadedSurfaceRadiance = view->persistent_data_->prev_shaded_surface_radiance_.Raw();
     params->EnvironmentMap = GetSceneEnvironmentMap(view->scene_, view, builder);
+    params->LiquidReflectionAerialPerspectiveLUT =
+        view->persistent_data_->liquid_reflection_aerial_.radiance_lut_.Raw();
+    params->LiquidReflectionAerialPerspectiveTransmittanceLUT =
+        view->persistent_data_->liquid_reflection_aerial_.transmittance_lut_.Raw();
 
     auto & batch = data.ray_batch;
     params->RWReflectionRayCount = batch.count.Raw();
@@ -341,6 +350,7 @@ static void FillSharedReflectionParams(
     params->RWSpecularRadianceTexture = data.radiance.Raw();
     params->PointEdgeSampler = RHI::Get().GetGlobalSamplers().point_edge;
     params->LinearWrapSampler = RHI::Get().GetGlobalSamplers().linear_wrap;
+    params->LinearEdgeSampler = RHI::Get().GetGlobalSamplers().linear_edge;
 }
 
 void Renderer::Render_UpdateSpecularIndirectLighting(RendererView * view, RenderGraphBuilder & builder) {
@@ -351,7 +361,7 @@ void Renderer::Render_UpdateSpecularIndirectLighting(RendererView * view, Render
 
     // At most one reflection ray per pixel.
     const uint32_t num_pixels = view->film_width_ * view->film_height_;
-    AllocateReflectionRayBatch(builder, view, *data);
+    AllocateReflectionRayBatch(builder, view, *data, "Specular");
     auto & batch = data->ray_batch;
 
     auto params = builder.Allocate<SpecularIndirectLightingParams>();
@@ -443,7 +453,7 @@ void Renderer::Render_UpdateLiquidReflection(RendererView * view, RenderGraphBui
     // A liquid pixel reflects along one mirror direction. There is no BSDF
     // sample, roughness blend or screen-probe term in this path.
     const uint32_t num_pixels = view->film_width_ * view->film_height_;
-    AllocateReflectionRayBatch(builder, view, *data);
+    AllocateReflectionRayBatch(builder, view, *data, "Liquid");
     auto & batch = data->ray_batch;
     auto params = builder.Allocate<SpecularIndirectLightingParams>();
     FillSharedReflectionParams(builder, view, *data, params);

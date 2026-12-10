@@ -243,6 +243,10 @@ void TraceVisibilityRaysClosestHit_GigaVoxel(inout RayPayload Payload: SV_RayPay
         ObjectToWorld3x4(), transpose(To3x3(WorldToObject3x4())));
     float3 GeometryNormal = Intersection.GeometryNormal;
     if(dot(GeometryNormal, WorldRayDirection()) > 0) GeometryNormal = -GeometryNormal;
-    CachedHitMaterial CachedHitMat = MakeCachedHitMaterial(Intersection.Albedo, CACHED_HIT_MATERIAL_HIT_TYPE_SURFACE, GeometryNormal);
+    uint ChunkIndex = InstanceID() & GIGA_VOXEL_RT_CHUNK_INDEX_MASK;
+    bool bCoarseLFC = GigaVoxelChunkHeaderBuffer[ChunkIndex].MaterialMode ==
+        GIGA_VOXEL_MATERIAL_MODE_DIRECT_RGB8;
+    CachedHitMaterial CachedHitMat = MakeCachedHitMaterial(Intersection.Albedo,
+        CACHED_HIT_MATERIAL_HIT_TYPE_SURFACE, GeometryNormal, bCoarseLFC);
     Payload.PackedMaterial = PackCachedHitMaterial(CachedHitMat);
 }

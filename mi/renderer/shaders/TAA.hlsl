@@ -1,10 +1,6 @@
-// Temporal anti-aliasing of the radiance of a view.
-//
-// TAA_PREMULTIPLIED_LAYER compiles the pass for a layer that is composited
-// over another by its alpha: the radiance texture then holds a premultiplied
-// layer, rgb = color * coverage and alpha = the transmittance behind it. Such
-// a layer has no sky to let through, and a reset seeds the history with its
-// alpha as well.
+// Temporal anti-aliasing of the composed radiance of a view. Liquid supplies
+// the nearest front-surface depth and motion; translucent coverage reduces the
+// history weight where no equally reliable transparent motion is available.
 #include "headers/Camera.hlsl"
 #include "headers/Conversions.hlsl"
 #include "headers/RadiometryAndColorSpace.hlsl"
@@ -22,6 +18,8 @@ Texture2D<float4> PreviousRadianceTexture; // linear radiance (history)
 Texture2D<float2> G_MotionVector; // NDC delta (current - prev)
 Texture2D<float>  G_Depth;
 Texture2D<float4> G_Normal; // packed in 0..1
+Texture2D<float4> ReactiveUnderTexture;
+Texture2D<float4> ReactiveFrontTexture;
 
 [[vk::image_format("rgba16f")]]
 RWTexture2D<float4> RWRadianceTexture;
@@ -183,12 +181,10 @@ void TAA_Main(uint2 tid: SV_DispatchThreadID)
     // Sky and the clouds composed over it are already evaluated on the unjittered pixel
     // grid. They bypass TAA history, so reconstructing their current sample with the
     // raster-jitter kernel below would only reintroduce the Halton-phase displacement.
-#ifndef TAA_PREMULTIPLIED_LAYER
     if (RawCurrentSample.w == 0.0f) {
         RWRadianceTexture[tid] = float4(RawCurrentSample.rgb, 1.0f);
         return;
     }
-#endif
 
     // Reconstruct the current-frame sample AT THE UN-JITTERED PIXEL CENTER by resampling the
     // 3x3 neighborhood with a (truncated, renormalized) Catmull-Rom kernel. Rationale:
@@ -241,11 +237,7 @@ void TAA_Main(uint2 tid: SV_DispatchThreadID)
     // previous-frame texture holds uninitialized/recycled GPU memory. Reading it spreads NaN/Inf
     // through the feedback loop. Bypass history entirely and seed it with the current sample.
     if (UB.Reset != 0) {
-#ifdef TAA_PREMULTIPLIED_LAYER
-        RWRadianceTexture[tid] = CurrentSample;
-#else
         RWRadianceTexture[tid] = float4(CurrentSample.rgb, 1.f);
-#endif
         return;
     }
 
@@ -290,6 +282,12 @@ void TAA_Main(uint2 tid: SV_DispatchThreadID)
     float MaxHistoryWeight = lerp(1.0f - 1.0f / 32.0f, 1.0f - 1.0f / 8.0f, MotionFactor);
     float HistoryWeight = lerp(1.0f - 1.0f / 8.0f, MaxHistoryWeight,
                                smoothstep(0.1f, 0.5f, TemporalContrast));
+    // The liquid front surface supplies motion. Lower-coverage translucents use
+    // their alpha to make the final history responsive when no equally reliable
+    // front-layer motion exists for their contribution.
+    float Reactive = max(saturate(ReactiveUnderTexture.Load(uint3(tid, 0)).a),
+                         saturate(ReactiveFrontTexture.Load(uint3(tid, 0)).a));
+    HistoryWeight *= 1.0f - Reactive;
     float4 OutVec = lerp(TargetVec, ClampedHist, HistoryWeight);
 
     float3 OutRGB = YCoCgToRGB(OutVec.rgb);

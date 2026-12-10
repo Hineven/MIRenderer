@@ -26,6 +26,7 @@
 #include "render_command.h"
 #include "gigavoxel_shell_registry.h"
 #include "renderer/mi_renderer_view.h"
+#include "renderer/mi_lights.h"
 
 namespace mi {
 class RDGProfilingContext;
@@ -68,6 +69,22 @@ struct RenderCameraSnapshot {
     double far_plane = 1000.0;
 };
 
+// Gameplay-owned continuous environment state. The direct light and the sky
+// travel together; there is still only one active directional light.
+struct RenderEnvironmentSnapshot {
+    mi::DirectionalLight directional_light {};
+    mi::CelestialEnvironment celestial_environment {};
+};
+
+struct RenderAutoExposureDebug {
+    bool valid = false;
+    float delta_time_seconds = 0.0f;
+    float current_exposure = 0.0f;
+    float target_exposure = 0.0f;
+    float metered_luminance = 0.0f;
+    uint64_t last_histogram_frame = UINT64_MAX;
+};
+
 struct RenderDebugSnapshot {
     uint32_t deferred_chunk_uploads = 0;
     GigaVoxelShellDebugStats shells {};
@@ -75,6 +92,7 @@ struct RenderDebugSnapshot {
     // ones that test an alpha mask.
     uint32_t giga_voxel_opaque_draws = 0;
     uint32_t giga_voxel_masked_draws = 0;
+    RenderAutoExposureDebug auto_exposure {};
 };
 
 // Frame timing of the render loop, in seconds. Each value is an exponential
@@ -171,6 +189,10 @@ public:
     void PublishView(const RenderCameraSnapshot& view);
     RenderCameraSnapshot GetView() const;
 
+    // Gameplay thread → render thread, latest-wins like the camera snapshot.
+    void PublishEnvironment(const RenderEnvironmentSnapshot& environment);
+    RenderEnvironmentSnapshot GetEnvironment() const;
+
     bool ExecuteOnRenderThread(ThreadCommandQueue::Command command);
     RenderDebugSnapshot GetDebugSnapshot() const;
 
@@ -179,6 +201,7 @@ public:
     // after the next frame-overlap wait, when the GPU has finished the frame.
     void SetFrameProfiling(mi::TRef<mi::RDGProfilingContext> context);
     void SetFrameCpuProfile(const mi::RendererViewCpuProfile & profile) { frame_renderer_cpu_ = profile; }
+    void SetFrameAutoExposure(const RenderAutoExposureDebug & state) { frame_auto_exposure_ = state; }
     RenderFrameTiming GetFrameTiming() const;
     // The newest rendered frames, oldest first. The newest can still miss its
     // GPU time and comes back with it on a later call.
@@ -235,6 +258,7 @@ private:
     // section is a struct copy; this is not a per-command queue.
     mutable std::mutex view_mutex_;
     RenderCameraSnapshot view_;
+    RenderEnvironmentSnapshot environment_;
     ThreadCommandQueue function_queue_;
     mutable std::mutex debug_snapshot_mutex_;
     RenderDebugSnapshot debug_snapshot_ {};
@@ -271,6 +295,7 @@ private:
     uint64_t previous_profiling_tick_ = 0;
     uint64_t pending_profiling_tick_ = 0;
     mi::RendererViewCpuProfile frame_renderer_cpu_ {};
+    RenderAutoExposureDebug frame_auto_exposure_ {};
     // Counts the calls of TickRender. It indexes the frame history.
     uint64_t render_tick_ = 0;
     // Ring of the rendered frames. Entry i, oldest first, is at

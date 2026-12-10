@@ -70,6 +70,32 @@ static void ValidateMesh(const VoxelMesh& m) {
     EXPECT_EQ(m.opaque, classed == m.GetTriangleCount(BlockClass::kOpaque));
 }
 
+static int CountTJunctions(const VoxelMesh& m) {
+    int count = 0;
+    for (size_t i = 0; i + 2 < m.indices.size(); i += 3) {
+        for (int edge = 0; edge < 3; ++edge) {
+            const uint32_t ia = m.indices[i + edge];
+            const uint32_t ib = m.indices[i + (edge + 1) % 3];
+            const glm::vec3& a = m.vertices[ia].position;
+            const glm::vec3& b = m.vertices[ib].position;
+            const glm::vec3 d = b - a;
+            int varying_axes = 0;
+            for (int axis = 0; axis < 3; ++axis) varying_axes += std::abs(d[axis]) > 1e-6f ? 1 : 0;
+            if (varying_axes != 1) continue; // Axis-aligned quad borders, not triangulation diagonals.
+            const float length2 = glm::dot(d, d);
+            if (length2 < 1e-12f) continue;
+            for (uint32_t vi = 0; vi < m.vertices.size(); ++vi) {
+                if (vi == ia || vi == ib) continue;
+                const glm::vec3 p = m.vertices[vi].position - a;
+                const float t = glm::dot(p, d) / length2;
+                if (t <= 1e-5f || t >= 1.0f - 1e-5f) continue;
+                if (glm::length(glm::cross(d, p)) < 1e-5f * std::sqrt(length2)) ++count;
+            }
+        }
+    }
+    return count;
+}
+
 // The block at a chunk-local position; air outside the chunk.
 static BlockId BlockIdAt(const ChunkData& chunk, const glm::vec3& p) {
     const int x = static_cast<int>(std::floor(p.x));
@@ -198,6 +224,19 @@ TEST_F(GreedyMeshingTest, FlatFloorMergesIntoSingleQuadPerFace) {
     // The slab's six faces all share the same eight corners.
     EXPECT_EQ(mesh.vertices.size(), 8u);
     ValidateMesh(mesh);
+}
+
+TEST_F(GreedyMeshingTest, GreedyQuadBordersHaveNoTJunctions) {
+    auto chunk = mi::Create<ChunkData>(ChunkCoord{0, 0, 0});
+    for (int x = 0; x < 4; ++x) {
+        chunk->SetBlock(x, 0, 0, x < 2 ? BuiltinBlocks::kStoneId : BuiltinBlocks::kDirtId);
+        chunk->SetBlock(x, 0, 1, x < 1 ? BuiltinBlocks::kStoneId : BuiltinBlocks::kDirtId);
+    }
+    SingleChunkVoxelSource source(*chunk, ChunkCoord{0, 0, 0});
+    VoxelMesh mesh;
+    mesher_->MeshSubChunk(*chunk, ChunkCoord{0, 0, 0}, 0, source, mesh);
+    ValidateMesh(mesh);
+    EXPECT_EQ(CountTJunctions(mesh), 0);
 }
 
 // ============================================================================
@@ -842,6 +881,40 @@ TEST_F(GreedyMeshingTest, OpaqueModeClassesEveryBlockAsOpaque) {
     EXPECT_EQ(wet.GetTriangleCount(BlockClass::kOpaque), 60u);
 }
 
+// LFC keeps only liquid out of its binary draw. Flattening preserves that
+// suffix while glass and masked blocks remain in the binary prefix.
+TEST_F(GreedyMeshingTest, LFCModeKeepsLiquidInItsOwnDrawGroup) {
+    const ChunkCoord coord{0, 0, 0};
+    auto chunk = mi::Create<ChunkData>(coord);
+    chunk->SetBlock(0, 0, 0, BuiltinBlocks::kStoneId);
+    chunk->SetBlock(3, 0, 0, BuiltinBlocks::kOakLeavesId);
+    chunk->SetBlock(6, 0, 0, BuiltinBlocks::kWaterId);
+    chunk->SetBlock(9, 0, 0, BuiltinBlocks::kGlassId);
+    chunk->SetBlock(12, 0, 0, BuiltinBlocks::kWhiteStainedGlassId);
+    SingleChunkVoxelSource source(*chunk, coord);
+    GreedyMesher lfc_mesher(GetGlobalBlockRegistry(), GreedyMaskedBlockMode::kOpaqueExceptLiquid);
+
+    auto result = std::make_shared<VoxelMeshJobResult>();
+    result->Init();
+    lfc_mesher.MeshSubChunk(*chunk, coord, 0, source, result->subchunk_meshes[0]);
+    const VoxelMesh& mesh = result->subchunk_meshes[0];
+    ValidateMesh(mesh);
+    EXPECT_EQ(mesh.GetTriangleCount(BlockClass::kOpaque), 48u);
+    EXPECT_EQ(mesh.GetTriangleCount(BlockClass::kMaskedSolid), 0u);
+    EXPECT_EQ(mesh.GetTriangleCount(BlockClass::kTranslucentSolid), 0u);
+    EXPECT_EQ(mesh.GetTriangleCount(BlockClass::kLiquid), 12u);
+    EXPECT_FALSE(mesh.opaque);
+
+    const auto flat = FlattenLFCMesh(result);
+    ASSERT_EQ(flat.subchunk_metadata.size(), 1u);
+    const auto& metadata = flat.subchunk_metadata[0];
+    EXPECT_FALSE(metadata.opaque);
+    EXPECT_EQ(metadata.triangle_groups.masked, 0u);
+    EXPECT_EQ(metadata.triangle_groups.translucent, 0u);
+    EXPECT_EQ(metadata.triangle_groups.liquid, 12u);
+    EXPECT_EQ(flat.indices.size(), 60u * 3u);
+}
+
 // Water against water merges. A lone water block shows its six faces, two
 // neighbours form a bar with six merged faces, and a 2x2x2 body shows its six
 // merged faces.
@@ -1061,9 +1134,8 @@ TEST_F(GreedyMeshingTest, AFullWaterCellShowsAStripAboveASurfaceCell) {
     VoxelMesh mesh;
     mesher_->MeshSubChunk(*chunk, coord, 0, source, mesh);
     ValidateMesh(mesh);
-    // Three cells of five faces each; the two bottoms on the floor of the
-    // cells merge into one quad.
-    EXPECT_EQ(mesh.GetTriangleCount(BlockClass::kLiquid), 28u);
+    // Three cells of five faces each; the bottom borders are split at the column corners.
+    EXPECT_EQ(mesh.GetTriangleCount(BlockClass::kLiquid), 30u);
 
     // On the face between the columns: the strip of the full cell from the
     // surface of its neighbour to its top, and the side of the upper cell of
@@ -1549,9 +1621,9 @@ TEST_F(GreedyMeshingTest, UnitCubeModeDrawsAModelledBlockAsACube) {
     cube_mesher.MeshSubChunk(*chunk, coord, 0, source, mesh);
     ValidateMesh(mesh);
     // The two fences merge into one box of two cells. The stone above the
-    // first hides half of its top: the rest is twelve triangles. The stone
-    // keeps the five faces it does not turn to a fence.
-    EXPECT_EQ(TriCount(mesh), 12u + 10u);
+    // first hides half of its top. Border stitching subdivides the exposed
+    // edges without changing their coverage; the stone keeps five faces.
+    EXPECT_EQ(TriCount(mesh), 28u);
     for (const VoxelVertex& vertex : mesh.vertices) {
         for (int axis = 0; axis < 3; ++axis) {
             EXPECT_EQ(vertex.position[axis], std::floor(vertex.position[axis]));

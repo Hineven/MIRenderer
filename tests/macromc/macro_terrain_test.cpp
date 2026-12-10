@@ -69,6 +69,79 @@ TEST(MacroTerrainRouting, DefaultMfdPreservesDownstreamAccumulationOrder) {
     }
 }
 
+TEST(MacroTerrainRouting, LakeBasinsAlignDownTo64WithoutSplittingGradedLevels) {
+    MacroTerrainConfig config {};
+    config.domain_extent_m = 1200.0f;
+    config.cell_size_m = 100.0f;
+    MacroTerrainData data(config);
+    const int width = data.GetWidth();
+    const size_t cells = data.GetCellCount();
+    const uint8_t plain = static_cast<uint8_t>(Landform::kPlain);
+    const uint8_t lake = static_cast<uint8_t>(Landform::kLake);
+    const uint8_t river = static_cast<uint8_t>(Landform::kRiver);
+    data.Height().assign(cells, 200.0f);
+    data.WaterLevel().assign(cells, 0.0f);
+    data.LandformMap().assign(cells, plain);
+    std::vector<float> filled = data.Height();
+    auto index = [&](int x, int z) { return static_cast<size_t>(z) * width + x; };
+    auto set_basin_cell = [&](size_t idx, float level, float depth, uint8_t landform) {
+        filled[idx] = level;
+        data.Height()[idx] = level - depth;
+        data.LandformMap()[idx] = landform;
+        data.WaterLevel()[idx] = landform == lake ? level
+            : (landform == river ? data.Height()[idx] : 0.0f);
+    };
+
+    // The 1 cm Priority-Flood gradient crosses 1536 m. The whole basin must use
+    // one target instead of splitting into 1472 m and 1536 m regions.
+    const size_t deep_a = index(2, 2);
+    const size_t shore = index(2, 3);
+    const size_t deep_b = index(2, 4);
+    const size_t outlet_river = index(2, 5);
+    set_basin_cell(deep_a, 1535.99f, 4.5f, lake);
+    set_basin_cell(shore, 1536.01f, 1.0f, plain);
+    set_basin_cell(deep_b, 1536.02f, 3.0f, lake);
+    set_basin_cell(outlet_river, 1536.03f, 0.5f, river);
+
+    const size_t second_lake = index(8, 8);
+    set_basin_cell(second_lake, 900.25f, 3.25f, lake);
+    const size_t aligned_lake = index(9, 2);
+    set_basin_cell(aligned_lake, 1024.0f, 4.0f, lake);
+
+    const size_t ocean = index(3, 3);
+    set_basin_cell(ocean, 1600.0f, 1100.0f, static_cast<uint8_t>(Landform::kOcean));
+    data.WaterLevel()[ocean] = config.sea_level_m;
+    const size_t small_depression = index(6, 6);
+    set_basin_cell(small_depression, 701.0f, 1.0f, plain);
+
+    TerrainAlignLakeBasins(data, filled);
+    for (size_t idx : {deep_a, shore, deep_b, outlet_river}) {
+        EXPECT_FLOAT_EQ(filled[idx], 1472.0f);
+    }
+    EXPECT_NEAR(filled[deep_a] - data.Height()[deep_a], 4.5f, 2.0e-4f);
+    EXPECT_NEAR(filled[shore] - data.Height()[shore], 1.0f, 2.0e-4f);
+    EXPECT_NEAR(filled[deep_b] - data.Height()[deep_b], 3.0f, 2.0e-4f);
+    EXPECT_NEAR(filled[outlet_river] - data.Height()[outlet_river], 0.5f, 2.0e-4f);
+    EXPECT_FLOAT_EQ(data.WaterLevel()[deep_a], 1472.0f);
+    EXPECT_FLOAT_EQ(data.WaterLevel()[deep_b], 1472.0f);
+    EXPECT_FLOAT_EQ(data.WaterLevel()[shore], 0.0f);
+    EXPECT_FLOAT_EQ(data.WaterLevel()[outlet_river], data.Height()[outlet_river]);
+
+    EXPECT_FLOAT_EQ(filled[second_lake], 896.0f);
+    EXPECT_FLOAT_EQ(data.WaterLevel()[second_lake], 896.0f);
+    EXPECT_NEAR(filled[second_lake] - data.Height()[second_lake], 3.25f, 2.0e-4f);
+    EXPECT_FLOAT_EQ(filled[aligned_lake], 1024.0f);
+    EXPECT_FLOAT_EQ(data.Height()[aligned_lake], 1020.0f);
+    EXPECT_FLOAT_EQ(data.WaterLevel()[aligned_lake], 1024.0f);
+
+    EXPECT_FLOAT_EQ(filled[ocean], 1600.0f);
+    EXPECT_FLOAT_EQ(data.Height()[ocean], 500.0f);
+    EXPECT_FLOAT_EQ(data.WaterLevel()[ocean], config.sea_level_m);
+    EXPECT_FLOAT_EQ(filled[small_depression], 701.0f);
+    EXPECT_FLOAT_EQ(data.Height()[small_depression], 700.0f);
+    EXPECT_FLOAT_EQ(data.WaterLevel()[small_depression], 0.0f);
+}
+
 // A provisional node describes its own region: every column is non-air up to
 // the cell that holds the height sampled at the column's centre.
 // base_leaf_coord is a leaf chunk coordinate and already carries the level

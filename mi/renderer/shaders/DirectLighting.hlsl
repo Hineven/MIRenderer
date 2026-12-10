@@ -329,22 +329,25 @@ void RenderDiffuseDirectLighting(uint DispatchThreadID : SV_DispatchThreadID)
     RayToTrace RayToTrace = FetchRayToTraceWithScreenOrigin(RayIndex, 0);
     CameraParameters C = GetActiveCamera();
     uint2 PixelIndex = RayToTrace.OriginScreenCoord;
-    if (!RayToTrace.bHit) {
+    LightSampleSrcLightRecord LightRecord = (LightSampleSrcLightRecord)0;
+    LightRecord.Packed = RWShadowRayToTraceSampledLightIndexBuffer[RayIndex];
+    const float ShadowStrength = LightRecord.IsDirectionalLight()
+        ? GetDirectionalLightShadowStrength() : 1.0f;
+    if (!RayToTrace.bHit || ShadowStrength < 1.0f) {
         float2 UV = ScreenCoordsToUV(C, PixelIndex);
         float3 Estimate = DirectLightingRadianceEstimateTexture.SampleLevel(PointEdgeSampler, UV, 0).rgb;
-        float Transmittance = ShadowRayToTraceTransmittanceBuffer[RayIndex];
+        float Transmittance = RayToTrace.bHit ? 0.0f : ShadowRayToTraceTransmittanceBuffer[RayIndex];
+        float Visibility = lerp(1.0f, Transmittance, ShadowStrength);
         // Not multiplied by BSDF (multiplied later in the final composition pass)
-        RWDiffuseDirectLightingTexture[PixelIndex] = float4(Estimate * Transmittance, 1.f);
-        // Update grid visibility bloom filter
-        {
+        RWDiffuseDirectLightingTexture[PixelIndex] = float4(Estimate * Visibility, 1.f);
+        // Update grid visibility bloom filter only for an actually visible ray.
+        if (!RayToTrace.bHit) {
             float ReversedZDepth = G_DepthTexture.SampleLevel(PointEdgeSampler, UV, 0).x;
             float LinearDepth = ReversedZDepthToLinearDepth(C, ReversedZDepth);
             float3 RenderPosition = RecoverRenderPositionPixelCoords(C, PixelIndex, LinearDepth);
             if (DirectLighting_UB.UseVisibilityPosition) {
                 RenderPosition = G_RenderPosition.Load(uint3(PixelIndex, 0)).xyz;
             }
-            LightSampleSrcLightRecord LightRecord = (LightSampleSrcLightRecord)0;
-            LightRecord.Packed = RWShadowRayToTraceSampledLightIndexBuffer[RayIndex];
             // The light grid is world data
             LightGrid_UpdateVisibilityForLightRecord(RenderPosition + View.SnapPosition, RayToTrace.Direction, LightRecord);
         }

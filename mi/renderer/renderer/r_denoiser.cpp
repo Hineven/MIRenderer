@@ -42,8 +42,7 @@ static CVar<int> CVar_DiffuseIndirectMaxHistoryLength("r.denoiser.diffuse_indire
 );
 
 static CVar<int> CVar_DiffuseIndirectMaxFastHistoryLength("r.denoiser.diffuse_indirect.max_fast_history_length",
-    "Maximum number of frames accumulated into the fast history of the diffuse indirect lighting. Where the slow "
-    "history disagrees with the fast one, it follows it.",
+    "Maximum number of frames accumulated into the fast diffuse indirect history.",
     8
 );
 
@@ -54,11 +53,8 @@ static CVar<bool> CVar_DiffuseIndirectAntiLag("r.denoiser.diffuse_indirect.anti_
 
 static CVar<float> CVar_DiffuseIndirectAntiLagSigma("r.denoiser.diffuse_indirect.anti_lag.sigma",
     "Disagreement between the two histories at which the slow one starts to follow the fast one, in standard "
-    "deviations of the disagreement under noise. All radiance comparisons of the anti-lag are made in the "
-    "gamma-compressed luminance of RadianceToLuminance. The slow history moves towards a new lighting by "
-    "itself, so the two disagree at most by about 40 % of the step: with the defaults a step of the raw "
-    "lighting of 6 to 7 % is followed.",
-    5.0f
+    "deviations of the disagreement under noise.",
+    7.0f
 );
 
 static CVar<float> CVar_DiffuseIndirectAntiLagMinRelative("r.denoiser.diffuse_indirect.anti_lag.min_relative",
@@ -67,15 +63,13 @@ static CVar<float> CVar_DiffuseIndirectAntiLagMinRelative("r.denoiser.diffuse_in
 );
 
 static CVar<float> CVar_DiffuseIndirectAntiLagQuietSigma("r.denoiser.diffuse_indirect.anti_lag.quiet_sigma",
-    "Change of the fast history between two frames, in standard deviations of its input, below which the input "
-    "counts as quiet. While the slow history follows, a quiet frame counts for it and a frame that is not quiet "
-    "against it.",
+    "Frame-to-frame change of the fast history, in standard deviations of its input, below which the input "
+    "counts as quiet.",
     2.0f
 );
 
 static CVar<int> CVar_DiffuseIndirectAntiLagHoldFrames("r.denoiser.diffuse_indirect.anti_lag.hold_frames",
-    "Quiet frames of the fast history, counted as described by quiet_sigma, after which the slow history stops "
-    "following it.",
+    "Number of quiet fast-history frames after which the slow history stops following it.",
     16
 );
 

@@ -30,7 +30,7 @@ FORCEINLINE void FillUniformBufferForDirectionalLight(RendererView *view, Direct
         UB->Enabled = 0;
         UB->Irradiance = glm::vec3(0.f);
     }
-    UB->Padding = 0;
+    UB->ShadowStrength = glm::clamp(directional_light.shadow_strength, 0.0f, 1.0f);
 }
 
 MI_NAMESPACE_END

@@ -36,7 +36,7 @@ MACROMC_WORLDGEN_NAMESPACE_BEGIN
 namespace {
 
 constexpr uint32_t kCacheMagic = 0x4D435445;  // "MCTE"
-constexpr uint32_t kCacheVersion = 1;
+constexpr uint32_t kCacheVersion = 2;
 
 // zstd level for archive persistence: a one-time startup save, so favor ratio.
 constexpr int kArchiveZstdLevel = 6;
@@ -344,6 +344,8 @@ std::vector<size_t> DetectConfigPadding() {
 // the hash of this representation. Pinning the padding to it keeps them
 // valid. Changing it invalidates every archive.
 constexpr uint32_t kConfigHashPadding = 0x00007FFFu;
+// Algorithm changes that alter generated terrain must also change archive identities.
+constexpr uint64_t kGenerationVersion = 2;
 
 } // namespace
 
@@ -354,7 +356,8 @@ uint64_t MacroTerrainGenerator::ConfigHash(const MacroTerrainConfig& config) {
     for (size_t index = 0; index < padding.size(); ++index) {
         bytes[padding[index]] = static_cast<unsigned char>(kConfigHashPadding >> (8 * (index & 3)));
     }
-    return XXH64(&canonical, sizeof(canonical), 0x5EED);
+    const uint64_t config_hash = XXH64(&canonical, sizeof(canonical), 0x5EED);
+    return XXH64(&kGenerationVersion, sizeof(kGenerationVersion), config_hash);
 }
 
 uint64_t MacroTerrainGenerator::HeightHash(const MacroTerrainData& data) {

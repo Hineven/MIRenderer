@@ -31,6 +31,7 @@
 #include "headers/Scattering.hlsl"
 #include "headers/Material.hlsl"
 #include "headers/OctahedronMapping.hlsl"
+#include "headers/AerialPerspectiveLUT.hlsl"
 #include "headers/HybridTracing.hlsl"
 #include "headers/ScreenProbeAtlas.hlsl"
 #include "resources/CommonSamplerResources.hlsl"
@@ -66,6 +67,11 @@ Texture2D<float3>  PreviousNormalTexture;
 // surfaces are not black in it.
 Texture2D<float4>  PreviousShadedSurfaceRadiance;
 
+// Sea-level upper-hemisphere aerial perspective for secondary surface hits.
+// Environment misses already contain their atmospheric radiance.
+Texture3D<float4> LiquidReflectionAerialPerspectiveLUT;
+Texture3D<float4> LiquidReflectionAerialPerspectiveTransmittanceLUT;
+
 // --- Screen probes (written by the diffuse indirect lighting) ---
 // Atlas of 8x8 hemispheres per screen probe: RGB = radiance, A = hit distance
 Texture2D<float4>  ScreenProbeFilteredRadianceDepthTexture;
@@ -99,6 +105,8 @@ RWTexture2D<uint> RWReflectionRayIndexTexture;
 // --- Results ---
 // R = distance traveled by the reflection ray (camera far plane for sky), 0 without a traced ray
 // G = weight of the traced part in the result
+// B = hit resolve source and screen-history rejection reason (diagnostic)
+// A = luminance of the previous shaded surface at the reprojected hit (diagnostic)
 [[vk::image_format("rgba16f")]]
 RWTexture2D<float4> RWSpecularRayInfoTexture;
 // RGB = outgoing specular radiance of the reflection sampled this frame (noisy, one sample per
@@ -120,7 +128,7 @@ struct SpecularIndirectLightingUB {
     float EnvironmentMapMultiplierB;
     uint  FrameIndex;
     uint  ResetHistory; // 1 when the previous frame buffers cannot be used
-    uint  Padding0;
+    uint  EnableAerialPerspective;
 
     // Screen probe atlas layout (see DiffuseIndirectLighting.hlsl)
     uint2 ProbeTileDimensions;
@@ -307,6 +315,12 @@ void ResolveReflectionHitsFromScreenHistory (uint DispatchID : SV_DispatchThread
     // pass is needed for this ray.
     float3 Radiance = 0;
     bool bResolved = true;
+    // Ray-info diagnostic codes: 1 strict history, 2 off-screen, 3 empty history depth,
+    // 4 normal mismatch, 5 depth mismatch, 6 reset history, 7 non-surface hit,
+    // 8 environment miss, 9 coarse history. Unresolved hits add 20 for direct lighting or 40 for
+    // the world cache in the receiver's compose pass.
+    float ResolveDiagnostic = 8.0f;
+    float HistoryLuminance = -1.0f;
     if(bHit) {
         CachedHitMaterial HitMaterial = UnpackCachedHitMaterial(RWReflectionRayResultBuffer[RayIndex]);
         if(HitMaterial.HitType == CACHED_HIT_MATERIAL_HIT_TYPE_SURFACE) {
@@ -322,26 +336,52 @@ void ResolveReflectionHitsFromScreenHistory (uint DispatchID : SV_DispatchThread
             bool bHistoryVisible = false;
             if(bOnScreen) {
                 float2 HistoryScreenPosition = PrevC.FilmDimensions * NDC2ToUV(PreviousHomogeneous.xy);
-                int2 HistoryScreenCoords = int2(HistoryScreenPosition + 0.5f);
+                // Pixel centers are at integer-plus-half coordinates: floor selects the containing texel.
+                int2 HistoryScreenCoords = int2(floor(HistoryScreenPosition));
                 float HistoryReversedZDepth = PreviousDepthTexture.Load(int3(HistoryScreenCoords, 0)).x;
+                float HitDepth = ZDepthToLinearDepth(PrevC, PreviousHomogeneous.z);
                 if(HistoryReversedZDepth > 0) {
                     float3 HistoryNormal = normalize(PreviousNormalTexture.Load(int3(HistoryScreenCoords, 0)).xyz * 2.f - 1.f);
                     float  HistoryDepth = ReversedZDepthToLinearDepth(PrevC, HistoryReversedZDepth);
-                    float  HitDepth = ZDepthToLinearDepth(PrevC, PreviousHomogeneous.z);
+                    float3 HistoryRadiance = 0.0f.xxx;
+                    if (UB.ResetHistory == 0) {
+                        HistoryRadiance = PreviousShadedSurfaceRadiance.Load(int3(HistoryScreenCoords, 0)).xyz;
+                        HistoryLuminance = dot(HistoryRadiance, float3(0.2126f, 0.7152f, 0.0722f));
+                    }
                     bool   bNormalVisible = dot(HistoryNormal, HitMaterial.Normal) > 0.5f;
                     bool   bDepthVisible = abs(HistoryDepth - HitDepth) / max(HitDepth, HistoryDepth) < 5e-2f;
                     bHistoryVisible = bNormalVisible && bDepthVisible && UB.ResetHistory == 0;
+                    ResolveDiagnostic = UB.ResetHistory != 0 ? 6.0f
+                        : (!bNormalVisible ? 4.0f : (!bDepthVisible ? 5.0f : 1.0f));
                     if(bHistoryVisible) {
                         // The surface radiance has the BRDF premultiplied and needs no further
                         // shading. It is the radiance toward the previous camera: exact for diffuse
                         // surfaces, an approximation (no further bounce) for specular ones.
-                        Radiance = PreviousShadedSurfaceRadiance.Load(int3(HistoryScreenCoords, 0)).xyz;
+                        Radiance = HistoryRadiance;
+                    } else if (HitMaterial.bCoarseScreenResolve && UB.ResetHistory == 0) {
+                        // A coarse RT surface may project onto a closer raster surface with a different
+                        // normal. Reuse the same texel when the depth is bounded; distant candidates
+                        // still need a compatible normal to limit unrelated-history reuse.
+                        float DepthError = abs(HistoryDepth - HitDepth) / max(HitDepth, HistoryDepth);
+                        bool bForegroundHistory = HistoryDepth <= HitDepth * 1.1f;
+                        bool bCoarseVisible = DepthError < 0.5f && (bForegroundHistory || bNormalVisible);
+                        if (bCoarseVisible) {
+                            Radiance = HistoryRadiance;
+                            ResolveDiagnostic = 9.0f;
+                            bHistoryVisible = true;
+                        }
                     }
+                } else {
+                    ResolveDiagnostic = 3.0f;
                 }
+            } else {
+                ResolveDiagnostic = 2.0f;
             }
             bResolved = bHistoryVisible;
+        } else {
+            // Other hit types have no surface radiance to resolve: stay black
+            ResolveDiagnostic = 7.0f;
         }
-        // Other hit types have no surface radiance to resolve: stay black
     } else {
         // The ray reached the sky. The mip is matched to the lobe of the reflecting pixel
         float Roughness = RWReflectionRayLobeBuffer[RayIndex].x;
@@ -364,6 +404,9 @@ void ResolveReflectionHitsFromScreenHistory (uint DispatchID : SV_DispatchThread
         bool bBypassCache = RayHitT < HashGrids_GetCellSize(RayOrigin);
         RWReflectionRayRadianceBuffer[RayIndex] = PackUpdateRayRadianceFlag(Radiance, bBypassCache);
     }
+
+    uint2 OriginPixel = UnpackUint2x16(RWReflectionRayOriginPixelBuffer[RayIndex]);
+    RWSpecularRayInfoTexture[OriginPixel] = float4(0.0f, 0.0f, ResolveDiagnostic, HistoryLuminance);
 }
 
 uint FindClosestScreenProbe (uint2 PixelCoords, int2 Offset = 0) {
@@ -374,13 +417,11 @@ uint FindClosestScreenProbe (uint2 PixelCoords, int2 Offset = 0) {
 // Radiance recorded by a probe along a direction, as seen from a shading point. Each bilinear
 // tap reprojects its hit point (probe position + direction * hit distance) onto the shading
 // point to correct the parallax between the probe and the shading point. Taps whose reprojected
-// direction falls below the shading normal horizon are dropped. The returned coverage is the
-// bilinear weight sum of the surviving taps: 0 when the probe does not record the direction.
+// direction falls below the shading normal horizon are dropped.
 float3 SampleScreenProbeRadiance (
     ScreenProbeHeader Probe, float3 ProbeRenderPosition, float3 ProbeNormal,
-    float3 WorldDirection, float3 RenderPosition, float3 Normal, out float Coverage
+    float3 WorldDirection, float3 RenderPosition, float3 Normal
 ) {
-    Coverage = 0;
     float3 ProbeTangent, ProbeBitangent;
     GetOrthoVectors(ProbeNormal, ProbeTangent, ProbeBitangent);
     float3 ProbeLocalDirection = float3(
@@ -407,7 +448,6 @@ float3 SampleScreenProbeRadiance (
             SumRadianceWeight += Weight * float4(RadianceDepth.rgb, 1);
         }
     }
-    Coverage = saturate(SumRadianceWeight.w);
     return SumRadianceWeight.xyz / max(SumRadianceWeight.w, 1e-6f);
 }
 
@@ -470,20 +510,14 @@ float3 IntegrateLobeWithScreenProbes (
         float ProbeSelection = rng.rand();
         float CumulativeWeight = 0;
         float3 SampleRadiance = 0;
-        float Coverage = 0;
         [unroll] for (int i = 0; i < 4; i++) {
             if(!IsValid(NearbyProbes[i])) continue;
             CumulativeWeight += Weights[i];
             if(ProbeSelection <= CumulativeWeight) {
                 SampleRadiance = SampleScreenProbeRadiance(UnpackProbeHeader(NearbyProbes[i]),
-                    ProbePositions[i], ProbeNormals[i], WorldDirection, RenderPosition, Normal, Coverage);
+                    ProbePositions[i], ProbeNormals[i], WorldDirection, RenderPosition, Normal);
                 break;
             }
-        }
-        // Directions not recorded by the probe (e.g. leaving its hemisphere after the parallax
-        // reprojection) see the environment
-        if(Coverage < 1e-3f) {
-            SampleRadiance = EvaluateReflectionEnvironmentRadiance(-WorldDirection, Roughness);
         }
         SumRadiance += SampleWeight * SampleRadiance;
     }
@@ -551,18 +585,34 @@ void ComposeLiquidReflection (uint2 DispatchID : SV_DispatchThreadID)
     float3 Radiance = 0.0f.xxx;
     float HitDistance = 0.0f;
     float TraceWeight = 0.0f;
+    float2 ResolveDiagnostics = 0.0f.xx;
     if (LiquidLayer.Load(uint3(DispatchID, 0)).a > 0.0f) {
         uint RayIndex = RWReflectionRayIndexTexture[DispatchID];
         if (IsValid(RayIndex)) {
+            float4 PreviousRayInfo = RWSpecularRayInfoTexture[DispatchID];
+            ResolveDiagnostics = float2(PreviousRayInfo.z, PreviousRayInfo.w);
             bool bBypass;
             float3 HitRadiance = UnpackUpdateRayRadianceFlag(RWReflectionRayRadianceBuffer[RayIndex], bBypass);
             float3 SampleWeight = RWReflectionRayWeightBuffer[RayIndex];
             bool bHit;
             HitDistance = UnpackRayToTraceState(RWReflectionRayStateBuffer[RayIndex], bHit);
+            float3 RayDirection = RWReflectionRayDirectionBuffer[RayIndex];
+            if (bHit && RayDirection.y > 0.0f && UB.EnableAerialPerspective != 0) {
+                float2 DirectionUV = EncodeLiquidReflectionAerialDirection(RayDirection);
+                float DistanceW = EncodeAerialPerspectiveDistance(HitDistance);
+                float3 InScattering = LiquidReflectionAerialPerspectiveLUT.SampleLevel(
+                    LinearEdgeSampler, float3(DirectionUV, DistanceW), 0.0f).rgb;
+                float3 AerialTransmittance = LiquidReflectionAerialPerspectiveTransmittanceLUT.SampleLevel(
+                    LinearEdgeSampler, float3(DirectionUV, DistanceW), 0.0f).rgb;
+                HitRadiance = HitRadiance * AerialTransmittance + InScattering;
+            }
             Radiance = HitRadiance * SampleWeight;
             TraceWeight = 1.0f;
+            if (ResolveDiagnostics.x >= 2.0f && ResolveDiagnostics.x <= 6.0f) {
+                ResolveDiagnostics.x += bBypass ? 20.0f : 40.0f;
+            }
         }
     }
     RWSpecularRadianceTexture[DispatchID] = float4(clamp(Radiance, 0.0f.xxx, UB.RadianceClamp.xxx), TraceWeight);
-    RWSpecularRayInfoTexture[DispatchID] = float4(min(HitDistance, FP16_MAX), TraceWeight, 0, 0);
+    RWSpecularRayInfoTexture[DispatchID] = float4(min(HitDistance, FP16_MAX), TraceWeight, ResolveDiagnostics);
 }

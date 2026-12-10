@@ -67,7 +67,7 @@ struct CloudUB {
     float  LightIntensity;
 
     float  TemporalForceBlend;
-    float  ConeMipScale;
+    float  Padding;
     uint32_t HistoryVarianceValid;
     float  WindPad0_ {0.0f};
 
@@ -97,25 +97,20 @@ struct CloudUB {
     float  HighBandMinStep;
     uint32_t HighBandSeed;
 
-    uint32_t MsMode;
     uint32_t MsOctaves;
     float  MsAttenuation;
     float  MsContribution;
-
     float  MsEccentricity;
+
     float  PhaseGBack;
     float  PhaseBackWeight;
     float  PhaseGIce;
-
     float  PhaseGIceBack;
-    float  PhaseIceBackWeight;
-    float  MsSideWeight;
-    float  MsPhaseG;
 
+    float  PhaseIceBackWeight;
     float  SilverLiningG;
     float  SilverLiningWeight;
     float  EdgeGate;
-    float  UpscalePad0_ {0.0f};
 
     float  HighBandShear;
     uint32_t HighBandDetailOctaves;
@@ -135,8 +130,8 @@ struct CloudUB {
 // Each blank-line group above is one 16-byte cbuffer slot on both sides of the contract.
 static_assert(offsetof(CloudUB, WindVelocityWorld) == 160);
 static_assert(offsetof(CloudUB, SunIrradianceHigh) == 208);
-static_assert(offsetof(CloudUB, HeightCarve) == 352);
-static_assert(sizeof(CloudUB) == 368, "CloudUB must match the CloudParameters cbuffer layout");
+static_assert(offsetof(CloudUB, HeightCarve) == 336);
+static_assert(sizeof(CloudUB) == 352, "CloudUB must match the CloudParameters cbuffer layout");
 
 // Fill the per-frame cloud parameters shared by the bake / march / path-tracing passes.
 void FillCloudUB (CloudUB & cloud, RendererView * view);
@@ -208,15 +203,11 @@ extern CVar<float> CVar_CloudLightStepSize;
 extern CVar<float> CVar_CloudLightStepGrowth;
 extern CVar<float> CVar_CloudLightMipClamp;
 extern CVar<float> CVar_CloudLightIntensity;
-// Multi-scatter source mode CVars (analytic octave series or slab table).
-extern CVar<int> CVar_CloudMsMode;
+// Multi-scatter octave series CVars.
 extern CVar<int> CVar_CloudMsOctaves;
 extern CVar<float> CVar_CloudMsAttenuation;
 extern CVar<float> CVar_CloudMsContribution;
 extern CVar<float> CVar_CloudMsEccentricity;
-// Slab-MC side-entry blend weight (MsMode 2): scales the cz/(sy+cz) side-table share.
-extern CVar<float> CVar_CloudMsSideWeight;
-extern CVar<float> CVar_CloudMsPhaseG;
 extern CVar<float> CVar_CloudSilverLiningG;
 extern CVar<float> CVar_CloudSilverLiningWeight;
 extern CVar<float> CVar_CloudEdgeGate;

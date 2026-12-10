@@ -124,6 +124,11 @@ void TerrainEvolveErosion(MacroTerrainData& data, TerrainScratch& scratch,
 void TerrainRouteFlow(MacroTerrainData& data, TerrainScratch& scratch,
                       bool jitter_priority = true, bool force_d8 = false);
 
+// Align surviving lake surfaces and their flooded basins to the 64 m LFC grid.
+// Landform and water assignment, including ocean connectivity and pond draining,
+// must already be final. Rivers in a shifted basin follow their modified DEM.
+void TerrainAlignLakeBasins(MacroTerrainData& data, std::vector<float>& filled);
+
 // M2: final water bodies, landform, geology and climate maps.
 void TerrainDeriveMaps(MacroTerrainData& data, TerrainScratch& scratch,
                        const MacroTerrainProgressFn& progress,

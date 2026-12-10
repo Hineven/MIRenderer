@@ -1,4 +1,5 @@
 #include "headers/Camera.hlsl"
+#include "headers/AerialPerspectiveLUT.hlsl"
 #include "headers/Scattering.hlsl"
 #include "resources/CommonSamplerResources.hlsl"
 #include "resources/EnvironmentLightResource.hlsl"
@@ -24,6 +25,53 @@ struct LightingCompositionUB {
 };
 
 ConstantBuffer<LightingCompositionUB> UB;
+
+struct CelestialDiskParameters {
+    float3 SunDirection;
+    float SunAngularRadius;
+    float3 SunRadiance;
+    float MoonAngularRadius;
+    float3 MoonDirection;
+    float Enabled;
+    float3 MoonRadiance;
+    float Padding;
+};
+ConstantBuffer<CelestialDiskParameters> Celestial;
+
+float3 EvaluateCelestialDisks(float3 RayDirection) {
+    if (Celestial.Enabled < 0.5f) return 0.0f.xxx;
+    const float Feather = 0.00005f;
+    float3 result = 0.0f.xxx;
+
+    float SunCos = dot(RayDirection, normalize(Celestial.SunDirection));
+    float SunDisk = smoothstep(cos(Celestial.SunAngularRadius + Feather),
+        cos(max(Celestial.SunAngularRadius - Feather, 0.0f)), SunCos);
+    SunDisk *= smoothstep(-Celestial.SunAngularRadius, Celestial.SunAngularRadius,
+        normalize(Celestial.SunDirection).y);
+    result += Celestial.SunRadiance * SunDisk;
+
+    float3 MoonDirection = normalize(Celestial.MoonDirection);
+    float MoonCos = dot(RayDirection, MoonDirection);
+    float MoonDisk = smoothstep(cos(Celestial.MoonAngularRadius + Feather),
+        cos(max(Celestial.MoonAngularRadius - Feather, 0.0f)), MoonCos);
+    if (MoonDisk > 0.0f) {
+        // Reconstruct the visible hemisphere from the normalized disk radius. At
+        // the limb the normal is tangential to the view, so the solar terminator
+        // crosses the disk at the geometrically correct phase.
+        float3 LunarTangent = RayDirection - MoonDirection * MoonCos;
+        float LunarTangentLength = length(LunarTangent);
+        float LunarRho = saturate(LunarTangentLength / max(sin(Celestial.MoonAngularRadius), 0.000001f));
+        float3 LunarNormal = LunarTangent * (LunarRho / max(LunarTangentLength, 0.000001f))
+            - MoonDirection * sqrt(saturate(1.0f - LunarRho * LunarRho));
+        const float TerminatorFeather = max(Celestial.MoonAngularRadius * 0.1f, 0.00001f);
+        float Illumination = smoothstep(-TerminatorFeather, TerminatorFeather,
+            dot(LunarNormal, normalize(Celestial.SunDirection)));
+        MoonDisk *= smoothstep(-Celestial.MoonAngularRadius, Celestial.MoonAngularRadius,
+            MoonDirection.y);
+        result += Celestial.MoonRadiance * (MoonDisk * Illumination);
+    }
+    return result;
+}
 
 Texture2D<float4> DiffuseDirectLightingTexture;
 // Sun lighting of the independent sun-light path: irradiance * NdotL * visibility, before the
@@ -51,10 +99,8 @@ Texture2D<float4> G_Emission;
 Texture2D<float>  G_Transmittance;
 Texture2D<float>  G_Depth; // reversed-Z depth
 
-// Per-frame aerial perspective LUTs (baked by Sky.hlsl BakeAerialPerspective): RGB =
-// in-scattered radiance from the camera to the slice's view depth, and per-channel
-// transmittance over the same segment. kAerialPerspectiveLUTSize must match Sky.hlsl.
-static const float kAerialPerspectiveLUTSize = 32.0f;
+// Camera-origin aerial perspective LUTs: full-sphere direction and Euclidean
+// distance select the in-scattering and transmittance of a finite air segment.
 Texture3D<float4> AerialPerspectiveLUT;
 Texture3D<float4> AerialPerspectiveTransmittanceLUT;
 
@@ -85,12 +131,12 @@ void LightingComposition(uint2 DispatchID : SV_DispatchThreadID)
 
     // Emission
     float3 Emission = G_Emission.SampleLevel(PointEdgeSampler, UV, 0).rgb;
+    float3 RayDirection = NDC2ToCameraDirection(C, UVToNDC2(UV));
     bool bIsSky = false;
     if(AlbedoAlpha.w == 0.f) {
         // Sample the environment map for sky pixels (alpha = 0)
-        float3 RayDirection = NDC2ToCameraDirection(C, UVToNDC2(UV));
         float3 EnvironmentColor = EvaluateEnvironmentMap_Raw(-RayDirection, UB.EnvironmentMapLOD, UB.EnvironmentMapMultiplier);
-        Emission = EnvironmentColor;
+        Emission = EnvironmentColor + EvaluateCelestialDisks(RayDirection);
         bIsSky = true;
     }
 
@@ -181,12 +227,10 @@ void LightingComposition(uint2 DispatchID : SV_DispatchThreadID)
         }
     }
     if (AerialLinearDepth >= 0.0f) {
-        float t = sqrt(saturate((AerialLinearDepth - C.NearPlane) / (C.FarPlane - C.NearPlane)));
-        // Slice coordinate: the 3D texture's z axis is normalized [0, 1]. The hardware
-        // reconstruction knots sit on the baked slice centers (z + 0.5) / 32, so the raw
-        // texel-center coordinate t is used directly - no half-texel offset applies here
-        // (unlike the old 2D-array layer indexing).
-        float3 LayerUVW = float3(UV, t);
+        float AerialDistance = AerialLinearDepth / max(dot(RayDirection, C.Direction), 1e-4f);
+        float2 DirectionUV = EncodeCameraAerialDirection(RayDirection);
+        float DistanceW = EncodeAerialPerspectiveDistance(AerialDistance);
+        float3 LayerUVW = float3(DirectionUV, DistanceW);
         float3 InScattering = AerialPerspectiveLUT.SampleLevel(LinearEdgeSampler, LayerUVW, 0).rgb;
         float3 AerialTransmittance = AerialPerspectiveTransmittanceLUT.SampleLevel(LinearEdgeSampler, LayerUVW, 0).rgb;
         float3 FoggedVisualize = VisualizeRadiance * AerialTransmittance + InScattering;

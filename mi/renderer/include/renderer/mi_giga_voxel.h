@@ -625,6 +625,9 @@ protected:
         GigaVoxelChunkHandle handle;
         ChunkNonEmptySubchunkMetadataList subchunks;
         TRef<RHIAccelerationStructure> blas;
+        // Computed from the immutable uploaded metadata. A payload without
+        // traced triangles needs no BLAS, but still has raster coverage.
+        bool has_traced_triangles = false;
         AABB local_aabb {};
         uint64_t revision {};
         uint64_t blas_restore_frame = UINT64_MAX;
@@ -949,7 +952,9 @@ protected:
     std::unordered_set<GigaVoxelLFCNodeKey, GigaVoxelLFCNodeKeyHash> lfc_raster_suppressed_exact_;
     std::unordered_set<GigaVoxelLFCNodeKey, GigaVoxelLFCNodeKeyHash> lfc_rt_suppressed_exact_;
 
-    GigaVoxelLFCCoverage lfc_coverage_[2];
+    // One logical cut feeds both consumers. Raster frustum visibility and RT BLAS
+    // readiness remain per-domain projections of this shared coverage.
+    GigaVoxelLFCCoverage lfc_coverage_;
     std::unordered_set<GigaVoxelLFCNodeKey, GigaVoxelLFCNodeKeyHash> lfc_root_set_;
     std::vector<GigaVoxelLFCNodeKey> lfc_roots_scratch_;
     std::unordered_map<GigaVoxelLFCNodeKey, GigaVoxelLFCNodeKey, GigaVoxelLFCNodeKeyHash> lfc_registered_parent_;
@@ -978,7 +983,6 @@ protected:
     // (payload publication, BLAS completion) test against it.
     GigaVoxelLFCView lfc_local_view_ {};
     glm::dvec3 lfc_local_view_position_ {};
-    const GigaVoxelLFCOcclusionQuery * lfc_active_occlusion_query_ = nullptr;
     struct LFCStatsRecord {
         uint8_t level = 0;
         bool registered = false;
@@ -1009,8 +1013,6 @@ protected:
     uint32_t lfc_evictable_cursor_ = 0;
     uint64_t lfc_rt_instances_revision_ = 0;
     uint64_t lfc_last_streaming_tick_frame_ = static_cast<uint64_t>(-1);
-    Transform lfc_last_occlusion_transform_ {};
-    bool lfc_last_occlusion_transform_valid_ = false;
     bool force_lfc_residency_ = false;
     // The high-bit tag keeps internal ids separate from ordinary caller ids.
     // Live slots are recycled after their node and id mapping are removed.

@@ -121,7 +121,7 @@ L 的缓冲由光栅直接写，没有 visibility buffer 和解码这一步。�
 
 * 太阳高光并入反射的环境 miss。镜面射线的方向落入太阳盘时加入太阳辐射，射线追踪已经提供遮挡，不再单列水面 light march 或直接光 pass。均匀太阳盘的 radiance 取 `irradiance / 立体角`，最后由现有 Fresnel 权重合成。
 * 反射沿用当前硬件可见性追踪和三层命中解析。液体路径补上所见发光表面的 emission；共享历史和直接光解析仍保持 glossy 需要的 emission-excluded 契约，避免和 glossy 的直接光重复计数。
-* 合成公式是 1.3 节的那一条，其中 `L_bg(p') = T_under(p').rgb + (1 − T_under(p').a) · B_taa(p')`。`p'` 由屏幕空间的偏移得到（UE 的做法），偏移量随水的厚度衰减。空气透视按水面的距离加在反射项和散射项上。透过项里已经按水底的距离加过一次。
+* 合成公式是 1.3 节的那一条，其中 `L_bg(p') = T_under(p').rgb + (1 − T_under(p').a) · B(p')`。`p'` 由屏幕空间的偏移得到（UE 的做法），偏移量随水的厚度衰减。空气透视按水面的距离加在反射项和散射项上。透过项里已经按水底的距离加过一次。
 * 输出 RGBA。RGB 是水面的颜色，A 是覆盖。TAA 之后参与最终合成。
 
 ### 3.4 逐帧 primitive 收集、排序和混合
@@ -129,7 +129,7 @@ L 的缓冲由光栅直接写，没有 visibility buffer 和解码这一步。�
 * GigaVoxel 的 translucent draw ranges 不再直接光栅化。emit compute 的一个 wave 连续处理 16 个 subchunk ranges，lane 在每个 range 内按 wave size 遍历三角形，把 render-space 顶点、UV、材质/纹理信息和排序深度写进 renderer 的逐帧公共 buffer。其他 renderable 也按同一 record 契约产出，主 geometry heap 和 chunk 原始索引不变。
 * 排序输入是 `depth key + primitive indirection`，不随排序搬运整份顶点记录。复用 `DeviceRadixSort`，先按当前命令布局生成的稳定序号排序，再按深度做第二轮稳定排序，由远到近绘制。原子追加得到的 record 槽位只负责存储，不能决定写入顺序或相等深度的次序。
 * 公共 forward uber shader 按排序后的 indirection 取 primitive。VS 用 `vertex_id / 3` 定位三角形、`vertex_id % 3` 取角点，PS 用法线、UV 和 bindless 材质统一着色。GigaVoxel 在 emit 时把图集 tile 和 UV 转成公共材质表示。
-* 片元输出 `(C·a, a)`，RGB 和 alpha 都用 `One / OneMinusSrcAlpha`。对 `B_depth` 做只读深度测试，按 `L_depth` 把片元写入 `T_under` 或 `T_front`，两个目标都清成零。水下背景为 `T_under.rgb + (1−T_under.a)·B_taa`，最终前层为 `T_front.rgb + (1−T_front.a)·C_liquid`。
+* 片元输出 `(C·a, a)`，RGB 和 alpha 都用 `One / OneMinusSrcAlpha`。对 `B_depth` 做只读深度测试，按 `L_depth` 把片元写入 `T_under` 或 `T_front`，两个目标都清成零。水下背景为 `T_under.rgb + (1−T_under.a)·B`，最终前层为 `T_front.rgb + (1−T_front.a)·C_liquid`。
 * translucent 不做 greedy 合并，保留小 quad；同种方块的内部共面剔除不变。三角形中心排序仍不能解决所有相交面和循环遮挡，这是本方案的已知边界。
 
 容量和反馈：
@@ -145,13 +145,13 @@ L 的缓冲由光栅直接写，没有 visibility buffer 和解码这一步。�
 
 ### 3.6 最终合成
 
-水下背景先合成 `B'_under(p) = T_under(p).rgb + (1−T_under(p).a)·B_taa(p)`，再交给液体折射和吸收。液体合成得到 `C_liquid` 后，前层按 `C = T_front.rgb + (1−T_front.a)·C_liquid` 叠到 HDR 结果上。
+水下背景先合成 `B'_under(p) = T_under(p).rgb + (1−T_under(p).a)·B(p)`，再交给液体折射和吸收。液体合成得到 `C_liquid` 后，前层按 `C = T_front.rgb + (1−T_front.a)·C_liquid` 叠到 HDR 结果上。这里所有输入都是当前帧样本，最终 TAA 在完整合成之后运行。
 
 ### 3.7 TAA
 
-`TAA_Main` 跑 B 和 L 两次，各用各的辐射、运动向量、深度和历史。L 的 A 通道是覆盖，使用 `TAA_PREMULTIPLIED_LAYER` 变体：值是预乘的，RGB 是颜色乘覆盖，所以不做天空直通，重置历史时连 A 一起写。
+`TAA_Main` 对完整合成结果只跑一次。`L_depth` 和 `L_motion_vector` 在没有液体时从 binary G-buffer 拷贝，在液体覆盖处保存水面自己的深度和运动，因此统一使用这组 front-layer 输入。液体或半透明覆盖天空时，合成 pass 把 alpha 表面标记保留下来，避免这些像素误入天空直通路径。
 
-T 初版不做独立 TAA。`T_under` 随液体着色进入液体 TAA，`T_front` 在液体 TAA 之后合成。透明边缘的闪动和折射背景的运动向量误差先作为已知限制，后续再决定是否补透明层运动向量和独立历史。
+T 不做独立 TAA，也没有独立透明 depth/motion。`T_under` 和 `T_front` 的累计 alpha 作为 reactive mask 降低历史权重；折射背景和透明贡献的运动误差由这个近似控制。后续如有需要，再补透明层运动向量，不恢复分层辐射历史。
 
 ### 3.8 射线和屏幕空间追踪
 
@@ -218,19 +218,19 @@ T 初版不做独立 TAA。`T_under` 随液体着色进入液体 TAA，`T_front`
 * **公共 translucent primitive 管线**（`r_translucent.cpp`、`Translucent.hlsl`、`EmitGigaVoxelTranslucent.hlsl`）。一个 wave 处理连续 16 个 translucent subchunk ranges，组内 lane 遍历三角形，写出 92 字节的公共 record、深度键和稳定序号。第一轮 radix 建立确定顺序，第二轮按深度排序，forward 以每实例三个顶点拉取 record，只读 `B_depth`，再按 `L_depth` 分到 `T_under` 或 `T_front`。容量从 16384 开始，producer 的 requested 计数可以溢出，sort 和 draw 只用钳制值。readback 与 HiZ 一样在第 n 帧消费 n-2 的三槽结果，沿用现有 FrameEnd sync point，没有新增 fence 或等待。增长留余量并取整，连续 120 帧低使用后收缩；`r.translucent.capacity_override` 可以压低容量做溢出检查。
 * **液体层的公共契约和 GigaVoxel 光栅**。`Render_PrepareLiquidLayer` 在 `Render_DecodeVisibility` 之后拷贝二值层的深度和运动向量，清 `L_layer_` 和 `L_normal_`。各 renderable 随后加载公共目标并写入自己的液体表面；着色、TAA 和合成不依赖 GigaVoxel 的有效标志。`Render_DrawGigaVoxelLiquid` 只画 GigaVoxel 的 liquid 组，法线目标用 `kLoad`。片元着色器输出 `(颜色 × 覆盖, 覆盖)`、运动向量和面法线 `L_normal_`。
 * **水的颜色**（`gigavoxel_bridge.cpp`）。`water_still.png` 是灰度图，烘焙时乘平原的生物群系水色 `#3F76E4`。
-* **折射和均匀散射**（`Render_LiquidShading`，`LiquidShading.hlsl`）。面法线由三组固定波纹扰动，图案以 4096 米为周期，波矢量和噪声格随周期回绕。视线在水面按 `refract` 弯折，终点投回屏幕采样二值层。偏移沿 8 步加 3 次二分截断，最大 256 像素；采样点必须仍看得到液体，且那里的二值表面在水面后方。光程固定按原像素的二值底面估计，不随偏移采样点改变；从下方看水面且后面是天空时取 1 米。用于偏移的水层距离默认钳到 8 米，吸收仍取未钳制的原像素光程。透射项为 `L_current = T·B(p') + (1−T)·S`，`T=exp(−σ_a·d)`；反射按下一条所说的 Fresnel 权重并入，输出 alpha 为 1，再交给液体层 TAA。吸收和散射颜色、波纹强度和速度、折射强度与偏移上限都有 `r.liquid.*` cvar。
-* **折射截断的淡出**。`r.liquid.refraction_fade_width` 默认 64 像素。折射目标离屏幕边缘的距离和遮挡搜索的 reach 形成两个 `[0,1]` 权重。TAA 开启时以逐帧蓝噪扰动权重，扰动为 `noise × weight × (1-weight)`，其中 `noise` 在 `[-0.5,0.5]`；权重为 0 或 1 时不受扰动。扰动后的两个权重分别经过 `smoothstep` 并乘到折射偏移上，由液体层 TAA 做时间累积。TAA 关闭时不采样蓝噪，保留确定性的连续淡出。
+* **折射和均匀散射**（`Render_LiquidShading`，`LiquidShading.hlsl`）。面法线由三组固定波纹扰动，图案以 4096 米为周期，波矢量和噪声格随周期回绕。视线在水面按 `refract` 弯折，终点投回屏幕采样二值层。偏移沿 8 步加 3 次二分截断，最大 256 像素；采样点必须仍看得到液体，且那里的二值表面在水面后方。光程固定按原像素的二值底面估计，不随偏移采样点改变；从下方看水面且后面是天空时取 1 米。用于偏移的水层距离默认钳到 8 米，吸收仍取未钳制的原像素光程。透射项为 `L_current = T·B(p') + (1−T)·S`，`T=exp(−σ_a·d)`；反射按下一条所说的 Fresnel 权重并入，输出 alpha 为 1，再交给合成与统一 TAA。吸收和散射颜色、波纹强度和速度、折射强度与偏移上限都有 `r.liquid.*` cvar。
+* **折射截断的淡出**。`r.liquid.refraction_fade_width` 默认 64 像素。折射目标离屏幕边缘的距离和遮挡搜索的 reach 形成两个 `[0,1]` 权重。TAA 开启时以逐帧蓝噪扰动权重，扰动为 `noise × weight × (1-weight)`，其中 `noise` 在 `[-0.5,0.5]`；权重为 0 或 1 时不受扰动。扰动后的两个权重分别经过 `smoothstep` 并乘到折射偏移上，由最终统一 TAA 做时间累积。TAA 关闭时不采样蓝噪，保留确定性的连续淡出。
 * **共享的液体表面法线**。`Render_ResolveLiquidSurface` 在所有液体光栅之后运行一次，波纹求值移到 `headers/LiquidSurface.hlsl`，输出 `L_shading_normal_`。RGB 是反射和折射共用的最终法线，A 是液体覆盖。原来的 `L_normal_` 继续保存面法线，供正反面判断和反射射线原点偏移使用。
 * **完美镜面反射和隔离用 denoiser**。液体反射复用 glossy 的射线批次、硬件可见性追踪以及屏幕历史、world cache、direct lighting 三层命中解析，没有采用第 3.3 节的 SSR 候选。每个液体像素只有一条 `reflect(view, wave_normal)` 射线，单位权重，粗糙度为 0，不经过 GGX BSDF 或 screen probe。raw radiance 不预乘 Fresnel，pass-through denoiser 原样交给 `LiquidShading`，用于单独验证追踪。最终按精确介质 Fresnel 合成 `F·R + (1−F)·(T·B(p') + (1−T)·S)`。开关是 `r.liquid.reflection.enable`，强度是 `r.liquid.reflection.strength`。仰视水面的既有近似不叠加这项反射，水下全反射尚未处理。
-* **合成**（`r_composition.cpp`，`LiquidShading.hlsl`、`LiquidComposite.hlsl`）。`Render_TemporalAntiAliasing` 从 `Render_DrawToOutput` 里抽出来，液体层用它的 `TAA_PREMULTIPLIED_LAYER` 变体。液体折射采样先把 `T_under` 与 binary 的 TAA 结果按预乘 over 合成，再做吸收和散射；液体层 TAA 之后，再把 `T_front` 合成到 HDR 结果上。`r.debug.final_output_type` 为 0 时走这条路径，`r.postprocessing.enable_taa` 关闭时两层都不做 TAA。
-* **导出的资源**。`liquid_depth`、`liquid_motion_vector`、`liquid_layer`、`liquid_normal`、`liquid_shading_normal`、`liquid_reflection_raw`、`liquid_reflection_ray_info`、`liquid_reflection`、`liquid_shaded`、`liquid_taa_layer`、`liquid_radiance`、`translucent_under`、`translucent_front`，和 `frame_radiance`（输出画到屏幕的那张图）。计数、排序键和 primitive buffer 通过 `rdg:` 名称导出。应用的 `color` 导出用 `frame_radiance`。
+* **合成与统一 TAA**（`r_composition.cpp`、`LiquidShading.hlsl`、`LiquidComposite.hlsl`、`TAA.hlsl`）。液体折射采样先把 `T_under` 与当前 binary radiance 按预乘 over 合成，再做吸收和散射。`LiquidComposite` 把液体和 `T_front` 合成到当前帧，保留液体和透明覆盖的表面标记，随后 `TAA_Main` 使用 `L_depth` / `L_motion_vector` 和透明 alpha reactive mask 做一次时间 resolve。`r.debug.final_output_type` 为 0 时走这条路径，`r.postprocessing.enable_taa` 只控制最后的统一 TAA。
+* **导出的资源**。`liquid_depth`、`liquid_motion_vector`、`liquid_layer`、`liquid_normal`、`liquid_shading_normal`、`liquid_reflection_raw`、`liquid_reflection_ray_info`、`liquid_reflection`、`liquid_shaded`、`liquid_radiance`、`translucent_under`、`translucent_front`，和 `frame_radiance`（输出画到屏幕的那张图）。计数、排序键和 primitive buffer 通过 `rdg:` 名称导出。应用的 `color` 导出用 `frame_radiance`。
 
 观察（一次性世界。数字和脚本记在 `IMMEDIATE.md`，每个数字来自一次运行，机器共享）：
 
-* 没有 translucent 时，合成结果等于 `L_taa.rgb + (1 − L_taa.a) · B_taa`。有玻璃时，水下背景为 `T_under.rgb + (1−T_under.a)·B_taa`，水前最终结果为 `T_front.rgb + (1−T_front.a)·C_liquid`。
+* 没有 translucent 时，当前合成结果等于 `L.rgb + (1 − L.a) · B`。有玻璃时，水下背景为 `T_under.rgb + (1−T_under.a)·B`，水前最终结果为 `T_front.rgb + (1−T_front.a)·C_liquid`。统一 TAA 读取完整合成结果。
 * 海边的混合和遮挡正常。14 组水方块的排列组合目检与预期一致，验证层在排列组合的编辑和拍照之后没有新的消息。
 * 水下棋盘、带立柱的水池、侧面水墙和架高水层都拍过。棋盘有折射位移和轻微波纹扭动，立柱在水下的部分可见，水墙侧面透出背后的图案，从下方看水面能透出天空。TAA 关闭的路径也通过。`wave_strength` 对照取 0、0.04、0.2，默认保留 0.04。
-* 公共液体层和淡出用同一水下棋盘、屏幕边缘机位做了 fade 0/64、TAA 开关对照。固定蓝噪的二值选择和连续权重都在浅滩与水中物体附近留下颗粒；逐帧蓝噪经液体层 TAA 累积后颗粒消失。无 TAA 路径不采样蓝噪，也没有固定颗粒。最终版本把扰动幅度减半，本次对照的帧间差随之下降。DXC、构建和 `renderer_giga_voxel_streaming` 通过。
+* 公共液体层和淡出用同一水下棋盘、屏幕边缘机位做了 fade 0/64、TAA 开关对照。固定蓝噪的二值选择和连续权重都在浅滩与水中物体附近留下颗粒；当时逐帧蓝噪经独立液体层 TAA 累积后颗粒消失；该历史路径现已由统一 TAA 替换。无 TAA 路径不采样蓝噪，也没有固定颗粒。最终版本把扰动幅度减半，本次对照的帧间差随之下降。DXC、构建和 `renderer_giga_voxel_streaming` 通过。
 * Photon 和 Complementary 都用水面到第一张不透明深度图的距离估计厚度，折射也是屏幕空间偏移。OptiFine/Iris 的 `depthtex0` 含全部几何，`depthtex1` 不含半透明几何，没有液体背面深度。调查后决定不为厚度单独光栅化液体背面，沿用这个近似。
 * 公共抽象与淡出后的验证层运行只有启动时已有的 10 条 `VUID-VkRayTracingPipelineCreateInfoKHR` 错误和 20 条警告，热重载、TAA 开关和两个折射视角没有新增消息，应用正常退出。此前周期修改后的海面视角跨过 z=4096，没有看到波纹接缝。
 * 第一版反射用同一一次性世界拍了低视角、高视角、反射强度为 0、完整关闭和纯天空机位。每组 raw 与 pass-through 输出逐元素一致，通道均为有限值，非水像素的反射和共享法线都为 0。完整关闭时 raw 全 0；纯天空机位没有液体像素，raw 也全 0。低视角能看到石块、平台和天空的反射，默认波纹会扭曲反射，高视角的反射贡献减弱。此次验证层运行没有新增消息或应用错误，`mc quit` 后 4.6 秒正常退出。

@@ -206,7 +206,7 @@ int main(int argc, char ** argv) {
     config.shell = shell_id;
     constexpr char kRegistryIdentity[] = "macromc.builtin-blocks.v1";
     config.identity = {generator_identity, XXH64(kRegistryIdentity, sizeof(kRegistryIdentity) - 1, 0)};
-    config.content_revision = 2;
+    config.content_revision = 3;
     config.chunk_generator = &generator;
     config.provisional_generator = &provisional;
     config.root_level = 11;

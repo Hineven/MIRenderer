@@ -24,10 +24,26 @@ extern CVar<bool> CVar_EnableAerialPerspective;
 // scene unit, not a photometric lux value. Output exposure is applied separately.
 inline constexpr glm::vec3 kSolarIrradianceTOA{10.0f};
 
-// Shared sun calibration for the sky, surface lights and clouds. Consumers apply only the
-// atmospheric transmittance appropriate to their altitude. A disabled sun produces no sky
-// illumination, matching the directional-light and cloud paths.
+// Shared directional-light calibration for surface lights, clouds and the legacy
+// directional-light-driven sky. Consumers apply the atmospheric transmittance
+// appropriate to their altitude. CelestialEnvironment overrides only the sky's
+// Sun and Moon state, so fading the direct light need not remove solar twilight.
 glm::vec3 GetSolarIrradianceTOA(const Scene * scene);
+
+// Camera-only celestial disks. Keeping these out of the environment cube avoids
+// double-counting the directional lights in diffuse and specular environment lighting.
+struct CelestialDiskUB {
+    glm::vec3 SunDirection;
+    float SunAngularRadius;
+    glm::vec3 SunRadiance;
+    float MoonAngularRadius;
+    glm::vec3 MoonDirection;
+    float Enabled;
+    glm::vec3 MoonRadiance;
+    float Padding;
+};
+static_assert(sizeof(CelestialDiskUB) == 64);
+void FillCelestialDiskUB(RendererView * view, CelestialDiskUB * UB);
 
 // Clear-sky atmospheric transmittance along the sun ray (CPU replica of the
 // transmittance-LUT physics in Sky.hlsl). Used to attenuate the directional light's

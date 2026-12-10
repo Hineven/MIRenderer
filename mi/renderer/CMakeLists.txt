@@ -37,6 +37,7 @@ set(SOURCES
         renderer/r_cloud.cpp
         renderer/r_geometry_buffer.cpp
         renderer/r_composition.cpp
+        renderer/r_auto_exposure.cpp
         renderer/r_translucent.cpp
         renderer/r_sky.cpp
         renderer/r_static_meshes.cpp

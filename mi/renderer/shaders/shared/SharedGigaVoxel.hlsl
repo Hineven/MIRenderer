@@ -204,6 +204,22 @@ struct GigaVoxelChunkNonEmptySubchunkMetadata {
 //     uint32_t Opaque; // 0 or 1
 };
 
+// A pixel that the raster passes of the chunks left empty although the centre
+// of the pixel lies on a triangle, with what the pixel is filled with: the
+// clip positions of the triangle and the visibility of the pixel. The repair
+// is in the Visibility holes section of DrawGigaVoxel.hlsl.
+struct GigaVoxelVisibilityHole {
+    float4 ClipPosition[3];
+    uint4 Visibility;
+    uint2 Pixel;
+    uint2 _Padding;
+};
+// The records of one frame. A frame with more holes keeps them.
+#define GIGA_VOXEL_MAX_VISIBILITY_HOLES 16384u
+#ifdef __cplusplus
+static_assert(sizeof(GigaVoxelVisibilityHole) == 80);
+#endif
+
 #ifndef __cplusplus
 // Decode a GigaVoxel RT InstanceCustomIndex into (header_idx, chunk_idx).
 // Shader-only: HLSL `out` parameters have no C++ equivalent.

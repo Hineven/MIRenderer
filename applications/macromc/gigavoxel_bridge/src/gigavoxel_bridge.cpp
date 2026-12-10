@@ -136,11 +136,12 @@ FlattenedChunkMesh FlattenLFCMesh(
     for (auto & material : out.triangle_materials) {
         material = GetTileRepresentativeDirectColor(material);
     }
-    // An LFC node draws and traces every block as an opaque one. A node that
-    // the mesher grouped by block class is declared opaque whole.
+    // Non-liquid triangles stay in the binary draw. Liquid keeps its suffix so
+    // the same surface resolve, reflection and refraction passes run for LFC.
     for (auto & metadata : out.subchunk_metadata) {
-        metadata.opaque = true;
-        metadata.triangle_groups = {};
+        const uint32_t liquid = metadata.triangle_groups.liquid;
+        metadata.opaque = liquid == 0;
+        metadata.triangle_groups = {0, 0, liquid};
     }
     return out;
 }

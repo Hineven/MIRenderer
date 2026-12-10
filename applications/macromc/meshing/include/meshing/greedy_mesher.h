@@ -69,6 +69,8 @@ enum class GreedyMaskedBlockMode : uint8_t {
     kCutout,
     // Opaque: the block hides faces like a solid one and the mesh is opaque.
     kOpaque,
+    // Non-liquid blocks are opaque; liquid keeps its class and its own draw group.
+    kOpaqueExceptLiquid,
 };
 
 // How the mesher draws a block with a shape set (BlockDefinition::shape_set).
@@ -107,7 +109,8 @@ enum class LiquidCell : uint8_t {
 //     mesh unit; each triangle records its atlas tile in
 //     VoxelMesh::triangle_materials. The shader derives the face normal and
 //     per-block tiling coordinate from the positions, so the pattern phase is
-//     independent of how quads were merged.
+//     independent of how quads were merged. Greedy quad borders are split at
+//     every grid corner on them, keeping adjacent edge segments identical.
 //   - A triangle belongs to the class of the block it meshes. The triangles
 //     of a mesh are grouped by class in BlockClass enum order (see VoxelMesh).
 //   - A block with a shape set is no cube. In the model mode, MeshBlockModels
@@ -127,9 +130,9 @@ enum class LiquidCell : uint8_t {
 // The mesher is constructed with the BlockRegistry (to resolve per-face
 // solid/render flags and texture indices, also by block state) and reused
 // across many subchunks. The masked block mode is that of the representation
-// the mesh is for: cutout for the exact chunks (VC and TFC), opaque for LFC.
-// The model mode is the model mode everywhere but the LFC nodes of folded
-// levels.
+// the mesh is for: cutout for the exact chunks (VC and TFC), opaque except
+// liquid for LFC. The model mode is the model mode everywhere but the LFC
+// nodes of folded levels.
 class GreedyMesher : public mi::RefCounted<> {
 public:
     explicit GreedyMesher(const MACROMC_REGISTRY_NAMESPACE::BlockRegistry& registry,
@@ -155,11 +158,23 @@ public:
                    VoxelMesh& out_mesh) const;
 
 private:
+    struct GreedyQuad {
+        int d, u, v;
+        int depth;
+        int u0, v0, w, h;
+        int8_t normal_sign;
+        MACROMC_REGISTRY_NAMESPACE::BlockId owner;
+        uint32_t texture;
+        BlockClass mesh_class;
+        uint8_t extent;
+    };
+
     // Where MeshFaceDirection appends to. Until GroupTrianglesByClass runs,
     // `triangle_classes` holds the class of every triangle of `mesh`.
     struct MeshSink {
         VoxelMesh& mesh;
         std::vector<uint8_t> triangle_classes;
+        std::vector<GreedyQuad> greedy_quads;
     };
 
     const MACROMC_REGISTRY_NAMESPACE::BlockRegistry& registry_;
@@ -226,11 +241,7 @@ private:
     // u_base/count, v_base/count : transverse ranges in chunk-local block coords.
     // sweep_base/count : sweep range along d, in chunk-local block coords.
     // normal_sign  : +1 (positive face) or -1 (negative face).
-    // weld_map     : packed chunk-local position -> welded vertex index.
-    //                Key = (y << 12) | (x << 6) | z (x/z <= 32, y <= 64), plus
-    //                the block << 20 for a vertex at the height of a liquid and
-    //                bit 19 when that vertex is the bottom of a strip (the top
-    //                of a surface cell has bit 19 clear).
+    // sink         : receives the merged quads for border stitching and emission.
     void MeshFaceDirection(const ChunkData& chunk,
                            const VoxelSource& source,
                            int d, int u, int v,
@@ -239,8 +250,11 @@ private:
                            int sweep_base, int sweep_count,
                            int8_t normal_sign,
                            bool masked_opaque,
-                           std::unordered_map<uint32_t, uint32_t>& weld_map,
                            MeshSink& sink) const;
+
+    // Split quad borders at their grid corners, then emit triangles through weld_map.
+    void EmitGreedyQuads(MeshSink& sink,
+                         std::unordered_map<uint32_t, uint32_t>& weld_map) const;
 
     // Emits the blocks with a shape set in the block range [origin, origin +
     // size) of the chunk, chunk-local. The shape of a cell follows its four
@@ -254,8 +268,9 @@ private:
                          bool masked_opaque,
                          MeshSink& sink) const;
 
-    // The class of the triangles a face of the block becomes. Rendered opaque
-    // (`masked_opaque`), every block is meshed as an opaque one.
+    // The class of the triangles a face of the block becomes. The masked mode
+    // folds non-liquid blocks into the opaque class when it requests opaque
+    // geometry; kOpaqueExceptLiquid also keeps liquid in its own class.
     BlockClass GetMeshClass(BlockId block_id, bool masked_opaque) const;
 
     // Groups the triangles of `sink.mesh` by class in BlockClass enum order

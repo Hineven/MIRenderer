@@ -18,7 +18,7 @@ static CVar<bool> CVar_DebugFreezeFrameSeed(
 CVar<bool> CVar_DirectLightingEnableSunSampling(
     "r.direct_lighting.enable_sun_sampling",
     "Include the directional light in surface direct-lighting RIS sampling.",
-    true
+    false
 );
 
 static CVar<float> CVar_ShadowRayLengthMultiplier(

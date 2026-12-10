@@ -28,6 +28,7 @@ class BatchedUploadContext;
 
 struct GeometryBufferData;
 struct TranslucentViewData;
+struct AutoExposureViewData;
 struct WorldRadianceCacheData;
 struct LightStructureData;
 struct DiffuseIndirectLightingData;

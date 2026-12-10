@@ -698,6 +698,7 @@ void RunLFCScenario(bool force_transfer_queue_fallback) {
     ASSERT_TRUE(asset.RegisterLFCNode(negative, leaf_desc));
 
     harness.StepFrame();
+    EXPECT_EQ(asset.GetLFCRasterCut(), asset.GetLFCRTCut());
     const auto initial_requests = asset.ConsumeLFCRequests();
     EXPECT_EQ(initial_requests.size(), 7u);
     const auto find_request = [](const std::vector<GigaVoxelLFCRequest> & requests,
@@ -706,16 +707,16 @@ void RunLFCScenario(bool force_transfer_queue_fallback) {
             [&](const auto & request) { return request.key == key; });
         return it != requests.end() ? &*it : nullptr;
     };
-    const auto * root_request = find_request(initial_requests, root);
-    ASSERT_NE(root_request, nullptr);
-    EXPECT_NE(root_request->reason_mask.flags & static_cast<uint32_t>(GigaVoxelLFCRequestReasonFlagBits::kRaster), 0u);
-    EXPECT_NE(root_request->reason_mask.flags & static_cast<uint32_t>(GigaVoxelLFCRequestReasonFlagBits::kRT), 0u);
-    EXPECT_TRUE(root_request->needs_payload);
+    const auto * request = find_request(initial_requests, root);
+    ASSERT_NE(request, nullptr);
+    EXPECT_NE(request->reason_mask.flags & static_cast<uint32_t>(GigaVoxelLFCRequestReasonFlagBits::kRaster), 0u);
+    EXPECT_NE(request->reason_mask.flags & static_cast<uint32_t>(GigaVoxelLFCRequestReasonFlagBits::kRT), 0u);
+    EXPECT_TRUE(request->needs_payload);
     for (const auto & child : children) {
         const auto * child_request = find_request(initial_requests, child);
         ASSERT_NE(child_request, nullptr);
         EXPECT_NE(child_request->reason_mask.flags & static_cast<uint32_t>(GigaVoxelLFCRequestReasonFlagBits::kRaster), 0u);
-        EXPECT_EQ(child_request->reason_mask.flags & static_cast<uint32_t>(GigaVoxelLFCRequestReasonFlagBits::kRT), 0u);
+        EXPECT_NE(child_request->reason_mask.flags & static_cast<uint32_t>(GigaVoxelLFCRequestReasonFlagBits::kRT), 0u);
         EXPECT_TRUE(child_request->needs_payload);
     }
 
@@ -729,7 +730,7 @@ void RunLFCScenario(bool force_transfer_queue_fallback) {
     ASSERT_TRUE(harness.PumpUntil(kMaxWaitFrames, [&] {
         return asset.GetLFCStreamingStats().resident_nodes == 3
             && harness.instance().GetPartitionedBLASInstances().size() == 3;
-    })) << "LFC parent and off-axis nodes never became RT-ready";
+    })) << "LFC parent and off-axis nodes never became jointly ready";
     EXPECT_TRUE(ContainsLFCKey(asset.GetLFCRasterVisible(), root));
     EXPECT_TRUE(ContainsLFCKey(asset.GetLFCRTVisible(), negative));
     EXPECT_EQ(asset.GetLFCStreamingStats().raster_unresolved_nodes, 0u);
@@ -780,8 +781,12 @@ void RunLFCScenario(bool force_transfer_queue_fallback) {
                 return ContainsLFCKey(asset.GetLFCRasterVisible(), key);
             });
     })) << "raster never refined the ready sibling group";
-    EXPECT_TRUE(ContainsLFCKey(asset.GetLFCRTVisible(), root));
-    EXPECT_EQ(harness.instance().GetPartitionedBLASInstances().size(), 3u);
+    EXPECT_FALSE(ContainsLFCKey(asset.GetLFCRTVisible(), root));
+    for (const auto & child : children) {
+        EXPECT_TRUE(ContainsLFCKey(asset.GetLFCRTVisible(), child));
+    }
+    EXPECT_EQ(asset.GetLFCRasterCut(), asset.GetLFCRTCut());
+    EXPECT_EQ(harness.instance().GetPartitionedBLASInstances().size(), 6u);
     EXPECT_EQ(asset.GetLFCStreamingStats().pending_requests, 0u);
     // Ready nodes keep their activity reasons so the producer does not evict
     // them after its inactivity grace period. No new work is emitted meanwhile.
@@ -812,13 +817,13 @@ void RunLFCScenario(bool force_transfer_queue_fallback) {
     harness.StepFrame();
     // Budget pressure retains the current coverage set; dropping these nodes
     // would create holes in both raster and RT instead of enforcing a cap.
-    EXPECT_EQ(asset.GetLFCStreamingStats().resident_nodes, 7u);
-    EXPECT_EQ(harness.instance().GetPartitionedBLASInstances().size(), 3u);
+    EXPECT_EQ(asset.GetLFCStreamingStats().resident_nodes, 6u);
+    EXPECT_EQ(harness.instance().GetPartitionedBLASInstances().size(), 6u);
     asset.SetLFCStreamingConfig(config);
     ASSERT_TRUE(harness.PumpUntil(kMaxWaitFrames * 2, [&] {
-        return asset.GetLFCStreamingStats().resident_nodes == 7
-            && harness.instance().GetPartitionedBLASInstances().size() == 3;
-    })) << "LFC device payloads never recovered from the host meshes";
+        return asset.GetLFCStreamingStats().resident_nodes == 6
+            && harness.instance().GetPartitionedBLASInstances().size() == 6;
+    })) << "shared-cut LFC device payloads never recovered from the host meshes";
 
     asset.ConsumeLFCRequests();
     ASSERT_TRUE(harness.PumpUntil(kMaxWaitFrames * 2, [&] {
@@ -826,18 +831,23 @@ void RunLFCScenario(bool force_transfer_queue_fallback) {
         return cache_stats.blas_downloads != 0 && cache_stats.pending_downloads == 0;
     })) << "initial LFC BLAS downloads never completed";
     const auto blas_builds_before_restore = harness.view().cpu_profile_.giga_voxel_blas_build_count;
-    asset.EvictLFCHost(root);
+    // The root left the shared cut when its siblings published. Exercise host
+    // eviction and replacement on a child that remains selected by both consumers.
+    const auto active_key = children[0];
+    const auto active_id = asset.GetLFCChunkId(active_key);
+    auto active_desc = leaf_desc;
+    asset.EvictLFCHost(active_key);
     harness.StepFrame();
     const auto host_requests = asset.ConsumeLFCRequests();
-    root_request = find_request(host_requests, root);
-    ASSERT_NE(root_request, nullptr);
-    EXPECT_TRUE(root_request->needs_payload);
+    request = find_request(host_requests, active_key);
+    ASSERT_NE(request, nullptr);
+    EXPECT_TRUE(request->needs_payload);
     // Host eviction requests a replacement host copy but does not remove the
     // device version that is already published.
-    EXPECT_TRUE(asset.GetChunkDebugInfo(root_id).device_valid);
-    EXPECT_TRUE(ContainsLFCKey(asset.GetLFCRTVisible(), root));
+    EXPECT_TRUE(asset.GetChunkDebugInfo(active_id).device_valid);
+    EXPECT_TRUE(ContainsLFCKey(asset.GetLFCRTVisible(), active_key));
     ASSERT_TRUE(harness.PumpUntil(kMaxWaitFrames, [&] {
-        const auto info = asset.GetChunkDebugInfo(root_id);
+        const auto info = asset.GetChunkDebugInfo(active_id);
         return info.device_valid && info.device_revision == info.host_revision
             && asset.GetHostCacheStats().geometry_cache_hits != 0;
     })) << "LFC host cache restore did not preserve the published payload";
@@ -846,31 +856,31 @@ void RunLFCScenario(bool force_transfer_queue_fallback) {
 
     const auto stale_quad = MakeQuadChunk(10.0f, 0);
     const auto replacement_quad = MakeQuadChunk(20.0f, 0);
-    ASSERT_EQ(asset.UploadLFC_Async(root, MakeLFCHostMesh(stale_quad, 0xFFFFFF)),
+    ASSERT_EQ(asset.UploadLFC_Async(active_key, MakeLFCHostMesh(stale_quad, 0xFFFFFF)),
         GigaVoxelUpdateResult::kSuccess);
     harness.StepFrame();
-    ASSERT_EQ(asset.UploadLFC_Async(root, MakeLFCHostMesh(replacement_quad, 0xC0C0C0)),
+    ASSERT_EQ(asset.UploadLFC_Async(active_key, MakeLFCHostMesh(replacement_quad, 0xC0C0C0)),
         GigaVoxelUpdateResult::kSuccess);
     ASSERT_TRUE(harness.PumpUntil(kMaxWaitFrames * 2, [&] {
         return !asset.HasPendingLFCStreaming();
     })) << "stale LFC upload never settled";
-    const auto replacement_info = asset.GetChunkDebugInfo(root_id);
+    const auto replacement_info = asset.GetChunkDebugInfo(active_id);
     EXPECT_EQ(replacement_info.device_revision, replacement_info.host_revision);
-    EXPECT_EQ(replacement_info.host_revision, 3u);
-    harness.ExpectChunkVerticesMatch(root_id, replacement_quad);
+    EXPECT_EQ(replacement_info.host_revision, 4u);
+    harness.ExpectChunkVerticesMatch(active_id, replacement_quad);
 
     asset.ConsumeLFCRequests();
-    root_desc.source_revision = 2;
-    ASSERT_TRUE(asset.RegisterLFCNode(root, root_desc));
+    active_desc.source_revision = 2;
+    ASSERT_TRUE(asset.RegisterLFCNode(active_key, active_desc));
     harness.StepFrame();
-    EXPECT_TRUE(asset.GetChunkDebugInfo(root_id).device_valid);
-    EXPECT_TRUE(ContainsLFCKey(asset.GetLFCRTVisible(), root));
+    EXPECT_TRUE(asset.GetChunkDebugInfo(active_id).device_valid);
+    EXPECT_TRUE(ContainsLFCKey(asset.GetLFCRTVisible(), active_key));
     const auto revision_requests = asset.ConsumeLFCRequests();
-    root_request = find_request(revision_requests, root);
-    ASSERT_NE(root_request, nullptr);
-    EXPECT_EQ(root_request->minimum_revision, 2u);
-    EXPECT_TRUE(root_request->needs_payload);
-    ASSERT_EQ(asset.UploadLFC_Async(root, MakeLFCHostMesh(replacement_quad, 0xC0C0C0)),
+    request = find_request(revision_requests, active_key);
+    ASSERT_NE(request, nullptr);
+    EXPECT_EQ(request->minimum_revision, 2u);
+    EXPECT_TRUE(request->needs_payload);
+    ASSERT_EQ(asset.UploadLFC_Async(active_key, MakeLFCHostMesh(replacement_quad, 0xC0C0C0)),
         GigaVoxelUpdateResult::kSuccess);
     ASSERT_TRUE(harness.PumpUntil(kMaxWaitFrames, [&] { return !asset.HasPendingLFCStreaming(); }));
 
@@ -886,8 +896,9 @@ void RunLFCScenario(bool force_transfer_queue_fallback) {
     EXPECT_EQ(asset.GetLFCChunkId(negative), negative_id);
     ASSERT_EQ(asset.UploadLFC_Async(negative, side_mesh), GigaVoxelUpdateResult::kSuccess);
     ASSERT_TRUE(harness.PumpUntil(kMaxWaitFrames, [&] {
-        return harness.instance().GetPartitionedBLASInstances().size() == 3;
+        return harness.instance().GetPartitionedBLASInstances().size() == 6;
     }));
+    EXPECT_EQ(asset.GetLFCRasterCut(), asset.GetLFCRTCut());
 }
 
 // Children a cut parent waits for keep uploading across later ticks when the
@@ -1261,8 +1272,8 @@ void RunLFCExactCoverageWithoutLeafScenario(bool force_transfer_queue_fallback) 
         exact_mesh.subchunk_metadata, exact_mesh.vertices,
         exact_mesh.indices, exact_mesh.triangle_materials), GigaVoxelUpdateResult::kSuccess);
 
-    // No L0 LFC node is registered. The exact TFC leaf must still suppress the
-    // parent in both coverage sets instead of requiring an LFC registration.
+    // No L0 LFC node is registered. Joint exact readiness must still suppress
+    // the parent in the shared cut instead of requiring an LFC registration.
     EXPECT_TRUE(harness.PumpUntil(kMaxWaitFrames, [&] {
         const auto exact_info = asset.GetChunkDebugInfo(exact_id);
         const auto root_info = asset.GetChunkDebugInfo(asset.GetLFCChunkId(root));
@@ -1271,6 +1282,25 @@ void RunLFCExactCoverageWithoutLeafScenario(bool force_transfer_queue_fallback) 
             && !ContainsLFCKey(asset.GetLFCRasterVisible(), root)
             && !ContainsLFCKey(asset.GetLFCRTVisible(), root);
     })) << "exact TFC without an LFC leaf did not suppress its LFC parent";
+
+    auto liquid_exact = exact_mesh;
+    for (uint32_t index = 0; index < 2; ++index) {
+        auto & metadata = liquid_exact.subchunk_metadata[index];
+        metadata.opaque = false;
+        metadata.triangle_groups.liquid = 2;
+    }
+    ASSERT_EQ(asset.UploadChunk_Async(exact_id, {0, 0, 0},
+        liquid_exact.subchunk_vertex_offsets, liquid_exact.subchunk_index_offsets,
+        liquid_exact.subchunk_metadata, liquid_exact.vertices,
+        liquid_exact.indices, liquid_exact.triangle_materials), GigaVoxelUpdateResult::kSuccess);
+    // Replacing a traced exact payload with non-traced geometry preserves joint
+    // exact coverage. The shared cut must not wait for a BLAS that is not needed.
+    EXPECT_TRUE(harness.PumpUntil(kMaxWaitFrames, [&] {
+        return asset.GetChunkDebugInfo(exact_id).device_valid
+            && !ContainsLFCKey(asset.GetLFCRasterVisible(), root)
+            && !ContainsLFCKey(asset.GetLFCRTVisible(), root)
+            && harness.instance().GetPartitionedBLASInstances().empty();
+    })) << "non-traced exact coverage reopened the shared LFC parent";
 }
 
 void RunLFCEmptyVersionScenario(bool force_transfer_queue_fallback) {
@@ -1353,6 +1383,26 @@ void RunLFCEmptyVersionScenario(bool force_transfer_queue_fallback) {
     EXPECT_TRUE(restored.device_empty);
     EXPECT_EQ(restored.device_revision, latest.host_revision);
     EXPECT_GT(asset.GetHostCacheStats().geometry_cache_hits, cache_hits_before);
+
+    // Geometry that rays cannot hit needs no BLAS. It must not hold back the
+    // shared cut or raster publication, and it must not create an empty RT instance.
+    auto liquid_mesh = MakeLFCHostMesh(MakeQuadChunk(0.0f, 0), 0x4080C0);
+    for (uint32_t index = 0; index < 2; ++index) {
+        auto & metadata = liquid_mesh.subchunk_metadata[index];
+        metadata.opaque = false;
+        metadata.triangle_groups.liquid = 2;
+    }
+    auto liquid_desc = registered_empty_desc;
+    liquid_desc.non_empty = true;
+    ASSERT_EQ(asset.UploadLFC_Async(leaf, liquid_desc, liquid_mesh), GigaVoxelUpdateResult::kSuccess);
+    ASSERT_TRUE(harness.PumpUntil(kMaxWaitFrames, [&] {
+        return ContainsLFCKey(asset.GetLFCRasterVisible(), leaf);
+    })) << "non-traced LFC geometry never published its raster projection";
+    EXPECT_FALSE(ContainsLFCKey(asset.GetLFCRTVisible(), leaf));
+    EXPECT_TRUE(harness.instance().GetPartitionedBLASInstances().empty());
+    EXPECT_EQ(asset.GetLFCRasterCut(), asset.GetLFCRTCut());
+    EXPECT_EQ(asset.GetLFCStreamingStats().raster_unresolved_nodes, 0u);
+    EXPECT_EQ(asset.GetLFCStreamingStats().rt_unresolved_nodes, 0u);
 }
 
 void RunLFCDependencyRetentionScenario(bool force_transfer_queue_fallback) {

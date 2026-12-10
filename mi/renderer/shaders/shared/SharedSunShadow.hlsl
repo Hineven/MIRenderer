@@ -43,7 +43,7 @@ struct SunShadowLightingShaderParameters {
     uint RefineSteps;
     uint Flags;
     float DepthBiasScale;
-    uint Padding;
+    float ShadowStrength;
 };
 
 #define SUN_SHADOW_LIGHTING_FULL_RT 1u

@@ -52,15 +52,12 @@ struct RendererViewPersistentData {
     TRef<RDGTexture> prev_shaded_volume_radiance_;
     // TAA-resolved radiance from last frame
     TRef<RDGTexture> prev_taa_radiance_;
-    // TAA-resolved liquid layer of the last frame
-    TRef<RDGTexture> prev_liquid_taa_layer_;
 
     // --- Persistent sky / atmosphere textures ---
     // Created once in Init() and reused every frame. They MUST NOT be recreated per frame:
     // the pool recycles released physical textures through a free list keyed by the texture
-    // desc (the M-LUTs and the aerial LUTs share one bucket - identical 32x32x32 2D-array
-    // descs), so per-frame recreation hands each LUT an arbitrary physical texture and
-    // corrupts the multi-scatter cross-frame iteration state (sky flicker).
+    // desc, and several atmosphere LUTs have identical dimensions. Per-frame recreation hands
+    // each LUT an arbitrary physical texture and corrupts cross-frame atmosphere state.
     // NOTE: the dynamic sky cubemaps (raw/out) are NOT here - they are fully rewritten every
     // frame and carry no cross-frame state, so the per-frame recreation in InitFrame is fine.
     // Precomputed atmosphere transmittance LUT (256x64 R16G16B16A16_FLOAT; RGB = optical
@@ -75,11 +72,18 @@ struct RendererViewPersistentData {
         uint8_t lut_write_index_ = 0;  // lut_[lut_write_index_] was written by the last bake
         bool lut_initialized_ = false; // false until the first bake (no iteration history)
     } multi_scatter_;
-    // Per-frame aerial perspective LUTs (32 layers of 32x32, R16G16B16A16_FLOAT): RGB =
-    // in-scattered radiance from the camera to the slice's view depth and the per-channel
-    // transmittance over the same segment.
+    // Incrementally baked aerial perspective LUTs. The camera table has a
+    // 64x64 full-sphere direction grid; the liquid reflection table has a
+    // 32x32 upper-hemisphere grid. Both have 32 distance slices and share one
+    // update cursor, advancing by two slices per frame.
     TRef<RDGTexture> aerial_perspective_lut_;
     TRef<RDGTexture> aerial_perspective_transmittance_lut_;
+    struct {
+        TRef<RDGTexture> radiance_lut_;
+        TRef<RDGTexture> transmittance_lut_;
+    } liquid_reflection_aerial_;
+    uint32_t aerial_update_slice_offset_ = 0;
+    bool aerial_luts_initialized_ = false;
 
     // --- Procedural cloud density field (r_cloud) ---
     // 128^3 R8 world-tiling raw shape noise texture, created once in Init() and
@@ -95,12 +99,6 @@ struct RendererViewPersistentData {
         TRef<RDGTexture> coverage_;         // 2D 1024^2 RGBA8 weather map (bake target / authored upload target)
         TRef<RDGTexture> aux_field_;        // 2D per-position fields baked with the coverage (base offset / top modulator / shape / warp)
         TRef<RDGTexture> high_band_;        // 2D 2048^2 RGBA16F cirrus-family slab field (BakeCloudHighBand), full mip chain
-        // Slab multi-scatter table for lighting mode 2, keyed by cos, tau, and density.
-        // Re-baked when sun elevation or side-entry weight changes.
-        TRef<RDGTexture> lighting_lut_;
-        bool need_lighting_lut_bake_ { true };
-        bool lighting_lut_valid_ { false };
-        float lut_baked_sun_y_ { -1.0f };   // sun elevation the slab-MC LUT was baked for (MsMode 2)
         bool need_bake_ { true };           // density / detail fields need re-baking
         bool need_coverage_update_ { true }; // coverage map needs GPU re-bake (BakeCloudCoverage)
         bool need_high_band_update_ { true }; // high-band slab field needs GPU re-bake (BakeCloudHighBand)

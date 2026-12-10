@@ -44,6 +44,7 @@
 #include "renderer/r_volume_grid_direct_lighting.h"
 #include "renderer/r_world_radiance_cache.h"
 #include "renderer/r_translucent.h"
+#include "renderer/r_auto_exposure.h"
 
 #include "dlss/ngx_context.h"
 #include "dlss/dlss_rr_context.h"
@@ -140,6 +141,14 @@ void Renderer::FrameContext::Deinit() {
 }
 
 TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder & builder) {
+    const auto render_time = std::chrono::steady_clock::now();
+    if (view->last_render_time_.time_since_epoch().count() != 0) {
+        view->delta_time_seconds_ = std::max(0.0f,
+            std::chrono::duration<float>(render_time - view->last_render_time_).count());
+    }
+    view->last_render_time_ = render_time;
+    view->time_seconds_ += view->delta_time_seconds_;
+
     TRef<RendererExports> exports(new RendererExports());
     struct RenderFunctionContext {
         Renderer * r_;
@@ -597,7 +606,6 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
             exports->RegisterResource("liquid_layer", view->g_buffer_->L_layer_.Raw());
             exports->RegisterResource("liquid_normal", view->g_buffer_->L_normal_.Raw());
             exports->RegisterResource("liquid_shaded", view->g_buffer_->L_shaded_.Raw());
-            exports->RegisterResource("liquid_taa_layer", view->g_buffer_->L_taa_layer_.Raw());
             exports->RegisterResource("liquid_radiance", view->g_buffer_->L_radiance_.Raw());
             exports->RegisterResource("translucent_under", view->g_buffer_->T_under_.Raw());
             exports->RegisterResource("translucent_front", view->g_buffer_->T_front_.Raw());
@@ -640,6 +648,7 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
     Render_DrawDeferredStaticMeshes(view, builder);
     // GigaVoxel VC chunks (layers on top of static-mesh visibility/depth).
     Render_DrawGigaVoxelVC(view, builder);
+    Render_FixGigaVoxelVisibilityHoles(view, builder);
     Render_DrawSunShadow(view, builder);
     // Unified visibility decode -> G-buffer.
     Render_DecodeVisibility(view, builder);
@@ -688,7 +697,15 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
         Render_UpdateSpecularIndirectLighting(view, builder);
         Render_UpdateLiquidReflection(view, builder);
 
-        Render_UpdateHashGridCache(view, builder);
+        Render_ClearNewHashGridTileCells(view, builder);
+        // Add the indirect samples before filtering the cache.
+        Render_ShadeSecondaryHitsWithIndirectLighting(
+            view, builder, view->diffuse_indirect_lighting_->update_ray_batch);
+        Render_ShadeSecondaryHitsWithIndirectLighting(
+            view, builder, view->specular_indirect_lighting_->ray_batch);
+        Render_ShadeSecondaryHitsWithIndirectLighting(
+            view, builder, view->liquid_reflection_->ray_batch);
+        Render_FilterHashGridCache(view, builder);
 
         Render_FinishDiffuseIndirectLighting(view, builder);
         Render_FinishSpecularIndirectLighting(view, builder);
@@ -765,14 +782,17 @@ TRef<RendererExports> Renderer::Render(RendererView * view, RenderGraphBuilder &
     auto type = CVar_FinalOutputType.Get();
     PostProcessingFlags flags = PostProcessingFlagBits::eOverrideAlphaMaskTo1;
     if (type == 0) {
-        // Each layer is resolved by its own temporal anti-aliasing; the liquid
-        // layer goes over the binary layer after both.
-        const bool taa = CVar_EnableTAA.Get();
-        RDGTexture * frame = view->radiance_.Raw();
-        if (taa) frame = Render_TemporalAntiAliasing(view, builder, frame, false);
-        frame = Render_LiquidLayerOverFrame(view, builder, frame, taa);
+        // Composite the current binary, liquid and translucent samples first,
+        // then resolve the complete frame with one temporal pass.
+        RDGTexture * frame = Render_LiquidLayerOverFrame(view, builder, view->radiance_.Raw());
+        if (CVar_EnableTAA.Get()) {
+            frame = Render_TemporalAntiAliasing(view, builder, frame);
+        }
         // The frame as the output draws it, for the exports of the application.
         exports->RegisterResource("frame_radiance", frame);
+        if (auto * histogram = Render_AutoExposure(view, builder, frame)) {
+            exports->RegisterResource("auto_exposure_histogram", histogram);
+        }
         Render_DrawToOutput(view, builder, frame, DrawToOutputMappingType::eRadianceToSRGB,
             PostProcessingFlagBits::eOverrideAlphaMaskTo1);
     }

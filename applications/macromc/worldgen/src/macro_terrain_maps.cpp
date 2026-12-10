@@ -115,6 +115,64 @@ void WindowRelief(const std::vector<float>& h, int w, int hh, int radius,
 
 } // namespace
 
+void TerrainAlignLakeBasins(MacroTerrainData& data, std::vector<float>& filled) {
+    constexpr float alignment_m = 64.0f;
+    const int w = data.GetWidth();
+    const int h = data.GetHeight();
+    const size_t cells = data.GetCellCount();
+    auto& height = data.Height();
+    auto& water = data.WaterLevel();
+    auto& landform = data.LandformMap();
+    const uint8_t ocean_id = static_cast<uint8_t>(Landform::kOcean);
+    const uint8_t lake_id = static_cast<uint8_t>(Landform::kLake);
+    const uint8_t river_id = static_cast<uint8_t>(Landform::kRiver);
+
+    // Priority-flood grades a flat lake by 1 cm per step. Flood the whole basin
+    // instead of grouping exact levels so one lake cannot split at a 64 m boundary.
+    std::vector<uint8_t> seen(cells, 0);
+    std::vector<int32_t> queue;
+    auto in_basin = [&](size_t idx) {
+        return landform[idx] != ocean_id && filled[idx] > height[idx];
+    };
+    for (size_t start = 0; start < cells; ++start) {
+        if (seen[start] || landform[start] != lake_id || !in_basin(start)) continue;
+        queue.clear();
+        queue.push_back(static_cast<int32_t>(start));
+        seen[start] = 1;
+        float minimum_level = filled[start];
+        for (size_t head = 0; head < queue.size(); ++head) {
+            int32_t idx = queue[head];
+            minimum_level = std::min(minimum_level, filled[idx]);
+            int i = idx % w, j = idx / w;
+            for (int d = 0; d < 8; ++d) {
+                int ni = i + kD8OffsetI[d], nj = j + kD8OffsetJ[d];
+                if (ni < 0 || ni >= w || nj < 0 || nj >= h) continue;
+                int32_t nidx = nj * w + ni;
+                if (!seen[nidx] && in_basin(static_cast<size_t>(nidx))) {
+                    seen[nidx] = 1;
+                    queue.push_back(nidx);
+                }
+            }
+        }
+
+        const float aligned_level = std::floor(minimum_level / alignment_m) * alignment_m;
+        // Water level zero is the dry-column sentinel, so very low lakes retain
+        // their original level rather than being flattened onto it.
+        if (aligned_level <= 0.0f) continue;
+        for (int32_t idx : queue) {
+            const size_t cell = static_cast<size_t>(idx);
+            const float delta = aligned_level - filled[cell];
+            height[cell] += delta;
+            filled[cell] = aligned_level;
+            if (landform[cell] == lake_id) {
+                water[cell] = aligned_level;
+            } else if (landform[cell] == river_id) {
+                water[cell] = height[cell];
+            }
+        }
+    }
+}
+
 void TerrainDeriveMaps(MacroTerrainData& data, TerrainScratch& scratch,
                        const MacroTerrainProgressFn& progress,
                        MacroTerrainProfile* profile) {
@@ -144,7 +202,7 @@ void TerrainDeriveMaps(MacroTerrainData& data, TerrainScratch& scratch,
     }
     {
         TerrainStageTimer timer(profile ? &profile->hydrology_seconds : nullptr);
-        const std::vector<float>& filled = scratch.filled;
+        std::vector<float>& filled = scratch.filled;
     const std::vector<int32_t>& receiver = scratch.receiver;
     const std::vector<float>& acc = data.FlowAccumulation();
 
@@ -296,6 +354,7 @@ void TerrainDeriveMaps(MacroTerrainData& data, TerrainScratch& scratch,
             for (int32_t idx : queue) assign_land(static_cast<size_t>(idx));
         }
     }
+    TerrainAlignLakeBasins(data, filled);
     if (progress) progress(0.75f, "hydrology");
     }
 

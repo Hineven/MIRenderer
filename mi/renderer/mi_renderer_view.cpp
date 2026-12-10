@@ -36,6 +36,7 @@
 #include "renderer/r_specular_denoiser.h"
 #include "renderer/r_volume_grid_direct_lighting.h"
 #include "renderer/r_translucent.h"
+#include "renderer/r_auto_exposure.h"
 #include "renderer/mi_noise.h"
 
 MI_NAMESPACE_BEGIN
@@ -355,20 +356,36 @@ void RendererViewPersistentData::Init() {
     }
 
     aerial_perspective_lut_ = RDGTexture::Create3D(
-        32, 32, 32, PixelFormatType::kR16G16B16A16_FLOAT,
+        64, 64, 32, PixelFormatType::kR16G16B16A16_FLOAT,
         RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kUnorderedAccess
-        | RHITextureUsageFlagBits::kTransferSrc
+        | RHITextureUsageFlagBits::kTransferSrc | RHITextureUsageFlagBits::kTransferDst
     );
     aerial_perspective_lut_->SetName("AerialPerspectiveLUT");
     aerial_perspective_lut_->SetExport();
 
     aerial_perspective_transmittance_lut_ = RDGTexture::Create3D(
-        32, 32, 32, PixelFormatType::kR16G16B16A16_FLOAT,
+        64, 64, 32, PixelFormatType::kR16G16B16A16_FLOAT,
         RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kUnorderedAccess
-        | RHITextureUsageFlagBits::kTransferSrc
+        | RHITextureUsageFlagBits::kTransferSrc | RHITextureUsageFlagBits::kTransferDst
     );
     aerial_perspective_transmittance_lut_->SetName("AerialPerspectiveTransmittanceLUT");
     aerial_perspective_transmittance_lut_->SetExport();
+
+    liquid_reflection_aerial_.radiance_lut_ = RDGTexture::Create3D(
+        32, 32, 32, PixelFormatType::kR16G16B16A16_FLOAT,
+        RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kUnorderedAccess
+        | RHITextureUsageFlagBits::kTransferSrc | RHITextureUsageFlagBits::kTransferDst
+    );
+    liquid_reflection_aerial_.radiance_lut_->SetName("LiquidReflectionAerialPerspectiveLUT");
+    liquid_reflection_aerial_.radiance_lut_->SetExport();
+
+    liquid_reflection_aerial_.transmittance_lut_ = RDGTexture::Create3D(
+        32, 32, 32, PixelFormatType::kR16G16B16A16_FLOAT,
+        RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kUnorderedAccess
+        | RHITextureUsageFlagBits::kTransferSrc | RHITextureUsageFlagBits::kTransferDst
+    );
+    liquid_reflection_aerial_.transmittance_lut_->SetName("LiquidReflectionAerialPerspectiveTransmittanceLUT");
+    liquid_reflection_aerial_.transmittance_lut_->SetExport();
 
     // Procedural cloud shape field: 128^3 RGBA8 world-tiling Worley noise texture
     // (four octave channels), created once and re-baked only when the shape cvars
@@ -430,18 +447,6 @@ void RendererViewPersistentData::Init() {
     });
     cloud_.high_band_->SetName("CloudHighBand");
     cloud_.high_band_->SetExport();
-
-    // Preintegrated cloud lighting LUT (B1): 64x16x16 RGBA16F 3D texture, baked by
-    // BakeCloudLightingLUT (see r_cloud.cpp). E(cos_theta, tau_far, density): the sun
-    // energy in one tap — the density axis separates dense-pocket diffusion from wisp
-    // edges (2D (cos,tau) basis-fit floors at ~0.153 cloud-L1 vs the 512spp reference).
-    cloud_.lighting_lut_ = RDGTexture::Create3D(
-        64, 16, 16, PixelFormatType::kR16G16B16A16_FLOAT,
-        RHITextureUsageFlagBits::kShaderResource | RHITextureUsageFlagBits::kUnorderedAccess
-        | RHITextureUsageFlagBits::kTransferSrc
-    );
-    cloud_.lighting_lut_->SetName("CloudLightingLUT");
-    cloud_.lighting_lut_->SetExport();
 }
 
 void RendererViewPersistentData::FinalUpdate(RendererView *view) {
@@ -457,13 +462,11 @@ void RendererViewPersistentData::FinalUpdate(RendererView *view) {
 
     prev_radiance_ = view->radiance_;
     prev_taa_radiance_ = view->taa_radiance_;
-    if (view->g_buffer_) prev_liquid_taa_layer_ = view->g_buffer_->L_taa_layer_;
     prev_shaded_radiance_no_emission_ = view->shaded_radiance_no_emission_;
     prev_shaded_surface_radiance_ = view->shaded_surface_radiance_;
     prev_shaded_volume_radiance_ = view->shaded_volume_radiance_;
     if (prev_radiance_) prev_radiance_->SetExport();
     if (prev_taa_radiance_) prev_taa_radiance_->SetExport();
-    if (prev_liquid_taa_layer_) prev_liquid_taa_layer_->SetExport();
     if (prev_shaded_radiance_no_emission_) prev_shaded_radiance_no_emission_->SetExport();
     if (prev_shaded_surface_radiance_) prev_shaded_surface_radiance_->SetExport();
     if (prev_shaded_volume_radiance_) prev_shaded_volume_radiance_->SetExport();
@@ -569,6 +572,8 @@ void RendererView::InitFrame () {
     ResolveRasterDepthBoundsReadback(readback_frame_index);
     if (!translucent_) translucent_ = Create<TranslucentViewData>();
     translucent_->BeginFrame(readback_frame_index);
+    if (!auto_exposure_) auto_exposure_ = Create<AutoExposureViewData>();
+    auto_exposure_->BeginFrame(readback_frame_index);
 
     view_common_params_ = {};
     debug_common_params_ = {};

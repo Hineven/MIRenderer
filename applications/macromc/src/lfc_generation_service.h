@@ -264,6 +264,8 @@ private:
         // built from; revisions alone cannot tell provisional from final data
         // because both carry the required revision.
         uint32_t data_stamp = 0;
+        // Highest source revision sent to the renderer for this node.
+        uint64_t published_revision = 0;
         bool load_tried = false;       // the archive was asked once for this node
 
         // One queued entry per unit type, one running task per node.
@@ -429,7 +431,7 @@ private:
     bool Publish(Node& node);
     // Refreshes the topology the renderer holds of a node whose payload it
     // already has, or asks for the payload through the normal path.
-    void RegisterNode(const Node& node, bool non_empty);
+    void RegisterNode(Node& node, bool non_empty);
     void FlushCommands();
 
     // --- Archive ---

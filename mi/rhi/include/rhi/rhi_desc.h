@@ -158,6 +158,9 @@ struct RHIGraphicsPipelineDesc {
     } depth_stencil;
     // Enable this flag to specify no rasterization. Running only the vertex processing stages.
     bool rasterization_discard {false};
+    // Draw every pixel the primitive touches, instead of those whose center is covered.
+    // Ignored when the device does not support conservative rasterization.
+    bool conservative_rasterization {false};
     std::span<RHIColorAttachmentDesc> color_attachments;
     RHIDepthStencilAttachmentDesc depth_stencil_attachment;
 };

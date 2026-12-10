@@ -165,6 +165,11 @@ public:
         return pipeline_cache_mutex_;
     }
 
+    // Whether VK_EXT_conservative_rasterization is enabled on the device.
+    FORCEINLINE bool HasConservativeRasterization() const {
+        return conservative_rasterization_;
+    }
+
     uint32_t GetAccelerationStructureInstanceStride() const override;
 
     void CreateAccelerationStructureInstances(uint32_t count, const RHIAccelerationStructureInstanceDesc *in_desc, void *out_desc) const override;
@@ -233,6 +238,7 @@ protected:
     uint32_t graphics_queue_family_index_ {};
     uint32_t transfer_queue_family_index_ {};
     bool dedicated_transfer_queue_ = false;
+    bool conservative_rasterization_ = false;
 };
 
 // Shortcut to get the Vulkan RHI instance, only valid when the RHI is initialized to Vulkan

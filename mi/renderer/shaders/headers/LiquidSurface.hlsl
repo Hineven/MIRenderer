@@ -19,8 +19,8 @@ struct LiquidShadingUB {
     // x: the largest offset of the refraction, in pixels.
     // y: the thickness of the liquid where its surface is seen from below and
     // the binary layer has nothing behind it, in metres.
-    // z: the width of the blue-noise fade of the refraction, in pixels.
-    // w: 1 when the liquid TAA accumulates the animated noise, 0 otherwise.
+    // z: enable camera-to-surface aerial perspective.
+    // w: reserved.
     float4 Limits;
     // xy: the origin of the render space modulo the period of the wave
     // pattern. Added to a render-space position, it gives the position in the
@@ -30,24 +30,32 @@ struct LiquidShadingUB {
 };
 ConstantBuffer<LiquidShadingUB> UB;
 
-// The waves: three trains, the first 1.5 m long, each following one shorter
-// and half as high as the one before and running a golden angle away from it.
-static const int   kWaveTrains = 3;
-static const float kWaveWavelength = 1.5f;
-static const float kWaveWavelengthStep = 0.8f;
-static const float kWaveAmplitudeStep = 0.5f;
+// The height field follows Photon's still-water waves. Their effective
+// wavelengths use separate frequency and wavelength progressions instead of a
+// single geometric wave-vector progression.
+static const int   kWaveTrains = 4;
+static const float kWaveInitialFrequency = 0.7f;
+static const float kWaveFrequencyStep = 1.7f;
+static const float kWaveInitialWavelength = 1.0f;
+static const float kWaveWavelengthStep = 1.5f;
+// Comparable weights keep one wave train from becoming a set of parallel bands.
+static const float kWavePersistence = 0.85f;
 static const float kWaveFirstDirection = 0.5235988f;
 static const float kGoldenAngle = 2.3999632f;
-// The phase of a train is shifted by noise, in radians per unit of noise and
-// of wavenumber. The noise of the first train has cells of about 140 m, each
-// following train samples it 2.5 times denser.
 static const float kWavePhaseNoise = 2.0f;
-static const float kWaveNoiseFrequency = 0.007f;
+// The compact lattice noise needs a shorter scale than Photon's noise texture
+// to break coherent wave fronts within the visible surface footprint.
+static const float kWaveNoiseFrequency = 0.04f;
 static const float kWaveNoiseFrequencyStep = 2.5f;
 // The pattern repeats over this many metres in x and z. Every wave train has
 // an integer wave vector over the tile and the noise lattice wraps with it,
 // so wrapping the coordinates never changes the surface.
 static const float kWaveTileSize = 4096.0f;
+// A two-dimensional warp bends the coherent wave fronts. Its amplitude is in
+// metres; the noise cells are small enough to break up local parallel bands.
+static const float kWaveWarpFrequency = 0.11f;
+static const float kWaveWarpAmplitude = 1.2f;
+static const float kWaveHeightVariationFrequency = 0.001f;
 
 // A value in [0, 1] for every cell of the integer lattice of the plane. The
 // cell index wraps over one period of the noise.
@@ -67,17 +75,25 @@ float LatticeNoise(float2 position, int period) {
     return lerp(lower, upper, weight.y);
 }
 
-// The slope of the surface of still liquid at a point of the horizontal
-// plane: the gradient of the height of the waves along the world x and z, in
-// heights per metre. The height of a train is a lifted sine squared, so its
-// crests are narrow and its troughs are wide, and lies in [0, 1] over all the
-// trains. The position wraps into one period of the pattern.
-float2 WaveSlope(float2 position, float time) {
+float WaveNoise(float2 position, float frequency, float2 offset) {
+    int cells = max(1, int(round(kWaveTileSize * frequency)));
+    return LatticeNoise(position * (float(cells) / kWaveTileSize) + offset, cells);
+}
+
+float WaveHeight(float2 position, float time) {
     position -= floor(position / kWaveTileSize) * kWaveTileSize;
-    float2 slope = 0.0f.xx;
+    int warp_cells = max(1, int(round(kWaveTileSize * kWaveWarpFrequency)));
+    float2 warp_position = position * (float(warp_cells) / kWaveTileSize);
+    float2 warp = float2(
+        LatticeNoise(warp_position + float2(17, 43), warp_cells),
+        LatticeNoise(warp_position + float2(59, 7), warp_cells));
+    position += (warp - 0.5f.xx) * (2.0f * kWaveWarpAmplitude);
+
+    float height = 0.0f;
     float amplitude = 1.0f;
     float amplitude_sum = 0.0f;
-    float wavelength = kWaveWavelength;
+    float frequency = kWaveInitialFrequency;
+    float wavelength = kWaveInitialWavelength;
     float direction_angle = kWaveFirstDirection;
     float noise_frequency = kWaveNoiseFrequency;
     [unroll]
@@ -89,22 +105,35 @@ float2 WaveSlope(float2 position, float time) {
         float2 wave_vector = wave_cells * (6.2831853f / kWaveTileSize);
         float wavenumber = length(wave_vector);
         // Deep water: a long wave travels faster than a short one.
-        float frequency = sqrt(9.81f * wavenumber);
-        int noise_cells = max(1, int(round(kWaveTileSize * noise_frequency)));
-        float noise = LatticeNoise(position * (float(noise_cells) / kWaveTileSize), noise_cells);
-        float phase = dot(wave_vector, position) + wavenumber * kWavePhaseNoise * noise
-                    - frequency * time;
+        float angular_frequency = sqrt(9.81f * wavenumber);
+        float noise = WaveNoise(position, noise_frequency, 0.0f.xx);
+        float phase = dot(wave_vector, position * frequency)
+                    + wavenumber * kWavePhaseNoise * noise - angular_frequency * time;
         float lifted_sine = sin(phase) * 0.5f + 0.5f;
-        // The derivative of the height of the train by its phase.
-        slope -= wave_vector * (amplitude * lifted_sine * cos(phase));
+        height += amplitude * lifted_sine * lifted_sine;
 
         amplitude_sum += amplitude;
-        amplitude *= kWaveAmplitudeStep;
+        amplitude *= kWavePersistence;
+        frequency *= kWaveFrequencyStep;
         wavelength *= kWaveWavelengthStep;
         direction_angle += kGoldenAngle;
         noise_frequency *= kWaveNoiseFrequencyStep;
     }
-    return slope / amplitude_sum;
+    float variation = WaveNoise(position + float2(0.0f, 0.1f * time),
+                                kWaveHeightVariationFrequency, 0.0f.xx);
+    return (height / amplitude_sum) * max(0.4f, 2.0f * variation - 0.5f);
+}
+
+// The negative height gradient, sampled with the same finite differences as
+// Photon's water normals. ResolveLiquidWaveNormal keeps the established sign
+// convention when it tilts the geometric normal.
+float2 WaveSlope(float2 position, float time) {
+    const float h = 0.1f;
+    float center = WaveHeight(position, time);
+    float2 gradient = float2(
+        WaveHeight(position + float2(h, 0.0f), time) - center,
+        WaveHeight(position + float2(0.0f, h), time) - center) / h;
+    return -gradient;
 }
 
 // The final normal seen by reflection and refraction. The face normal already
@@ -117,7 +146,8 @@ float3 ResolveLiquidWaveNormal(
     float facing = dot(flat_normal, -view);
     float2 wave_position = render_position.xz + UB.WaveOrigin.xy;
     float strength = UB.Waves.x * smoothstep(0.0f, 0.15f, facing);
-    float shortest_wavelength = kWaveWavelength * pow(kWaveWavelengthStep, kWaveTrains - 1);
+    float shortest_wavelength = (kWaveInitialWavelength / kWaveInitialFrequency)
+        * pow(kWaveWavelengthStep / kWaveFrequencyStep, kWaveTrains - 1);
     float footprint = liquid_linear_depth * film_pixel_world_size / max(facing, 0.15f);
     strength *= 1.0f - smoothstep(shortest_wavelength / 5.0f, shortest_wavelength / 2.0f, footprint);
     float2 slope = WaveSlope(wave_position, UB.Waves.z);

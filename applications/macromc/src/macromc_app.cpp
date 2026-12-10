@@ -27,6 +27,7 @@
 #include "renderer/mi_scene.h"
 #include "renderer/mi_renderer_view.h"
 #include "renderer/mi_renderer_export.h"
+#include "renderer/r_auto_exposure.h"
 #include "renderer/mi_cvar.h"
 #include "rdg/rdg_pool.h"
 #include "rdg/rdg_shader.h"
@@ -69,6 +70,15 @@ CVar<bool> CVar_SelectionOutline(
     "Draw an outline around the block the crosshair points at",
     true);
 
+CVar<float> CVar_MoonlightIntensity(
+    "mc.time.moon_intensity",
+    "Full-moon intensity in the unit-Sun TOA calibration used by MacroMC.",
+    0.003f);
+
+float MoonlightIntensity() {
+    return std::max(0.0f, CVar_MoonlightIntensity.Get());
+}
+
 // How long one gameplay tick may spend building collision shapes (see
 // StageS4_LoosePhysics). Chunks over the budget wait for the next tick.
 CVar<float> CVar_CollisionBudgetMs(
@@ -101,6 +111,14 @@ constexpr float kPickReach = 5.0f;
 // The blocks the wheel steps through, in order; the first one is in hand at
 // startup. A block joins the hand by its registry name here.
 constexpr const char* kHandBlockNames[] = {"grass", "oak_fence", "glass", "white_stained_glass"};
+
+glm::vec3 QuantizeLightDirection(const glm::dvec3& direction) {
+    // A bounded revision cadence lets the one-layer-per-frame shadow scheduler
+    // finish a complete clipmap cycle between the smallest direction changes.
+    constexpr double kScale = 1024.0;
+    const glm::dvec3 quantized = glm::round(direction * kScale) / kScale;
+    return glm::normalize(glm::vec3(quantized));
+}
 
 class MacroMCSuspendedDisplayShader : public RDGShader {
     DECLARE_SHADER()
@@ -420,7 +438,7 @@ void MacroMCApp::InitWorldSubsystems() {
         terrain_generator_identity,
         XXH64(kRegistryIdentity, sizeof(kRegistryIdentity) - 1, 0)
     };
-    lfc_config.content_revision = 2;
+    lfc_config.content_revision = 3;
     lfc_config.chunk_generator = &terrain_gen_fn_;
     lfc_config.provisional_generator = &provisional_lod_gen_fn_;
     lfc_config.root_level = lfc_root_level_;
@@ -552,9 +570,9 @@ void MacroMCApp::Initialize(std::unique_ptr<MIInfraInterface> infra, const Macro
         render_ctx_->ShellRegistry().SetStreamingConfigs(exact_streaming, lfc_streaming, host_cache);
     }
 
-    // Publish the initial view for the render thread and the streaming position
-    // before any thread starts.
+    // Publish the initial view and environment before any thread starts.
     PublishPlayerView();
+    PublishDayNightEnvironment();
 
     // Start in the menu: cursor free, player input disconnected.
     SetMenuOpen(true);
@@ -832,6 +850,22 @@ void MacroMCApp::TickGameplay(float physics_dt) {
 
     GameplayDebugSnapshot snapshot;
     snapshot.tick_index = tick_index_;
+    const gameplay::CelestialState celestial = day_night_cycle_.Evaluate();
+    snapshot.time_absolute_days = day_night_cycle_.GetAbsoluteDays();
+    snapshot.time_hours = day_night_cycle_.GetTimeOfDayHours();
+    snapshot.time_scale = day_night_cycle_.GetTimeScale();
+    snapshot.effective_time_scale = day_night_cycle_.GetEffectiveTimeScale();
+    snapshot.day_length_seconds = day_night_cycle_.GetDayLengthSeconds();
+    snapshot.time_paused = day_night_cycle_.IsPaused();
+    snapshot.time_auto = !day_night_cycle_.IsPaused();
+    snapshot.sun_elevation_degrees = glm::degrees(celestial.sun_elevation_radians);
+    snapshot.moon_elevation_degrees = glm::degrees(celestial.moon_elevation_radians);
+    snapshot.moon_illumination = celestial.moon_illumination;
+    snapshot.moon_active = celestial.moon_active;
+    snapshot.direct_light_intensity = celestial.moon_active
+        ? MoonlightIntensity() * celestial.moon_radiance_weight : celestial.sun_radiance_weight;
+    snapshot.shadow_strength = celestial.moon_active
+        ? celestial.moon_shadow_weight : celestial.sun_shadow_weight;
     snapshot.registry_entries = chunk_registry_ ? chunk_registry_->GetEntryCount() : 0;
     snapshot.envelope = streamer_ ? streamer_->GetEnvelopeSize() : 0;
     snapshot.pending_unloads = streamer_ ? streamer_->GetPendingUnloadCount() : 0;
@@ -974,8 +1008,37 @@ void MacroMCApp::StageS0_Registry() {
     }
 }
 
+void MacroMCApp::PublishDayNightEnvironment() {
+    if (!render_ctx_) return;
+    const gameplay::CelestialState state = day_night_cycle_.Evaluate();
+    RenderEnvironmentSnapshot snapshot;
+    auto& celestial = snapshot.celestial_environment;
+    celestial.enabled = true;
+    celestial.sun_direction = glm::vec3(state.sun_direction);
+    celestial.sun_color = glm::vec3(1.0f, 0.95f, 0.9f);
+    celestial.sun_intensity = 1.0f;
+    celestial.moon_direction = glm::vec3(state.moon_direction);
+    celestial.moon_color = glm::vec3(0.65f, 0.78f, 1.0f);
+    celestial.moon_intensity = MoonlightIntensity();
+    celestial.moon_illumination = static_cast<float>(state.moon_illumination);
+
+    auto& light = snapshot.directional_light;
+    light.enabled = true;
+    light.color = state.moon_active ? celestial.moon_color : celestial.sun_color;
+    light.intensity = static_cast<float>(state.moon_active
+        ? MoonlightIntensity() * state.moon_radiance_weight
+        : state.sun_radiance_weight);
+    light.shadow_strength = static_cast<float>(state.moon_active
+        ? state.moon_shadow_weight : state.sun_shadow_weight);
+    const glm::dvec3 towards_light = state.moon_active ? state.moon_direction : state.sun_direction;
+    light.direction = -QuantizeLightDirection(towards_light);
+    render_ctx_->PublishEnvironment(snapshot);
+}
+
 void MacroMCApp::StageS1_Simulation() {
     auto stage_scope = profiler_ ? profiler_->Scope("stage.S1_simulation") : Profiler::ScopeHandle{};
+    day_night_cycle_.Tick();
+    PublishDayNightEnvironment();
     // Gameplay effects from this tick's action events (tick_player_actions_).
     // The local player's pose is frame-thread-owned; never integrate movement
     // here.
@@ -1377,6 +1440,9 @@ bool MacroMCApp::RenderFrame() {
     view_->camera_.fov_Y = snap.fov_y_rad;
     view_->camera_.near_plane = snap.near_plane;
     view_->camera_.far_plane = snap.far_plane;
+    const RenderEnvironmentSnapshot environment = render_ctx_->GetEnvironment();
+    scene_->directional_light_ = environment.directional_light;
+    scene_->celestial_environment_ = environment.celestial_environment;
 
     std::vector<std::string> frame_export_requests;
     if (zmq_server_) frame_export_requests = zmq_server_->PollEvents();
@@ -1558,6 +1624,17 @@ bool MacroMCApp::RenderFrame() {
     }
     if (should_render_scene) {
         render_ctx_->SetFrameCpuProfile(view_->cpu_profile_);
+        if (view_->auto_exposure_) {
+            const auto & exposure = *view_->auto_exposure_;
+            RenderAutoExposureDebug state;
+            state.valid = true;
+            state.delta_time_seconds = view_->delta_time_seconds_;
+            state.current_exposure = GetOutputExposure(view_.get());
+            state.target_exposure = exposure.target_exposure;
+            state.metered_luminance = exposure.metered_luminance;
+            state.last_histogram_frame = exposure.last_histogram_frame;
+            render_ctx_->SetFrameAutoExposure(state);
+        }
         // The timestamps of the graph exist after its execution. Suspended
         // display graphs leave the scene profiling history untouched.
         render_ctx_->SetFrameProfiling(graph->GetProfilingContext());
@@ -1957,7 +2034,7 @@ mi::CommandExecuteResult MacroMCApp::ExecuteConsoleCommand(const mi::CommandMatc
             || name.starts_with("mc.camera.") || name.starts_with("mc.map.") || name == "mc.menu");
     // Block edits change the world, which the gameplay thread owns.
     const bool gameplay_command = hand_command || name.starts_with("mc.profiler.")
-                                  || name.starts_with("mc.world.");
+                                  || name.starts_with("mc.world.") || name.starts_with("mc.time.");
     // These read state that any thread may read, or only ask for a stop.
     const bool thread_safe_command = name == "mc.debug.dump" || name == "mc.quit" ||
                                      name == "mc.map.sample" || name == "mc.player.pick";

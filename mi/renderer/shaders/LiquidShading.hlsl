@@ -1,25 +1,22 @@
 // Shading of the liquid layer of a pixel.
 //
-// The pass runs once the binary layer is temporally resolved. A pixel that
-// holds liquid (the alpha of its texel of the layer texture) shows the
-// radiance behind it through the body of the liquid: the view ray bends at
-// the surface, reads the radiance of the binary layer where the bent ray
-// reaches the depth of that layer, loses part of it on its way through the
-// liquid and gains the light scattered inside the liquid. The end of the
-// bent ray lies where the liquid is seen on the film; where the way to it
-// leaves the liquid, the pixel shows the liquid up to that point instead.
-// What the pass writes is the radiance that leaves the surface toward the
+// The pass shades liquid over the current binary radiance. At a liquid pixel,
+// the view ray bends at the surface and samples the binary layer at one offset
+// UV. The offset is capped at the film boundary. A sample in front of the liquid
+// rejects the whole offset, matching Photon's inexpensive refraction fallback.
+// Absorption uses the original layer distance, and the liquid gains scattered
+// light on the way. The pass writes the radiance leaving the surface toward the
 // camera, with alpha 1. A separately traced mirror reflection arrives without
 // its Fresnel multiplier and is combined with the transmitted radiance here.
-// The temporal resolve and the composite of the layer take it from there. A
-// pixel without liquid gets zero.
+// LiquidComposite and the final TAA consume this result. A pixel without liquid
+// gets zero.
 //
 // The surface is uneven. The normal of its face is tilted by the slope of a
 // pattern of waves that lies on the horizontal plane and is fixed to the
 // world.
 #include "headers/Camera.hlsl"
+#include "headers/AerialPerspectiveLUT.hlsl"
 #include "headers/LiquidSurface.hlsl"
-#include "resources/BlueNoiseResources.hlsl"
 #include "resources/CommonSamplerResources.hlsl"
 
 // The layer the raster pass of the liquid wrote. Its alpha is the coverage of
@@ -34,10 +31,14 @@ Texture2D<float4> ReflectionRadianceTexture;
 // Reversed-Z depth of the liquid surface and of the binary layer.
 Texture2D<float> LiquidDepthTexture;
 Texture2D<float> DepthTexture;
-// The radiance of the binary layer, temporally resolved, and the sorted
-// translucent fragments behind the liquid surface.
+// The current jittered radiance of the binary layer, and the sorted translucent
+// fragments behind the liquid surface.
 Texture2D<float4> RadianceTexture;
 Texture2D<float4> TranslucentUnderTexture;
+// Camera-to-liquid aerial perspective. The binary radiance already contains
+// atmospheric scattering all the way to the underlying binary surface.
+Texture3D<float4> AerialPerspectiveLUT;
+Texture3D<float4> AerialPerspectiveTransmittanceLUT;
 
 [[vk::image_format("rgba16f")]]
 RWTexture2D<float4> RWShadedTexture;
@@ -58,50 +59,23 @@ float LiquidFresnel(float cos_incident) {
     return 0.5f * (rs * rs + rp * rp);
 }
 
-// The way from the surface of a pixel to the end of its refracted ray is
-
-// walked in this many equal steps. The step that first leaves the liquid is
-// halved this many times towards the one before it.
-static const int kRefractionSteps = 8;
-static const int kRefractionRefinements = 3;
-
-// Whether the refracted ray of a pixel can end at a point of the film: the
-// point lies on the film, the liquid is seen there, and what the binary layer
-// shows there lies behind the surface of the pixel. The depths are
-// reversed-Z: what lies in front has the larger depth.
-bool RefractionEndsAt(CameraParameters C, float2 uv, float surface_depth) {
+// Whether one proposed refraction sample is on the film and shows the binary
+// layer behind the source water surface. The depths are reversed-Z: what lies
+// in front has the larger depth. Photon uses the same single depth rejection,
+// without trying to rescue a partial offset by walking along the screen.
+bool RefractionSampleIsValid(CameraParameters C, float2 uv, float surface_depth) {
     int2 texel = int2(floor(uv * C.FilmDimensions));
     if (any(uint2(texel) >= C.FilmDimensions)) return false;
-    if (LayerTexture.Load(uint3(texel, 0)).a <= 0.0f) return false;
     return DepthTexture.Load(uint3(texel, 0)).r <= surface_depth;
 }
 
-// How far along `offset` the refracted ray of a pixel still ends in the
-// liquid, as a fraction of the offset. The end of the ray may lie past the
-// shore of the liquid or on something standing in it. The pixel then shows
-// the liquid up to the last point of the way that lies in it, so the offset
-// shrinks towards such a place instead of dropping to nothing at once.
-float RefractionReach(CameraParameters C, float2 surface_uv, float2 offset, float surface_depth) {
-    float last_inside = 0.0f;
-    float first_outside = 1.0f;
-    [unroll]
-    for (int step = 1; step <= kRefractionSteps; ++step) {
-        float candidate = float(step) / float(kRefractionSteps);
-        if (!RefractionEndsAt(C, surface_uv + offset * candidate, surface_depth)) {
-            first_outside = candidate;
-            break;
-        }
-        last_inside = candidate;
-    }
-    if (last_inside < 1.0f) {
-        [unroll]
-        for (int refinement = 0; refinement < kRefractionRefinements; ++refinement) {
-            float candidate = 0.5f * (last_inside + first_outside);
-            if (RefractionEndsAt(C, surface_uv + offset * candidate, surface_depth)) last_inside = candidate;
-            else first_outside = candidate;
-        }
-    }
-    return last_inside;
+// Largest fraction of one UV offset that keeps its target on the film. Both
+// axes use the same fraction, so the offset direction stays unchanged and its
+// length approaches zero continuously at the nearest screen boundary.
+float RefractionOffsetScaleToFilm(float base, float offset, float lower, float upper) {
+    if (offset > 0.0f) return (upper - base) / offset;
+    if (offset < 0.0f) return (lower - base) / offset;
+    return 1e30f;
 }
 
 [numthreads(8, 8, 1)]
@@ -141,54 +115,39 @@ void LiquidShading(uint2 tid : SV_DispatchThreadID) {
     // Reflection and refraction share the normal resolved once for this frame.
     float3 normal = normalize(LiquidShadingNormalTexture.Load(uint3(tid, 0)).xyz);
 
-    // The view ray through the liquid. The binary layer behind the surface is
-    // taken as a plane perpendicular to the axis of the camera: the bent ray
-    // reaches it after the depth gap of the pixel along that axis.
+    // Photon displaces the background only by the wave-induced tangent normal,
+    // capped to an 8 m layer and divided by view distance. The full Snell ray
+    // still determines absorption, but it does not add a large grazing-angle
+    // screen offset that would fail near the film boundary.
     float3 refracted = refract(view, normal, kAirToLiquidRefractiveIndex);
     float axial_travel = max(dot(refracted, C.Direction), 0.1f);
-    // Limit only the distance that drives the screen-space offset. Absorption
-    // below still uses the actual layer distance. Photon caps this at 8 m to
-    // avoid large excursions into unrelated silhouettes on distant water.
-    float offset_depth_gap = min(depth_gap, UB.WaveOrigin.z);
-    float3 exit_position = render_position + refracted * (offset_depth_gap / axial_travel);
-    float4 exit_clip = mul(C.RenderToNDC, float4(exit_position, 1.0f));
-    float2 exit_uv = NDC2ToUV(exit_clip.xy / max(exit_clip.w, 1e-6f));
-
-    // The binary layer is resolved on the grid without the jitter, and the
-    // surface of this pixel lies on it where the raster pass of this frame
-    // put it, not at the center of the pixel.
-    float2 surface_uv = uv - 0.5f * float2(C.Jitter.x, -C.Jitter.y);
-    float2 offset_pixels = (exit_uv - uv) * UB.Waves.y * C.FilmDimensions;
+    float offset_depth_gap = min(depth_gap / max(dot(view, C.Direction), 0.1f), UB.WaveOrigin.z);
+    float view_distance = max(length(render_position - C.RenderPosition), 1.0f);
+    float3 wave_tilt = normal - flat_normal * dot(normal, flat_normal);
+    float2 normal_screen = float2(
+        dot(wave_tilt, C.NormalizedRight), -dot(wave_tilt, C.NormalizedUp));
+    float2 offset_uv = normal_screen * (0.1f * UB.Waves.y * offset_depth_gap / view_distance);
+    float2 offset_pixels = offset_uv * C.FilmDimensions;
     float offset_length = length(offset_pixels);
     if (offset_length > UB.Limits.x) offset_pixels *= UB.Limits.x / max(offset_length, 1e-6f);
-    float2 offset_uv = offset_pixels * C.InvFilmDimensions;
-    // From under the surface there is nothing to refract on the film: the sky is seen straight up.
-    float reach = under_surface ? 0.0f : RefractionReach(C, surface_uv, offset_uv, liquid_depth);
-
-    // Fade the offset out with a continuous vignette. The requested target
-    // gives one weight against the film edge, and the reach gives another for
-    // the occlusion walk. Blue noise perturbs only the transition of a
-    // weight: at 0 and 1 it has no effect. With the liquid TAA the noise
-    // changes every frame and temporal accumulation smooths the transition;
-    // without it the transition stays deterministic. A zero width leaves
-    // both weights unmodified.
-    float effective_reach = reach;
-    if (reach > 0.0f && UB.Limits.z > 0.0f) {
-        float2 target_pixel = (surface_uv + offset_uv) * C.FilmDimensions;
-        float2 edge_distance = min(target_pixel, float2(C.FilmDimensions) - target_pixel);
-        float edge = saturate(min(edge_distance.x, edge_distance.y) / UB.Limits.z);
-        float edge_noise = 0.0f;
-        float occlusion_noise = 0.0f;
-        if (UB.Limits.w > 0.0f) {
-            edge_noise = SampleBlueNoise(tid & 127u, GetViewFrameIndex()) - 0.5f;
-            occlusion_noise = SampleBlueNoise(tid & 127u, GetViewFrameIndex() + 1u) - 0.5f;
-        }
-        float edge_transition = saturate(edge + edge_noise * (edge * (1.0f - edge)));
-        float reach_transition = saturate(reach + occlusion_noise * (reach * (1.0f - reach)));
-        effective_reach = reach * smoothstep(0.0f, 1.0f, edge_transition)
-                               * smoothstep(0.0f, 1.0f, reach_transition);
+    offset_uv = offset_pixels * C.InvFilmDimensions;
+    // Binary radiance and liquid share the current jittered raster grid.
+    float2 surface_uv = uv;
+    float2 lower_uv = 0.5f * C.InvFilmDimensions;
+    float2 upper_uv = 1.0f - lower_uv;
+    float2 boundary_scale = float2(
+        RefractionOffsetScaleToFilm(surface_uv.x, offset_uv.x, lower_uv.x, upper_uv.x),
+        RefractionOffsetScaleToFilm(surface_uv.y, offset_uv.y, lower_uv.y, upper_uv.y));
+    float boundary_fraction = saturate(min(boundary_scale.x, boundary_scale.y));
+    // Squaring the available fraction keeps the target inside the film. A
+    // direct clamp would gather many source pixels onto the same edge row.
+    offset_uv *= boundary_fraction * boundary_fraction;
+    float2 sample_uv = surface_uv + offset_uv;
+    // From under the surface there is nothing to refract on the film. Above
+    // it, reject the entire offset when its one target sample is invalid.
+    if (under_surface || !RefractionSampleIsValid(C, sample_uv, liquid_depth)) {
+        sample_uv = surface_uv;
     }
-    float2 sample_uv = surface_uv + offset_uv * effective_reach;
 
     // Photon keeps the original layer distance for absorption even when the
     // background sample moves or falls back. Recomputing it from the sampled
@@ -201,13 +160,30 @@ void LiquidShading(uint2 tid : SV_DispatchThreadID) {
     float3 behind = under.rgb + (1.0f - saturate(under.a)) * binary;
 
     float3 transmittance = exp(-UB.Absorption.xyz * path);
-    float3 radiance = transmittance * behind + (1.0f - transmittance) * UB.Scattering.xyz;
+    float3 water_scattering = (1.0f - transmittance) * UB.Scattering.xyz;
+
+    float3 aerial_in_scattering = 0.0f.xxx;
+    float3 aerial_transmittance = 1.0f.xxx;
+    if (!under_surface && UB.Limits.z != 0.0f) {
+        float2 direction_uv = EncodeCameraAerialDirection(view);
+        float distance_w = EncodeAerialPerspectiveDistance(length(render_position - C.RenderPosition));
+        float3 uvw = float3(direction_uv, distance_w);
+        aerial_in_scattering = AerialPerspectiveLUT.SampleLevel(LinearEdgeSampler, uvw, 0.0f).rgb;
+        aerial_transmittance = AerialPerspectiveTransmittanceLUT.SampleLevel(
+            LinearEdgeSampler, uvw, 0.0f).rgb;
+    }
+
+    // The binary background is already fogged from the camera to its bottom
+    // surface. Removing the camera-to-liquid in-scattering leaves exactly the
+    // part that still needs to pass through the liquid and the near air segment.
+    float3 behind_at_liquid = max(behind - aerial_in_scattering, 0.0f.xxx);
+    float3 radiance = transmittance * behind_at_liquid + aerial_transmittance * water_scattering;
 
     // Reflection and transmission share the surface energy. The underside
     // approximation predates medium tracking and keeps its existing result.
     float reflection_weight = under_surface ? 0.0f
         : saturate(LiquidFresnel(dot(normal, -view)) * UB.Waves.w);
-    float3 reflection = ReflectionRadianceTexture.Load(uint3(tid, 0)).rgb;
-    radiance = lerp(radiance, reflection, reflection_weight);
+    float3 reflection = ReflectionRadianceTexture.Load(uint3(tid, 0)).rgb * aerial_transmittance;
+    radiance = lerp(radiance, reflection, reflection_weight) + aerial_in_scattering;
     RWShadedTexture[tid] = float4(radiance, 1.0f);
 }

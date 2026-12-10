@@ -166,6 +166,9 @@ protected:
     void Render_PrepareGigaVoxel(RendererView * view, RenderGraphBuilder & builder);
     void Render_UploadGigaVoxelTransforms(RendererView * view, RenderGraphBuilder & builder);
     void Render_DrawGigaVoxelVC(RendererView * view, RenderGraphBuilder & builder);
+    // Fills the pixels the pass above left empty although the centre of the
+    // pixel lies on a triangle.
+    void Render_FixGigaVoxelVisibilityHoles(RendererView * view, RenderGraphBuilder & builder);
     // The raster pass of the liquid layer, after the visibility decode.
     void Render_DrawGigaVoxelLiquid(RendererView * view, RenderGraphBuilder & builder);
     // Wave-cooperative emission of the translucent subchunk ranges.
@@ -254,7 +257,12 @@ protected:
     void Render_UpdateDiffuseIndirectLighting (
         RendererView * view, RenderGraphBuilder & builder
     ) ;
-    void Render_UpdateHashGridCache ( // Called by Render_ComputeIndirectDiffuseLighting()
+    // Clear newly allocated tiles before indirect-hit reads.
+    void Render_ClearNewHashGridTileCells (
+        RendererView * view, RenderGraphBuilder & builder
+    );
+    // Fold direct and indirect samples into the cache before the primary hits read it.
+    void Render_FilterHashGridCache (
         RendererView * view, RenderGraphBuilder & builder
     );
     void Render_FinishDiffuseIndirectLighting (
@@ -267,8 +275,11 @@ protected:
     void Render_ShadeSecondaryHitsWithDirectLighting (
         RendererView * view, RenderGraphBuilder & builder, const SecondaryHitRayBatch & batch
     );
-    // Read the filtered world cache radiance for the hits of a ray batch that do not bypass the
-    // cache. Must be called after Render_UpdateHashGridCache of the same frame.
+    // Add one diffuse visibility bounce before cache filtering.
+    void Render_ShadeSecondaryHitsWithIndirectLighting (
+        RendererView * view, RenderGraphBuilder & builder, const SecondaryHitRayBatch & batch
+    );
+    // Read cached radiance for hits that do not bypass the cache.
     void Render_ResolveSecondaryHitsFromWorldCache (
         RendererView * view, RenderGraphBuilder & builder, const SecondaryHitRayBatch & batch
     );
@@ -327,12 +338,11 @@ protected:
     void Render_LightingComposition (
         RendererView * view, RenderGraphBuilder & builder
     ) ;
-    // Resolves `source` by temporal anti-aliasing and returns the texture that
-    // holds the result. `liquid_layer` resolves the liquid layer of the frame
-    // instead of the radiance of the binary layer. Render thread only.
+    // Resolves the composed frame by temporal anti-aliasing and returns the
+    // texture that holds the result. The nearest binary or liquid surface
+    // supplies depth and motion; translucent coverage supplies a reactive mask.
     RDGTexture * Render_TemporalAntiAliasing (
-        RendererView * view, RenderGraphBuilder & builder,
-        RDGTexture * source, bool liquid_layer
+        RendererView * view, RenderGraphBuilder & builder, RDGTexture * source
     ) ;
     void Render_PrepareTranslucent(
         RendererView * view, RenderGraphBuilder & builder
@@ -352,20 +362,22 @@ protected:
     void Render_ResolveLiquidSurface (
         RendererView * view, RenderGraphBuilder & builder
     ) ;
-    // Shades the liquid of every pixel over `binary_radiance`, the resolved
-    // radiance of the binary layer, into the shaded texture of the liquid
-    // layer. `temporally_resolved` selects the animated blue-noise fade that
-    // the liquid TAA will accumulate. Render thread only.
+    // Shades the liquid of every pixel over the current binary radiance into
+    // the shaded texture of the liquid layer. Render thread only.
     void Render_LiquidShading (
-        RendererView * view, RenderGraphBuilder & builder, RDGTexture * binary_radiance,
-        bool temporally_resolved
+        RendererView * view, RenderGraphBuilder & builder, RDGTexture * binary_radiance
     ) ;
-    // The liquid layer of the frame over `binary_radiance`, and returns the
-    // texture that holds the frame. Render thread only.
+    // Composites liquid and sorted translucent layers over the current binary
+    // radiance and returns the complete current frame for the final TAA.
+    // Render thread only.
     RDGTexture * Render_LiquidLayerOverFrame (
-        RendererView * view, RenderGraphBuilder & builder,
-        RDGTexture * binary_radiance, bool temporally_resolved
+        RendererView * view, RenderGraphBuilder & builder, RDGTexture * binary_radiance
     ) ;
+    // Builds the final-HDR luminance histogram and queues its non-blocking
+    // readback. CPU exposure adaptation consumes the n-2 result.
+    RDGBuffer * Render_AutoExposure(
+        RendererView * view, RenderGraphBuilder & builder, RDGTexture * frame
+    );
     void Render_DrawToOutput (
         RendererView * view, RenderGraphBuilder & builder,
         RDGTexture * texture,

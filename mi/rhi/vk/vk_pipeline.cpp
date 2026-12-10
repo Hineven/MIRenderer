@@ -311,8 +311,13 @@ bool VulkanGraphicsPipeline::CompileRHI(const RHIGraphicsPipelineDesc & pipeline
 
     // The viewport and rasterization states are partially dynamic
     vk::PipelineRasterizationStateCreateInfo rast_vk {};
+    vk::PipelineRasterizationConservativeStateCreateInfoEXT conservative_vk {};
     {
         rast_vk.rasterizerDiscardEnable = pipeline_info.rasterization_discard;
+        if (pipeline_info.conservative_rasterization && GetVulkanRHI()->HasConservativeRasterization()) {
+            conservative_vk.setConservativeRasterizationMode(vk::ConservativeRasterizationModeEXT::eOverestimate);
+            rast_vk.setPNext(&conservative_vk);
+        }
         pipeline_info_vk.setPRasterizationState(&rast_vk);
     }
 

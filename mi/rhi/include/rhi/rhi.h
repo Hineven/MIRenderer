@@ -244,11 +244,20 @@ protected:
     // until all recorded GPU command references end.
     TLockFreeQueue<RHIResource *, LockFreeQueueUserType::kMultiple, LockFreeQueueUserType::kOne, 16384>
         resources_pending_for_deletion_ {};
+    // A full ring means no frame is draining it, which happens while the app
+    // tears down its scene after the render thread stopped. Producers put their
+    // records here instead of spinning, and the RHI thread recycles them with
+    // the ring on the next pass.
+    std::mutex resources_pending_for_deletion_mutex_;
+    std::vector<RHIResource *> resources_pending_for_deletion_overflow_;
     std::vector<RHIResource *> resources_waiting_for_cmd_completion_ {};
     std::atomic<size_t> resources_pending_for_deletion_count_ {0};
 
     FORCEINLINE void AddResourcePendingForDeletion (RHIResource * resource) {
-        resources_pending_for_deletion_.Push(resource);
+        if (!resources_pending_for_deletion_.TryPush(resource)) {
+            std::lock_guard lock(resources_pending_for_deletion_mutex_);
+            resources_pending_for_deletion_overflow_.push_back(resource);
+        }
         resources_pending_for_deletion_count_.fetch_add(1, std::memory_order_relaxed);
     }
 

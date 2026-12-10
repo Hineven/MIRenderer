@@ -66,8 +66,11 @@ bool GreedyMesher::HidesFace(BlockId owner, BlockId front, BlockFace front_face,
 
 BlockClass GreedyMesher::GetMeshClass(BlockId block_id, bool masked_opaque) const {
     const BlockDefinition* def = registry_.GetDefinition(block_id);
-    // Rendered opaque, every block is meshed like an opaque one: the mesh of
-    // an LFC node draws every block as an opaque cube.
+    // LFC folds non-liquid content into its binary draw. Liquid keeps a separate
+    // group so the shared surface, reflection and refraction passes still run.
+    if (masked_blocks_ == GreedyMaskedBlockMode::kOpaqueExceptLiquid) {
+        return def && def->block_class == BlockClass::kLiquid ? BlockClass::kLiquid : BlockClass::kOpaque;
+    }
     if (masked_opaque) return BlockClass::kOpaque;
     return def ? def->block_class : BlockClass::kOpaque;
 }
@@ -252,7 +255,7 @@ void GreedyMesher::MeshSubChunk(const ChunkData& chunk,
     (void) chunk_coord; // Neighbor lookup uses chunk.GetCoord(); kept for API symmetry.
     out_mesh.Clear();
     out_mesh.opaque = true;
-    const bool masked_opaque = masked_blocks_ == GreedyMaskedBlockMode::kOpaque;
+    const bool masked_opaque = masked_blocks_ != GreedyMaskedBlockMode::kCutout;
     // Below the surface a terrain node is uniform stone subchunks that show
     // nothing. The full sweep probes all 4096 cells of each six times to find
     // that out; this test reads six neighbour layers.
@@ -277,14 +280,15 @@ void GreedyMesher::MeshSubChunk(const ChunkData& chunk,
                           subchunk_origin[ax.u], kUnit,
                           subchunk_origin[ax.v], kUnit,
                           subchunk_origin[ax.d], kUnit,
-                          +1, masked_opaque, weld_map, sink);
+                          +1, masked_opaque, sink);
         MeshFaceDirection(chunk, source, ax.d, ax.u, ax.v,
                           subchunk_origin[ax.u], kUnit,
                           subchunk_origin[ax.v], kUnit,
                           subchunk_origin[ax.d], kUnit,
-                          -1, masked_opaque, weld_map, sink);
+                          -1, masked_opaque, sink);
     }
 
+    EmitGreedyQuads(sink, weld_map);
     GroupTrianglesByClass(sink);
 
     assert(out_mesh.triangle_materials.size() == out_mesh.indices.size() / 3
@@ -297,7 +301,7 @@ void GreedyMesher::MeshChunk(const ChunkData& chunk,
                              VoxelMesh& out_mesh) const {
     (void) chunk_coord;
     out_mesh.Clear();
-    const bool masked_opaque = masked_blocks_ == GreedyMaskedBlockMode::kOpaque;
+    const bool masked_opaque = masked_blocks_ != GreedyMaskedBlockMode::kCutout;
 
     struct Axis { int d, u, v; };
     constexpr std::array<Axis, 3> kAxes = {{
@@ -318,16 +322,176 @@ void GreedyMesher::MeshChunk(const ChunkData& chunk,
     for (const auto& ax : kAxes) {
         MeshFaceDirection(chunk, source, ax.d, ax.u, ax.v,
                           0, axis_count(ax.u), 0, axis_count(ax.v), 0, axis_count(ax.d),
-                          +1, masked_opaque, weld_map, sink);
+                          +1, masked_opaque, sink);
         MeshFaceDirection(chunk, source, ax.d, ax.u, ax.v,
                           0, axis_count(ax.u), 0, axis_count(ax.v), 0, axis_count(ax.d),
-                          -1, masked_opaque, weld_map, sink);
+                          -1, masked_opaque, sink);
     }
 
+    EmitGreedyQuads(sink, weld_map);
     GroupTrianglesByClass(sink);
 
     assert(out_mesh.triangle_materials.size() == out_mesh.indices.size() / 3
            && "triangle material table must be parallel to the index buffer");
+}
+
+void GreedyMesher::EmitGreedyQuads(MeshSink& sink,
+                                   std::unordered_map<uint32_t, uint32_t>& weld_map) const {
+    if (sink.greedy_quads.empty()) return;
+
+    auto get_corners = [](const GreedyQuad& q) {
+        glm::ivec3 p00(0), p10(0), p11(0), p01(0);
+        p00[q.d] = q.depth; p10[q.d] = q.depth; p11[q.d] = q.depth; p01[q.d] = q.depth;
+        p00[q.u] = q.u0;      p00[q.v] = q.v0;
+        p10[q.u] = q.u0 + q.h; p10[q.v] = q.v0;
+        p11[q.u] = q.u0 + q.h; p11[q.v] = q.v0 + q.w;
+        p01[q.u] = q.u0;      p01[q.v] = q.v0 + q.w;
+        return std::array<glm::ivec3, 4> {p00, p10, p11, p01};
+    };
+    auto line_key = [](int axis, const glm::ivec3& p) {
+        const int a = (axis + 1) % 3;
+        const int b = (axis + 2) % 3;
+        return (static_cast<uint32_t>(axis) << 14)
+             | (static_cast<uint32_t>(p[a]) << 7)
+             | static_cast<uint32_t>(p[b]);
+    };
+
+    // Every quad corner on an edge cuts that edge, including corners of perpendicular faces.
+    std::unordered_map<uint32_t, std::vector<int>> corner_lines;
+    for (const GreedyQuad& q : sink.greedy_quads) {
+        for (const glm::ivec3& p : get_corners(q)) {
+            for (int axis = 0; axis < 3; ++axis) {
+                corner_lines[line_key(axis, p)].push_back(p[axis]);
+            }
+        }
+    }
+
+    auto append_cuts = [&](int axis, const glm::ivec3& line, int begin, int end,
+                           std::vector<int>& cuts) {
+        const auto it = corner_lines.find(line_key(axis, line));
+        if (it == corner_lines.end()) return;
+        for (const int coordinate : it->second) {
+            if (coordinate > begin && coordinate < end) cuts.push_back(coordinate);
+        }
+    };
+
+    auto sort_unique = [](std::vector<int>& values) {
+        std::sort(values.begin(), values.end());
+        values.erase(std::unique(values.begin(), values.end()), values.end());
+    };
+    auto get_cuts = [&](const GreedyQuad& q) {
+        std::vector<int> u_cuts {q.u0, q.u0 + q.h};
+        std::vector<int> v_cuts {q.v0, q.v0 + q.w};
+        for (const int v_edge : {q.v0, q.v0 + q.w}) {
+            glm::ivec3 line(0);
+            line[q.d] = q.depth;
+            line[q.v] = v_edge;
+            append_cuts(q.u, line, q.u0, q.u0 + q.h, u_cuts);
+        }
+        for (const int u_edge : {q.u0, q.u0 + q.h}) {
+            glm::ivec3 line(0);
+            line[q.d] = q.depth;
+            line[q.u] = u_edge;
+            append_cuts(q.v, line, q.v0, q.v0 + q.w, v_cuts);
+        }
+        sort_unique(u_cuts);
+        sort_unique(v_cuts);
+        return std::pair {std::move(u_cuts), std::move(v_cuts)};
+    };
+
+    // Cutting one edge also creates corners on the opposite edge. Propagate
+    // those corners until every incident quad shares the same cuts.
+    bool changed;
+    do {
+        changed = false;
+        auto extend_line = [&](int axis, const glm::ivec3& line, const std::vector<int>& cuts) {
+            auto& values = corner_lines[line_key(axis, line)];
+            for (const int coordinate : cuts) {
+                if (std::find(values.begin(), values.end(), coordinate) == values.end()) {
+                    values.push_back(coordinate);
+                    changed = true;
+                }
+            }
+        };
+        for (const GreedyQuad& q : sink.greedy_quads) {
+            const auto [u_cuts, v_cuts] = get_cuts(q);
+            for (const int v_edge : {q.v0, q.v0 + q.w}) {
+                glm::ivec3 line(0);
+                line[q.d] = q.depth;
+                line[q.v] = v_edge;
+                extend_line(q.u, line, u_cuts);
+            }
+            for (const int u_edge : {q.u0, q.u0 + q.h}) {
+                glm::ivec3 line(0);
+                line[q.d] = q.depth;
+                line[q.u] = u_edge;
+                extend_line(q.v, line, v_cuts);
+            }
+        }
+    } while (changed);
+
+    for (const GreedyQuad& q : sink.greedy_quads) {
+        const auto [u_cuts, v_cuts] = get_cuts(q);
+        for (size_t ui = 0; ui + 1 < u_cuts.size(); ++ui) {
+            for (size_t vi = 0; vi + 1 < v_cuts.size(); ++vi) {
+                GreedyQuad sub = q;
+                sub.u0 = u_cuts[ui];
+                sub.v0 = v_cuts[vi];
+                sub.h = u_cuts[ui + 1] - sub.u0;
+                sub.w = v_cuts[vi + 1] - sub.v0;
+                const auto corners = get_corners(sub);
+
+                const bool partial = sub.extent != static_cast<uint8_t>(FaceExtent::kFull);
+                int bottom_y = sub.depth - (sub.normal_sign > 0 ? 1 : 0);
+                if (sub.d == 0) bottom_y = sub.u0;
+                else if (sub.d == 2) bottom_y = sub.v0;
+                const int top_y = bottom_y + 1;
+                const bool top_at_liquid = sub.extent == static_cast<uint8_t>(FaceExtent::kSurface);
+                float liquid_height = 1.0f;
+                uint32_t liquid_key = 0;
+                if (partial) {
+                    const BlockDefinition* shape_def = registry_.GetDefinition(sub.owner);
+                    if (shape_def) liquid_height = shape_def->liquid_surface_height;
+                    liquid_key = static_cast<uint32_t>(sub.owner) << 20
+                               | (top_at_liquid ? 0u : (1u << 19));
+                }
+
+                auto weld = [&](const glm::ivec3& p) -> uint32_t {
+                    const bool at_liquid = partial && p.y == (top_at_liquid ? top_y : bottom_y);
+                    const uint32_t key = PackWeldKey(p) | (at_liquid ? liquid_key : 0u);
+                    auto it = weld_map.find(key);
+                    if (it != weld_map.end()) return it->second;
+                    const uint32_t idx = static_cast<uint32_t>(sink.mesh.vertices.size());
+                    glm::vec3 position(p);
+                    if (at_liquid) position.y = static_cast<float>(bottom_y) + liquid_height;
+                    sink.mesh.vertices.emplace_back(position);
+                    weld_map.emplace(key, idx);
+                    return idx;
+                };
+                const uint32_t i00 = weld(corners[0]);
+                const uint32_t i10 = weld(corners[1]);
+                const uint32_t i11 = weld(corners[2]);
+                const uint32_t i01 = weld(corners[3]);
+
+                const bool flip_winding = (sub.d == 1) ? (sub.normal_sign > 0) : (sub.normal_sign < 0);
+                const uint8_t mesh_class = static_cast<uint8_t>(sub.mesh_class);
+                auto emit = [&](uint32_t a, uint32_t b, uint32_t c) {
+                    sink.mesh.indices.push_back(a);
+                    sink.mesh.indices.push_back(b);
+                    sink.mesh.indices.push_back(c);
+                    sink.mesh.triangle_materials.push_back(sub.texture);
+                    sink.triangle_classes.push_back(mesh_class);
+                };
+                if (!flip_winding) {
+                    emit(i00, i10, i11);
+                    emit(i00, i11, i01);
+                } else {
+                    emit(i00, i11, i10);
+                    emit(i00, i01, i11);
+                }
+            }
+        }
+    }
 }
 
 void GreedyMesher::GroupTrianglesByClass(MeshSink& sink) {
@@ -377,7 +541,6 @@ void GreedyMesher::MeshFaceDirection(const ChunkData& chunk,
                                      int sweep_base, int sweep_count,
                                      int8_t normal_sign,
                                      bool masked_opaque,
-                                     std::unordered_map<uint32_t, uint32_t>& weld_map,
                                      MeshSink& sink) const {
     // One sweep layer at a time over the (u,v) transverse plane; visibility
     // rule as documented on the class. Within-chunk neighbors (including
@@ -501,80 +664,11 @@ void GreedyMesher::MeshFaceDirection(const ChunkData& chunk,
                         merged[static_cast<size_t>(iu + a) * n_v + iv + b] = 1;
 
                 const int depth = sweep_base + L + (normal_sign > 0 ? 1 : 0);
-                glm::ivec3 p00(0), p10(0), p11(0), p01(0);
-                p00[d] = depth; p10[d] = depth; p11[d] = depth; p01[d] = depth;
-                p00[u] = u_base + iu;       p00[v] = v_base + iv;
-                p10[u] = u_base + iu + h;   p10[v] = v_base + iv;
-                p11[u] = u_base + iu + h;   p11[v] = v_base + iv + w;
-                p01[u] = u_base + iu;       p01[v] = v_base + iv + w;
-
-                const uint32_t tex = entry.texture;
-
-                // A surface face ends at the height of its liquid and a strip
-                // starts there. Each covers one row of cells along Y: the cell
-                // above a surface cell holds no liquid of the same kind. Y is
-                // the swept layer, u for the X sides and v for the Z sides.
-                const bool partial = entry.extent != FaceExtent::kFull;
-                int bottom_y = sweep_base + L;
-                float liquid_height = 1.0f;
-                uint32_t liquid_key = 0;
-                if (partial) {
-                    if (d == 0) bottom_y = u_base + iu;
-                    else if (d == 2) bottom_y = v_base + iv;
-                    const BlockDefinition* shape_def = registry_.GetDefinition(entry.owner);
-                    if (shape_def) liquid_height = shape_def->liquid_surface_height;
-                    // A vertex at the height of the liquid is not the corner of
-                    // the cell it lies in. The top corners of a surface cell and
-                    // the bottom corners of a strip at the level above share
-                    // their integer corner and lie a cell apart: the strip's
-                    // vertex belongs to the cell above the corner (bit 19), the
-                    // surface's to the cell below it.
-                    const bool top_at_liquid = entry.extent == FaceExtent::kSurface;
-                    liquid_key = static_cast<uint32_t>(entry.owner) << 20
-                              | (top_at_liquid ? 0u : (1u << 19));
-                }
-                const int top_y = bottom_y + 1;
-                const bool top_at_liquid = entry.extent == FaceExtent::kSurface;
-
-                auto weld = [&](const glm::ivec3& p) -> uint32_t {
-                    // The top corners of a surface face, the bottom corners of
-                    // a strip.
-                    const bool at_liquid = partial && p.y == (top_at_liquid ? top_y : bottom_y);
-                    const uint32_t key = PackWeldKey(p) | (at_liquid ? liquid_key : 0u);
-                    auto it = weld_map.find(key);
-                    if (it != weld_map.end()) return it->second;
-                    const uint32_t idx = static_cast<uint32_t>(sink.mesh.vertices.size());
-                    glm::vec3 position(p);
-                    if (at_liquid) position.y = static_cast<float>(bottom_y) + liquid_height;
-                    sink.mesh.vertices.emplace_back(position);
-                    weld_map.emplace(key, idx);
-                    return idx;
-                };
-                const uint32_t i00 = weld(p00);
-                const uint32_t i10 = weld(p10);
-                const uint32_t i11 = weld(p11);
-                const uint32_t i01 = weld(p01);
-
-                // CCW from the front: the base winding (0,1,2),(0,2,3)
-                // [p00,p10,p11] points +axis[d] for d in {X,Z} and -axis[d] for
-                // d == Y; flip when it disagrees with the face normal
-                // (normal_sign * axis[d]).
-                const bool flip_winding = (d == 1) ? (normal_sign > 0) : (normal_sign < 0);
-                const uint8_t mesh_class = static_cast<uint8_t>(entry.mesh_class);
-                auto emit = [&](uint32_t a, uint32_t b, uint32_t c) {
-                    sink.mesh.indices.push_back(a);
-                    sink.mesh.indices.push_back(b);
-                    sink.mesh.indices.push_back(c);
-                    sink.mesh.triangle_materials.push_back(tex);
-                    sink.triangle_classes.push_back(mesh_class);
-                };
-                if (!flip_winding) {
-                    emit(i00, i10, i11);
-                    emit(i00, i11, i01);
-                } else {
-                    emit(i00, i11, i10);
-                    emit(i00, i01, i11);
-                }
+                sink.greedy_quads.push_back({
+                    d, u, v, depth, u_base + iu, v_base + iv, w, h, normal_sign,
+                    entry.owner, entry.texture, entry.mesh_class,
+                    static_cast<uint8_t>(entry.extent)
+                });
             }
         }
     }

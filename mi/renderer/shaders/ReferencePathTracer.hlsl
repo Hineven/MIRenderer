@@ -16,6 +16,7 @@
 #include "headers/Scattering.hlsl"
 #include "headers/MaterialEvaluation.hlsl"
 #include "headers/RayTracingHelpers.hlsl"
+#include "headers/AerialPerspectiveLUT.hlsl"
 
 #include "resources/BindlessTextureResources.hlsl"
 #include "resources/IntersectionEvaluationResources.hlsl"
@@ -66,10 +67,8 @@ struct [raypayload] RayPayload {
 [[vk::image_format("rgba32f")]]
 RWTexture2D<float4> RWRadiance; // Output radiance (1spp)
 
-// Per-frame aerial perspective LUTs (baked by Sky.hlsl BakeAerialPerspective): RGB =
-// camera->slice in-scatter / transmittance, z = sqrt-normalized depth. The reference-side
-// counterpart of the production compositor's fog (LightingComposition.hlsl) — without
-// them the reference systematically lacks the camera->cloud atmosphere term.
+// Camera-origin, full-sphere direction / distance aerial perspective LUTs.
+// The reference-side counterpart of the production compositor's fog.
 Texture3D<float4> AerialPerspectiveLUT;
 Texture3D<float4> AerialPerspectiveTransmittanceLUT;
 
@@ -577,11 +576,11 @@ void ReferencePathTracerRaygen() {
     // aerial perspective application after the bounce loop. -1 = envmap miss (no fog: the
     // sky already integrates the full atmosphere).
     float FirstInteractionT = -1.0f;
+    float3 PrimaryRayDir = Ray.Direction; // Save before the bounce loop modifies Ray.Direction
 
 #ifdef ENABLE_DLSS_RR
     // Track primary ray hit info for DLSS auxiliary buffers
     float  PrimaryRayT = 0;
-    float3 PrimaryRayDir = Ray.Direction; // Save before bounce loop modifies Ray.Direction
     float3 PrimaryHitNormal = 0;
     float3 PrimaryHitAlbedo = 0;
     float3 PrimaryHitSpecularAlbedo = 0;
@@ -888,9 +887,9 @@ void ReferencePathTracerRaygen() {
     // the compositor's (1 - T)-weighted lerp in expectation. Applied per-frame before the
     // accumulation so the film is never fogged twice; suppressed in debug dump modes.
     if (UB.Padding.y != 0u && (UB.Padding.x == 0u || UB.Padding.x == 6u) && FirstInteractionT > 0.0f) {
-        float2 FilmUV = ((float2)RayIndex + 0.5f) / (float2)DispatchSize;
-        float FogT = sqrt(saturate((FirstInteractionT - C.NearPlane) / (C.FarPlane - C.NearPlane)));
-        float3 FogUVW = float3(FilmUV, FogT);
+        float2 DirectionUV = EncodeCameraAerialDirection(PrimaryRayDir);
+        float DistanceW = EncodeAerialPerspectiveDistance(FirstInteractionT);
+        float3 FogUVW = float3(DirectionUV, DistanceW);
         float3 InScatter = AerialPerspectiveLUT.SampleLevel(LinearEdgeSampler, FogUVW, 0).rgb;
         float3 AerialT = AerialPerspectiveTransmittanceLUT.SampleLevel(LinearEdgeSampler, FogUVW, 0).rgb;
         Radiance = Radiance * AerialT + InScatter;

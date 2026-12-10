@@ -244,23 +244,26 @@ void CombineSunShadowRays(uint DispatchID : SV_DispatchThreadID) {
     const bool CameraNear = dot(ToReceiver, ToReceiver)
         < SunShadow_UB.CameraNearDistance * SunShadow_UB.CameraNearDistance;
     const bool UseRT = BypassMap || (!MapNear && CameraNear);
-    const float NearVisibility = UseRT ? NearRTVisibility : 1.0f;
+    const float ShadowStrength = saturate(SunShadow_UB.ShadowStrength);
+    const float NearVisibility = lerp(1.0f, UseRT ? NearRTVisibility : 1.0f, ShadowStrength);
     float FarVisibility = 1.0f;
     if (!UseRT) {
-        FarVisibility = SunShadow_MarchVisibility(SunShadowDepthArray, SunShadowLevels,
+        const float MapVisibility = SunShadow_MarchVisibility(SunShadowDepthArray, SunShadowLevels,
             RWSunShadowStats, RWSunShadowMarchDebug, DualRT ? RayIndex : 0xFFFFFFFFu,
             RWSunShadowRayOriginBuffer[RayIndex], Direction,
             0.0f, SunShadow_UB.MaxDistance, NoL,
             SunShadow_UB.MaxMarchSteps, SunShadow_UB.MaxStepsPerLevel,
             SunShadow_UB.RefineSteps, SunShadow_UB.DepthBiasScale);
+        FarVisibility = lerp(1.0f, MapVisibility, ShadowStrength);
     }
     const float Visibility = NearVisibility * FarVisibility;
     RWSunShadowVisibility[PixelIndex] = float2(NearVisibility, FarVisibility);
     RWSunDirectLightingTexture[PixelIndex] = float4(
         SunShadow_UB.Irradiance * (NoL * Visibility), 1.0f);
     if (DualRT) {
-        RWSunShadowReferenceVisibility[PixelIndex] = float2(FullRTVisibility, 1.0f);
+        const float ReferenceVisibility = lerp(1.0f, FullRTVisibility, ShadowStrength);
+        RWSunShadowReferenceVisibility[PixelIndex] = float2(ReferenceVisibility, 1.0f);
         RWSunDirectReferenceTexture[PixelIndex] = float4(
-            SunShadow_UB.Irradiance * (NoL * FullRTVisibility), 1.0f);
+            SunShadow_UB.Irradiance * (NoL * ReferenceVisibility), 1.0f);
     }
 }

@@ -26,7 +26,7 @@
 
 MI_NAMESPACE_BEGIN
 
-CVar<bool> CVar_EnableCloud("r.cloud.enable", "Enable procedural volumetric clouds.", false);
+CVar<bool> CVar_EnableCloud("r.cloud.enable", "Enable procedural volumetric clouds.", true);
 CVar<float> CVar_CloudDensityTileSize("r.cloud.density.tile_size", "Horizontal size of one cloud shape feature in meters.", 2000.0f);
 CVar<float> CVar_CloudDensityFrequency("r.cloud.density.frequency", "Number of shape cells per texture period in the horizontal plane.", 6.0f);
 CVar<int> CVar_CloudDensitySeed("r.cloud.density.seed", "Seed for the procedural density texture.", 0);
@@ -71,21 +71,17 @@ CVar<float> CVar_CloudLightStepSize("r.cloud.light.step_size", "Base light-march
 CVar<float> CVar_CloudLightStepGrowth("r.cloud.light.step_growth", "Geometric growth ratio of light-march steps.", 1.6f);
 CVar<float> CVar_CloudLightMipClamp("r.cloud.light.mip_clamp", "Maximum density mip sampled by the light march.", 99.0f);
 CVar<float> CVar_CloudLightIntensity("r.cloud.light.intensity", "Scale of sunlight scattered by clouds.", 1.0f);
-CVar<int> CVar_CloudMsMode("r.cloud.light.ms_mode", "Multi-scatter mode. 1 uses an analytic octave series; 2 uses a precomputed slab table.", 1);
-CVar<int> CVar_CloudMsOctaves("r.cloud.light.ms_octaves", "Number of scattering orders in analytic multi-scatter mode.", 2);
+CVar<int> CVar_CloudMsOctaves("r.cloud.light.ms_octaves", "Number of scattering orders in the multi-scatter octave series.", 2);
 CVar<float> CVar_CloudMsAttenuation("r.cloud.light.ms_attenuation", "Extinction falloff between scattering orders.", 0.25f);
 CVar<float> CVar_CloudMsContribution("r.cloud.light.ms_contribution", "Energy contribution between scattering orders.", 0.5f);
 CVar<float> CVar_CloudMsEccentricity("r.cloud.light.ms_eccentricity", "Phase anisotropy falloff between scattering orders.", 0.5f);
-CVar<float> CVar_CloudMsSideWeight("r.cloud.light.ms_side_weight", "Weight of side-entry lighting in slab table mode.", 1.1f);
-CVar<float> CVar_CloudMsPhaseG("r.cloud.light.ms_phase_g", "Angular correction for slab-table multi-scattering.", 0.15f);
 CVar<float> CVar_CloudSilverLiningG("r.cloud.march.silver_lining_g", "Anisotropy of the silver-lining forward lobe.", 0.95f);
 CVar<float> CVar_CloudSilverLiningWeight("r.cloud.march.silver_lining_weight", "Weight of the silver-lining forward lobe.", 0.8f);
 CVar<float> CVar_CloudEdgeGate("r.cloud.density.edge_gate", "Width of the soft coverage-edge gate.", 0.04f);
-CVar<float> CVar_CloudConeMipScale("r.cloud.march.cone_mip_scale", "Weight of the experimental second-order scattering term.", 0.0f);
 
 CVar<float> CVar_CloudHighBandFloor("r.cloud.highband.floor", "High cloud layer base height in meters.", 9000.0f);
 CVar<float> CVar_CloudHighBandCeil("r.cloud.highband.ceil", "High cloud layer top height in meters.", 9300.0f);
-CVar<float> CVar_CloudHighBandExtent("r.cloud.highband.extent", "World extent of one high-band texture tile in meters.", 32000.0f);
+CVar<float> CVar_CloudHighBandExtent("r.cloud.highband.extent", "World extent of one high-band texture tile in meters.", 128000.0f);
 CVar<int> CVar_CloudHighBandSeed("r.cloud.highband.seed", "Seed for the high-band texture.", 11);
 CVar<float> CVar_CloudHighBandCcAmount("r.cloud.highband.cirrocumulus", "Cirrocumulus amount.", 0.0f);
 CVar<float> CVar_CloudHighBandCiAmount("r.cloud.highband.cirrus", "Cirrus amount.", 0.3f);
@@ -145,18 +141,6 @@ public:
 
 IMPLEMENT_RDG_COMPUTE_SHADER(CloudTextureMipGenShader, "mi/renderer/shaders/Cloud.hlsl", "BakeCloudTextureMips")
 
-class CloudLightingLUTBakeShader : public RDGShader {
-public:
-    DECLARE_SHADER()
-    BEGIN_SHADER_PARAMETERS(Parameters)
-        SHADER_UNIFORM_BUFFER(CloudUB, Cloud)
-        SHADER_RESOURCE_PARAMETER(RWTexture3D, CloudLightingLUTOutput)
-    END_SHADER_PARAMETERS()
-    RDG_SHADER_USE_PARAMETERS(Parameters)
-};
-
-IMPLEMENT_RDG_COMPUTE_SHADER(CloudLightingLUTBakeShader, "mi/renderer/shaders/Cloud.hlsl", "BakeCloudLightingLUT")
-
 class CloudCoverageBakeShader : public RDGShader {
 public:
     DECLARE_SHADER()
@@ -211,12 +195,11 @@ public:
         SHADER_RESOURCE_PARAMETER(Texture2D, G_Depth)
         SHADER_RESOURCE_PARAMETER(Texture2D, SamplingHistoryDepth) // previous raw luminance variance in A
         SHADER_RESOURCE_PARAMETER(TextureCube, EnvironmentMap)    // dynamic sky cube: sky-dome ambient
-        SHADER_RESOURCE_PARAMETER(Texture3D, CloudLightingLUT)      // preintegrated sun energy E(cos, tau, density)
         SHADER_RESOURCE_PARAMETER(StructuredBuffer, SobolBuffer)
         SHADER_RESOURCE_PARAMETER(StructuredBuffer, SobolScramblingTileBuffer)
         SHADER_RESOURCE_PARAMETER(SamplerState, LinearWrapSampler)
         SHADER_RESOURCE_PARAMETER(SamplerState, PointEdgeSampler)
-        SHADER_RESOURCE_PARAMETER(SamplerState, LinearEdgeSampler)   // CloudLightingLUT tap
+        SHADER_RESOURCE_PARAMETER(SamplerState, LinearEdgeSampler)   // coverage / aux field taps
         SHADER_RESOURCE_PARAMETER(RWTexture2D, CloudOutput)
         SHADER_RESOURCE_PARAMETER(RWTexture2D, CloudDepthOutput)
     END_SHADER_PARAMETERS()
@@ -341,7 +324,7 @@ void FillCloudUB(CloudUB & cloud, RendererView *view) {
     cloud.LightMipClamp = CVar_CloudLightMipClamp.Get();
     cloud.LightIntensity = CVar_CloudLightIntensity.Get();
     cloud.TemporalForceBlend = CVar_CloudTemporalForceBlend.Get();
-    cloud.ConeMipScale = CVar_CloudConeMipScale.Get();
+    cloud.Padding = 0;
     // Wind advection (reprojection offset in the temporal pass).
     cloud.WindVelocityWorld = glm::vec3(CVar_CloudWindVelX.Get(),
                                         CVar_CloudWindVelY.Get(),
@@ -369,15 +352,11 @@ void FillCloudUB(CloudUB & cloud, RendererView *view) {
     cloud.HighBandCiAmount = CVar_CloudHighBandCiAmount.Get();
     cloud.HighBandMinStep = CVar_CloudHighBandMinStep.Get();
     cloud.HighBandSeed = (uint32_t)CVar_CloudHighBandSeed.Get();
-    // Multi-scatter source mode (march-time only; the LUT bake is unaffected).
-    cloud.MsMode = (uint32_t)std::clamp(CVar_CloudMsMode.Get(), 1, 2);
+    // Multi-scatter octave series.
     cloud.MsOctaves = (uint32_t)std::max(1, std::min(4, CVar_CloudMsOctaves.Get()));
     cloud.MsAttenuation = CVar_CloudMsAttenuation.Get();
     cloud.MsContribution = CVar_CloudMsContribution.Get();
     cloud.MsEccentricity = CVar_CloudMsEccentricity.Get();
-    // Slab-MC side-entry blend (LUT bake input; the dirty check re-keys the bake).
-    cloud.MsSideWeight = std::clamp(CVar_CloudMsSideWeight.Get(), 0.0f, 2.0f);
-    cloud.MsPhaseG = std::clamp(CVar_CloudMsPhaseG.Get(), 0.0f, 0.95f);
     cloud.SilverLiningG = std::clamp(CVar_CloudSilverLiningG.Get(), 0.0f, 0.999f);
     cloud.SilverLiningWeight = std::clamp(CVar_CloudSilverLiningWeight.Get(), 0.0f, 1.0f);
     cloud.EdgeGate = std::clamp(CVar_CloudEdgeGate.Get(), 0.0005f, 0.2f);
@@ -416,34 +395,6 @@ void Renderer::Render_UpdateCloudDensity(RendererView *view, RenderGraphBuilder 
         cloud.need_bake_ = true;
         cloud.baked_params_ = current;
         cloud.params_valid_ = true;
-    }
-
-    // The slab table is baked only in mode 2 and when its inputs change.
-    const bool mode_dirty = CVar_CloudMsMode.IsDirty();
-    const bool side_weight_dirty = CVar_CloudMsSideWeight.IsDirty();
-    CVar_CloudMsMode.ClearDirty();
-    CVar_CloudMsSideWeight.ClearDirty();
-    const float lut_sun_y = view->scene_ ? -view->scene_->directional_light_.direction.y : 1.0f;
-    if (CVar_CloudMsMode.Get() == 2
-        && (!cloud.lighting_lut_valid_ || mode_dirty || side_weight_dirty
-            || lut_sun_y != cloud.lut_baked_sun_y_)) {
-        cloud.lut_baked_sun_y_ = lut_sun_y;
-        cloud.lighting_lut_valid_ = true;
-        cloud.need_lighting_lut_bake_ = true;
-    }
-    if (cloud.need_lighting_lut_bake_ && CVar_CloudMsMode.Get() == 2) {
-        auto lut_shader = RDGShaderLibrary::Get().GetShader<CloudLightingLUTBakeShader>();
-        auto lut_params = builder.Allocate<CloudLightingLUTBakeShader::ShaderParameters>();
-        auto lut_ub = builder.Allocate<CloudUB>();
-        FillCloudUB(*lut_ub, view);
-        lut_params->Cloud = lut_ub;
-        lut_params->CloudLightingLUTOutput = cloud.lighting_lut_.Raw();
-        // 3D bake: 64 cos x 16 tau x 16 density texels, 8x8x8 workgroups.
-        Helpers::AddComputePass(builder, lut_shader, lut_params,
-            64 / 8, 16 / 8, 16 / 8, RDGPassFlagBits::kNeverCull);
-        cloud.need_lighting_lut_bake_ = false;
-    } else if (CVar_CloudMsMode.Get() != 2) {
-        cloud.need_lighting_lut_bake_ = false;
     }
 
     // Coverage amount, feature scales and bias are baked into the field and require a re-bake.
@@ -708,7 +659,6 @@ void Renderer::Render_CloudRayMarch(RendererView *view, RenderGraphBuilder &buil
         ? view->persistent_data_->cloud_.history_depth_.Raw()
         : view->cloud_lighting_->radiance.Raw(); // valid fallback; HistoryVarianceValid is zero
     params->EnvironmentMap = GetSceneEnvironmentMap(view->scene_, view, builder);
-    params->CloudLightingLUT = view->persistent_data_->cloud_.lighting_lut_.Raw();
     params->SobolBuffer = builder.Import(sobol_256x256_.Raw());
     params->SobolScramblingTileBuffer = builder.Import(sobol_scrambling_tile_256x256x8_.Raw());
     params->LinearWrapSampler = RHI::Get().GetGlobalSamplers().linear_wrap;

@@ -342,26 +342,26 @@ TEST(GigaVoxelLFCCoverage, HysteresisKeepsTheCurrentLevelAroundTheThreshold) {
     EXPECT_EQ(fixture.coverage.GetFrameStats().merge_transactions, 1u);
 }
 
-TEST(GigaVoxelLFCCoverage, RasterAndRTKeepIndependentCuts) {
-    // One tree serves both domains. Each keeps its own cut and thresholds, so
-    // a key may be refined for raster and cut for RT at the same time.
+TEST(GigaVoxelLFCCoverage, IndependentInstancesKeepIndependentCuts) {
+    // The generic coverage type does not impose an application-wide cut. Two
+    // instances may apply different thresholds to the same adapter state.
     CoverageAdapter adapter;
     std::array<float, kGigaVoxelLFCMaxLevel + 1> fine_distances {};
     std::array<float, kGigaVoxelLFCMaxLevel + 1> coarse_distances {};
     fine_distances.fill(100.0f);
-    GigaVoxelLFCCoverage raster, rt;
+    GigaVoxelLFCCoverage fine, coarse;
     const GigaVoxelLFCNodeKey root {{0, 0, 0}, 1};
     const std::vector<GigaVoxelLFCNodeKey> roots {root};
     const auto child = GetGigaVoxelLFCChildKey(root, 0);
     NodeInput(adapter, root).child_mask = 1;
     NodeInput(adapter, child);
 
-    raster.Update(roots, fine_distances, 0.0f, 5000, 2, false, adapter);
-    rt.Update(roots, coarse_distances, 0.0f, 5000, 2, true, adapter);
-    EXPECT_EQ(raster.GetState(root), GigaVoxelLFCCoverageState::kRefined);
-    EXPECT_TRUE(raster.IsCut(child));
-    EXPECT_EQ(rt.GetState(root), GigaVoxelLFCCoverageState::kCut);
-    EXPECT_EQ(rt.GetCutSize(), 1u);
+    fine.Update(roots, fine_distances, 0.0f, 5000, 2, false, adapter);
+    coarse.Update(roots, coarse_distances, 0.0f, 5000, 2, true, adapter);
+    EXPECT_EQ(fine.GetState(root), GigaVoxelLFCCoverageState::kRefined);
+    EXPECT_TRUE(fine.IsCut(child));
+    EXPECT_EQ(coarse.GetState(root), GigaVoxelLFCCoverageState::kCut);
+    EXPECT_EQ(coarse.GetCutSize(), 1u);
     EXPECT_TRUE(adapter.requested[0][child]);
     EXPECT_FALSE(adapter.requested[0][root]);
     EXPECT_TRUE(adapter.requested[1][root]);

@@ -15,7 +15,9 @@
 // Design: applications/macromc/planning/TERRAIN_PIPELINE_DESIGN.md
 //
 // Contract:
-//   - All heights are absolute elevations in meters; sea level is fixed 500m.
+//   - All heights are absolute elevations in meters. The ocean surface is set by
+//     MacroTerrainConfig::sea_level_m (512m by default). Surviving lake surfaces
+//     are flattened down to 64m multiples, with their flooded basins moved too.
 //   - Grid cell (i,j) center sits at world (x,z) =
 //     (center_x-extent/2 + (i+0.5)*cell,
 //      center_z-extent/2 + (j+0.5)*cell); row-major j*W+i.

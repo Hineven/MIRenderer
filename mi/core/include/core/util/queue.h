@@ -93,6 +93,18 @@ public:
         }
     }
 
+    template<typename U = T>
+    FORCEINLINE bool TryPush (U&& t) {
+        static_assert(std::is_same_v<std::remove_cvref_t<U>, T>, "Push type must be the same as the queue type");
+        std::lock_guard<std::mutex> lock(mutex_);
+        size_t old_head = head_;
+        size_t next_head = (old_head + 1) % RingBudget;
+        if (next_head == tail_) return false;
+        ring_[old_head] = std::forward<U>(t);
+        head_ = next_head;
+        return true;
+    }
+
     FORCEINLINE bool Empty () const {
         return head_ == tail_;
     }

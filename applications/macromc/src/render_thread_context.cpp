@@ -128,6 +128,16 @@ RenderCameraSnapshot RenderThreadContext::GetView() const {
     return view_;
 }
 
+void RenderThreadContext::PublishEnvironment(const RenderEnvironmentSnapshot& environment) {
+    std::lock_guard<std::mutex> lock(view_mutex_);
+    environment_ = environment;
+}
+
+RenderEnvironmentSnapshot RenderThreadContext::GetEnvironment() const {
+    std::lock_guard<std::mutex> lock(view_mutex_);
+    return environment_;
+}
+
 bool RenderThreadContext::ExecuteOnRenderThread(ThreadCommandQueue::Command command) {
     if (bypass_) {
         if (command) command();
@@ -274,6 +284,7 @@ void RenderThreadContext::TickRender() {
         if (shell_registry_) snapshot.shells = shell_registry_->GetDebugStats();
         mi::Renderer::Get().GetGigaVoxelVCDrawCounts(snapshot.giga_voxel_opaque_draws,
                                                      snapshot.giga_voxel_masked_draws);
+        snapshot.auto_exposure = frame_auto_exposure_;
         std::lock_guard lock(debug_snapshot_mutex_);
         debug_snapshot_ = std::move(snapshot);
     }

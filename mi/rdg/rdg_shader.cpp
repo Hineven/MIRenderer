@@ -1262,6 +1262,7 @@ bool RDGShader::Recompile(RDGShaderInitializationInfo ini) {
             }
         }
         desc.rasterization_discard = pipeline_config.rasterization_discard;
+        desc.conservative_rasterization = pipeline_config.conservative_rasterization;
         // Push constant size is authoritative from the C++ param struct declaration
         // (SHADER_PUSH_CONSTANT). Shader reflection only validates (see CheckShaderReflection).
         uint32_t push_constant_size = param_info->push_constant_.info ? param_info->push_constant_.size : 0;

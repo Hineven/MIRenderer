@@ -658,14 +658,14 @@ uint32_t LodSimplifier::SelectMeshChildren(LodNodeKey parent, uint32_t child_mas
 
 // GreedyMesher stores a registry reference, so it is constructed from a raw
 // pointer (mi::Create would copy the non-copyable registry into its arg pack).
-// An LFC node draws every block opaque, blocks with an alpha mask included.
+// An LFC node draws non-liquid blocks opaque and keeps liquid in its own group.
 // The cells of a level 0 node are still single blocks, so a block with a shape
 // set keeps its shape there. A folded level kept the block of a cell and
 // dropped its shape: there the block is a cube.
 LodMesher::LodMesher(const BlockRegistry & registry)
-    : exact_mesher_(new GreedyMesher(registry, GreedyMaskedBlockMode::kOpaque,
+    : exact_mesher_(new GreedyMesher(registry, GreedyMaskedBlockMode::kOpaqueExceptLiquid,
                                      GreedyModelMode::kModel)),
-      folded_mesher_(new GreedyMesher(registry, GreedyMaskedBlockMode::kOpaque,
+      folded_mesher_(new GreedyMesher(registry, GreedyMaskedBlockMode::kOpaqueExceptLiquid,
                                       GreedyModelMode::kUnitCube)) {}
 
 VoxelMeshJobResult LodMesher::Mesh(

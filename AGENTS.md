@@ -385,6 +385,18 @@ These notes are intentionally brief and supplementary. They should not override 
 - Prefer tracing the full feature path before editing only one stage.
 - An effect that belongs to one application (a selection outline, a game effect) is implemented in that application: its shader and its passes live under the application. The renderer provides stages and resources through interfaces, never a function per effect. `RendererView::AddForwardPass` registers an application pass; the renderer runs these passes in the forward stage, after the scene is resolved, and hands them the overlay color and the scene depth. Extend the renderer when an application needs a stage or a resource that this interface does not give.
 
+### Acceptance and Debugging Priorities
+
+These principles decide what to check while a feature is developed and accepted, and where to look first when it misbehaves.
+
+- For a feature or a change to shared logic, derive the checks from the change itself: what it has to achieve, which existing paths it modifies, and which modules depend on them. A new kind of content meets rules that were written for the old kind; those rules belong on the list.
+- Order the checks by the chance of a mistake and by the damage it would do. Mistakes tend to gather in rules that tell cases apart, where one missed case can drop or corrupt whole structures. A constant that sets an appearance does little damage when it is wrong; a constant that enters a size, a stride, or a format belongs with the rules.
+- Prefer the cheapest check that can reveal each risk: reading the code or a unit test on the data for logic, a look at the rendered result for visible faults, smoke testing for regressions. Reserve precise measurement for quantities that are themselves requirements or that tell competing explanations apart.
+- A check with an explicit criterion or a numerical threshold can be easy to implement and easy to report as done. It is often not the best check for the risk and at times means nothing at all. Do not be misled by how definite its criterion looks.
+- Take corner cases from the rule and list the inputs that a new rule has to tell apart. The arrangements that come to mind first are usually the ordinary ones, and a visual check shows the cases that were arranged for it.
+- A fault usually lies in what the change touched or in an assumption it broke. Start there when debugging; what the change did not touch comes later.
+- When most of the effort has gone to the least likely failure or into making one check more accurate, go back to the list and re-order it. A check that stays hard to make reliable is usually at the wrong level: what it measures can often be read from the data directly.
+
 ### Build and Debug
 
 - Build with the MSVC environment (`vcvars64.bat`); CLion's bundled CMake works without a separate shell setup.

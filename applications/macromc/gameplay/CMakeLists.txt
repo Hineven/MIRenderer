@@ -3,6 +3,7 @@
 cmake_minimum_required(VERSION 3.27)
 
 add_library(macromc_gameplay STATIC
+    src/day_night_cycle.cpp
     src/player_entity.cpp
 )
 

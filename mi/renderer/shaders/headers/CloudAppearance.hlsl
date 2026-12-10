@@ -2,8 +2,9 @@
 // screen march (Cloud.hlsl) and the reference path tracer (ReferencePathTracer.hlsl):
 // parameters, baked noise textures, procedural noise primitives, the coverage field, the
 // density tap (EvaluateCloudDensity) and the layer slab bounds. Lighting models do NOT
-// live here: the march shades with the preintegrated LUT, the path tracer integrates the
-// medium exactly (free-flight sampling + delta tracking).
+// live here: the march shades with a light march and an analytic multi-scatter octave
+// series, the path tracer integrates the medium exactly (free-flight sampling + delta
+// tracking).
 #ifndef CLOUD_APPEARANCE_HLSL
 #define CLOUD_APPEARANCE_HLSL
 
@@ -32,7 +33,7 @@ struct CloudParameters {
 
     uint   DebugMode;
     float  Extinction;
-    float  Powder;
+    float  Padding0;
     float  DebugSliceHeight;
 
     uint   DensityRes;
@@ -56,7 +57,7 @@ struct CloudParameters {
     float  LightIntensity;
 
     float  TemporalForceBlend;
-    float  ConeMipScale;
+    float  Padding1;
     uint   HistoryVarianceValid;
     float  WindPad0;
 
@@ -86,25 +87,20 @@ struct CloudParameters {
     float  HighBandMinStep;
     uint   HighBandSeed;
 
-    uint   MsMode;
     uint   MsOctaves;
     float  MsAttenuation;
     float  MsContribution;
-
     float  MsEccentricity;
+
     float  PhaseGBack;
     float  PhaseBackWeight;
     float  PhaseGIce;
-
     float  PhaseGIceBack;
-    float  PhaseIceBackWeight;
-    float  MsSideWeight;
-    float  MsPhaseG;
 
+    float  PhaseIceBackWeight;
     float  SilverLiningG;
     float  SilverLiningWeight;
     float  EdgeGate;
-    float  UpscalePad0;
 
     float  HighBandShear;
     uint   HighBandDetailOctaves;
@@ -515,65 +511,46 @@ float CoarseLodDensity (float coverage, float height_frac, float top_frac,
 // (Photon planar-layer recipe, translated to a shared density field so the reference
 // path tracer sees the same medium). Amounts/thresholds live at march time — changing
 // weather amounts does NOT rebake the map.
-float EvaluateHighBandDensity (float3 world, float density_mip) {
-    if (world.y >= Cloud.HighBandCeil) return 0.0f;
-    float cc_amt = Cloud.HighBandCcAmount, ci_amt = Cloud.HighBandCiAmount;
-    if (cc_amt + ci_amt <= 1e-3f) return 0.0f;
-    float h = (world.y - Cloud.HighBandFloor) / max(Cloud.HighBandCeil - Cloud.HighBandFloor, 1.0f);
-    // [ALTITUDE SHEAR] The band is a 2D field; without shear the SAME pattern sits at every
-    // altitude, so a grazing ray travels 1.8-2.7 pattern features vertically while the
-    // field only varies horizontally — each cloud column projects to a long vertical streak
-    // (measured: density correlates +0.99 between altitudes 800 m apart). Real cirrus and
-    // altostratus are sheared by wind (the layers slide over each other), which is exactly
-    // Photon's recipe (their detail octaves each advect 0.3*wind*age more than the last).
-    // Displacing the sample coordinate horizontally by h * shear breaks the extrusion and
-    // makes the slab read as a thin, layered sheet. 0 = legacy (bit-exact).
-    float2 hb_uv = world.xz / Cloud.HighBandExtent;
+float EvaluateHighBandDensity (float3 WorldPosition, float DensityMip) {
+    if (WorldPosition.y >= Cloud.HighBandCeil) return 0.0f;
+    float CCAmount = Cloud.HighBandCcAmount, CIAmount = Cloud.HighBandCiAmount;
+    if (CCAmount + CIAmount <= 1e-3f) return 0.0f;
+    float LocalY = (WorldPosition.y - Cloud.HighBandFloor) / max(Cloud.HighBandCeil - Cloud.HighBandFloor, 1.0f);
+
+    float2 UV = WorldPosition.xz / Cloud.HighBandExtent;
     if (Cloud.HighBandShear != 0.0f) {
         // deterministic direction, magnitude in units of the band extent
-        float2 shear_dir = float2(0.786f, 0.618f);
-        // [ALIGN WITH THE FIBERS] The baked lattice shear elongates every feature along
-        // the uv direction (1, -k). The altitude shear is what the ray INTEGRATES along,
-        // so unless the two agree the integral runs across the fibers and smooths them
-        // away (that mismatch made the wind-lattice build read as soft haze). Point the
-        // altitude shear down the fiber direction.
+        float2 ShearDirection = float2(0.786f, 0.618f);
         if (Cloud.HighBandWindShear != 0) {
-            shear_dir = normalize(float2(1.0f, -float(Cloud.HighBandWindShear)));
+            ShearDirection = normalize(float2(1.0f, -float(Cloud.HighBandWindShear)));
         }
-        // [MEANDERING WIND] A single global shear direction turns the altitude integral
-        // into a directional filter: the sky fills with bands all parallel to that one
-        // direction. Rotating the direction with a low-frequency field makes the fibers
-        // meander (real cirrus winds are not uniform), which breaks the comb. Wavelength
-        // ~30 km so the direction varies within one view. 0 = fixed direction (legacy).
         if (Cloud.HighBandShearVary > 0.0f) {
             float a = Cloud.HighBandShearVary
-                    * sin(world.x * 2.1e-4f) * sin(world.z * 2.6e-4f + 1.3f) * 2.5f;
+                    * sin(WorldPosition.x * 2.1e-4f) * sin(WorldPosition.z * 2.6e-4f + 1.3f) * 2.5f;
             float ca = cos(a), sa = sin(a);
-            shear_dir = float2(shear_dir.x * ca - shear_dir.y * sa,
-                               shear_dir.x * sa + shear_dir.y * ca);
+            ShearDirection = float2(ShearDirection.x * ca - ShearDirection.y * sa,
+                               ShearDirection.x * sa + ShearDirection.y * ca);
         }
-        hb_uv += Cloud.HighBandShear * h * shear_dir;
+        UV += Cloud.HighBandShear * LocalY * ShearDirection;
     }
-    float4 hb = CloudHighBand.SampleLevel(LinearWrapSampler, hb_uv, density_mip);
-    float hwin = 1.0f - abs(1.0f - 2.0f * h); // triangle window across the slab
-    float d = 0.0f;
-    if (cc_amt > 1e-3f) {
+    float4 HighBandSource = CloudHighBand.SampleLevel(LinearWrapSampler, UV, DensityMip);
+    float VerticalWindowWeight = 1.0f - abs(1.0f - 2.0f * LocalY); // <> window
+    float Density = 0.0f;
+    if (CCAmount > 1e-3f) {
         // Cirrocumulus: patch gate -> coverage threshold -> sqr detail erosion (honeycomb
         // holes) -> pow4 grain contrast (only cell cores survive: "mackerel sky").
-        float cov = 5.0f * LinearStep(0.25f, 0.9f, cc_amt * hb.b);
-        float cc = LinearStep(1.0f - cov, 1.0f, hb.r);
-        cc -= hb.a * Cloud.HighBandDetailStrength;
+        float cov = 5.0f * LinearStep(0.25f, 0.9f, CCAmount * HighBandSource.b);
+        float cc = LinearStep(1.0f - cov, 1.0f, HighBandSource.r);
+        cc -= HighBandSource.a * Cloud.HighBandDetailStrength;
         float g = saturate(cc); g *= g; g *= g; // pow4
-        d += 0.25f * g * hwin;
+        Density += 0.25f * g * VerticalWindowWeight;
     }
-    if (ci_amt > 1e-3f) {
+    if (CIAmount > 1e-3f) {
         // Cirrus: soft threshold + cubic contrast + squared window (thin fibrous veils).
-        // The 0.15 weight keeps the veil's column tau ~0.1-0.3 (cirrus is a wide thin
-        // haze; cirrocumulus cells carry the peak tau instead).
-        float ci = max(LinearStep(0.7f - ci_amt, 1.0f, hb.g), 0.0f);
-        d += 0.15f * ci * ci * ci * hwin * hwin;
+        float ci = max(LinearStep(0.7f - CIAmount, 1.0f, HighBandSource.g), 0.0f);
+        Density += 0.05f * ci * ci * ci * VerticalWindowWeight * VerticalWindowWeight;
     }
-    return d * Cloud.HighBandDensityScale;
+    return Density * Cloud.HighBandDensityScale;
 }
 
 // Detail erosion only carves the cloud/air boundary band. Each octave fades by its own
@@ -585,11 +562,11 @@ static const float2 kDetailFadeG = float2(9000.0f, 18000.0f);
 // Compose the low-band density from a Perlin-Worley body, a coverage threshold,
 // subtractive height shaping and boundary-localized detail erosion. The high band has
 // its own thin-slab recipe above; both bands share this entry point with the path tracer.
-// detail_distance is the view distance in meters; 0 keeps every octave.
-float EvaluateCloudDensity (float3 world, float density_mip = 0.0f, bool skip_detail = false,
-                            float detail_distance = 0.0f) {
-    if (world.y >= Cloud.HighBandFloor) return EvaluateHighBandDensity(world, density_mip);
-    if (world.y > Cloud.HeightCeil + 300.0f) return 0.0f;
+// ViewDistance is the view distance in meters; 0 keeps every octave.
+float EvaluateCloudDensity (float3 WorldPosition, float DensityMip = 0.0f, bool bSkipDetail = false,
+                            float ViewDistance = 0.0f) {
+    if (WorldPosition.y >= Cloud.HighBandFloor) return EvaluateHighBandDensity(WorldPosition, DensityMip);
+    if (WorldPosition.y > Cloud.HeightCeil + 300.0f) return 0.0f;
 
     float cells_xz = clamp(round(Cloud.DensityFrequency), 4.0f, 32.0f);
     float layer_thickness = max(Cloud.HeightCeil - Cloud.HeightFloor, 1e-4f);
@@ -600,7 +577,7 @@ float EvaluateCloudDensity (float3 world, float density_mip = 0.0f, bool skip_de
     float coverage = saturate(Cloud.Coverage);
     float cloud_type = 0.5f;
     float amplitude = 1.0f;
-    float2 coverage_uv = world.xz / Cloud.CoverageExtent + 0.5f;
+    float2 coverage_uv = WorldPosition.xz / Cloud.CoverageExtent + 0.5f;
     if (Cloud.UseCoverageMap != 0) {
         if (any(coverage_uv < 0.0f) || any(coverage_uv > 1.0f)) return 0.0f;
         float4 weather = CloudCoverageMap.SampleLevel(
@@ -616,20 +593,20 @@ float EvaluateCloudDensity (float3 world, float density_mip = 0.0f, bool skip_de
     // One baked tap supplies condensation offset, local top and vertical shape warp.
     float4 aux = CloudAuxField.SampleLevel(LinearEdgeSampler, coverage_uv, 0);
     float base_offset = (aux.r - 0.5f) * 600.0f;
-    float height_frac = (world.y - Cloud.HeightFloor - base_offset) / layer_thickness;
+    float height_frac = (WorldPosition.y - Cloud.HeightFloor - base_offset) / layer_thickness;
     if (height_frac <= 0.0f || height_frac >= 1.0f) return 0.0f;
     float top_frac = lerp(0.12f, 0.55f, cloud_type)
                    * lerp(0.55f, 1.0f, amplitude)
                    * (0.85f + 0.30f * aux.g);
     float nh = height_frac / max(top_frac, 0.05f);
 
-    float lod_factor = saturate(density_mip / 3.0f);
+    float lod_factor = saturate(DensityMip / 3.0f);
     if (lod_factor >= 0.99f)
         return CoarseLodDensity(coverage, height_frac, top_frac, cloud_type, amplitude) * Cloud.DensityScale;
 
-    float3 shape_uv = world / tile_scale;
+    float3 shape_uv = WorldPosition / tile_scale;
     shape_uv.y += (aux.a - 0.5f) * 0.04f;
-    float4 shape = CloudDensity.SampleLevel(LinearWrapSampler, shape_uv, density_mip);
+    float4 shape = CloudDensity.SampleLevel(LinearWrapSampler, shape_uv, DensityMip);
 
     float worley_fbm = dot(shape.rgb, float3(0.50f, 0.30f, 0.20f));
     float base = remap(shape.a, worley_fbm - 1.0f, 1.0f, 0.0f, 1.0f);
@@ -649,22 +626,22 @@ float EvaluateCloudDensity (float3 world, float density_mip = 0.0f, bool skip_de
     float top_falloff = CloudTopFalloff(nh, cloud_type);
     if (top_falloff <= 0.0f) return 0.0f;
 
-    if (Cloud.UseDetail != 0 && !skip_detail && density > 0.0f) {
+    if (Cloud.UseDetail != 0 && !bSkipDetail && density > 0.0f) {
         // Far clouds need a deeper, wider-spaced carve: the same shell projects to far
         // fewer pixels. Depth (cut/strength) and feature spacing both grow with distance.
-        float far_t = saturate((detail_distance - 1000.0f) / 7000.0f);
+        float far_t = saturate((ViewDistance - 1000.0f) / 7000.0f);
         float edge_cut = lerp(0.65f, 0.45f, Cloud.DetailCoreProtection) + 0.25f * far_t;
         float edge_weight = 1.0f - smoothstep(edge_cut - 0.15f, edge_cut, density);
         float vertical = smoothstep(0.0f, 0.25f, nh) * (1.0f - smoothstep(0.85f, 1.15f, nh));
         float class_weight = lerp(0.55f, 1.0f, cloud_type) * lerp(0.35f, 1.0f, amplitude);
         float detail_weight = edge_weight * vertical * class_weight;
         if (detail_weight > 1e-3f) {
-            float spacing = 1.0f + 2.0f * saturate((detail_distance - 2000.0f) / 8000.0f);
-            float3 detail_coord = world / (Cloud.DetailTileSize * spacing);
-            float4 detail = CloudDetail.SampleLevel(LinearWrapSampler, detail_coord, density_mip);
-            float fade_a = 1.0f - smoothstep(kDetailFadeA.x, kDetailFadeA.y, detail_distance);
-            float fade_b = 1.0f - smoothstep(kDetailFadeB.x, kDetailFadeB.y, detail_distance);
-            float fade_g = 1.0f - smoothstep(kDetailFadeG.x, kDetailFadeG.y, detail_distance);
+            float spacing = 1.0f + 2.0f * saturate((ViewDistance - 2000.0f) / 8000.0f);
+            float3 detail_coord = WorldPosition / (Cloud.DetailTileSize * spacing);
+            float4 detail = CloudDetail.SampleLevel(LinearWrapSampler, detail_coord, DensityMip);
+            float fade_a = 1.0f - smoothstep(kDetailFadeA.x, kDetailFadeA.y, ViewDistance);
+            float fade_b = 1.0f - smoothstep(kDetailFadeB.x, kDetailFadeB.y, ViewDistance);
+            float fade_g = 1.0f - smoothstep(kDetailFadeG.x, kDetailFadeG.y, ViewDistance);
             float octaves = 0.26f * detail.r * detail.r
                           + 0.11f * detail.g * detail.g * fade_g
                           + 0.11f * detail.b * detail.b * fade_b

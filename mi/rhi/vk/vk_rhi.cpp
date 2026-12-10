@@ -331,6 +331,14 @@ VulkanRHI::VulkanRHI(const VulkanRHICreateInfo * extra) {
                                 extension_name, failure_log);
             }
         }
+        // Optional: enabled for the pipelines that ask for conservative rasterization.
+        for(auto e : supported_extensions) {
+            if(strcmp(e.extensionName, VK_EXT_CONSERVATIVE_RASTERIZATION_EXTENSION_NAME) == 0) {
+                enabled_extension_names.push_back(VK_EXT_CONSERVATIVE_RASTERIZATION_EXTENSION_NAME);
+                conservative_rasterization_ = true;
+                break;
+            }
+        }
         {
             // TODO validate physical device features
             auto features = physical_device_.getFeatures();

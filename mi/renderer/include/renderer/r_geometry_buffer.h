@@ -68,8 +68,6 @@ struct GeometryBufferData : public RefCounted<> {
     // radiance of the liquid alone, alpha 1 where there is liquid. The layer
     // goes over the radiance behind it as L.rgb + (1 - L.a) * B.
     TRef<RDGTexture> L_shaded_;
-    // L_shaded_ after temporal accumulation.
-    TRef<RDGTexture> L_taa_layer_;
     // The liquid layer and the translucent front over the radiance behind them.
     TRef<RDGTexture> L_radiance_;
 

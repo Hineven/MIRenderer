@@ -135,6 +135,13 @@ RWStructuredBuffer<uint>  RWScreenProbeUpdateRayHitResolveBucketAndCellOffsetBuf
 RWStructuredBuffer<uint>  RWScreenProbeUpdateRayHitShadingPointAllocator;
 RWStructuredBuffer<uint>  RWScreenProbeUpdateRayHitShadingPointListBuffer; // Shading point -> update ray index
 
+// One indirect ray per first-hit shading point.
+RWStructuredBuffer<float3> RWIndirectUpdateRayOriginBuffer;
+RWStructuredBuffer<float3> RWIndirectUpdateRayDirectionBuffer;
+RWStructuredBuffer<uint>   RWIndirectUpdateRayStateBuffer;
+RWStructuredBuffer<uint2>  RWIndirectUpdateRayResultBuffer;
+RWStructuredBuffer<uint2>  RWIndirectUpdateRayRadianceBuffer;
+
 // Transmittance ray traces
 RWStructuredBuffer<uint>   RWShadePointTransmittanceRayAllocator;
 RWStructuredBuffer<float3> RWShadePointTransmittanceRayDirectionBuffer;
@@ -216,7 +223,8 @@ struct DiffuseIndirectLightingUB {
     uint SunMarchSteps;
     float SunMarchStepTexels;
     float SunMarchStepGrowth;
-    uint Padding;
+    // Shutdown bounce 2+ radiance for world radiance cache
+    uint NoSecondaryRadianceForWorldRadianceCache;
 };
 
 ConstantBuffer<DiffuseIndirectLightingUB> UB;
@@ -1208,13 +1216,14 @@ void SampleLightRaysForUpdateRayHits (uint DispatchID : SV_DispatchThreadID) {
     // With the sun going through the shadow maps, as for the surfaces, it is not a candidate of
     // the light sampling: the sampling is left to the other lights, which the sun used to outvote.
     // The sun is evaluated apart, below, for surfaces.
+    // Evaluate skydome through indirect visibility misses instead of NEE.
     const bool bSunThroughShadowMaps = UB.SunThroughShadowMaps != 0 && ShadeMaterial.IsSurface();
     // The lights and the light grid are world data: the light sampling takes the world position.
     // Its sample is a point on a light in the world, or a direction for an infinite light.
     float3 ShadeWorldPosition = ShadePosition + View.SnapPosition;
     LightSample ReservedSample = SampleOneLightSample_RIS(
         ShadeWorldPosition, ShadeNormal, ShadeViewDirection,
-        ShadeMaterial.IsSurface(), false, true, !bSunThroughShadowMaps,
+        ShadeMaterial.IsSurface(), false, false, !bSunThroughShadowMaps,
         R,
         ShadedRadiance,
         SumResampleWeights, NumValidSamples,
@@ -1256,6 +1265,7 @@ void SampleLightRaysForUpdateRayHits (uint DispatchID : SV_DispatchThreadID) {
                 RWSunShadowStats, ShadePosition, SunDirection, SunNoL,
                 UB.SunMarchSteps, UB.SunMarchStepTexels, UB.SunMarchStepGrowth,
                 SunShadow_UB.MaxDistance, SunShadow_UB.DepthBiasScale, R.rand());
+            SunVisibility = lerp(1.0f, SunVisibility, saturate(SunShadow_UB.ShadowStrength));
             SunRadiance = SunShadow_UB.Irradiance * (SunNoL * SunVisibility) * SunBRDF;
         }
     }
@@ -1329,19 +1339,20 @@ void ResolveUpdateRayHitsDirectLightingFromTraceResult (uint DispatchID : SV_Dis
     // The sun of the hit comes from the shadow maps and does not depend on its light ray
     float3 Radiance = UnpackFp16x4Safe(RWShadePointSunRadianceBuffer[ShadePointIndex]).xyz;
     if(IsValid(TransmittanceRayIndex)) {
-        float Transmittance = ShadePointTransmittanceRayTransmittanceBuffer[TransmittanceRayIndex];
+        LightSampleSrcLightRecord SampledLightRecord = (LightSampleSrcLightRecord)0;
+        SampledLightRecord.Packed = RWShadePointTransmittanceRaySampledLightIndexBuffer[TransmittanceRayIndex];
+        const float ShadowStrength = SampledLightRecord.IsDirectionalLight()
+            ? GetDirectionalLightShadowStrength() : 1.0f;
         float3 LightRadiance = UnpackFp16x4Safe(RWShadePointTransmittanceRayContributionBuffer[TransmittanceRayIndex]).xyz;
         bool bHit;
         float THit = UnpackRayToTraceState(RWShadePointTransmittanceRayStateBuffer[TransmittanceRayIndex], bHit);
-        // If the ray hits a solit surface before reaching the light, it is occluded.
-        // Otherwise just multiply the estimated ray transmittance.
-		Radiance += bHit ? 0 : LightRadiance * Transmittance;
+        float Transmittance = bHit ? 0.0f : ShadePointTransmittanceRayTransmittanceBuffer[TransmittanceRayIndex];
+        float Visibility = lerp(1.0f, Transmittance, ShadowStrength);
+        Radiance += LightRadiance * Visibility;
         float3 RayOrigin = RWShadePointTransmittanceRayOriginBuffer[TransmittanceRayIndex]; // Render space
         float3 RayDirection  = RWShadePointTransmittanceRayDirectionBuffer[TransmittanceRayIndex];
         if(!bHit) {
             // Update light grid visibility for the sampled light
-            LightSampleSrcLightRecord SampledLightRecord = (LightSampleSrcLightRecord)0;
-            SampledLightRecord.Packed = RWShadePointTransmittanceRaySampledLightIndexBuffer[TransmittanceRayIndex];
             // The light grid is world data
             LightGrid_UpdateVisibilityForLightRecord(RayOrigin + View.SnapPosition, RayDirection, SampledLightRecord);
         }
@@ -1410,7 +1421,113 @@ void ResolveProbeUpdateRayRadianceFromCells (uint DispatchID : SV_DispatchThread
     }
 }
 
-// Update screen probes & cache
+// Generate a cosine-weighted visibility ray for each unresolved surface hit.
+[numthreads(WAVE_SIZE, 1, 1)]
+void SampleIndirectRaysForUpdateRayHits (uint DispatchID : SV_DispatchThreadID) {
+    uint ShadePointIndex = DispatchID;
+    if(ShadePointIndex >= RWScreenProbeUpdateRayHitShadingPointAllocator[0]) return;
+    uint UpdateRayIndex = RWScreenProbeUpdateRayHitShadingPointListBuffer[ShadePointIndex];
+
+    RWIndirectUpdateRayOriginBuffer[ShadePointIndex] = 0;
+    RWIndirectUpdateRayDirectionBuffer[ShadePointIndex] = 0;
+    RWIndirectUpdateRayStateBuffer[ShadePointIndex] = 0;
+    RWIndirectUpdateRayResultBuffer[ShadePointIndex] = MakePackedInvalidCachedHitMaterial();
+    RWIndirectUpdateRayRadianceBuffer[ShadePointIndex] = PackUpdateRayRadianceFlag(0, true);
+
+    bool bHit;
+    float HitT = UnpackRayToTraceState(RWScreenProbeUpdateRayStateBuffer[UpdateRayIndex], bHit);
+    CachedHitMaterial FirstMaterial = UnpackCachedHitMaterial(
+        RWScreenProbeUpdateRayResultBuffer[UpdateRayIndex]);
+    if(!bHit || !FirstMaterial.IsSurface()) return;
+
+    float3 FirstDirection = RWScreenProbeUpdateRayDirectionBuffer[UpdateRayIndex];
+    float3 FirstPosition = RWScreenProbeUpdateRayOriginBuffer[UpdateRayIndex] + FirstDirection * HitT;
+    float3 Normal = FirstMaterial.Normal;
+    FirstPosition = OffsetRayOrigin(FirstPosition, Normal);
+    float3 Tangent, Bitangent;
+    GetOrthoVectors(Normal, Tangent, Bitangent);
+    Random R = MakeRandom(UpdateRayIndex * 747796405u + 2891336453u,
+        UB.ProbeUpdateRaySampleSeed ^ 0x68bc21ebu);
+    float3 LocalDirection = SampleLambert(FirstMaterial.Albedo, R.rand2());
+    float Pdf = SampleLambertPDF(LocalDirection.z);
+    if(Pdf <= 0) return;
+    float3 IndirectDirection = normalize(LocalDirection.x * Tangent
+        + LocalDirection.y * Bitangent + LocalDirection.z * Normal);
+
+    RWIndirectUpdateRayOriginBuffer[ShadePointIndex] = FirstPosition;
+    RWIndirectUpdateRayDirectionBuffer[ShadePointIndex] = IndirectDirection;
+    RWIndirectUpdateRayResultBuffer[ShadePointIndex] = 0;
+    RWIndirectUpdateRayRadianceBuffer[ShadePointIndex] = PackUpdateRayRadianceFlag(0, false);
+}
+
+// Locate second hits without allocating cache entries. A successful lookup
+// refreshes the existing tile to keep indirectly used cache alive.
+[numthreads(WAVE_SIZE, 1, 1)]
+void LocateIndirectUpdateRayHitsInWorldCache (uint DispatchID : SV_DispatchThreadID) {
+    uint ShadingPointIndex = DispatchID;
+    if(ShadingPointIndex >= RWScreenProbeUpdateRayHitShadingPointAllocator[0]) return;
+    int UpdateRayIndex = RWScreenProbeUpdateRayHitShadingPointListBuffer[ShadingPointIndex];
+    RWScreenProbeUpdateRayHitResolveBucketAndCellOffsetBuffer[UpdateRayIndex] = INVALID_UINT;
+
+    bool bHit;
+    float HitT = UnpackRayToTraceState(RWScreenProbeUpdateRayStateBuffer[UpdateRayIndex], bHit);
+    CachedHitMaterial HitMaterial = UnpackCachedHitMaterial(RWScreenProbeUpdateRayResultBuffer[UpdateRayIndex]);
+    if(!bHit || !HitMaterial.IsSurface()) return;
+    float3 HitDirection = RWScreenProbeUpdateRayDirectionBuffer[UpdateRayIndex];
+    float3 HitPosition = RWScreenProbeUpdateRayOriginBuffer[UpdateRayIndex] + HitDirection * HitT;
+    HitPosition = OffsetRayOrigin(HitPosition, HitMaterial.Normal);
+    HashGridsKey Key = HashGrids_GetEntryKey(HitPosition, -HitDirection, HitT, HitMaterial.Normal);
+    uint BucketSlotIndex = HashGrids_Find(Key.BucketHash);
+    if(IsInvalid(BucketSlotIndex)) return;
+    uint TileIndex = HashGrids_BucketTileIndexBuffer[BucketSlotIndex];
+    if(IsInvalid(TileIndex) || TileIndex >= HashGrids_UB.MaxNumTiles) return;
+    HashGrids_TouchTile(TileIndex);
+    RWScreenProbeUpdateRayHitResolveBucketAndCellOffsetBuffer[UpdateRayIndex]
+        = PackBucketSlotAndCellOffset(BucketSlotIndex, Key.CellOffset);
+}
+
+// Apply the first hit's Lambertian albedo to the second hit's radiance.
+[numthreads(WAVE_SIZE, 1, 1)]
+void AccumulateIndirectUpdateRayHits (uint DispatchID : SV_DispatchThreadID) {
+    uint ShadePointIndex = DispatchID;
+    if(ShadePointIndex >= RWScreenProbeUpdateRayHitShadingPointAllocator[0]) return;
+    uint UpdateRayIndex = RWScreenProbeUpdateRayHitShadingPointListBuffer[ShadePointIndex];
+    CachedHitMaterial FirstMaterial = UnpackCachedHitMaterial(
+        RWScreenProbeUpdateRayResultBuffer[UpdateRayIndex]);
+    if(!FirstMaterial.IsSurface()) return;
+
+    bool bSecondBypass;
+    float3 SecondRadiance = UnpackUpdateRayRadianceFlag(
+        RWIndirectUpdateRayRadianceBuffer[ShadePointIndex], bSecondBypass);
+    if(UB.NoSecondaryRadianceForWorldRadianceCache) return;
+    float3 IndirectRadiance = max(FirstMaterial.Albedo * SecondRadiance, 0);
+    if(dot(IndirectRadiance, 1.0f.xxx) <= 0) return;
+
+    uint BucketSlotIndex = INVALID_UINT;
+    uint2 CellOffset;
+    UnpackBucketSlotAndCellOffset(
+        RWScreenProbeUpdateRayHitResolveBucketAndCellOffsetBuffer[UpdateRayIndex],
+        BucketSlotIndex, CellOffset);
+    if(IsValid(BucketSlotIndex)) {
+        uint TileIndex = HashGrids_BucketTileIndexBuffer[BucketSlotIndex];
+        if(IsValid(TileIndex) && TileIndex < HashGrids_UB.MaxNumTiles) {
+            HashGrids_TouchTile(TileIndex);
+            uint CellIndex = HashGrids_GetCellIndex(TileIndex, CellOffset);
+            uint CompactCellIndex = HashGrids_CellIndexToCompactCellIndex(CellIndex);
+            // Add RGB to the direct-light sample without increasing its count.
+            HashGrids_AccumulateSamplesToCell(CompactCellIndex, IndirectRadiance, 0);
+        }
+    }
+
+    bool bBypass;
+    float3 CurrentRadiance = UnpackUpdateRayRadianceFlag(
+        RWScreenProbeUpdateRayRadianceBuffer[UpdateRayIndex], bBypass);
+    if(bBypass) {
+        RWScreenProbeUpdateRayRadianceBuffer[UpdateRayIndex]
+            = PackUpdateRayRadianceFlag(CurrentRadiance + IndirectRadiance, true);
+    }
+}
+
 groupshared uint SharedProbeSampleCounts[TILE_SIZE * TILE_SIZE];
 [numthreads(WAVE_SIZE, 1, 1)]
 void UpdateScreenProbesAndCache (uint GroupID : SV_GroupID, uint LocalID : SV_GroupThreadID) {
@@ -1979,6 +2096,9 @@ void ComputeDiffuseIndirectLighting(uint2 GroupID : SV_GroupID, uint2 LocalID : 
 
     float4 NearbyProbeWeights = 0;  // calculate per-probe blending weights
 
+    float DistantProbeNormalFadeBegin = 2e2f;
+    float DistantProbeNormalFadeEnd   = 1e4f;
+
     for (uint i = 0; i < 4; i++)
     {
         ScreenProbeHeader Header = UnpackProbeHeader(NearbyProbes[i]);
@@ -1996,7 +2116,9 @@ void ComputeDiffuseIndirectLighting(uint2 GroupID : SV_GroupID, uint2 LocalID : 
             {   
                 float RelativeDepthDifference = abs(ProbeLinearDepth - LinearDepth) / max(ProbeLinearDepth, LinearDepth);
                 float Weight = exp(-2000 * RelativeDepthDifference * RelativeDepthDifference); // From lumen
-                NearbyProbeWeights[i]  = Weight * pow(saturate(dot(Normal, ProbeNormal)), 8.f);
+                float NormalWeightFade = smoothstep(DistantProbeNormalFadeEnd, DistantProbeNormalFadeBegin, ProbeLinearDepth);
+                float NormalWeight = pow(saturate(dot(Normal, ProbeNormal)), 0.5f + 7.5f * NormalWeightFade);
+                NearbyProbeWeights[i]  = Weight * NormalWeight;
             }
         }
     }

@@ -135,15 +135,13 @@ std::pair<GigaVoxel::LFCNodeRecord &, bool> GigaVoxel::EmplaceLFCNode(GigaVoxelL
 
 void GigaVoxel::EraseLFCNodeAt(LFCTable & nodes, LFCPositions & positions, uint32_t index) {
     const auto erased_key = nodes[index].first;
-    lfc_coverage_[0].ClearBinding(erased_key);
-    lfc_coverage_[1].ClearBinding(erased_key);
+    lfc_coverage_.ClearBinding(erased_key);
     positions.erase(erased_key);
     const uint32_t last = static_cast<uint32_t>(nodes.size() - 1);
     if (index != last) {
         nodes[index] = std::move(nodes[last]);
         positions[nodes[index].first] = index;
-        lfc_coverage_[0].ClearBinding(nodes[index].first);
-        lfc_coverage_[1].ClearBinding(nodes[index].first);
+        lfc_coverage_.ClearBinding(nodes[index].first);
     }
     nodes.pop_back();
 }
@@ -328,6 +326,7 @@ GigaVoxelUpdateResult GigaVoxel::StartChunkUpload([[maybe_unused]] GigaVoxelChun
     std::vector<GigaVoxelChunkNonEmptySubchunkMetadata> device_meta;
     device_meta.reserve(subchunk_count);
     for (const auto & s : payload->subchunks.subchunks) {
+        payload->has_traced_triangles |= BinaryIndexCountOf(s) != 0;
         GigaVoxelChunkNonEmptySubchunkMetadata meta {};
         meta.SubchunkVertexOffset = s.subchunk_vertex_offset;
         meta.SubchunkIndexOffset = s.subchunk_index_offset;

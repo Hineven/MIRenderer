@@ -114,6 +114,13 @@ void RHI::RecycleRHIResourcesPendingForDeletion_RHIThread(bool force) {
     while (resources_pending_for_deletion_.Pop(resource)) {
         resources_waiting_for_cmd_completion_.push_back(resource);
     }
+    {
+        std::lock_guard lock(resources_pending_for_deletion_mutex_);
+        for (RHIResource * pending : resources_pending_for_deletion_overflow_) {
+            resources_waiting_for_cmd_completion_.push_back(pending);
+        }
+        resources_pending_for_deletion_overflow_.clear();
+    }
     size_t write_index = 0;
     for (size_t read_index = 0; read_index < resources_waiting_for_cmd_completion_.size(); ++read_index) {
         resource = resources_waiting_for_cmd_completion_[read_index];

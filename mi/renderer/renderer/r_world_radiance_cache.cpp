@@ -447,12 +447,10 @@ void Renderer::Render_PrepareHashGridCache(RendererView *view, RenderGraphBuilde
     Helpers::CopyBuffer(builder, w->active_tile_count.Raw(), w->active_tile_count_before_allocation_buffer.Raw());
 }
 
-void Renderer::Render_UpdateHashGridCache(RendererView *view, RenderGraphBuilder &builder) {
+void Renderer::Render_ClearNewHashGridTileCells(RendererView *view, RenderGraphBuilder &builder) {
     using namespace WorldRadianceCacheShaders;
-    RDGSectionGuard section(builder, "Render_UpdateHashGridCache");
-    // Clear newly allocated tiles and filter hash grids this frame.
+    RDGSectionGuard section(builder, "Render_ClearNewHashGridTileCells");
     auto params = builder.Allocate<HashGridCommonParameters>();
-
     auto clear_cmd = builder.CreateBuffer<RHIDispatchIndirectCommand>(
         RHIBufferUsageFlagBits::kIndirect | RHIBufferUsageFlagBits::kStorage
     );
@@ -467,25 +465,32 @@ void Renderer::Render_UpdateHashGridCache(RendererView *view, RenderGraphBuilder
     {
         auto shader = lib.GetShader<PrepareDispatchCommandForClearNewHashGridTileCellsShader>();
         auto prepare_params = builder.Allocate<PrepareDispatchCommandForClearNewHashGridTileCellsShader::Params>();
-        {
-            prepare_params->HashGrids_UB = params->HashGrids_UB;
-            prepare_params->HashGrids_FreeTileCount = persistent->free_tile_count.Raw();
-            prepare_params->HashGrids_ActiveTileCount = view->world_cache_->active_tile_count.Raw();
-            prepare_params->HashGrids_ActiveTileCountBeforeAllocationBuffer = view->world_cache_->active_tile_count_before_allocation_buffer.Raw();
-            prepare_params->RWClearNewHashGridTileCellsIndirectCommandBuffer = clear_cmd.Raw();
-        }
+        prepare_params->HashGrids_UB = params->HashGrids_UB;
+        prepare_params->HashGrids_FreeTileCount = persistent->free_tile_count.Raw();
+        prepare_params->HashGrids_ActiveTileCount = view->world_cache_->active_tile_count.Raw();
+        prepare_params->HashGrids_ActiveTileCountBeforeAllocationBuffer =
+            view->world_cache_->active_tile_count_before_allocation_buffer.Raw();
+        prepare_params->RWClearNewHashGridTileCellsIndirectCommandBuffer = clear_cmd.Raw();
         Helpers::AddComputePass(builder, shader, prepare_params, 1);
     }
+    auto shader = lib.GetShader<ClearNewHashGridTileCellsShader>();
+    Helpers::AddComputeIndirectPass(builder, shader, params, clear_cmd.Raw());
+}
+
+void Renderer::Render_FilterHashGridCache(RendererView *view, RenderGraphBuilder &builder) {
+    using namespace WorldRadianceCacheShaders;
+    RDGSectionGuard section(builder, "Render_FilterHashGridCache");
+    auto params = builder.Allocate<HashGridCommonParameters>();
     {
-        auto shader = lib.GetShader<ClearNewHashGridTileCellsShader>();
-        Helpers::AddComputeIndirectPass(builder, shader, params, clear_cmd.Raw());
+        FillParametersForHashGridCache(view, params);
+        auto UB = builder.Allocate<HashGridWorldCacheUB>();
+        FillUniformBufferForHashGridCache(view, UB);
+        params->HashGrids_UB = UB;
     }
-    auto w = view->world_cache_;
-    {
-        auto shader = lib.GetShader<FilterHashGridsShader>();
-        auto cmd = Helpers::SpawnDispatchIndirectCommand1D(builder, w->update_tile_count_buffer.Raw(), kHashGridMaxNumTiles);
-        Helpers::AddComputeIndirectPass(builder, shader, params, cmd.Raw());
-    }
+    auto shader = RDGShaderLibrary::Get().GetShader<FilterHashGridsShader>();
+    auto cmd = Helpers::SpawnDispatchIndirectCommand1D(
+        builder, view->world_cache_->update_tile_count_buffer.Raw(), kHashGridMaxNumTiles);
+    Helpers::AddComputeIndirectPass(builder, shader, params, cmd.Raw());
 }
 
 

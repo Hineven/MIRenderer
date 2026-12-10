@@ -46,6 +46,7 @@
 #include "gameplay/player_entity.h"
 #include "gameplay/player_intent.h"
 #include "gameplay/hand_selector.h"
+#include "gameplay/day_night_cycle.h"
 #include "macromc/fixed_step_accumulator.h"
 #include "macromc/stream_work_queue.h"
 #include "macromc/thread_command_queue.h"
@@ -174,6 +175,9 @@ public:
     void StepHand(int steps) { hand_.Step(steps); }
     // Holds the block of `name`. False when the hand does not carry it.
     bool SelectHand(const std::string& name);
+    // Authoritative world time. Commands are routed to the gameplay thread;
+    // cross-thread observers read GameplayDebugSnapshot instead.
+    gameplay::DayNightCycle& GetDayNightCycle() { return day_night_cycle_; }
     // Schedule diagnostics on the threads that own the streamed and render data.
     // A positive delay counts down on gameplay ticks before scheduling both dumps.
     void RequestDebugDump(uint32_t delay_ticks = 0);
@@ -218,6 +222,8 @@ private:
     void StageS0_Registry();
     // S1: gameplay tick (checkerboard), with the block edits at its start.
     void StageS1_Simulation();
+    // Publishes the single active light and the independent celestial sky.
+    void PublishDayNightEnvironment();
     // S1b: the chunk read stage. Queues this tick's mesh requests, registers
     // the chunks the next mesh dispatches read, and has ChunkReadStage copy
     // them. Runs after the edits, so a mesh of an edited chunk reads the
@@ -320,6 +326,19 @@ private:
     uint64_t tick_index_ = 0;
     struct GameplayDebugSnapshot {
         uint64_t tick_index = 0;
+        double time_absolute_days = 0.0;
+        double time_hours = 8.0;
+        double time_scale = 1.0;
+        double effective_time_scale = 1.0;
+        double day_length_seconds = 5400.0;
+        double sun_elevation_degrees = 0.0;
+        double moon_elevation_degrees = 0.0;
+        double moon_illumination = 1.0;
+        double direct_light_intensity = 0.0;
+        double shadow_strength = 0.0;
+        bool time_paused = false;
+        bool time_auto = true;
+        bool moon_active = false;
         uint64_t registry_entries = 0;
         uint64_t envelope = 0;
         uint64_t pending_unloads = 0;
@@ -503,6 +522,7 @@ private:
     // The block the player places. The wheel steps through its list in S1.
     // Gameplay thread only.
     gameplay::HandSelector hand_;
+    gameplay::DayNightCycle day_night_cycle_;
 
     // The block registry is a global singleton; we hold a convenience pointer.
     BlockRegistry* block_registry_ = nullptr;

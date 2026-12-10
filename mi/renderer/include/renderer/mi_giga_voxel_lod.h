@@ -136,8 +136,8 @@ struct GigaVoxelLFCRequest {
 };
 
 struct GigaVoxelLFCStreamingConfig {
-    // A node splits below the threshold for its own level. Separate thresholds
-    // allow RT to retain a coarser, more stable instance set than raster.
+    // The shared cut splits when either the projected-area raster rule or the
+    // distance-driven RT rule requests it. Their thresholds are combined with max.
     std::array<float, kGigaVoxelLFCMaxLevel + 1> raster_split_distances {
         64, 128, 256, 512, 1024, 2048, 4096,
         8192, 16384, 32768, 65536, 131072, 262144
@@ -148,8 +148,8 @@ struct GigaVoxelLFCStreamingConfig {
     };
     // Screen-space subdivision raises the fixed thresholds so that a node's
     // 32-cell horizontal width covers about this many pixels before its children
-    // are requested. RT uses the same distance computation with a larger target
-    // to retain coarser geometry. Zero disables this adjustment.
+    // are requested. Both predicates feed the same shared cut.
+    // Zero disables this adjustment.
     float raster_node_screen_size = 128.0f;
     float rt_node_screen_size = 256.0f;
     float raster_hysteresis = 16.0f;
@@ -195,6 +195,8 @@ struct GigaVoxelLFCStreamingStats {
     uint32_t pending_requests {};
     uint64_t payload_requests_emitted {};
     uint32_t raster_cut_nodes {};
+    // Legacy split-occlusion counters. HiZ is a draw-only filter now, so these
+    // cut-maintenance counters stay zero.
     uint32_t raster_occlusion_queries {};
     uint32_t raster_occluded_nodes {};
     uint32_t raster_occlusion_unknown_nodes {};

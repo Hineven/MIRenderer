@@ -37,6 +37,10 @@ struct SecondaryHitResolveScratch : public RefCounted<> {
     TRef<RDGBuffer> light_ray_sun_radiance;
     TRef<RDGBuffer> shading_point_to_light_ray_index;
 
+    // Allocate the hit list and world-cache indirection shared by every resolve.
+    void AllocateHitResolve (RenderGraphBuilder & builder, uint32_t max_num_rays);
+    // Allocate the light-sampling and shadow-ray buffers used only by direct lighting.
+    void AllocateDirectLighting (RenderGraphBuilder & builder, uint32_t max_num_rays);
     void Allocate (RenderGraphBuilder & builder, uint32_t max_num_rays);
 };
 
@@ -49,6 +53,8 @@ struct SecondaryHitResolveScratch : public RefCounted<> {
 // hits it cannot resolve to the shading points of the scratch, then hands the batch over.
 struct SecondaryHitRayBatch {
     TRef<SecondaryHitResolveScratch> scratch;
+    // Prefix of the optional indirect-bounce debug exports for this owner.
+    const char * debug_name = "SecondaryHit";
     // Seed of the light sampling at the hits. The owner freezes it or lets it follow the frame.
     uint32_t sample_seed = 0;
     // Name of the buffer of the counters of the sun shadow queries at the hits (the layout of

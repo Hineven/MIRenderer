@@ -180,9 +180,8 @@ void Renderer::FillPathTracerCommonParams(
     }
     params->LinearWrapSampler = RHI::Get().GetGlobalSamplers().linear_wrap;
     params->PointWrapSampler = RHI::Get().GetGlobalSamplers().point_wrap;
-    // Aerial perspective LUTs (per-frame bakes, persistent): bound unconditionally like the
-    // compositor does; the UB flag gates the application. Baked every frame the dynamic sky
-    // is on, so the content is never stale.
+    // Incrementally baked direction / distance aerial perspective LUTs: bound
+    // unconditionally like the compositor does; the UB flag gates application.
     params->AerialPerspectiveLUT = view->persistent_data_->aerial_perspective_lut_.Raw();
     params->AerialPerspectiveTransmittanceLUT = view->persistent_data_->aerial_perspective_transmittance_lut_.Raw();
     params->LinearEdgeSampler = RHI::Get().GetGlobalSamplers().linear_edge;
